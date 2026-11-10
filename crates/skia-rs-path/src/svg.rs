@@ -123,6 +123,11 @@ impl<'a> SvgPathParser<'a> {
         let cmd = self.peek().ok_or(SvgPathError::UnexpectedEnd)?;
 
         if cmd.is_ascii_alphabetic() {
+            // Path data must begin with a moveto: any other command letter
+            // before the first `M`/`m` has no current point to draw from.
+            if !self.has_move && !cmd.eq_ignore_ascii_case(&'m') {
+                return Err(SvgPathError::MissingMoveTo);
+            }
             self.advance();
             Ok(cmd)
         } else if !self.has_move {
@@ -177,9 +182,16 @@ impl<'a> SvgPathParser<'a> {
         }
 
         let num_str = &self.input[start..self.pos];
-        num_str
+        let value: Scalar = num_str
             .parse()
-            .map_err(|_| SvgPathError::InvalidNumber(num_str.to_string()))
+            .map_err(|_| SvgPathError::InvalidNumber(num_str.to_string()))?;
+        // `str::parse::<f32>` maps out-of-range literals (e.g. `1e39`) to
+        // infinity rather than failing. Non-finite coordinates poison every
+        // downstream geometry routine, so reject them here.
+        if !value.is_finite() {
+            return Err(SvgPathError::InvalidNumber(num_str.to_string()));
+        }
+        Ok(value)
     }
 
     fn parse_flag(&mut self) -> Result<bool, SvgPathError> {
@@ -508,6 +520,36 @@ mod tests {
     fn test_parse_horizontal_vertical() {
         let path = parse_svg_path("M 0 0 H 100 V 100 H 0 Z").unwrap();
         assert_eq!(path.verb_count(), 5);
+    }
+
+    #[test]
+    fn test_missing_initial_moveto_is_error() {
+        // Any drawing command before the first moveto must be rejected.
+        assert_eq!(parse_svg_path("L 10 10"), Err(SvgPathError::MissingMoveTo));
+        assert_eq!(parse_svg_path("Z"), Err(SvgPathError::MissingMoveTo));
+        assert_eq!(
+            parse_svg_path("M L 5 5"),
+            Err(SvgPathError::MissingMoveTo),
+            "a moveto with no coordinates does not establish a current point"
+        );
+        assert_eq!(parse_svg_path("5 5"), Err(SvgPathError::MissingMoveTo));
+        // A relative moveto is a valid start.
+        assert_eq!(parse_svg_path("m 1 2 l 3 4").unwrap().verb_count(), 2);
+    }
+
+    #[test]
+    fn test_out_of_range_number_is_error() {
+        // `1e39` overflows f32 to infinity; it must be an error, not a path
+        // with infinite coordinates.
+        assert_eq!(
+            parse_svg_path("M0 0 L1e39 0"),
+            Err(SvgPathError::InvalidNumber("1e39".to_string()))
+        );
+        assert_eq!(
+            parse_svg_path("M0 0 A 1e39 1 0 0 1 5 5"),
+            Err(SvgPathError::InvalidNumber("1e39".to_string()))
+        );
+        assert!(parse_svg_path("M0 0 A 1 1 0 0 1 -1e39 0").is_err());
     }
 
     #[test]

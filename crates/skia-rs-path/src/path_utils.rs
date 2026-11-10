@@ -11,6 +11,9 @@ use skia_rs_core::{Point, Scalar};
 /// Tolerance for flattening curves to polylines before stroking.
 const STROKE_FLATTEN_TOLERANCE: Scalar = 0.25;
 
+/// Upper bound on the number of line segments used for one round join.
+const MAX_ROUND_JOIN_SEGMENTS: i32 = 16;
+
 /// Stroke cap style for stroke-to-fill conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -103,9 +106,19 @@ impl StrokeParams {
 /// * `params` - Stroke parameters (width, cap, join, miter limit).
 ///
 /// # Returns
-/// The stroked path as a fillable outline, or `None` if the path is empty.
+/// The stroked path as a fillable outline, or `None` if the path is empty,
+/// the stroke width is not a positive finite number, the miter limit is NaN,
+/// or the path contains a non-finite coordinate.
 pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
     if path.is_empty() || params.width <= 0.0 {
+        return None;
+    }
+    // Non-finite geometry cannot be offset: the segment normals degenerate to
+    // NaN and every derived quantity (join angles, segment counts) with them.
+    if !params.width.is_finite() || params.miter_limit.is_nan() {
+        return None;
+    }
+    if !path.points().iter().all(Point::is_finite) {
         return None;
     }
 
@@ -199,6 +212,34 @@ fn seg_normal(a: Point, b: Point) -> Point {
     }
 }
 
+/// Append a bevel join at `vertex`: the incoming-normal offset followed by the
+/// outgoing-normal offset, on both the `left` and `right` rings.
+fn push_bevel(
+    left: &mut Vec<Point>,
+    right: &mut Vec<Point>,
+    vertex: Point,
+    n1: Point,
+    n2: Point,
+    half_width: Scalar,
+) {
+    left.push(Point::new(
+        n1.x.mul_add(half_width, vertex.x),
+        n1.y.mul_add(half_width, vertex.y),
+    ));
+    left.push(Point::new(
+        n2.x.mul_add(half_width, vertex.x),
+        n2.y.mul_add(half_width, vertex.y),
+    ));
+    right.push(Point::new(
+        n1.x.mul_add(-half_width, vertex.x),
+        n1.y.mul_add(-half_width, vertex.y),
+    ));
+    right.push(Point::new(
+        n2.x.mul_add(-half_width, vertex.x),
+        n2.y.mul_add(-half_width, vertex.y),
+    ));
+}
+
 /// Append the offset points for the join at `vertex` between incoming normal
 /// `n1` and outgoing normal `n2` to the `left` (+normal) and `right` (-normal)
 /// offset rings.
@@ -244,41 +285,11 @@ fn add_join(
                 ));
             } else {
                 // Fall back to bevel.
-                left.push(Point::new(
-                    n1.x.mul_add(half_width, vertex.x),
-                    n1.y.mul_add(half_width, vertex.y),
-                ));
-                left.push(Point::new(
-                    n2.x.mul_add(half_width, vertex.x),
-                    n2.y.mul_add(half_width, vertex.y),
-                ));
-                right.push(Point::new(
-                    n1.x.mul_add(-half_width, vertex.x),
-                    n1.y.mul_add(-half_width, vertex.y),
-                ));
-                right.push(Point::new(
-                    n2.x.mul_add(-half_width, vertex.x),
-                    n2.y.mul_add(-half_width, vertex.y),
-                ));
+                push_bevel(left, right, vertex, n1, n2, half_width);
             }
         }
         StrokeJoin::Bevel => {
-            left.push(Point::new(
-                n1.x.mul_add(half_width, vertex.x),
-                n1.y.mul_add(half_width, vertex.y),
-            ));
-            left.push(Point::new(
-                n2.x.mul_add(half_width, vertex.x),
-                n2.y.mul_add(half_width, vertex.y),
-            ));
-            right.push(Point::new(
-                n1.x.mul_add(-half_width, vertex.x),
-                n1.y.mul_add(-half_width, vertex.y),
-            ));
-            right.push(Point::new(
-                n2.x.mul_add(-half_width, vertex.x),
-                n2.y.mul_add(-half_width, vertex.y),
-            ));
+            push_bevel(left, right, vertex, n1, n2, half_width);
         }
         StrokeJoin::Round => {
             let start_angle = (n1.y * half_width).atan2(n1.x * half_width);
@@ -289,7 +300,15 @@ fn add_join(
             } else if delta < -std::f32::consts::PI {
                 delta += std::f32::consts::TAU;
             }
-            let n_segs = ceil_to_i32(delta.abs() / std::f32::consts::FRAC_PI_4).max(4);
+            // The turn between two unit normals is at most pi, so 4 segments
+            // always suffice. A non-finite `delta` (normals that overflowed)
+            // must not reach `ceil_to_i32`, which saturates NaN to `i32::MAX`.
+            if !delta.is_finite() {
+                push_bevel(left, right, vertex, n1, n2, half_width);
+                return;
+            }
+            let n_segs = ceil_to_i32(delta.abs() / std::f32::consts::FRAC_PI_4)
+                .clamp(4, MAX_ROUND_JOIN_SEGMENTS);
             for k in 0..=n_segs {
                 let t = scalar_from_i32(k) / scalar_from_i32(n_segs);
                 let a = delta.mul_add(t, start_angle);
@@ -643,6 +662,60 @@ mod tests {
         assert!(
             stroked.iter().count() > 0,
             "stroked path should not be empty"
+        );
+    }
+
+    /// An L-shaped open polyline with one interior (join) vertex.
+    fn elbow_path() -> Path {
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.line_to(50.0, 0.0);
+        builder.line_to(50.0, 50.0);
+        builder.build()
+    }
+
+    #[test]
+    fn test_stroke_to_fill_rejects_non_finite_width() {
+        // An infinite half-width turns the round-join angles into NaN, which
+        // used to request ~2^31 join segments.
+        for width in [Scalar::INFINITY, Scalar::NAN] {
+            let params = StrokeParams::new(width).with_join(StrokeJoin::Round);
+            assert!(stroke_to_fill(&elbow_path(), &params).is_none());
+        }
+        let params = StrokeParams::new(2.0).with_miter_limit(Scalar::NAN);
+        assert!(stroke_to_fill(&elbow_path(), &params).is_none());
+    }
+
+    #[test]
+    fn test_stroke_to_fill_rejects_non_finite_path() {
+        for bad in [Scalar::INFINITY, Scalar::NEG_INFINITY, Scalar::NAN] {
+            let mut builder = PathBuilder::new();
+            builder.move_to(0.0, 0.0);
+            builder.line_to(bad, 0.0);
+            builder.line_to(5.0, 5.0);
+            let path = builder.build();
+            for join in [StrokeJoin::Round, StrokeJoin::Miter, StrokeJoin::Bevel] {
+                let params = StrokeParams::new(2.0).with_join(join);
+                assert!(stroke_to_fill(&path, &params).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_round_join_with_overflowing_segment_is_bounded() {
+        // Finite endpoints whose difference overflows f32 give a NaN normal;
+        // the round join must stay bounded and fall back to a bevel.
+        let mut builder = PathBuilder::new();
+        builder.move_to(-3e38, 0.0);
+        builder.line_to(3e38, 0.0);
+        builder.line_to(3e38, 10.0);
+        let path = builder.build();
+        let params = StrokeParams::new(2.0).with_join(StrokeJoin::Round);
+        let stroked = stroke_to_fill(&path, &params).expect("finite input strokes");
+        assert!(
+            stroked.verb_count() < 64,
+            "bounded join output, got {} verbs",
+            stroked.verb_count()
         );
     }
 

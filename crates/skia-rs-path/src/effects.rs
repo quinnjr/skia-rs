@@ -139,15 +139,20 @@ impl DashEffect {
             intervals
         };
 
-        // Validate intervals are positive
+        // Validate intervals are non-negative and finite. NaN fails every
+        // ordered comparison, so it must be rejected explicitly (upstream
+        // `SkDashPathEffect::Make` requires finite phase and intervals).
+        if !phase.is_finite() {
+            return None;
+        }
         for &interval in &intervals {
-            if interval < 0.0 {
+            if !interval.is_finite() || interval < 0.0 {
                 return None;
             }
         }
 
         let interval_sum: Scalar = intervals.iter().sum();
-        if interval_sum <= 0.0 {
+        if !interval_sum.is_finite() || interval_sum <= 0.0 {
             return None;
         }
 
@@ -183,183 +188,164 @@ impl DashEffect {
     }
 }
 
+/// Maximum number of dash transitions emitted by one [`DashEffect::apply`]
+/// call (upstream `kMaxDashCount`). Beyond it the effect fails rather than
+/// allocating without bound.
+const MAX_DASH_COUNT: usize = 1_000_000;
+
+/// Running dash-pattern state while walking a contour.
+#[derive(Debug, Clone, Copy)]
+struct DashState {
+    /// Whether the current interval is an "on" (drawn) interval.
+    is_on: bool,
+    /// Index of the current interval.
+    interval_idx: usize,
+    /// Distance left in the current interval.
+    remaining: Scalar,
+    /// Number of interval transitions performed so far (across all contours).
+    dash_count: usize,
+}
+
 impl DashEffect {
+    /// Locate the interval containing `phase` (already reduced to
+    /// `[0, interval_sum)`): returns its index and the distance left in it.
+    fn initial_interval(&self, phase: Scalar) -> (usize, Scalar) {
+        let mut accumulated = 0.0;
+        for (idx, &len) in self.intervals.iter().enumerate() {
+            if accumulated + len > phase {
+                return (idx, len - (phase - accumulated));
+            }
+            accumulated += len;
+        }
+        // Only reachable through rounding at the very end of the pattern.
+        (0, self.intervals[0])
+    }
+
     /// Dash a single line segment `from -> to`, advancing the dash state
-    /// (`is_on`, `interval_idx`, `remaining_in_interval`) across it. Used for
-    /// both explicit line segments and the synthesized closing edge so the dash
-    /// distance advances continuously (upstream `SkDashPath::InternalFilter`).
+    /// across it. Used for both explicit line segments and the synthesized
+    /// closing edge so the dash distance advances continuously (upstream
+    /// `SkDashPath::InternalFilter`).
+    ///
+    /// Returns `false` when the dash count exceeds [`MAX_DASH_COUNT`].
     fn dash_line(
         &self,
         builder: &mut PathBuilder,
         from: Point,
         to: Point,
-        is_on: &mut bool,
-        interval_idx: &mut usize,
-        remaining_in_interval: &mut Scalar,
-    ) {
+        state: &mut DashState,
+    ) -> bool {
         let segment_length = from.distance(&to);
-        if segment_length <= 0.0 {
-            return;
+        // Written so that NaN is skipped along with zero-length segments.
+        if !segment_length.is_finite() || segment_length <= 0.0 {
+            return true;
         }
-        let mut t = 0.0;
+        // Track the distance consumed along the segment (not a normalized
+        // parameter): a per-dash step of `interval / segment_length` falls
+        // below f32 resolution on long segments and never advances.
+        let mut consumed: Scalar = 0.0;
         loop {
-            if t >= 1.0 {
-                break;
-            }
-            let remaining_segment = segment_length * (1.0 - t);
+            let remaining_segment = segment_length - consumed;
 
-            if *remaining_in_interval >= remaining_segment {
-                if *is_on {
+            if state.remaining >= remaining_segment {
+                if state.is_on {
                     builder.line_to(to.x, to.y);
                 }
-                *remaining_in_interval -= remaining_segment;
-                t = 1.0;
-            } else {
-                let dt = *remaining_in_interval / segment_length;
-                let mid = Point::new(
-                    (to.x - from.x).mul_add(t + dt, from.x),
-                    (to.y - from.y).mul_add(t + dt, from.y),
-                );
-                if *is_on {
-                    builder.line_to(mid.x, mid.y);
-                }
-                *interval_idx = (*interval_idx + 1) % self.intervals.len();
-                *is_on = *interval_idx % 2 == 0;
-                *remaining_in_interval = self.intervals[*interval_idx];
-                if *is_on {
-                    builder.move_to(mid.x, mid.y);
-                }
-                t += dt;
+                state.remaining -= remaining_segment;
+                return true;
+            }
+
+            consumed += state.remaining.max(0.0);
+            let t = consumed / segment_length;
+            let mid = Point::new(
+                (to.x - from.x).mul_add(t, from.x),
+                (to.y - from.y).mul_add(t, from.y),
+            );
+            if state.is_on {
+                builder.line_to(mid.x, mid.y);
+            }
+
+            state.dash_count += 1;
+            if state.dash_count > MAX_DASH_COUNT {
+                return false;
+            }
+
+            state.interval_idx = (state.interval_idx + 1) % self.intervals.len();
+            state.is_on = state.interval_idx % 2 == 0;
+            state.remaining = self.intervals[state.interval_idx];
+            if state.is_on {
+                builder.move_to(mid.x, mid.y);
             }
         }
     }
 }
 
 impl PathEffect for DashEffect {
-    #[allow(
-        clippy::too_many_lines,
-        reason = "faithful port of SkDashPath::InternalFilter's per-verb dash state machine"
-    )]
     fn apply(&self, path: &Path) -> Option<Path> {
         if path.is_empty() {
+            return None;
+        }
+        // A non-finite path has no measurable length to dash.
+        if !path.points().iter().all(Point::is_finite) {
             return None;
         }
 
         // Pre-flatten curves to lines so dash logic can transition mid-curve.
         let flattened = flatten_path_to_lines(path, 0.5);
-        let path = &flattened;
 
         let mut builder = PathBuilder::new();
         let mut current_pos = Point::zero();
         let mut contour_start = Point::zero();
-        #[allow(unused_assignments)]
-        let mut _distance_along_contour = 0.0_f32;
 
-        // Adjust phase to be within the interval sum
+        // Reduce the phase into [0, interval_sum).
         let mut phase = self.phase % self.interval_sum;
         if phase < 0.0 {
             phase += self.interval_sum;
         }
+        if !(0.0..self.interval_sum).contains(&phase) {
+            phase = 0.0;
+        }
 
-        // Find starting interval index and offset
-        let (mut interval_idx, interval_offset) = {
-            let mut accumulated = 0.0;
-            let mut idx = 0;
-            loop {
-                if accumulated + self.intervals[idx] > phase {
-                    break;
-                }
-                accumulated += self.intervals[idx];
-                idx = (idx + 1) % self.intervals.len();
-            }
-            (idx, phase - accumulated)
+        let (start_idx, start_remaining) = self.initial_interval(phase);
+        let mut state = DashState {
+            is_on: start_idx % 2 == 0,
+            interval_idx: start_idx,
+            remaining: start_remaining,
+            dash_count: 0,
         };
 
-        let mut is_on = interval_idx % 2 == 0;
-        let mut remaining_in_interval = self.intervals[interval_idx] - interval_offset;
-
-        for element in path {
+        for element in &flattened {
             match element {
                 PathElement::Move(p) => {
                     current_pos = p;
                     contour_start = p;
-                    _distance_along_contour = 0.0;
-                    // Reset dash state for new contour
-                    let mut accumulated = 0.0;
-                    interval_idx = 0;
-                    loop {
-                        if accumulated + self.intervals[interval_idx] > phase {
-                            break;
-                        }
-                        accumulated += self.intervals[interval_idx];
-                        interval_idx = (interval_idx + 1) % self.intervals.len();
-                    }
-                    is_on = interval_idx % 2 == 0;
-                    remaining_in_interval = self.intervals[interval_idx] - (phase - accumulated);
-                    if is_on {
+                    // Every contour restarts the dash pattern at the phase.
+                    state.interval_idx = start_idx;
+                    state.is_on = start_idx % 2 == 0;
+                    state.remaining = start_remaining;
+                    if state.is_on {
                         builder.move_to(p.x, p.y);
                     }
                 }
                 PathElement::Line(end) => {
-                    self.dash_line(
-                        &mut builder,
-                        current_pos,
-                        end,
-                        &mut is_on,
-                        &mut interval_idx,
-                        &mut remaining_in_interval,
-                    );
+                    if !self.dash_line(&mut builder, current_pos, end, &mut state) {
+                        return None;
+                    }
                     current_pos = end;
                 }
                 PathElement::Close => {
                     // Dash the closing edge continuously (advancing the dash
                     // distance across it), not solid/dropped.
-                    if current_pos != contour_start {
-                        self.dash_line(
-                            &mut builder,
-                            current_pos,
-                            contour_start,
-                            &mut is_on,
-                            &mut interval_idx,
-                            &mut remaining_in_interval,
-                        );
+                    if current_pos != contour_start
+                        && !self.dash_line(&mut builder, current_pos, contour_start, &mut state)
+                    {
+                        return None;
                     }
                     current_pos = contour_start;
                 }
-                // For curves, we approximate with lines (simplified)
-                PathElement::Quad(ctrl, end) => {
-                    // Subdivide and treat as lines
-                    let steps: i32 = 8;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let p = quadratic_point(current_pos, ctrl, end, t);
-                        if is_on {
-                            builder.line_to(p.x, p.y);
-                        }
-                    }
-                    current_pos = end;
-                }
-                PathElement::Conic(ctrl, end, _weight) => {
-                    // Approximate as quad
-                    let steps: i32 = 8;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let p = quadratic_point(current_pos, ctrl, end, t);
-                        if is_on {
-                            builder.line_to(p.x, p.y);
-                        }
-                    }
-                    current_pos = end;
-                }
-                PathElement::Cubic(ctrl1, ctrl2, end) => {
-                    let steps: i32 = 12;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let p = cubic_point(current_pos, ctrl1, ctrl2, end, t);
-                        if is_on {
-                            builder.line_to(p.x, p.y);
-                        }
-                    }
+                // `flatten_path_to_lines` leaves no curves behind.
+                PathElement::Quad(_, end)
+                | PathElement::Conic(_, end, _)
+                | PathElement::Cubic(_, _, end) => {
                     current_pos = end;
                 }
             }
@@ -390,7 +376,9 @@ impl CornerEffect {
     /// Create a new corner effect.
     #[must_use]
     pub fn new(radius: Scalar) -> Option<Self> {
-        if radius <= 0.0 {
+        // NaN fails `radius <= 0.0`, so finiteness is checked explicitly
+        // (upstream requires a finite, positive radius).
+        if !radius.is_finite() || radius <= 0.0 {
             return None;
         }
         Some(Self { radius })
@@ -436,6 +424,40 @@ fn corner_compute_step(a: Point, b: Point, radius: Scalar, step: &mut Point) -> 
 
 /// Whether the contour starting at `move_idx` is closed (contains a `Close`
 /// before the next `Move`).
+/// Collect the path's elements, inserting the implicit closing line before
+/// each `Close` whose contour does not already end at its start point.
+///
+/// Upstream's `SkPath::Iter` synthesizes that line; [`crate::PathIter`] does
+/// not, and without it the corner between the last edge and the closing edge
+/// (and the closing edge itself) would be skipped.
+fn corner_elements_with_closing_lines(path: &Path) -> Vec<PathElement> {
+    let mut elements = Vec::with_capacity(path.verb_count() + 1);
+    let mut current = Point::zero();
+    let mut contour_start = Point::zero();
+    for elem in path {
+        match elem {
+            PathElement::Move(p) => {
+                current = p;
+                contour_start = p;
+            }
+            PathElement::Line(p)
+            | PathElement::Quad(_, p)
+            | PathElement::Conic(_, p, _)
+            | PathElement::Cubic(_, _, p) => {
+                current = p;
+            }
+            PathElement::Close => {
+                if current != contour_start {
+                    elements.push(PathElement::Line(contour_start));
+                }
+                current = contour_start;
+            }
+        }
+        elements.push(elem);
+    }
+    elements
+}
+
 fn corner_contour_is_closed(elements: &[PathElement], move_idx: usize) -> bool {
     for e in &elements[move_idx + 1..] {
         match e {
@@ -463,7 +485,7 @@ impl PathEffect for CornerEffect {
         // segment's rounded start (moveTo + step).
         let radius = self.radius;
         let mut dst = PathBuilder::new();
-        let elements: Vec<PathElement> = path.iter().collect();
+        let elements = corner_elements_with_closing_lines(path);
 
         let mut prev_verb = CornerVerb::None;
         let mut move_to = Point::zero();
@@ -581,6 +603,13 @@ impl PathEffect for CornerEffect {
 // Discrete Effect
 // =============================================================================
 
+/// Smallest accepted `seg_length` (Skia's `SK_ScalarNearlyZero`, 1/4096).
+const DISCRETE_MIN_SEG_LENGTH: Scalar = 1.0 / 4096.0;
+
+/// Maximum number of pieces a single path segment is cut into (upstream
+/// `kMaxReasonableIterations`).
+const DISCRETE_MAX_STEPS: i32 = 100_000;
+
 /// Discrete path effect that adds random displacement (jitter).
 ///
 /// Corresponds to Skia's `SkDiscretePathEffect`.
@@ -598,7 +627,12 @@ impl DiscreteEffect {
     /// Create a new discrete effect.
     #[must_use]
     pub fn new(seg_length: Scalar, deviation: Scalar, seed: u32) -> Option<Self> {
-        if seg_length <= 0.0 {
+        // Upstream `SkDiscretePathEffect::Make`: finite parameters and a
+        // segment length above the nearly-zero threshold.
+        if !seg_length.is_finite() || !deviation.is_finite() {
+            return None;
+        }
+        if seg_length <= DISCRETE_MIN_SEG_LENGTH {
             return None;
         }
         Some(Self {
@@ -618,6 +652,16 @@ impl DiscreteEffect {
     #[must_use]
     pub const fn deviation(&self) -> Scalar {
         self.deviation
+    }
+
+    /// Number of pieces to cut a span of `length` into: at least `min`, at
+    /// most [`DISCRETE_MAX_STEPS`]. A non-finite length yields `min` (it must
+    /// not reach `ceil_to_i32`, which saturates NaN to `i32::MAX`).
+    fn step_count(&self, length: Scalar, min: i32) -> i32 {
+        if !length.is_finite() {
+            return min;
+        }
+        ceil_to_i32(length / self.seg_length).clamp(min, DISCRETE_MAX_STEPS)
     }
 
     /// Simple pseudo-random number generator.
@@ -652,7 +696,7 @@ impl PathEffect for DiscreteEffect {
                 }
                 PathElement::Line(end) => {
                     let length = current_pos.distance(&end);
-                    let num_segments = ceil_to_i32(length / self.seg_length).max(1);
+                    let num_segments = self.step_count(length, 1);
 
                     for i in 1..=num_segments {
                         let t = scalar_from_i32(i) / scalar_from_i32(num_segments);
@@ -673,9 +717,7 @@ impl PathEffect for DiscreteEffect {
                 }
                 // For curves, subdivide into lines first
                 PathElement::Quad(ctrl, end) => {
-                    let steps =
-                        ceil_to_i32(quadratic_length(current_pos, ctrl, end) / self.seg_length)
-                            .max(4);
+                    let steps = self.step_count(quadratic_length(current_pos, ctrl, end), 4);
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -691,9 +733,7 @@ impl PathEffect for DiscreteEffect {
                     current_pos = end;
                 }
                 PathElement::Conic(ctrl, end, _w) => {
-                    let steps =
-                        ceil_to_i32(quadratic_length(current_pos, ctrl, end) / self.seg_length)
-                            .max(4);
+                    let steps = self.step_count(quadratic_length(current_pos, ctrl, end), 4);
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -709,9 +749,7 @@ impl PathEffect for DiscreteEffect {
                     current_pos = end;
                 }
                 PathElement::Cubic(ctrl1, ctrl2, end) => {
-                    let steps =
-                        ceil_to_i32(cubic_length(current_pos, ctrl1, ctrl2, end) / self.seg_length)
-                            .max(4);
+                    let steps = self.step_count(cubic_length(current_pos, ctrl1, ctrl2, end), 4);
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -998,6 +1036,10 @@ fn cubic_length(p0: Point, p1: Point, p2: Point, p3: Point) -> Scalar {
 // Path1D Effect
 // =============================================================================
 
+/// Maximum number of stamps emitted by one [`Path1DEffect::apply`] call
+/// (upstream `MAX_REASONABLE_ITERATIONS`).
+const PATH_1D_MAX_STAMPS: i32 = 100_000;
+
 /// Style for how the stamped path is placed along the input path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Path1DStyle {
@@ -1033,6 +1075,11 @@ impl Path1DEffect {
     /// - `phase`: Initial offset along the path.
     /// - `style`: How to orient the stamped path.
     pub fn new(path: Path, advance: Scalar, phase: Scalar, style: Path1DStyle) -> Option<Self> {
+        // Upstream `SkPath1DPathEffect::Make`: a positive advance and finite
+        // advance/phase. NaN fails `advance <= 0.0`, so test finiteness too.
+        if !advance.is_finite() || !phase.is_finite() {
+            return None;
+        }
         if advance <= 0.0 || path.is_empty() {
             return None;
         }
@@ -1063,6 +1110,32 @@ impl Path1DEffect {
     pub const fn style(&self) -> Path1DStyle {
         self.style
     }
+
+    /// Distance along the source path of the first stamp, in `[0, advance)`.
+    ///
+    /// Ported from the `SkPath1DPathEffectImpl` constructor: the phase is
+    /// inverted so it acts as an offset along the path (the PostScript
+    /// interpretation) and reduced modulo the advance.
+    fn initial_offset(&self) -> Scalar {
+        let advance = self.advance;
+        let mut phase = self.phase;
+        if phase < 0.0 {
+            phase = -phase;
+            if phase > advance {
+                phase %= advance;
+            }
+        } else {
+            if phase > advance {
+                phase %= advance;
+            }
+            phase = advance - phase;
+        }
+        // Catch the case where phase == advance (within rounding).
+        if phase >= advance {
+            phase = 0.0;
+        }
+        phase
+    }
 }
 
 impl PathEffect for Path1DEffect {
@@ -1077,12 +1150,18 @@ impl PathEffect for Path1DEffect {
         let measure = PathMeasure::new(src_path);
         let length = measure.length();
 
-        if length <= 0.0 {
+        // `length <= 0.0` is false for NaN, and an infinite length would stamp
+        // forever, so require a finite positive length.
+        if !length.is_finite() || length <= 0.0 {
             return None;
         }
 
-        let mut distance = self.phase;
-        loop {
+        // Each stamp's distance is derived from its index rather than
+        // accumulated, so a small advance cannot stall below f32 resolution,
+        // and the count is capped (upstream `MAX_REASONABLE_ITERATIONS`).
+        let offset = self.initial_offset();
+        for index in 0..PATH_1D_MAX_STAMPS {
+            let distance = scalar_from_i32(index).mul_add(self.advance, offset);
             if distance >= length {
                 break;
             }
@@ -1106,7 +1185,6 @@ impl PathEffect for Path1DEffect {
                 let transformed = self.path.transformed(&transform);
                 builder.add_path(&transformed);
             }
-            distance += self.advance;
         }
 
         Some(builder.build())
@@ -1120,6 +1198,12 @@ impl PathEffect for Path1DEffect {
 // =============================================================================
 // Path2D Effect
 // =============================================================================
+
+/// Maximum number of tiles emitted by one [`Path2DEffect::apply`] call.
+const PATH_2D_MAX_TILES: i64 = 100_000;
+
+/// Maximum number of lines emitted by one [`Line2DEffect::apply`] call.
+const LINE_2D_MAX_LINES: i64 = 100_000;
 
 /// 2D path effect that tiles a path in a 2D pattern.
 ///
@@ -1179,16 +1263,18 @@ impl PathEffect for Path2DEffect {
         let start_y = floor_to_i32(transformed_bounds.top) - 1;
         let end_y = ceil_to_i32(transformed_bounds.bottom) + 1;
 
-        // Limit iterations for safety
-        let max_tiles = 1000;
-        let mut tile_count = 0;
+        // Refuse a lattice that is too dense for the path, instead of
+        // silently emitting only the first rows of tiles. The count is
+        // computed up front in i64 so a saturated tile range cannot overflow
+        // or spin through billions of empty iterations.
+        let columns = i64::from(end_x) - i64::from(start_x) + 1;
+        let rows = i64::from(end_y) - i64::from(start_y) + 1;
+        if columns.saturating_mul(rows) > PATH_2D_MAX_TILES {
+            return None;
+        }
 
         for y in start_y..=end_y {
             for x in start_x..=end_x {
-                if tile_count >= max_tiles {
-                    break;
-                }
-
                 // Transform tile to world space
                 let tile_offset =
                     skia_rs_core::Matrix::translate(scalar_from_i32(x), scalar_from_i32(y));
@@ -1196,7 +1282,6 @@ impl PathEffect for Path2DEffect {
                 let transformed_path = self.path.transformed(&tile_matrix);
 
                 builder.add_path(&transformed_path);
-                tile_count += 1;
             }
         }
 
@@ -1230,7 +1315,8 @@ impl Line2DEffect {
     /// - `matrix`: The matrix defining the line pattern orientation and spacing.
     #[must_use]
     pub fn new(width: Scalar, matrix: skia_rs_core::Matrix) -> Option<Self> {
-        if width <= 0.0 {
+        // NaN fails `width <= 0.0`, so finiteness is checked explicitly.
+        if !width.is_finite() || width <= 0.0 {
             return None;
         }
         Some(Self { width, matrix })
@@ -1271,14 +1357,13 @@ impl PathEffect for Line2DEffect {
         let start_y = floor_to_i32(transformed_bounds.top) - 1;
         let end_y = ceil_to_i32(transformed_bounds.bottom) + 1;
 
-        // Limit iterations for safety
-        let max_lines = 500;
+        // Refuse a pattern that is too dense for the path, instead of
+        // silently emitting only the first lines.
+        if i64::from(end_y) - i64::from(start_y) + 1 > LINE_2D_MAX_LINES {
+            return None;
+        }
 
-        for (line_count, y) in (start_y..=end_y).enumerate() {
-            if line_count >= max_lines {
-                break;
-            }
-
+        for y in start_y..=end_y {
             // Create a line from left to right
             let y_pos = scalar_from_i32(y);
             let p0 = Point::new(transformed_bounds.left - 10.0, y_pos);
@@ -1480,6 +1565,272 @@ mod tests {
             "all four corners of a closed contour must be rounded"
         );
         assert!(rounded.is_closed(), "rounded closed contour stays closed");
+    }
+
+    /// Build an open horizontal line from the origin to `(length, 0)`.
+    fn hline(length: Scalar) -> Path {
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(length, 0.0);
+        b.build()
+    }
+
+    /// Build a small closed unit square used as a stamp.
+    fn unit_stamp() -> Path {
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 1.0, 1.0));
+        b.build()
+    }
+
+    #[test]
+    fn test_dash_rejects_non_finite_parameters() {
+        // These used to be accepted and then hang `apply` in the phase search.
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::NAN).is_none());
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::INFINITY).is_none());
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::NEG_INFINITY).is_none());
+        assert!(DashEffect::new(vec![Scalar::NAN, 5.0], 0.0).is_none());
+        assert!(DashEffect::new(vec![5.0, Scalar::INFINITY], 0.0).is_none());
+        assert!(DashEffect::new(vec![Scalar::MAX, Scalar::MAX], 0.0).is_none());
+        assert!(DashEffect::new(vec![-1.0, 5.0], 0.0).is_none());
+        assert!(make_dash(vec![5.0, 5.0], Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_dash_too_many_dashes_fails_instead_of_stalling() {
+        // 1e8 dashes: the old normalized-parameter walk stopped advancing
+        // (dt below f32 resolution) and looped forever while allocating.
+        let effect = DashEffect::new(vec![0.01, 0.01], 0.0).unwrap();
+        assert!(effect.apply(&hline(1.0e6)).is_none());
+    }
+
+    #[test]
+    fn test_dash_long_segment_places_every_dash() {
+        use crate::PathMeasure;
+        // 150 000 one-unit dashes along one long segment.
+        let effect = DashEffect::new(vec![1.0, 1.0], 0.0).unwrap();
+        let dashed = effect.apply(&hline(300_000.0)).unwrap();
+        assert_eq!(dashed.contour_count(), 150_000);
+        let drawn = PathMeasure::new(&dashed).length();
+        assert!(
+            (drawn - 150_000.0).abs() < 150.0,
+            "expected ~150000 drawn units, got {drawn}"
+        );
+    }
+
+    #[test]
+    fn test_dash_non_finite_path_is_rejected() {
+        let effect = DashEffect::new(vec![5.0, 5.0], 0.0).unwrap();
+        for bad in [Scalar::INFINITY, Scalar::NAN] {
+            assert!(effect.apply(&hline(bad)).is_none());
+        }
+    }
+
+    #[test]
+    fn test_dash_phase_offsets_pattern() {
+        // Phase 5 into [10 on, 10 off] leaves 5 units of the first dash.
+        let effect = DashEffect::new(vec![10.0, 10.0], 5.0).unwrap();
+        let dashed = effect.apply(&hline(40.0)).unwrap();
+        let pts = dashed.points();
+        assert_eq!(pts[0], Point::new(0.0, 0.0));
+        assert_eq!(pts[1], Point::new(5.0, 0.0));
+        assert_eq!(pts[2], Point::new(15.0, 0.0));
+        assert_eq!(pts[3], Point::new(25.0, 0.0));
+        // A negative phase wraps: -5 is equivalent to +15 (5 units into "off").
+        let effect = DashEffect::new(vec![10.0, 10.0], -5.0).unwrap();
+        let dashed = effect.apply(&hline(40.0)).unwrap();
+        assert_eq!(dashed.points()[0], Point::new(5.0, 0.0));
+        assert_eq!(dashed.points()[1], Point::new(15.0, 0.0));
+    }
+
+    #[test]
+    fn test_corner_rejects_non_finite_radius() {
+        assert!(CornerEffect::new(Scalar::NAN).is_none());
+        assert!(CornerEffect::new(Scalar::INFINITY).is_none());
+        assert!(CornerEffect::new(0.0).is_none());
+        assert!(make_corner(Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_corner_effect_rounds_implicitly_closed_rect() {
+        // `add_rect` closes with `close()` and no explicit final line. The
+        // implicit closing edge (bottom-left -> top-left) must still be drawn
+        // at x = 0 and both of its corners rounded.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let rect = b.build();
+
+        let rounded = CornerEffect::new(10.0).unwrap().apply(&rect).unwrap();
+        let elements: Vec<PathElement> = rounded.iter().collect();
+        let quads: Vec<(Point, Point)> = elements
+            .iter()
+            .filter_map(|e| match e {
+                PathElement::Quad(c, end) => Some((*c, *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            quads,
+            vec![
+                (Point::new(100.0, 0.0), Point::new(100.0, 10.0)),
+                (Point::new(100.0, 100.0), Point::new(90.0, 100.0)),
+                (Point::new(0.0, 100.0), Point::new(0.0, 90.0)),
+                (Point::new(0.0, 0.0), Point::new(10.0, 0.0)),
+            ],
+            "each corner is rounded exactly once"
+        );
+        assert!(
+            elements.contains(&PathElement::Line(Point::new(0.0, 10.0))),
+            "the closing edge runs up the left side at x = 0"
+        );
+        assert_eq!(elements[0], PathElement::Move(Point::new(10.0, 0.0)));
+        assert!(rounded.is_closed());
+    }
+
+    #[test]
+    fn test_discrete_rejects_invalid_parameters() {
+        assert!(DiscreteEffect::new(Scalar::NAN, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(Scalar::INFINITY, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(10.0, Scalar::NAN, 0).is_none());
+        assert!(DiscreteEffect::new(10.0, Scalar::INFINITY, 0).is_none());
+        assert!(DiscreteEffect::new(1.0e-9, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(0.0, 1.0, 0).is_none());
+        assert!(make_discrete(Scalar::NAN, 1.0, 0).is_none());
+    }
+
+    #[test]
+    fn test_discrete_caps_segment_count() {
+        // 1e9 requested pieces are capped at 100 000 per segment.
+        let effect = DiscreteEffect::new(0.001, 0.0, 1).unwrap();
+        let out = effect.apply(&hline(1.0e6)).unwrap();
+        assert_eq!(out.verb_count(), 1 + 100_000);
+        assert_eq!(out.last_point(), Some(Point::new(1.0e6, 0.0)));
+
+        // A non-finite segment length must not saturate to i32::MAX pieces.
+        for bad in [Scalar::NAN, Scalar::INFINITY] {
+            let out = effect.apply(&hline(bad)).unwrap();
+            assert_eq!(out.verb_count(), 2);
+        }
+    }
+
+    #[test]
+    fn test_discrete_subdivides_by_segment_length() {
+        let effect = DiscreteEffect::new(10.0, 0.0, 7).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        // Move + 10 line pieces, undisplaced because deviation is 0.
+        assert_eq!(out.verb_count(), 11);
+        assert_eq!(out.points()[1], Point::new(10.0, 0.0));
+        assert_eq!(out.points()[10], Point::new(100.0, 0.0));
+    }
+
+    #[test]
+    fn test_path_1d_rejects_non_finite_parameters() {
+        let style = Path1DStyle::Translate;
+        assert!(Path1DEffect::new(unit_stamp(), Scalar::NAN, 0.0, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), Scalar::INFINITY, 0.0, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 10.0, Scalar::NAN, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 10.0, Scalar::NEG_INFINITY, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 0.0, 0.0, style).is_none());
+        assert!(make_path_1d(unit_stamp(), Scalar::NAN, 0.0, style).is_none());
+    }
+
+    #[test]
+    fn test_path_1d_stamps_once_per_advance() {
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, 0.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        // Stamps at 0, 10, ..., 90.
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(0.0, 0.0));
+        assert_eq!(out.points()[4], Point::new(10.0, 0.0));
+    }
+
+    #[test]
+    fn test_path_1d_phase_is_normalized() {
+        // Skia inverts a positive phase into an offset: phase 3 of advance 10
+        // puts the first stamp 7 units along the path.
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, 3.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(7.0, 0.0));
+
+        // A negative phase is a forward offset; it never stacks stamps at 0.
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, -50.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(0.0, 0.0));
+        assert_eq!(out.points()[4], Point::new(10.0, 0.0));
+
+        // A phase so large that `phase + advance == phase` in f32 used to
+        // loop forever; it now reduces modulo the advance.
+        let effect = Path1DEffect::new(unit_stamp(), 1.0, -1.0e9, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 100);
+    }
+
+    #[test]
+    fn test_path_1d_caps_stamp_count() {
+        // 1e7 requested stamps are capped at 100 000.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(1.0, 0.0);
+        let stamp = b.build();
+        let effect = Path1DEffect::new(stamp, 0.001, 0.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(10_000.0)).unwrap();
+        assert_eq!(out.contour_count(), 100_000);
+    }
+
+    #[test]
+    fn test_path_2d_tiles_whole_bounds() {
+        // A 500x500 region on a 10-unit lattice needs 53x53 tiles (the bounds
+        // plus a one-tile margin); the old 1000-tile cap dropped most rows.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 500.0, 500.0));
+        let region = b.build();
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(10.0, 10.0), unit_stamp()).unwrap();
+        let out = effect.apply(&region).unwrap();
+        assert_eq!(out.contour_count(), 53 * 53);
+        let bounds = out.bounds();
+        assert!(bounds.bottom >= 500.0, "last rows are tiled: {bounds:?}");
+        assert!(bounds.right >= 500.0, "last columns are tiled: {bounds:?}");
+    }
+
+    #[test]
+    fn test_path_2d_refuses_excessive_tile_count() {
+        // A near-degenerate lattice would need ~2.5e17 tiles: fail fast
+        // instead of truncating (or spinning through the row range).
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 500.0, 500.0));
+        let region = b.build();
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(1.0e-6, 1.0e-6), unit_stamp()).unwrap();
+        assert!(effect.apply(&region).is_none());
+    }
+
+    #[test]
+    fn test_line_2d_covers_whole_bounds() {
+        // One line per unit over a 1000-unit-tall region: 1003 lines including
+        // the margin. The old 500-line cap left the bottom half empty.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 1000.0));
+        let region = b.build();
+        let effect = Line2DEffect::new(0.5, skia_rs_core::Matrix::IDENTITY).unwrap();
+        let out = effect.apply(&region).unwrap();
+        assert_eq!(out.contour_count(), 1003);
+        assert!(out.bounds().bottom >= 1000.0);
+    }
+
+    #[test]
+    fn test_line_2d_rejects_bad_width_and_excessive_density() {
+        let identity = skia_rs_core::Matrix::IDENTITY;
+        assert!(Line2DEffect::new(Scalar::NAN, identity).is_none());
+        assert!(Line2DEffect::new(Scalar::INFINITY, identity).is_none());
+        assert!(make_line_2d(Scalar::NAN, identity).is_none());
+
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 1000.0));
+        let region = b.build();
+        let dense = Line2DEffect::new(0.5, skia_rs_core::Matrix::scale(1.0, 1.0e-4)).unwrap();
+        assert!(dense.apply(&region).is_none());
     }
 
     #[test]

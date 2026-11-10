@@ -136,6 +136,11 @@ impl PathMeasure {
         // Pin start/stop into the legal range like SkContourMeasure::getSegment:
         // clamp start up to 0 and stop down to length; reject only NaN or an
         // inverted (start > stop) range.
+        // `f32::max`/`f32::min` discard a NaN operand, so NaN must be rejected
+        // before pinning or it would silently become 0 / the full length.
+        if start.is_nan() || end.is_nan() {
+            return None;
+        }
         let start = start.max(0.0);
         let end = end.min(self.total_length);
         // Reject NaN or an inverted (start >= end) range. `partial_cmp` is used
@@ -624,6 +629,35 @@ mod tests {
         // Out-of-range endpoints are pinned like SkContourMeasure::getSegment.
         assert!(measure.get_segment(-1.0, 50.0).is_some());
         assert!(measure.get_segment(50.0, 200.0).is_some());
+    }
+
+    #[test]
+    fn test_get_segment_rejects_nan() {
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.line_to(100.0, 0.0);
+        let path = builder.build();
+        let measure = PathMeasure::new(&path);
+
+        assert!(measure.get_segment(Scalar::NAN, 50.0).is_none());
+        assert!(measure.get_segment(10.0, Scalar::NAN).is_none());
+        assert!(measure.get_segment(Scalar::NAN, Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_length_of_collinear_overshooting_cubic() {
+        // The curve travels out to x ~ -20.6, back past x = 60 and returns to
+        // 10, so its arc length is far more than the 10-unit chord.
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.cubic_to(-100.0, 0.0, 200.0, 0.0, 10.0, 0.0);
+        let path = builder.build();
+        let measure = PathMeasure::new(&path);
+        assert!(
+            measure.length() > 100.0,
+            "expected the full back-and-forth length, got {}",
+            measure.length()
+        );
     }
 
     #[test]
