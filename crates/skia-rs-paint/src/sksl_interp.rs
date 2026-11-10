@@ -18,9 +18,18 @@
 //! - Integer arithmetic collapses into float for most operations (`SkSL` is a
 //!   high-level shader language; most meaningful uses involve floats)
 //! - Loops are capped at `10_000` iterations to prevent runaway evaluation
+//!
+//! Resource limits (the program text is untrusted input):
+//! - One invocation may evaluate at most [`STEP_BUDGET`] statements and
+//!   expressions in total, across all loops and calls
+//! - Calls nest at most [`MAX_CALL_DEPTH`] deep and evaluation recursion at
+//!   most [`MAX_EVAL_DEPTH`] deep
+//!
+//! Exhausting a limit halts the invocation, which then yields transparent
+//! black exactly like `discard`.
 
 use crate::shader::Shader;
-use crate::sksl::{BinaryOp, Expr, FnDecl, SkslType, Stmt, UnaryOp};
+use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslType, Stmt, UnaryOp};
 use skia_rs_core::cast::{saturate_to_i32, scalar_from_i32};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,6 +37,19 @@ use std::sync::Arc;
 /// Maximum loop iterations. Prevents runaway evaluation if a shader
 /// contains an unbounded loop or a mistake in the update expression.
 const LOOP_LIMIT: usize = 10_000;
+
+/// Total number of statements and expressions a single top-level
+/// invocation may evaluate. `LOOP_LIMIT` alone bounds each loop statement
+/// separately, so nested loops would otherwise multiply.
+pub const STEP_BUDGET: usize = 1_000_000;
+
+/// Maximum depth of nested user-function calls. The validator rejects
+/// recursion, so this is defence in depth for unvalidated programs.
+pub const MAX_CALL_DEPTH: usize = 32;
+
+/// Maximum recursion depth of the tree walk itself (statements plus
+/// expressions, summed over the active call chain).
+pub const MAX_EVAL_DEPTH: usize = 256;
 
 /// Runtime value during `SkSL` evaluation.
 #[derive(Debug, Clone)]
@@ -52,28 +74,21 @@ pub enum Value {
     Mat3([f32; 9]),
     /// 4x4 float matrix, column-major.
     Mat4([f32; 16]),
+    /// Fixed-size array of values (uniform arrays). Only indexable.
+    Array(Vec<Self>),
 }
 
 impl Value {
     /// Coerce to a float scalar. Vectors and matrices collapse to 0.
-    pub fn as_f32(&self) -> f32 {
+    pub const fn as_f32(&self) -> f32 {
         match self {
             Self::Float(f) => *f,
             Self::Int(i) => scalar_from_i32(*i),
-            Self::Bool(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to f32 — validator should have caught this"
-                );
-                0.0
-            }
+            Self::Bool(true) => 1.0,
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => 0.0,
         }
     }
 
@@ -82,35 +97,29 @@ impl Value {
             Self::Int(i) => *i,
             Self::Float(f) => saturate_to_i32(*f),
             Self::Bool(b) => i32::from(*b),
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to i32 — validator should have caught this"
-                );
-                0
-            }
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => 0,
         }
     }
 
     #[allow(dead_code)]
-    pub fn as_vec2(&self) -> [f32; 2] {
+    pub const fn as_vec2(&self) -> [f32; 2] {
         match self {
             Self::Vec2(v) => *v,
             Self::Vec3(v) => [v[0], v[1]],
             Self::Vec4(v) => [v[0], v[1]],
             Self::Float(f) => [*f, *f],
             Self::Int(i) => [scalar_from_i32(*i), scalar_from_i32(*i)],
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to vec2 — validator should have caught this"
-                );
-                [0.0, 0.0]
-            }
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => [0.0, 0.0],
         }
     }
 
-    pub fn as_vec3(&self) -> [f32; 3] {
+    pub const fn as_vec3(&self) -> [f32; 3] {
         match self {
             Self::Vec3(v) => *v,
             Self::Vec4(v) => [v[0], v[1], v[2]],
@@ -120,17 +129,14 @@ impl Value {
                 let x = scalar_from_i32(*i);
                 [x, x, x]
             }
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to vec3 — validator should have caught this"
-                );
-                [0.0, 0.0, 0.0]
-            }
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => [0.0, 0.0, 0.0],
         }
     }
 
-    pub fn as_vec4(&self) -> [f32; 4] {
+    pub const fn as_vec4(&self) -> [f32; 4] {
         match self {
             Self::Vec4(v) => *v,
             Self::Vec3(v) => [v[0], v[1], v[2], 1.0],
@@ -140,13 +146,10 @@ impl Value {
                 let x = scalar_from_i32(*i);
                 [x, x, x, x]
             }
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to vec4 — validator should have caught this"
-                );
-                [0.0, 0.0, 0.0, 0.0]
-            }
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => [0.0, 0.0, 0.0, 0.0],
         }
     }
 
@@ -155,13 +158,10 @@ impl Value {
             Self::Bool(b) => *b,
             Self::Int(i) => *i != 0,
             Self::Float(f) => *f != 0.0,
-            _ => {
-                debug_assert!(
-                    false,
-                    "cannot coerce {self:?} to bool — validator should have caught this"
-                );
-                false
-            }
+            // Any other shape (including the `Void` a halted evaluation
+            // yields) reads as zero. The validator rejects such programs, but
+            // evaluating untrusted input must never panic.
+            _ => false,
         }
     }
 
@@ -174,7 +174,7 @@ impl Value {
             Self::Vec4(_) | Self::Mat2(_) => 4,
             Self::Mat3(_) => 9,
             Self::Mat4(_) => 16,
-            Self::Void => 0,
+            Self::Void | Self::Array(_) => 0,
         }
     }
 
@@ -208,12 +208,12 @@ impl Value {
             Self::Mat2(m) => *m.get(i).unwrap_or(&0.0),
             Self::Mat3(m) => *m.get(i).unwrap_or(&0.0),
             Self::Mat4(m) => *m.get(i).unwrap_or(&0.0),
-            Self::Void => 0.0,
+            Self::Void | Self::Array(_) => 0.0,
         }
     }
 
     /// Build a vector from N scalar components.
-    pub fn from_components(components: &[f32]) -> Self {
+    pub const fn from_components(components: &[f32]) -> Self {
         match components.len() {
             0 => Self::Void,
             2 => Self::Vec2([components[0], components[1]]),
@@ -221,6 +221,39 @@ impl Value {
             4 => Self::Vec4([components[0], components[1], components[2], components[3]]),
             _ => Self::Float(components[0]),
         }
+    }
+}
+
+/// The zero value of a declared type: what a declaration without an
+/// initializer (or an `out` parameter) holds before its first write.
+pub const fn zero_value(ty: &SkslType) -> Value {
+    match ty {
+        SkslType::Bool => Value::Bool(false),
+        SkslType::Int => Value::Int(0),
+        SkslType::Float | SkslType::Half => Value::Float(0.0),
+        SkslType::Vec2 | SkslType::Half2 => Value::Vec2([0.0; 2]),
+        SkslType::Vec3 | SkslType::Half3 => Value::Vec3([0.0; 3]),
+        SkslType::Vec4 | SkslType::Half4 => Value::Vec4([0.0; 4]),
+        SkslType::Mat2 => Value::Mat2([0.0; 4]),
+        SkslType::Mat3 => Value::Mat3([0.0; 9]),
+        SkslType::Mat4 => Value::Mat4([0.0; 16]),
+        _ => Value::Void,
+    }
+}
+
+/// A zero value with the same shape as `v`.
+const fn zero_like(v: &Value) -> Value {
+    match v {
+        Value::Bool(_) => Value::Bool(false),
+        Value::Int(_) => Value::Int(0),
+        Value::Float(_) => Value::Float(0.0),
+        Value::Vec2(_) => Value::Vec2([0.0; 2]),
+        Value::Vec3(_) => Value::Vec3([0.0; 3]),
+        Value::Vec4(_) => Value::Vec4([0.0; 4]),
+        Value::Mat2(_) => Value::Mat2([0.0; 4]),
+        Value::Mat3(_) => Value::Mat3([0.0; 9]),
+        Value::Mat4(_) => Value::Mat4([0.0; 16]),
+        Value::Void | Value::Array(_) => Value::Void,
     }
 }
 
@@ -249,8 +282,17 @@ pub struct Interp<'a> {
     pub children: Vec<Arc<dyn Shader>>,
     /// Maps child name to its index in `children`.
     pub children_by_name: HashMap<String, usize>,
-    /// Scope stack, innermost last.
+    /// Scope stack of the function being evaluated, innermost last.
     scopes: Vec<HashMap<String, Value>>,
+    /// Remaining evaluation steps for the current top-level invocation.
+    steps_left: usize,
+    /// Number of user-function calls currently active.
+    call_depth: usize,
+    /// Current recursion depth of the tree walk.
+    eval_depth: usize,
+    /// Set by `discard` or by exhausting a resource limit; once set, the
+    /// invocation unwinds and yields transparent black.
+    halted: bool,
 }
 
 impl Interp<'_> {
@@ -261,7 +303,26 @@ impl Interp<'_> {
             children: Vec::new(),
             children_by_name: HashMap::new(),
             scopes: vec![HashMap::new()],
+            steps_left: STEP_BUDGET,
+            call_depth: 0,
+            eval_depth: 0,
+            halted: false,
         }
+    }
+
+    /// Charge one evaluation step and one level of recursion. Returns
+    /// `false` (and halts the invocation) when a limit is exhausted.
+    const fn descend(&mut self) -> bool {
+        if self.halted {
+            return false;
+        }
+        if self.steps_left == 0 || self.eval_depth >= MAX_EVAL_DEPTH {
+            self.halted = true;
+            return false;
+        }
+        self.steps_left -= 1;
+        self.eval_depth += 1;
+        true
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -300,21 +361,84 @@ impl Interp<'_> {
     }
 
     /// Run a named function with the given argument values.
+    ///
+    /// A top-level call starts a fresh step budget. If the invocation is
+    /// halted (`discard`, or a resource limit), the top-level result is
+    /// transparent black.
     pub fn run_function(&mut self, name: &str, args: Vec<Value>) -> Value {
-        let func = match self.functions.get(name) {
-            Some(f) => *f,
-            None => return Value::Void,
+        let Some(func) = self.functions.get(name).copied() else {
+            return Value::Void;
         };
-        self.push_scope();
-        for (param, val) in func.params.iter().zip(args) {
-            self.declare(&param.name, val);
+        let top_level = self.call_depth == 0;
+        if top_level {
+            self.steps_left = STEP_BUDGET;
+            self.eval_depth = 0;
+            self.halted = false;
         }
+        let (value, _) = self.call_function(func, args);
+        if top_level && self.halted {
+            return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
+        }
+        value
+    }
+
+    /// Call a user function with its own lexical scope stack (the callee
+    /// sees its parameters, its locals and the uniforms — never the
+    /// caller's locals). Returns the function result plus the final values
+    /// of its `out`/`inout` parameters as `(parameter index, value)`.
+    fn call_function(&mut self, func: &FnDecl, args: Vec<Value>) -> (Value, Vec<(usize, Value)>) {
+        if self.halted {
+            return (Value::Void, Vec::new());
+        }
+        if self.call_depth >= MAX_CALL_DEPTH || self.steps_left == 0 {
+            self.halted = true;
+            return (Value::Void, Vec::new());
+        }
+        self.steps_left -= 1;
+
+        let mut frame = HashMap::new();
+        let mut args = args.into_iter();
+        for param in &func.params {
+            let value = match (param.qualifier, args.next()) {
+                // `out` parameters start zeroed, as do missing arguments.
+                (ParamQualifier::Out, _) | (_, None) => zero_value(&param.ty),
+                (_, Some(v)) => v,
+            };
+            frame.insert(param.name.clone(), value);
+        }
+
+        let saved = std::mem::replace(&mut self.scopes, vec![frame]);
+        self.call_depth += 1;
         let cf = self.run_stmt(&func.body);
-        self.pop_scope();
-        match cf {
+        self.call_depth -= 1;
+
+        let mut outs = Vec::new();
+        for (i, param) in func.params.iter().enumerate() {
+            if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
+                if let Some(v) = self.scopes.first().and_then(|s| s.get(&param.name)) {
+                    outs.push((i, v.clone()));
+                }
+            }
+        }
+        self.scopes = saved;
+
+        let value = match cf {
             ControlFlow::Return(v) => v,
-            ControlFlow::Discard => Value::Vec4([0.0, 0.0, 0.0, 0.0]),
             _ => Value::Void,
+        };
+        (value, outs)
+    }
+
+    fn run_stmt(&mut self, stmt: &Stmt) -> ControlFlow {
+        if !self.descend() {
+            return ControlFlow::Discard;
+        }
+        let cf = self.run_stmt_inner(stmt);
+        self.eval_depth -= 1;
+        if self.halted {
+            ControlFlow::Discard
+        } else {
+            cf
         }
     }
 
@@ -322,7 +446,7 @@ impl Interp<'_> {
         clippy::too_many_lines,
         reason = "one match arm per Stmt variant; splitting would obscure the 1:1 correspondence with the AST"
     )]
-    fn run_stmt(&mut self, stmt: &Stmt) -> ControlFlow {
+    fn run_stmt_inner(&mut self, stmt: &Stmt) -> ControlFlow {
         match stmt {
             Stmt::Block(stmts) => {
                 self.push_scope();
@@ -340,8 +464,11 @@ impl Interp<'_> {
                 self.compute_expr(e);
                 ControlFlow::Normal
             }
-            Stmt::VarDecl { name, init, .. } => {
-                let v = init.as_ref().map_or(Value::Void, |e| self.compute_expr(e));
+            Stmt::VarDecl { ty, name, init } => {
+                // No initializer: the variable holds a zero of its type.
+                let v = init
+                    .as_ref()
+                    .map_or_else(|| zero_value(ty), |e| self.compute_expr(e));
                 self.declare(name, v);
                 ControlFlow::Normal
             }
@@ -351,7 +478,12 @@ impl Interp<'_> {
             }
             Stmt::Break => ControlFlow::Break,
             Stmt::Continue => ControlFlow::Continue,
-            Stmt::Discard => ControlFlow::Discard,
+            Stmt::Discard => {
+                // Discard abandons the whole invocation, even from inside
+                // a helper function.
+                self.halted = true;
+                ControlFlow::Discard
+            }
             Stmt::If {
                 cond,
                 then_branch,
@@ -437,11 +569,20 @@ impl Interp<'_> {
         }
     }
 
+    fn compute_expr(&mut self, expr: &Expr) -> Value {
+        if !self.descend() {
+            return Value::Void;
+        }
+        let v = self.compute_expr_inner(expr);
+        self.eval_depth -= 1;
+        v
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one match arm per Expr variant; splitting would obscure the 1:1 correspondence with the AST"
     )]
-    fn compute_expr(&mut self, expr: &Expr) -> Value {
+    fn compute_expr_inner(&mut self, expr: &Expr) -> Value {
         match expr {
             Expr::IntLit(n) => Value::Int(*n),
             Expr::FloatLit(n) => Value::Float(*n),
@@ -473,14 +614,20 @@ impl Interp<'_> {
             }
             Expr::Call { name, args } => {
                 let arg_vals: Vec<Value> = args.iter().map(|a| self.compute_expr(a)).collect();
-                // Built-ins first (matches SkSL semantics).
-                if let Some(v) = call_builtin(name, &arg_vals) {
-                    return v;
+                // User functions first: they shadow built-ins, exactly as
+                // the validator resolves them.
+                if let Some(func) = self.functions.get(name.as_str()).copied() {
+                    let (value, outs) = self.call_function(func, arg_vals);
+                    // Copy `out`/`inout` parameters back into the caller's
+                    // argument lvalues.
+                    for (i, v) in outs {
+                        if let Some(target) = args.get(i) {
+                            self.assign_to(target, v);
+                        }
+                    }
+                    return value;
                 }
-                if self.functions.contains_key(name) {
-                    return self.run_function(name, arg_vals);
-                }
-                Value::Void
+                call_builtin(name, &arg_vals).unwrap_or(Value::Void)
             }
             Expr::MethodCall {
                 receiver,
@@ -572,6 +719,9 @@ impl Interp<'_> {
     /// writes of any component count (e.g. `v.x = 0.5`, `c.rgb *= 0.5`,
     /// `c.ba = vec2(...)`), and integer index writes.
     fn assign_to(&mut self, target: &Expr, value: Value) {
+        if self.halted {
+            return;
+        }
         match target {
             Expr::Var(name) => self.assign(name, value),
             Expr::Field { expr, field } => {
@@ -590,10 +740,10 @@ impl Interp<'_> {
                         return; // not a swizzle lvalue
                     }
                 }
-                let new = match base.component_count() {
-                    2 => Value::Vec2([comps[0], comps[1]]),
-                    3 => Value::Vec3([comps[0], comps[1], comps[2]]),
-                    4 => Value::Vec4([comps[0], comps[1], comps[2], comps[3]]),
+                let new = match &base {
+                    Value::Vec2(_) => Value::Vec2([comps[0], comps[1]]),
+                    Value::Vec3(_) => Value::Vec3([comps[0], comps[1], comps[2]]),
+                    Value::Vec4(_) => Value::Vec4([comps[0], comps[1], comps[2], comps[3]]),
                     _ => Value::Float(value.as_f32()),
                 };
                 self.assign_to(expr, new);
@@ -605,14 +755,21 @@ impl Interp<'_> {
                 let mut comps: Vec<f32> = (0..base.component_count())
                     .map(|i| base.component(i))
                     .collect();
-                if idx < comps.len() {
-                    comps[idx] = value.as_f32();
-                }
-                let new = match &base {
-                    Value::Vec2(_) => Value::Vec2([comps[0], comps[1]]),
-                    Value::Vec3(_) => Value::Vec3([comps[0], comps[1], comps[2]]),
-                    Value::Vec4(_) => Value::Vec4([comps[0], comps[1], comps[2], comps[3]]),
-                    _ => value,
+                let new = if let Some((_, dim)) = mat_slice(&base) {
+                    // `m[i] = column`: overwrite one column, keep the rest.
+                    if idx < dim {
+                        for row in 0..dim {
+                            comps[idx * dim + row] = value.component(row);
+                        }
+                    }
+                    mat_from_elems(dim, &comps)
+                } else if vec_width(&base) > 0 {
+                    if idx < comps.len() {
+                        comps[idx] = value.as_f32();
+                    }
+                    Value::from_components(&comps)
+                } else {
+                    value
                 };
                 self.assign_to(expr, new);
             }
@@ -626,7 +783,7 @@ impl Interp<'_> {
 fn apply_unary(op: UnaryOp, v: &Value) -> Value {
     match op {
         UnaryOp::Neg => match v {
-            Value::Int(i) => Value::Int(-*i),
+            Value::Int(i) => Value::Int(i.wrapping_neg()),
             Value::Float(f) => Value::Float(-*f),
             Value::Vec2(a) => Value::Vec2([-a[0], -a[1]]),
             Value::Vec3(a) => Value::Vec3([-a[0], -a[1], -a[2]]),
@@ -680,14 +837,15 @@ fn apply_binary(op: BinaryOp, l: &Value, r: &Value) -> Value {
                 if *b == 0 {
                     Value::Int(0)
                 } else {
-                    Value::Int(a / b)
+                    // wrapping: `i32::MIN / -1` must not panic.
+                    Value::Int(a.wrapping_div(*b))
                 }
             }
             BinaryOp::Mod => {
                 if *b == 0 {
                     Value::Int(0)
                 } else {
-                    Value::Int(a % b)
+                    Value::Int(a.wrapping_rem(*b))
                 }
             }
             BinaryOp::BitAnd => Value::Int(a & b),
@@ -795,6 +953,16 @@ fn apply_cmp(op: BinaryOp, l: &Value, r: &Value) -> Value {
         let eq = values_equal(l, r);
         return Value::Bool(if matches!(op, BinaryOp::Eq) { eq } else { !eq });
     }
+    if let (Value::Int(a), Value::Int(b)) = (l, r) {
+        // Compare integers exactly; f32 loses precision above 2^24.
+        return Value::Bool(match op {
+            BinaryOp::Lt => a < b,
+            BinaryOp::LtEq => a <= b,
+            BinaryOp::Gt => a > b,
+            BinaryOp::GtEq => a >= b,
+            _ => false,
+        });
+    }
     let a = l.as_f32();
     let b = r.as_f32();
     let res = match op {
@@ -817,8 +985,10 @@ fn values_equal(l: &Value, r: &Value) -> bool {
         (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Vec2(a), Value::Vec2(b)) => a == b,
         (Value::Vec3(a), Value::Vec3(b)) => a == b,
-        (Value::Vec4(a), Value::Vec4(b)) => a == b,
-        _ => (l.as_f32() - r.as_f32()).abs() < f32::EPSILON,
+        (Value::Vec4(a), Value::Vec4(b)) | (Value::Mat2(a), Value::Mat2(b)) => a == b,
+        (Value::Mat3(a), Value::Mat3(b)) => a == b,
+        (Value::Mat4(a), Value::Mat4(b)) => a == b,
+        _ => l.as_f32() == r.as_f32(),
     }
 }
 
@@ -1025,6 +1195,12 @@ fn index_value(v: &Value, i: i32) -> Value {
                 Value::Vec4([0.0, 0.0, 0.0, 0.0])
             }
         }
+        // Out-of-range array reads yield a zero element, like the
+        // out-of-range vector and matrix reads above.
+        Value::Array(items) => items
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| items.first().map_or(Value::Void, zero_like)),
         _ => Value::Void,
     }
 }
@@ -1177,6 +1353,27 @@ fn map3(a: &Value, b: &Value, c: &Value, f: impl Fn(f32, f32, f32) -> f32) -> Va
     }
 }
 
+/// Integer overloads of the built-ins that have them (`abs`, `sign`, `min`,
+/// `max`, `clamp`). Applies only when every argument is an `int`, so the
+/// result stays an `int` as the validator promises.
+fn call_int_builtin(name: &str, args: &[Value]) -> Option<Value> {
+    let ints: Vec<i32> = args
+        .iter()
+        .map(|v| match v {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    match (name, ints.as_slice()) {
+        ("abs", [a]) => Some(Value::Int(a.wrapping_abs())),
+        ("sign", [a]) => Some(Value::Int(a.signum())),
+        ("min", [a, b]) => Some(Value::Int(*a.min(b))),
+        ("max", [a, b]) => Some(Value::Int(*a.max(b))),
+        ("clamp", [x, lo, hi]) => Some(Value::Int((*x).max(*lo).min(*hi))),
+        _ => None,
+    }
+}
+
 /// Dispatch to a built-in function. Returns None if the name isn't a known
 /// builtin, allowing the caller to fall through to user-defined functions.
 #[allow(
@@ -1185,6 +1382,9 @@ fn map3(a: &Value, b: &Value, c: &Value, f: impl Fn(f32, f32, f32) -> f32) -> Va
     reason = "one match arm per SkSL builtin function name; splitting would obscure the exhaustive builtin dispatch table. Bindings i/n/d/k/etc. follow GLSL's own builtin parameter names (e.g. reflect(I, N), refract(I, N, eta))"
 )]
 fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
+    if let Some(v) = call_int_builtin(name, args) {
+        return Some(v);
+    }
     match name {
         "abs" => args.first().map(|v| map1(v, f32::abs)),
         "sign" => args.first().map(|v| {
@@ -1793,5 +1993,266 @@ mod tests {
             Value::Vec2([0.5, 0.0]),
         );
         assert!((v.as_vec4()[0] - 0.25).abs() < 1e-5);
+    }
+    // --- Regression tests for the full-code-review findings ---
+
+    #[test]
+    fn int_min_divided_by_minus_one_wraps_instead_of_panicking() {
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                int lo = 1 << 31;
+                int q = lo / -1;
+                int r = lo % -1;
+                int n = -lo;
+                return vec4(float(q), float(r), float(n), 1.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        let min = -2_147_483_648.0_f32;
+        assert_eq!(v.as_vec4(), [min, 0.0, min, 1.0]);
+    }
+
+    #[test]
+    fn declaration_without_initializer_is_zero_of_its_type() {
+        // Used to store Void: the swizzle writes then turned `c` into a
+        // scalar (debug builds panicked) and the result was white.
+        let v = run_main(
+            r"
+            vec4 main(vec2 p) {
+                vec4 c;
+                c.rgb = vec3(1.0, 0.5, 0.25);
+                c.a = 0.5;
+                float f;
+                f += 2.0;
+                int i;
+                i++;
+                mat2 m;
+                return c + vec4(f + float(i) + m[1].y) * 0.0 + vec4(0.0, 0.0, 0.0, f - 2.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.0, 0.5, 0.25, 0.5]);
+    }
+
+    #[test]
+    fn matrix_column_and_element_assignment_keep_the_matrix() {
+        // `m[1] = v` used to replace the whole matrix with the vector.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                mat2 m = mat2(1.0);
+                m[1] = vec2(5.0, 6.0);
+                m[0][1] = 9.0;
+                return vec4(m[0].x, m[0].y, m[1].x, m[1].y);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.0, 9.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn matrix_equality_compares_elements() {
+        // Used to be always-true in release and a panic in debug.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                float a = mat2(1.0) == mat2(2.0) ? 1.0 : 0.0;
+                float b = mat2(1.0) == mat2(1.0) ? 1.0 : 0.0;
+                float d = mat3(1.0) != mat3(1.0) ? 1.0 : 0.0;
+                return vec4(a, b, d, 1.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn float_equality_is_exact() {
+        // Used to be an absolute-epsilon compare: 1e-8 == 0.0 was true
+        // and inf == inf was false.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                float tiny = 0.00000001 == 0.0 ? 1.0 : 0.0;
+                float inf = 1.0 / 0.0;
+                float same = inf == inf ? 1.0 : 0.0;
+                float big = 16777217 > 16777216 ? 1.0 : 0.0;
+                return vec4(tiny, same, big, 1.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [0.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn out_and_inout_parameters_are_written_back() {
+        let v = run_main(
+            r"
+            void set(out float x, inout vec2 v, float plain) {
+                x = x + 1.0;
+                v.y = v.y * 2.0;
+                plain = 100.0;
+            }
+            vec4 main(vec2 c) {
+                float y = 7.0;
+                vec4 w = vec4(1.0, 2.0, 3.0, 4.0);
+                float p = 5.0;
+                set(y, w.zw, p);
+                return vec4(y, w.z, w.w, p);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        // `out` starts from zero (not the caller's 7.0); `inout` starts
+        // from the caller's value; a plain parameter is not written back.
+        assert_eq!(v.as_vec4(), [1.0, 3.0, 8.0, 5.0]);
+    }
+
+    #[test]
+    fn calls_are_lexically_scoped() {
+        // The callee must see the uniform `k`, not the caller's local `k`.
+        let source = r"
+            float f() { return k; }
+            vec4 main(vec2 c) {
+                float k = 0.5;
+                float fromCallee = f();
+                return vec4(fromCallee, k, 0.0, 1.0);
+            }
+        ";
+        let program = Parser::new(source).parse_program().unwrap();
+        let mut interp = Interp::new();
+        for f in &program.functions {
+            interp.functions.insert(f.name.clone(), f);
+        }
+        interp.uniforms.insert("k".to_string(), Value::Float(3.0));
+        let v = interp.run_function("main", vec![Value::Vec2([0.0, 0.0])]);
+        assert_eq!(v.as_vec4(), [3.0, 0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn user_function_shadows_builtin() {
+        // The validator resolves user functions first; so must we.
+        let v = run_main(
+            r"
+            float step(float a, float b) { return 42.0; }
+            vec4 main(vec2 c) { return vec4(step(0.0, 1.0), 0.0, 0.0, 1.0); }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4()[0], 42.0);
+    }
+
+    #[test]
+    fn integer_builtins_stay_integers() {
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                int a = abs(-7) / 2;
+                int b = max(3, 9) / 2;
+                int d = clamp(11, 0, 5) / 2;
+                int e = sign(-4) + min(1, 2);
+                return vec4(float(a), float(b), float(d), float(e));
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [3.0, 4.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn nested_loops_share_one_step_budget() {
+        // 10^12 iterations if each loop only had its own cap. Must halt
+        // promptly and yield transparent black.
+        let start = std::time::Instant::now();
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                float s = 0.0;
+                for (int i = 0; i < 10000; i++) {
+                    for (int j = 0; j < 10000; j++) {
+                        for (int k = 0; k < 10000; k++) { s += 1.0; }
+                    }
+                }
+                return vec4(s, 1.0, 1.0, 1.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [0.0, 0.0, 0.0, 0.0]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn budget_is_per_invocation() {
+        // A halted invocation must not poison the next one.
+        let source = r"
+            vec4 main(vec2 c) {
+                float s = 0.0;
+                if (c.x > 0.5) {
+                    while (true) { while (true) { s += 1.0; } }
+                }
+                return vec4(1.0, 0.5, 0.25, 1.0);
+            }
+        ";
+        let program = Parser::new(source).parse_program().unwrap();
+        let mut interp = Interp::new();
+        for f in &program.functions {
+            interp.functions.insert(f.name.clone(), f);
+        }
+        let halted = interp.run_function("main", vec![Value::Vec2([1.0, 0.0])]);
+        assert_eq!(halted.as_vec4(), [0.0, 0.0, 0.0, 0.0]);
+        let fine = interp.run_function("main", vec![Value::Vec2([0.0, 0.0])]);
+        assert_eq!(fine.as_vec4(), [1.0, 0.5, 0.25, 1.0]);
+    }
+
+    #[test]
+    fn unvalidated_recursion_halts_instead_of_overflowing_the_stack() {
+        let v = run_main(
+            r"
+            float f(float x) { return f(x) + 1.0; }
+            vec4 main(vec2 c) { return vec4(f(1.0), 1.0, 1.0, 1.0); }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn discard_in_helper_discards_the_whole_invocation() {
+        // Used to become the helper's return value (a vec4 in a float slot).
+        let v = run_main(
+            r"
+            float f(float x) { if (x > 0.0) { discard; } return 1.0; }
+            vec4 main(vec2 c) { return vec4(f(c.x), 1.0, 1.0, 1.0); }
+            ",
+            Value::Vec2([1.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn array_values_index_and_out_of_range_reads_zero() {
+        let source = "vec4 main(vec2 c) { return vec4(k[0], k[2], k[7], k[-1]); }";
+        let program = Parser::new(source).parse_program().unwrap();
+        let mut interp = Interp::new();
+        for f in &program.functions {
+            interp.functions.insert(f.name.clone(), f);
+        }
+        interp.uniforms.insert(
+            "k".to_string(),
+            Value::Array(vec![
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+            ]),
+        );
+        let v = interp.run_function("main", vec![Value::Vec2([0.0, 0.0])]);
+        assert_eq!(v.as_vec4(), [1.0, 3.0, 0.0, 0.0]);
     }
 }

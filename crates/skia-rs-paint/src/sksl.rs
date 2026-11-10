@@ -12,7 +12,27 @@
 /// This is a minimal preprocessor that does NOT support macro functions,
 /// token pasting, or recursive expansion. Values are substituted as plain
 /// text. Complex cases are out of scope for baseline support.
+#[must_use]
 pub fn preprocess(src: &str) -> String {
+    preprocess_impl(src, usize::MAX).unwrap_or_default()
+}
+
+/// Preprocess `SkSL` source like [`preprocess`], but fail once the expanded
+/// output grows beyond `max_len` bytes.
+///
+/// `#define` substitution can multiply the size of the input (a long macro
+/// body times many uses), so callers handling untrusted source should use
+/// this bounded form.
+///
+/// # Errors
+///
+/// Returns an error string if the preprocessed output would exceed
+/// `max_len` bytes.
+pub fn preprocess_bounded(src: &str, max_len: usize) -> Result<String, String> {
+    preprocess_impl(src, max_len)
+}
+
+fn preprocess_impl(src: &str, max_len: usize) -> Result<String, String> {
     let mut defines: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut out = String::with_capacity(src.len());
     // Stack of "currently emitting" flags; top-of-stack controls whether lines are included
@@ -63,17 +83,33 @@ pub fn preprocess(src: &str) -> String {
             }
         } else if currently_emitting {
             // Substitute any defined names in the line (whole-word match)
-            let substituted = substitute_defines(line, &defines);
+            // The remaining budget also bounds the expansion of this one
+            // line, so a single line cannot balloon before the check.
+            let budget = max_len.saturating_sub(out.len());
+            let Some(substituted) = substitute_defines(line, &defines, budget) else {
+                return Err(format!(
+                    "preprocessed source exceeds the limit of {max_len} bytes"
+                ));
+            };
             out.push_str(&substituted);
             out.push('\n');
         }
     }
-    out
+    Ok(out)
 }
 
-fn substitute_defines(line: &str, defines: &std::collections::HashMap<String, String>) -> String {
+/// Substitute defined names in `line`. Returns `None` if the result would
+/// be longer than `max_len` bytes.
+fn substitute_defines(
+    line: &str,
+    defines: &std::collections::HashMap<String, String>,
+    max_len: usize,
+) -> Option<String> {
+    if line.len() > max_len {
+        return None;
+    }
     if defines.is_empty() {
-        return line.to_string();
+        return Some(line.to_string());
     }
     // Walk the line, replacing identifier tokens that match a define.
     let mut out = String::with_capacity(line.len());
@@ -95,11 +131,17 @@ fn substitute_defines(line: &str, defines: &std::collections::HashMap<String, St
             } else {
                 out.push_str(ident);
             }
+            if out.len() > max_len {
+                return None;
+            }
         } else {
             out.push(c);
         }
     }
-    out
+    if out.len() > max_len {
+        return None;
+    }
+    Some(out)
 }
 
 /// `SkSL` token types.
@@ -506,10 +548,14 @@ impl<'a> Lexer<'a> {
         let end = self.chars.peek().map_or(self.source.len(), |&(pos, _)| pos);
         let text = &self.source[start..end].trim_end_matches(['f', 'F']);
 
+        // A literal that does not parse (out-of-range integer, dangling
+        // exponent, ...) is a lex error, surfaced as an `Unknown` token so
+        // the parser rejects the program instead of silently reading 0.
+        let first = self.source[start..].chars().next().unwrap_or('0');
         if has_dot || has_exp {
-            Token::FloatLit(text.parse().unwrap_or(0.0))
+            text.parse().map_or(Token::Unknown(first), Token::FloatLit)
         } else {
-            Token::IntLit(text.parse().unwrap_or(0))
+            text.parse().map_or(Token::Unknown(first), Token::IntLit)
         }
     }
 
@@ -1061,7 +1107,18 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     peeked: Option<Token>,
+    /// Current nesting depth, charged by [`Parser::enter`].
+    depth: usize,
 }
+
+/// Maximum nesting depth the parser accepts.
+///
+/// Every nested statement, parenthesised or unary sub-expression, and every
+/// link of an operator or postfix chain counts as one level. The parser, the
+/// validator, the interpreter and the code generators all recurse over the
+/// resulting tree, so bounding it here keeps hostile source (thousands of
+/// `(` or a 100k-term sum) from overflowing the stack.
+pub const MAX_NESTING_DEPTH: usize = 96;
 
 impl<'a> Parser<'a> {
     /// Create a new parser.
@@ -1073,7 +1130,19 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             peeked: None,
+            depth: 0,
         }
+    }
+
+    /// Charge one nesting level, failing once the budget is exhausted.
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(format!(
+                "Nesting too deep: exceeds the limit of {MAX_NESTING_DEPTH} levels"
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// Parse a complete `SkSL` program.
@@ -1085,6 +1154,7 @@ impl<'a> Parser<'a> {
     /// construct, etc.).
     pub fn parse_program(&mut self) -> Result<SkslProgram, String> {
         let mut program = SkslProgram::default();
+        self.depth = 0;
 
         while !self.check(&Token::Eof) {
             // Skip layout qualifiers at the top level
@@ -1093,10 +1163,19 @@ impl<'a> Parser<'a> {
             if self.check(&Token::Struct) {
                 program.structs.push(self.parse_struct()?);
             } else if self.check(&Token::Uniform) {
-                program.uniforms.push(self.parse_uniform()?);
+                let uniform = self.parse_uniform()?;
+                if program.uniforms.iter().any(|u| u.name == uniform.name) {
+                    return Err(format!("Duplicate uniform '{}'", uniform.name));
+                }
+                program.uniforms.push(uniform);
             } else if self.is_type_token() {
-                // Function declaration
-                program.functions.push(self.parse_function()?);
+                // Function declaration. Overloads are not supported, so a
+                // repeated name is an error rather than a silent override.
+                let function = self.parse_function()?;
+                if program.functions.iter().any(|f| f.name == function.name) {
+                    return Err(format!("Duplicate function '{}'", function.name));
+                }
+                program.functions.push(function);
             } else {
                 return Err(format!("Unexpected token: {:?}", self.current));
             }
@@ -1323,6 +1402,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        self.enter()?;
+        let stmt = self.parse_statement_inner()?;
+        self.depth -= 1;
+        Ok(stmt)
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Stmt, String> {
         if self.check(&Token::LBrace) {
             return self.parse_block();
         }
@@ -1487,6 +1573,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let expr = self.parse_assignment_inner()?;
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn parse_assignment_inner(&mut self) -> Result<Expr, String> {
         let expr = self.parse_ternary()?;
 
         if self.check(&Token::Eq) {
@@ -1528,7 +1621,9 @@ impl<'a> Parser<'a> {
             self.advance();
             let then_expr = self.parse_expression()?;
             self.expect(&Token::Colon)?;
+            self.enter()?;
             let else_expr = self.parse_ternary()?;
+            self.depth -= 1;
             return Ok(Expr::Ternary {
                 cond: Box::new(cond),
                 then_expr: Box::new(then_expr),
@@ -1539,197 +1634,124 @@ impl<'a> Parser<'a> {
         Ok(cond)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_and()?;
+    /// Parse one left-associative binary precedence level. `next` parses the
+    /// operands (the next-tighter level) and `op_for` maps the current token
+    /// to this level's operator, if it is one.
+    ///
+    /// Every operator in a chain deepens the resulting tree by one, so each
+    /// one is charged against the nesting budget.
+    fn parse_binary_level(
+        &mut self,
+        next: fn(&mut Self) -> Result<Expr, String>,
+        op_for: fn(&Token) -> Option<BinaryOp>,
+    ) -> Result<Expr, String> {
+        let base = self.depth;
+        let mut expr = next(self)?;
 
-        while self.check(&Token::OrOr) {
+        while let Some(op) = op_for(&self.current) {
+            self.enter()?;
             self.advance();
-            let right = self.parse_and()?;
+            let right = next(self)?;
             expr = Expr::Binary {
                 left: Box::new(expr),
-                op: BinaryOp::Or,
+                op,
                 right: Box::new(right),
             };
         }
 
+        self.depth = base;
         Ok(expr)
     }
 
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        self.parse_binary_level(Self::parse_and, |t| match t {
+            Token::OrOr => Some(BinaryOp::Or),
+            _ => None,
+        })
+    }
+
     fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_bit_or()?;
-
-        while self.check(&Token::AndAnd) {
-            self.advance();
-            let right = self.parse_bit_or()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::And,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_bit_or, |t| match t {
+            Token::AndAnd => Some(BinaryOp::And),
+            _ => None,
+        })
     }
 
     // GLSL precedence: | is below ^, which is below &, which is below
     // equality; shifts sit between relational and additive.
 
     fn parse_bit_or(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_bit_xor()?;
-
-        while self.check(&Token::Or) {
-            self.advance();
-            let right = self.parse_bit_xor()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::BitOr,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_bit_xor, |t| match t {
+            Token::Or => Some(BinaryOp::BitOr),
+            _ => None,
+        })
     }
 
     fn parse_bit_xor(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_bit_and()?;
-
-        while self.check(&Token::Caret) {
-            self.advance();
-            let right = self.parse_bit_and()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::BitXor,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_bit_and, |t| match t {
+            Token::Caret => Some(BinaryOp::BitXor),
+            _ => None,
+        })
     }
 
     fn parse_bit_and(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_equality()?;
-
-        while self.check(&Token::And) {
-            self.advance();
-            let right = self.parse_equality()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::BitAnd,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_equality, |t| match t {
+            Token::And => Some(BinaryOp::BitAnd),
+            _ => None,
+        })
     }
 
     fn parse_equality(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_comparison()?;
-
-        while self.check(&Token::EqEq) || self.check(&Token::NotEq) {
-            let op = match self.advance() {
-                Token::EqEq => BinaryOp::Eq,
-                Token::NotEq => BinaryOp::NotEq,
-                _ => unreachable!(),
-            };
-            let right = self.parse_comparison()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_comparison, |t| match t {
+            Token::EqEq => Some(BinaryOp::Eq),
+            Token::NotEq => Some(BinaryOp::NotEq),
+            _ => None,
+        })
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_shift()?;
-
-        while self.check(&Token::Lt)
-            || self.check(&Token::LtEq)
-            || self.check(&Token::Gt)
-            || self.check(&Token::GtEq)
-        {
-            let op = match self.advance() {
-                Token::Lt => BinaryOp::Lt,
-                Token::LtEq => BinaryOp::LtEq,
-                Token::Gt => BinaryOp::Gt,
-                Token::GtEq => BinaryOp::GtEq,
-                _ => unreachable!(),
-            };
-            let right = self.parse_shift()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_shift, |t| match t {
+            Token::Lt => Some(BinaryOp::Lt),
+            Token::LtEq => Some(BinaryOp::LtEq),
+            Token::Gt => Some(BinaryOp::Gt),
+            Token::GtEq => Some(BinaryOp::GtEq),
+            _ => None,
+        })
     }
 
     fn parse_shift(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_additive()?;
-
-        while self.check(&Token::LtLt) || self.check(&Token::GtGt) {
-            let op = match self.advance() {
-                Token::LtLt => BinaryOp::Shl,
-                Token::GtGt => BinaryOp::Shr,
-                _ => unreachable!(),
-            };
-            let right = self.parse_additive()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_additive, |t| match t {
+            Token::LtLt => Some(BinaryOp::Shl),
+            Token::GtGt => Some(BinaryOp::Shr),
+            _ => None,
+        })
     }
 
     fn parse_additive(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_multiplicative()?;
-
-        while self.check(&Token::Plus) || self.check(&Token::Minus) {
-            let op = match self.advance() {
-                Token::Plus => BinaryOp::Add,
-                Token::Minus => BinaryOp::Sub,
-                _ => unreachable!(),
-            };
-            let right = self.parse_multiplicative()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_multiplicative, |t| match t {
+            Token::Plus => Some(BinaryOp::Add),
+            Token::Minus => Some(BinaryOp::Sub),
+            _ => None,
+        })
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_unary()?;
-
-        while self.check(&Token::Star) || self.check(&Token::Slash) || self.check(&Token::Percent) {
-            let op = match self.advance() {
-                Token::Star => BinaryOp::Mul,
-                Token::Slash => BinaryOp::Div,
-                Token::Percent => BinaryOp::Mod,
-                _ => unreachable!(),
-            };
-            let right = self.parse_unary()?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-        }
-
-        Ok(expr)
+        self.parse_binary_level(Self::parse_unary, |t| match t {
+            Token::Star => Some(BinaryOp::Mul),
+            Token::Slash => Some(BinaryOp::Div),
+            Token::Percent => Some(BinaryOp::Mod),
+            _ => None,
+        })
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let expr = self.parse_unary_inner()?;
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.check(&Token::Minus) {
             self.advance();
             let expr = self.parse_unary()?;
@@ -1793,9 +1815,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let base = self.depth;
         let mut expr = self.parse_primary()?;
 
         loop {
+            // Each postfix link deepens the tree by one.
+            if matches!(
+                self.current,
+                Token::Dot | Token::LBracket | Token::PlusPlus | Token::MinusMinus
+            ) {
+                self.enter()?;
+            }
             if self.check(&Token::Dot) {
                 self.advance();
                 let field = match self.advance() {
@@ -1857,6 +1887,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.depth = base;
         Ok(expr)
     }
 
@@ -2108,5 +2139,103 @@ mod tests {
         let mut parser = Parser::new(src);
         let program = parser.parse_program();
         assert!(program.is_ok(), "ternary should parse: {:?}", program.err());
+    }
+    // --- Hostile-input regression tests ---
+
+    fn parse_main(body: &str) -> Result<SkslProgram, String> {
+        let src = format!("half4 main(float2 c) {{ {body} }}");
+        Parser::new(&src).parse_program()
+    }
+
+    #[test]
+    fn lexer_rejects_out_of_range_int_literal() {
+        // Used to lex as IntLit(0).
+        assert!(matches!(
+            Lexer::new("3000000000").next_token(),
+            Token::Unknown(_)
+        ));
+        assert!(parse_main("int x = 3000000000; return half4(0.0);").is_err());
+        // In-range literals are unaffected.
+        assert!(matches!(
+            Lexer::new("2147483647").next_token(),
+            Token::IntLit(i32::MAX)
+        ));
+    }
+
+    #[test]
+    fn lexer_rejects_dangling_exponent() {
+        // Used to lex as FloatLit(0.0).
+        assert!(matches!(Lexer::new("1e").next_token(), Token::Unknown(_)));
+        assert!(matches!(Lexer::new("1e+").next_token(), Token::Unknown(_)));
+        assert!(matches!(Lexer::new("1e3").next_token(), Token::FloatLit(_)));
+        assert!(matches!(
+            Lexer::new("1.5f").next_token(),
+            Token::FloatLit(_)
+        ));
+    }
+
+    #[test]
+    fn parser_rejects_deeply_nested_parens() {
+        // Unbalanced on purpose: the parser used to recurse 20k levels
+        // deep (and overflow the stack) before noticing the missing `)`.
+        let err = parse_main(&format!("return {}", "(".repeat(20_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+    }
+
+    #[test]
+    fn parser_rejects_deep_unary_and_block_nesting() {
+        let err = parse_main(&format!("return {}1.0;", "-".repeat(20_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        let err = parse_main(&"{".repeat(20_000)).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        let err =
+            parse_main(&format!("return {}1.0;", "true ? 1.0 : ".repeat(20_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        let err = parse_main(&format!("float a; {}1.0;", "a = ".repeat(20_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+    }
+
+    #[test]
+    fn parser_rejects_very_long_operator_and_postfix_chains() {
+        // Parsed iteratively, but the resulting tree is as deep as the
+        // chain is long, which overflowed every recursive tree walk.
+        let err =
+            parse_main(&format!("return half4(0.0{});", " + 1.0".repeat(100_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        let err = parse_main(&format!("return c{};", ".xy".repeat(100_000))).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+    }
+
+    #[test]
+    fn parser_accepts_realistic_nesting() {
+        let parens = format!("return half4({}1.0{});", "(".repeat(20), ")".repeat(20));
+        assert!(parse_main(&parens).is_ok());
+        let chain = format!("return half4(0.0{});", " + 1.0".repeat(60));
+        assert!(parse_main(&chain).is_ok());
+        // The budget is released on the way out: many sibling expressions
+        // at moderate depth do not accumulate.
+        let siblings = "float x = ((1.0 + 2.0) * 3.0); ".repeat(500);
+        assert!(parse_main(&format!("{siblings} return half4(0.0);")).is_ok());
+    }
+
+    #[test]
+    fn parser_rejects_duplicate_functions_and_uniforms() {
+        let src = "half4 main(float2 c) { return half4(0.0); } \
+                   float main(float x) { return x; }";
+        let err = Parser::new(src).parse_program().unwrap_err();
+        assert!(err.contains("Duplicate function 'main'"), "{err}");
+        let src = "uniform float a; uniform vec2 a; half4 main(float2 c) { return half4(0.0); }";
+        let err = Parser::new(src).parse_program().unwrap_err();
+        assert!(err.contains("Duplicate uniform 'a'"), "{err}");
+    }
+
+    #[test]
+    fn preprocess_bounded_caps_macro_expansion() {
+        // A 1 KiB macro body used 1000 times expands to ~1 MiB.
+        let src = format!("#define A {}\n{}", "a".repeat(1024), "A ".repeat(1000));
+        assert!(preprocess_bounded(&src, 64 * 1024).is_err());
+        assert!(preprocess_bounded(&src, 4 * 1024 * 1024).is_ok());
+        // The unbounded form is unchanged.
+        assert!(preprocess(&src).len() > 1024 * 1000);
     }
 }

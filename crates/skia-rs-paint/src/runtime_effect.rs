@@ -4,7 +4,7 @@
 //! shaders written in `SkSL` to be compiled and used at runtime.
 
 use crate::shader::{Shader, ShaderKind};
-use crate::sksl::{Expr, FnDecl, Parser, SkslProgram, SkslType, Stmt};
+use crate::sksl::{Expr, FnDecl, Parser, SkslProgram, SkslType, Stmt, UniformDecl};
 use crate::sksl_interp::{Interp, Value as SkslValue};
 use skia_rs_core::cast::scalar_from_i32;
 use skia_rs_core::{Color4f, Matrix, Scalar};
@@ -186,6 +186,16 @@ pub enum ShaderTarget {
     Wgsl,
 }
 
+/// Maximum accepted `SkSL` source length in bytes, before and after
+/// preprocessing. Runtime effect source is untrusted input; real shaders
+/// are a few kilobytes.
+pub const MAX_SKSL_SOURCE_LEN: usize = 256 * 1024;
+
+/// Maximum total size in bytes of an effect's uniform block. Bounds both
+/// the allocation made by [`UniformData::from_effect`] and the per-sample
+/// cost of decoding uniforms in the software interpreter.
+pub const MAX_UNIFORM_BYTES: usize = 64 * 1024;
+
 /// A compiled runtime effect.
 #[derive(Debug)]
 pub struct RuntimeEffect {
@@ -199,8 +209,12 @@ pub struct RuntimeEffect {
     children: Vec<Child>,
     /// Total uniform data size.
     uniform_size: usize,
-    /// Compiled GLSL (cached).
+    /// Which kind of effect the entry point was validated as.
+    kind: EffectKind,
+    /// Compiled GLSL ES 3.0 (cached).
     glsl_cache: OnceLock<String>,
+    /// Compiled GLSL 4.5 (cached separately: the two differ in preamble).
+    glsl450_cache: OnceLock<String>,
     /// Compiled WGSL (cached).
     wgsl_cache: OnceLock<String>,
     /// Compiled MSL (cached).
@@ -241,8 +255,16 @@ impl RuntimeEffect {
     }
 
     fn compile(source: &str, kind: EffectKind) -> Result<Self, RuntimeEffectError> {
-        // Preprocess the source to handle #define, #ifdef, etc.
-        let preprocessed = crate::sksl::preprocess(source);
+        if source.len() > MAX_SKSL_SOURCE_LEN {
+            return Err(RuntimeEffectError::ParseError(format!(
+                "source is {} bytes; the limit is {MAX_SKSL_SOURCE_LEN}",
+                source.len()
+            )));
+        }
+        // Preprocess the source to handle #define, #ifdef, etc. Macro
+        // expansion can multiply the input size, so it is bounded too.
+        let preprocessed = crate::sksl::preprocess_bounded(source, MAX_SKSL_SOURCE_LEN)
+            .map_err(RuntimeEffectError::ParseError)?;
         let mut parser = Parser::new(&preprocessed);
         let program = parser
             .parse_program()
@@ -251,31 +273,43 @@ impl RuntimeEffect {
         // Validate entry point
         validate_entry_point(&program, kind)?;
 
+        // Uniform and child declarations the software interpreter cannot
+        // honour are rejected up front rather than misread at run time.
+        for uniform in &program.uniforms {
+            check_uniform_decl(uniform)?;
+        }
+
         // Semantic validation: type checking, scope resolution, etc.
         crate::sksl_validate::validate_program(&program)
             .map_err(|e| RuntimeEffectError::ValidationFailed(e.to_string()))?;
 
-        // Extract uniforms. Child declarations (`uniform shader/colorFilter/
-        // blender`) are children, not data uniforms — they are excluded from
-        // uniforms() and do not occupy uniform bytes.
+        // Extract uniforms. Child declarations (`uniform shader`) are
+        // children, not data uniforms — they are excluded from uniforms()
+        // and do not occupy uniform bytes.
         //
         // Uniforms pack tightly with 4-byte granularity, matching
         // SkRuntimeEffectPriv::VarAsUniform (`uni.offset = *offset;
         // *offset += uni.sizeInBytes();`) — no 16-byte std140-style
         // alignment. Every uniform size is already a multiple of 4.
         let mut uniforms = Vec::new();
-        let mut offset = 0;
+        let mut offset: usize = 0;
+        let too_large = || {
+            RuntimeEffectError::CompileError(format!(
+                "uniform data exceeds the limit of {MAX_UNIFORM_BYTES} bytes"
+            ))
+        };
 
         for uniform in &program.uniforms {
-            if matches!(
-                uniform.ty,
-                SkslType::Shader | SkslType::ColorFilter | SkslType::Blender
-            ) {
+            if matches!(uniform.ty, SkslType::Shader) {
                 continue;
             }
             let ty = UniformType::from(&uniform.ty);
             let count = uniform.array_size.unwrap_or(1);
-            let size = ty.size_bytes() * count;
+            let size = ty.size_bytes().checked_mul(count).ok_or_else(too_large)?;
+            let end = offset.checked_add(size).ok_or_else(too_large)?;
+            if end > MAX_UNIFORM_BYTES {
+                return Err(too_large());
+            }
 
             uniforms.push(Uniform {
                 name: uniform.name.clone(),
@@ -284,28 +318,18 @@ impl RuntimeEffect {
                 count,
             });
 
-            offset += size;
+            offset = end;
         }
 
         // Extract children
         let mut children = Vec::new();
-        let mut child_index = 0;
-
         for uniform in &program.uniforms {
-            let child_type = match &uniform.ty {
-                SkslType::Shader => Some(ChildType::Shader),
-                SkslType::ColorFilter => Some(ChildType::ColorFilter),
-                SkslType::Blender => Some(ChildType::Blender),
-                _ => None,
-            };
-
-            if let Some(ty) = child_type {
+            if matches!(uniform.ty, SkslType::Shader) {
                 children.push(Child {
                     name: uniform.name.clone(),
-                    ty,
-                    index: child_index,
+                    ty: ChildType::Shader,
+                    index: children.len(),
                 });
-                child_index += 1;
             }
         }
 
@@ -315,7 +339,9 @@ impl RuntimeEffect {
             uniforms,
             children,
             uniform_size: offset,
+            kind,
             glsl_cache: OnceLock::new(),
+            glsl450_cache: OnceLock::new(),
             wgsl_cache: OnceLock::new(),
             msl_cache: OnceLock::new(),
             spv_cache: OnceLock::new(),
@@ -363,12 +389,14 @@ impl RuntimeEffect {
     pub fn compile_to(&self, target: ShaderTarget) -> Result<String, RuntimeEffectError> {
         match target {
             ShaderTarget::GlslEs300 | ShaderTarget::Glsl450 => {
-                if let Some(cached) = self.glsl_cache.get() {
-                    return Ok(cached.clone());
-                }
-                let output = self.to_glsl(target == ShaderTarget::GlslEs300);
-                let _ = self.glsl_cache.set(output.clone());
-                Ok(output)
+                // One cache per GLSL flavour: the outputs differ.
+                let es = target == ShaderTarget::GlslEs300;
+                let cache = if es {
+                    &self.glsl_cache
+                } else {
+                    &self.glsl450_cache
+                };
+                Ok(cache.get_or_init(|| self.to_glsl(es)).clone())
             }
             ShaderTarget::Wgsl => {
                 if let Some(cached) = self.wgsl_cache.get() {
@@ -467,9 +495,10 @@ impl RuntimeEffect {
         for uniform in &self.uniforms {
             let _ = writeln!(
                 output,
-                "uniform {} {};",
+                "uniform {} {}{};",
                 Self::type_to_glsl(uniform.ty),
-                uniform.name
+                uniform.name,
+                self.array_suffix(uniform)
             );
         }
         if !self.uniforms.is_empty() {
@@ -483,6 +512,24 @@ impl RuntimeEffect {
         }
 
         output
+    }
+
+    /// `[N]` if `uniform` was declared as an array, empty otherwise.
+    fn array_suffix(&self, uniform: &Uniform) -> String {
+        if self.is_array_uniform(uniform) {
+            format!("[{}]", uniform.count)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Whether `uniform` was declared with an array size (a one-element
+    /// array and a plain uniform both have `count == 1`).
+    fn is_array_uniform(&self, uniform: &Uniform) -> bool {
+        self.program
+            .uniforms
+            .iter()
+            .any(|u| u.name == uniform.name && u.array_size.is_some())
     }
 
     const fn type_to_glsl(ty: UniformType) -> &'static str {
@@ -722,7 +769,7 @@ impl RuntimeEffect {
                     output,
                     "    {}: {},",
                     uniform.name,
-                    Self::type_to_wgsl(uniform.ty)
+                    self.wgsl_uniform_type(uniform)
                 );
             }
             output.push_str("};\n\n");
@@ -736,6 +783,16 @@ impl RuntimeEffect {
         }
 
         output
+    }
+
+    /// WGSL type of a uniform, wrapping array uniforms in `array<T, N>`.
+    fn wgsl_uniform_type(&self, uniform: &Uniform) -> String {
+        let element = Self::type_to_wgsl(uniform.ty);
+        if self.is_array_uniform(uniform) {
+            format!("array<{element}, {}>", uniform.count)
+        } else {
+            element.to_string()
+        }
     }
 
     const fn type_to_wgsl(ty: UniformType) -> &'static str {
@@ -786,7 +843,7 @@ impl RuntimeEffect {
                     output,
                     "    {}: {},",
                     uniform.name,
-                    Self::type_to_wgsl(uniform.ty)
+                    self.wgsl_uniform_type(uniform)
                 );
             }
             output.push_str("}\n\n");
@@ -907,7 +964,7 @@ impl RuntimeEffect {
     fn stmt_to_wgsl(stmt: &Stmt, indent: usize) -> String {
         let ind = "    ".repeat(indent);
         match stmt {
-            Stmt::Expr(expr) => format!("{}{};\n", ind, Self::expr_to_wgsl(expr)),
+            Stmt::Expr(expr) => format!("{}{};\n", ind, Self::expr_stmt_to_wgsl(expr)),
             Stmt::VarDecl { ty, name, init } => init.as_ref().map_or_else(
                 || format!("{}var {}: {};\n", ind, name, ty.wgsl_name()),
                 |init| {
@@ -960,7 +1017,7 @@ impl RuntimeEffect {
                 }
                 output.push_str("; ");
                 if let Some(update) = update {
-                    output.push_str(&Self::expr_to_wgsl(update));
+                    output.push_str(&Self::expr_stmt_to_wgsl(update));
                 }
                 output.push_str(") ");
                 output.push_str(&Self::stmt_to_wgsl(body, indent));
@@ -1009,6 +1066,38 @@ impl RuntimeEffect {
             Stmt::Break => format!("{ind}break;\n"),
             Stmt::Continue => format!("{ind}continue;\n"),
             Stmt::Discard => format!("{ind}discard;\n"),
+        }
+    }
+
+    /// Emit an expression in statement position. WGSL has assignment,
+    /// compound-assignment and increment *statements* but no such
+    /// expressions, so these must not be wrapped in parentheses the way
+    /// [`Self::expr_to_wgsl`] wraps them for GLSL-style nesting.
+    fn expr_stmt_to_wgsl(expr: &Expr) -> String {
+        match expr {
+            Expr::Assign { target, value } => {
+                format!(
+                    "{} = {}",
+                    Self::expr_to_wgsl(target),
+                    Self::expr_to_wgsl(value)
+                )
+            }
+            Expr::CompoundAssign { target, op, value } => {
+                format!(
+                    "{} {}= {}",
+                    Self::expr_to_wgsl(target),
+                    op.glsl_str(),
+                    Self::expr_to_wgsl(value)
+                )
+            }
+            Expr::PostIncDec { expr, inc } | Expr::PreIncDec { expr, inc } => {
+                format!(
+                    "{}{}",
+                    Self::expr_to_wgsl(expr),
+                    if *inc { "++" } else { "--" }
+                )
+            }
+            other => Self::expr_to_wgsl(other),
         }
     }
 
@@ -1124,9 +1213,10 @@ impl RuntimeEffect {
             for uniform in &self.uniforms {
                 let _ = writeln!(
                     output,
-                    "    {} {};",
+                    "    {} {}{};",
                     Self::type_to_msl(uniform.ty),
-                    uniform.name
+                    uniform.name,
+                    self.array_suffix(uniform)
                 );
             }
             output.push_str("};\n\n");
@@ -1381,7 +1471,21 @@ impl RuntimeEffect {
     /// Value. Used by the software fallback when running shaders without a
     /// GPU backend. Panics on malformed buffers are impossible — bounds are
     /// checked via `get` reads.
-    fn decode_uniform(uniform: &Uniform, data: &[u8]) -> SkslValue {
+    fn decode_uniform(uniform: &Uniform, data: &[u8], is_array: bool) -> SkslValue {
+        if !is_array {
+            return Self::decode_uniform_element(uniform.ty, uniform.offset, data);
+        }
+        // Array elements are packed back to back, `size_bytes()` apart.
+        let stride = uniform.ty.size_bytes();
+        let elements = (0..uniform.count)
+            .map(|i| Self::decode_uniform_element(uniform.ty, uniform.offset + i * stride, data))
+            .collect();
+        SkslValue::Array(elements)
+    }
+
+    /// Decode one element of type `ty` at byte offset `o`. Bytes beyond
+    /// the end of `data` read as zero.
+    fn decode_uniform_element(ty: UniformType, o: usize, data: &[u8]) -> SkslValue {
         let read_scalar = |off: usize| -> f32 {
             if off + 4 <= data.len() {
                 f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
@@ -1396,8 +1500,7 @@ impl RuntimeEffect {
                 0
             }
         };
-        let o = uniform.offset;
-        match uniform.ty {
+        match ty {
             UniformType::Float => SkslValue::Float(read_scalar(o)),
             UniformType::Float2 => SkslValue::Vec2([read_scalar(o), read_scalar(o + 4)]),
             UniformType::Float3 => {
@@ -1473,7 +1576,7 @@ impl RuntimeEffect {
             if self.children.iter().any(|c| c.name == u.name) {
                 continue;
             }
-            let v = Self::decode_uniform(u, uniform_data.data());
+            let v = Self::decode_uniform(u, uniform_data.data(), self.is_array_uniform(u));
             interp.uniforms.insert(u.name.clone(), v);
         }
         interp.children = children.to_vec();
@@ -1494,6 +1597,11 @@ impl RuntimeEffect {
         uniforms: &UniformData,
         children: &[Arc<dyn Shader>],
     ) -> Result<RuntimeShader, RuntimeEffectError> {
+        if self.kind != EffectKind::Shader {
+            return Err(RuntimeEffectError::InvalidEntryPoint {
+                expected: "a shader effect (make_for_shader): main(vec2) -> vec4".into(),
+            });
+        }
         if children.len() != self.children.len() {
             return Err(RuntimeEffectError::InvalidChildCount {
                 expected: self.children.len(),
@@ -1512,17 +1620,93 @@ impl RuntimeEffect {
     ///
     /// # Errors
     ///
-    /// Currently infallible, but returns `Result` for API symmetry with
-    /// [`Self::make_shader`] and to allow future validation without a
-    /// breaking signature change.
+    /// Returns an error if the effect was not compiled with
+    /// [`Self::make_for_color_filter`], or if it declares child shaders
+    /// (bind those with [`Self::make_color_filter_with_children`]).
     pub fn make_color_filter(
         self: &Arc<Self>,
         uniforms: &UniformData,
     ) -> Result<RuntimeColorFilter, RuntimeEffectError> {
+        self.make_color_filter_with_children(uniforms, &[])
+    }
+
+    /// Create a `RuntimeColorFilter` from this effect, binding its child
+    /// shaders.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the effect was not compiled with
+    /// [`Self::make_for_color_filter`], or if `children` does not have
+    /// exactly as many entries as the effect declares child shaders.
+    pub fn make_color_filter_with_children(
+        self: &Arc<Self>,
+        uniforms: &UniformData,
+        children: &[Arc<dyn Shader>],
+    ) -> Result<RuntimeColorFilter, RuntimeEffectError> {
+        if self.kind != EffectKind::ColorFilter {
+            return Err(RuntimeEffectError::InvalidEntryPoint {
+                expected: "a color filter effect (make_for_color_filter): main(vec4) -> vec4"
+                    .into(),
+            });
+        }
+        if children.len() != self.children.len() {
+            return Err(RuntimeEffectError::InvalidChildCount {
+                expected: self.children.len(),
+                got: children.len(),
+            });
+        }
         Ok(RuntimeColorFilter {
             effect: Arc::clone(self),
             uniforms: uniforms.clone(),
+            children: children.to_vec(),
         })
+    }
+}
+
+/// Check that a `uniform` declaration is one the runtime can honour.
+///
+/// Data uniforms must be `float`/`half`/`int` scalars, float vectors or
+/// matrices (optionally arrays of at least one element); children must be
+/// `shader`s. Everything else parses but could only be misread at run
+/// time, so it is rejected here.
+fn check_uniform_decl(uniform: &UniformDecl) -> Result<(), RuntimeEffectError> {
+    let unsupported = |what: &str| {
+        Err(RuntimeEffectError::CompileError(format!(
+            "uniform '{}': {what}",
+            uniform.name
+        )))
+    };
+    match uniform.ty {
+        SkslType::Shader => {
+            if uniform.array_size.is_some() {
+                return unsupported("arrays of children are not supported");
+            }
+            Ok(())
+        }
+        SkslType::ColorFilter | SkslType::Blender => {
+            unsupported("colorFilter and blender children are not supported")
+        }
+        SkslType::Float
+        | SkslType::Half
+        | SkslType::Int
+        | SkslType::Vec2
+        | SkslType::Vec3
+        | SkslType::Vec4
+        | SkslType::Half2
+        | SkslType::Half3
+        | SkslType::Half4
+        | SkslType::Mat2
+        | SkslType::Mat3
+        | SkslType::Mat4 => {
+            if uniform.array_size == Some(0) {
+                return unsupported("array size must be at least 1");
+            }
+            Ok(())
+        }
+        _ => unsupported(&format!(
+            "type {} is not supported as a uniform",
+            uniform.ty
+        )),
     }
 }
 
@@ -1671,30 +1855,37 @@ impl UniformData {
 
     /// Set a float uniform.
     pub fn set_float(&mut self, offset: usize, value: f32) {
-        if offset + 4 <= self.data.len() {
-            self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if let Some(slot) = self.slot_mut(offset) {
+            slot.copy_from_slice(&value.to_le_bytes());
         }
+    }
+
+    /// The 4-byte slot at `offset`, or `None` if it is out of range
+    /// (including offsets so large that `offset + 4` would overflow).
+    fn slot_mut(&mut self, offset: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(4)?;
+        self.data.get_mut(offset..end)
     }
 
     /// Set a vec2 uniform.
     pub fn set_float2(&mut self, offset: usize, x: f32, y: f32) {
         self.set_float(offset, x);
-        self.set_float(offset + 4, y);
+        self.set_float(offset.saturating_add(4), y);
     }
 
     /// Set a vec3 uniform.
     pub fn set_float3(&mut self, offset: usize, x: f32, y: f32, z: f32) {
         self.set_float(offset, x);
-        self.set_float(offset + 4, y);
-        self.set_float(offset + 8, z);
+        self.set_float(offset.saturating_add(4), y);
+        self.set_float(offset.saturating_add(8), z);
     }
 
     /// Set a vec4 uniform.
     pub fn set_float4(&mut self, offset: usize, x: f32, y: f32, z: f32, w: f32) {
         self.set_float(offset, x);
-        self.set_float(offset + 4, y);
-        self.set_float(offset + 8, z);
-        self.set_float(offset + 12, w);
+        self.set_float(offset.saturating_add(4), y);
+        self.set_float(offset.saturating_add(8), z);
+        self.set_float(offset.saturating_add(12), w);
     }
 
     /// Set a color uniform.
@@ -1704,20 +1895,19 @@ impl UniformData {
 
     /// Set an int uniform.
     pub fn set_int(&mut self, offset: usize, value: i32) {
-        if offset + 4 <= self.data.len() {
-            self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if let Some(slot) = self.slot_mut(offset) {
+            slot.copy_from_slice(&value.to_le_bytes());
         }
     }
 
     /// Get a float uniform.
     #[must_use]
     pub fn get_float(&self, offset: usize) -> f32 {
-        let d = &self.data;
-        if offset + 4 <= d.len() {
-            f32::from_le_bytes([d[offset], d[offset + 1], d[offset + 2], d[offset + 3]])
-        } else {
-            0.0
-        }
+        offset
+            .checked_add(4)
+            .and_then(|end| self.data.get(offset..end))
+            .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+            .map_or(0.0, f32::from_le_bytes)
     }
 
     /// Get the raw data.
@@ -1789,6 +1979,7 @@ impl Shader for RuntimeShader {
 pub struct RuntimeColorFilter {
     effect: Arc<RuntimeEffect>,
     uniforms: UniformData,
+    children: Vec<Arc<dyn Shader>>,
 }
 
 impl RuntimeColorFilter {
@@ -1810,7 +2001,7 @@ impl RuntimeColorFilter {
         // Software fallback: run the SkSL interpreter on the parsed program.
         // Runtime color filters follow `half4 main(half4 color)`; we pass the
         // input color as a Vec4 and read the returned Vec4.
-        let mut interp = self.effect.build_interp(&self.uniforms, &[]);
+        let mut interp = self.effect.build_interp(&self.uniforms, &self.children);
         let c = SkslValue::Vec4([color.r, color.g, color.b, color.a]);
         let result = interp.run_function("main", vec![c]);
         let rgba = result.as_vec4();
@@ -2451,19 +2642,34 @@ mod tests {
 
     #[test]
     fn test_wgsl_output_parses_via_naga() {
-        // If naga is available, use it to validate the WGSL output
-        let src = "half4 main(float2 p) { return half4(p.x, p.y, 0.0, 1.0); }";
+        // The naga-targeted WGSL for a shader that uses assignment, compound
+        // assignment, increment, a loop and if/else must parse AND validate.
+        // (WGSL has no assignment expressions, so `(s = 1.0);` is invalid.)
+        let src = r"
+            vec4 main(vec2 p) {
+                float s = 0.0;
+                for (int i = 0; i < 4; i++) {
+                    s += 0.25;
+                }
+                if (p.x > 0.5) {
+                    s = 1.0;
+                } else {
+                    s = 0.5;
+                }
+                return vec4(s, p.y, 0.0, 1.0);
+            }
+        ";
         let effect = RuntimeEffect::make_for_shader(src).unwrap();
-        let wgsl = effect.compile_to(ShaderTarget::Wgsl).unwrap();
-        // naga is a dep thanks to SPIR-V task
-        let parsed = naga::front::wgsl::parse_str(&wgsl);
-        // May reject due to missing entry attributes — accept either outcome
-        // but log if it fails
-        if parsed.is_err() {
-            eprintln!(
-                "Note: WGSL output not directly naga-parseable (may need entry attributes). Output:\n{wgsl}"
-            );
-        }
+        let wgsl = effect.to_wgsl_for_naga();
+        let module = naga::front::wgsl::parse_str(&wgsl)
+            .unwrap_or_else(|e| panic!("naga rejected WGSL: {}\n---\n{wgsl}", e.message()));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("naga validation failed: {e}\n---\n{wgsl}"));
+        assert!(!wgsl.contains("(s = "), "assignment must be a statement");
     }
 
     #[test]
@@ -2476,5 +2682,342 @@ mod tests {
             msl.contains("float4") || msl.contains("half4"),
             "MSL should use float4 or half4 syntax:\n{msl}"
         );
+    }
+
+    // --- Regression tests for the full-code-review findings ---
+
+    fn shader_from(src: &str) -> RuntimeShader {
+        let effect = Arc::new(RuntimeEffect::make_for_shader(src).unwrap());
+        let data = UniformData::from_effect(&effect);
+        effect.make_shader(&data, &[]).unwrap()
+    }
+
+    fn rgba(c: Color4f) -> [f32; 4] {
+        [c.r, c.g, c.b, c.a]
+    }
+
+    /// End-to-end (parse -> validate -> interpret) on hostile source: none
+    /// of these may overflow the stack, hang or panic.
+    #[test]
+    fn test_hostile_sources_are_rejected_or_bounded() {
+        // Deep nesting: rejected by the parser.
+        for body in [
+            format!("return {}", "(".repeat(50_000)),
+            format!("return half4({}1.0);", "-".repeat(50_000)),
+            format!("return half4(0.0{});", " + 1.0".repeat(20_000)),
+            "{".repeat(50_000),
+            format!("{} return half4(0.0);", "if (true) ".repeat(20_000)),
+        ] {
+            let src = format!("half4 main(float2 c) {{ {body} }}");
+            assert!(
+                matches!(
+                    RuntimeEffect::make_for_shader(&src),
+                    Err(RuntimeEffectError::ParseError(_))
+                ),
+                "deep nesting must be a parse error"
+            );
+        }
+
+        // Oversized source.
+        let big = format!(
+            "half4 main(float2 c) {{ return half4(0.0); }} //{}",
+            "x".repeat(MAX_SKSL_SOURCE_LEN)
+        );
+        assert!(matches!(
+            RuntimeEffect::make_for_shader(&big),
+            Err(RuntimeEffectError::ParseError(_))
+        ));
+        // Small source that the preprocessor would blow up quadratically.
+        let bomb = format!(
+            "#define A {}\n// {}\nhalf4 main(float2 c) {{ return half4(0.0); }}",
+            "a".repeat(8 * 1024),
+            "A ".repeat(8 * 1024)
+        );
+        assert!(matches!(
+            RuntimeEffect::make_for_shader(&bomb),
+            Err(RuntimeEffectError::ParseError(_))
+        ));
+
+        // Recursion: rejected by the validator (direct and mutual).
+        for src in [
+            "float f(float x) { return f(x); } \
+             half4 main(float2 c) { return half4(f(1.0)); }",
+            "float g(float x) { return h(x); } float h(float x) { return g(x); } \
+             half4 main(float2 c) { return half4(g(1.0)); }",
+        ] {
+            let err = RuntimeEffect::make_for_shader(src).unwrap_err();
+            assert!(
+                matches!(&err, RuntimeEffectError::ValidationFailed(m) if m.contains("recursion")),
+                "got {err:?}"
+            );
+        }
+
+        // Nested loops: compiles, but one sample is bounded by the step
+        // budget (10^12 iterations otherwise) and yields transparent black.
+        let shader = shader_from(
+            "half4 main(float2 c) { float s = 0.0; \
+             for (int i = 0; i < 10000; i++) { for (int j = 0; j < 10000; j++) { \
+             for (int k = 0; k < 10000; k++) { s += 1.0; } } } return half4(s); }",
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [0.0; 4]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+
+        // i32::MIN / -1 and % -1: used to panic in release builds too.
+        let shader = shader_from(
+            "half4 main(float2 c) { int a = (1 << 31) / -1; int b = (1 << 31) % -1; \
+             return half4(float(a), float(b), 0.0, 1.0); }",
+        );
+        assert_eq!(
+            rgba(shader.sample(0.0, 0.0)),
+            [-2_147_483_648.0, 0.0, 0.0, 1.0]
+        );
+        // The same through untrusted uniform data.
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform int a; uniform int b; \
+                 half4 main(float2 c) { return half4(float(a / b), float(a % b), 0.0, 1.0); }",
+            )
+            .unwrap(),
+        );
+        let mut data = UniformData::from_effect(&effect);
+        data.set_int(0, i32::MIN);
+        data.set_int(4, -1);
+        let shader = effect.make_shader(&data, &[]).unwrap();
+        assert_eq!(
+            rgba(shader.sample(0.0, 0.0)),
+            [-2_147_483_648.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn test_uninitialized_declaration_end_to_end() {
+        // The common "declare, then fill" pattern used to return white.
+        let shader = shader_from(
+            "half4 main(float2 p) { half4 c; c.rgb = half3(1.0, 0.5, 0.25); c.a = 0.5; return c; }",
+        );
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [1.0, 0.5, 0.25, 0.5]);
+    }
+
+    #[test]
+    fn test_matrix_uniform_transforms_coords() {
+        // `float2 p = m * coord;` used to be rejected by the validator.
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform float2x2 m; \
+                 half4 main(float2 c) { float2 p = m * c; return half4(p, 0.0, 1.0); }",
+            )
+            .unwrap(),
+        );
+        let mut data = UniformData::from_effect(&effect);
+        // Column-major [[0, 1], [2, 0]]: p = (2*c.y, c.x).
+        data.set_float4(0, 0.0, 1.0, 2.0, 0.0);
+        let shader = effect.make_shader(&data, &[]).unwrap();
+        assert_eq!(rgba(shader.sample(3.0, 5.0)), [10.0, 3.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_step_and_out_params_end_to_end() {
+        let shader = shader_from(
+            "void split(float2 p, out float lo, out float hi) { lo = min(p.x, p.y); hi = max(p.x, p.y); } \
+             half4 main(float2 c) { float lo; float hi; split(c, lo, hi); \
+             float2 s = step(0.5, c); return half4(lo, hi, s); }",
+        );
+        assert_eq!(rgba(shader.sample(0.75, 0.25)), [0.25, 0.75, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn test_uniform_arrays_are_decoded() {
+        // Only element 0 used to be decoded, and as a scalar: `k[2]`
+        // evaluated to nothing and `cols[1]` read `.y` of element 0.
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform float k[4]; uniform vec4 cols[2]; uniform float tail; \
+                 half4 main(float2 c) { return cols[1] * k[2] + half4(tail); }",
+            )
+            .unwrap(),
+        );
+        let cols = effect.find_uniform("cols").unwrap();
+        assert_eq!((cols.offset, cols.count), (16, 2));
+        assert_eq!(effect.find_uniform("tail").unwrap().offset, 48);
+        assert_eq!(effect.uniform_size(), 52);
+
+        let mut data = UniformData::from_effect(&effect);
+        data.set_float(8, 2.0); // k[2]
+        data.set_float4(16, 9.0, 9.0, 9.0, 9.0); // cols[0]
+        data.set_float4(32, 0.5, 1.0, 1.5, 2.0); // cols[1]
+        data.set_float(48, 0.25); // tail
+        let shader = effect.make_shader(&data, &[]).unwrap();
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [1.25, 2.25, 3.25, 4.25]);
+
+        let glsl = effect.compile_to(ShaderTarget::Glsl450).unwrap();
+        assert!(glsl.contains("uniform float k[4];"), "{glsl}");
+        assert!(glsl.contains("uniform vec4 cols[2];"), "{glsl}");
+        assert!(glsl.contains("uniform float tail;"), "{glsl}");
+    }
+
+    #[test]
+    fn test_uniform_layout_is_capped() {
+        // ~137 GB of uniform data; `UniformData::from_effect` would abort.
+        for decl in [
+            "uniform float4x4 m[2147483647];",
+            "uniform float k[0];",
+            "uniform float a[16000]; uniform float b[16000];",
+        ] {
+            let src = format!("{decl} half4 main(float2 c) {{ return half4(0.0); }}");
+            assert!(
+                matches!(
+                    RuntimeEffect::make_for_shader(&src),
+                    Err(RuntimeEffectError::CompileError(_))
+                ),
+                "should reject: {decl}"
+            );
+        }
+        let src = "uniform float a[16000]; half4 main(float2 c) { return half4(0.0); }";
+        let effect = RuntimeEffect::make_for_shader(src).unwrap();
+        assert_eq!(effect.uniform_size(), 64_000);
+    }
+
+    #[test]
+    fn test_unsupported_uniform_and_child_types_are_rejected() {
+        for decl in [
+            "uniform colorFilter cf;",
+            "uniform blender b;",
+            "uniform bool flag;",
+            "uniform sampler2D tex;",
+            "uniform shader kids[2];",
+        ] {
+            let src = format!("{decl} half4 main(float2 c) {{ return half4(0.0); }}");
+            assert!(
+                matches!(
+                    RuntimeEffect::make_for_shader(&src),
+                    Err(RuntimeEffectError::CompileError(_))
+                ),
+                "should reject: {decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_effect_kind_is_enforced() {
+        let blender = Arc::new(
+            RuntimeEffect::make_for_blender(
+                "half4 main(half4 src, half4 dst) { return src + dst; }",
+            )
+            .unwrap(),
+        );
+        let data = UniformData::from_effect(&blender);
+        // Used to run `main` with one vec2 argument and `dst` unbound.
+        assert!(matches!(
+            blender.make_shader(&data, &[]),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+        assert!(matches!(
+            blender.make_color_filter(&data),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+
+        let shader = Arc::new(
+            RuntimeEffect::make_for_shader("half4 main(float2 c) { return half4(1.0); }").unwrap(),
+        );
+        assert!(matches!(
+            shader.make_color_filter(&UniformData::from_effect(&shader)),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+
+        let filter = Arc::new(
+            RuntimeEffect::make_for_color_filter("half4 main(half4 c) { return c; }").unwrap(),
+        );
+        assert!(matches!(
+            filter.make_shader(&UniformData::from_effect(&filter), &[]),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+    }
+
+    #[test]
+    fn test_color_filter_children_must_be_bound() {
+        let effect = Arc::new(
+            RuntimeEffect::make_for_color_filter(
+                "uniform shader child; \
+                 half4 main(half4 color) { return color * child.eval(color.rg); }",
+            )
+            .unwrap(),
+        );
+        let data = UniformData::from_effect(&effect);
+        // Used to succeed and evaluate the child as transparent black.
+        assert!(matches!(
+            effect.make_color_filter(&data),
+            Err(RuntimeEffectError::InvalidChildCount {
+                expected: 1,
+                got: 0
+            })
+        ));
+        let child: Arc<dyn Shader> = Arc::new(crate::shader::ColorShader::new(Color4f::new(
+            0.5, 0.5, 0.5, 1.0,
+        )));
+        let filter = effect
+            .make_color_filter_with_children(&data, &[child])
+            .unwrap();
+        let out = filter.filter_color(Color4f::new(1.0, 0.5, 0.25, 1.0));
+        assert_eq!(rgba(out), [0.5, 0.25, 0.125, 1.0]);
+    }
+
+    #[test]
+    fn test_glsl_targets_are_cached_separately() {
+        let effect =
+            RuntimeEffect::make_for_shader("half4 main(float2 p) { return half4(1.0); }").unwrap();
+        let es = effect.compile_to(ShaderTarget::GlslEs300).unwrap();
+        // Used to return the cached ES text.
+        let desktop = effect.compile_to(ShaderTarget::Glsl450).unwrap();
+        assert!(es.starts_with("#version 300 es"), "{es}");
+        assert!(desktop.starts_with("#version 450"), "{desktop}");
+        assert_eq!(effect.compile_to(ShaderTarget::GlslEs300).unwrap(), es);
+        assert_eq!(effect.compile_to(ShaderTarget::Glsl450).unwrap(), desktop);
+    }
+
+    #[test]
+    fn test_uniform_data_ignores_overflowing_offsets() {
+        let mut data = UniformData::new(16);
+        // `offset + 4` used to overflow: a debug panic, or in release a
+        // wrapped bounds check followed by a slice panic.
+        for offset in [usize::MAX, usize::MAX - 3, usize::MAX - 6, 13, 16] {
+            data.set_float(offset, 1.0);
+            data.set_int(offset, 1);
+            data.set_float4(offset, 1.0, 2.0, 3.0, 4.0);
+            data.set_float3(offset, 1.0, 2.0, 3.0);
+            data.set_float2(offset, 1.0, 2.0);
+            assert_eq!(data.get_float(offset), 0.0);
+        }
+        assert!(data.data().iter().all(|&b| b == 0), "nothing was written");
+        data.set_float(12, 1.5);
+        assert_eq!(data.get_float(12), 1.5);
+    }
+
+    #[test]
+    fn test_deepest_accepted_program_evaluates() {
+        // Programs right at the parser's nesting limit must still make it
+        // through validation, interpretation and code generation.
+        let unary = crate::sksl::MAX_NESTING_DEPTH - 8;
+        let src = format!(
+            "half4 main(float2 c) {{ return half4({}1.0); }}",
+            // Space-separated so the lexer sees unary minus, not `--`.
+            "- ".repeat(unary)
+        );
+        let effect = Arc::new(RuntimeEffect::make_for_shader(&src).unwrap());
+        let shader = effect
+            .make_shader(&UniformData::from_effect(&effect), &[])
+            .unwrap();
+        // An even number of negations.
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [1.0; 4]);
+        assert!(effect.compile_to(ShaderTarget::Glsl450).is_ok());
+
+        let parens = crate::sksl::MAX_NESTING_DEPTH / 2 - 4;
+        let src = format!(
+            "half4 main(float2 c) {{ return half4({}0.5{}); }}",
+            "(".repeat(parens),
+            ")".repeat(parens)
+        );
+        let shader = shader_from(&src);
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [0.5; 4]);
     }
 }

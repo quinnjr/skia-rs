@@ -24,31 +24,37 @@
 //!
 //! ## Explicit non-goals
 //!
-//! - **Custom struct field access** — structs parse, but we treat their
-//!   field accesses permissively (accept any field and model the
-//!   result as `Float`). Adding a real struct-field check requires
-//!   threading [`crate::sksl::StructDecl`] information through the
-//!   checker and is left for a future pass.
+//! - **Custom structs** — struct declarations parse, but struct-typed
+//!   values are rejected ([`ValidationError::Unsupported`]) because the
+//!   interpreter cannot evaluate them.
 //! - **Overload resolution** — `SkSL` allows multiple functions with the
 //!   same name but different parameter types. The parser does not
 //!   support this (the [`SkslProgram::functions`] vector is a flat
-//!   name->decl map), so the validator doesn't either. Built-ins with
-//!   multiple valid signatures (e.g. `min`, `max`, `clamp`, `mix`) are
-//!   modelled loosely: any numeric argument shape is accepted.
+//!   name->decl map), so the validator doesn't either. Built-ins are
+//!   checked against the argument shapes the interpreter implements.
 //! - **Implicit numeric conversions beyond equal types** — `float` and
 //!   `int` are not silently interchanged. Code that mixes them should
 //!   wrap the value explicitly (`float(i)` or `int(f)`). This matches
 //!   strict `SkSL` semantics and keeps the checker simple.
-//! - **Array types and indexing correctness** — arrays parse, but
-//!   indexing an array currently yields the array's element type
-//!   without bounds checking.
+//! - **Array bounds** — uniform arrays can only be indexed, and the
+//!   index is not range-checked statically; an out-of-range read yields
+//!   a zero element at run time.
+//!
+//! ## Guarantee
+//!
+//! Everything this module accepts is something the software interpreter
+//! evaluates faithfully. Constructs the interpreter cannot evaluate
+//! (recursion, `colorFilter`/`blender` children, unimplemented built-ins,
+//! mismatched vector/matrix shapes, writes to uniforms, ...) are rejected
+//! here instead of producing garbage at run time.
 //!
 //! The hook point is [`validate_program`], called from
 //! `crate::runtime_effect::RuntimeEffect::compile` after
 //! `validate_entry_point` so callers see a single coherent validation
 //! pass.
 
-use crate::sksl::{BinaryOp, Expr, FnDecl, SkslProgram, SkslType, Stmt, UnaryOp};
+use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp};
+use crate::sksl_interp::{MAX_CALL_DEPTH, MAX_EVAL_DEPTH};
 use std::collections::HashMap;
 
 /// A semantic error discovered while validating an `SkSL` program.
@@ -108,6 +114,13 @@ pub enum ValidationError {
     /// The lvalue side of `=` or `+=` was not assignable (literal,
     /// function call result, etc.).
     NotAssignable(String),
+    /// A function calls itself, directly or through other functions.
+    /// `SkSL` forbids recursion; the payload names a function on the cycle.
+    RecursiveCall(String),
+    /// The program uses a construct that parses but that the software
+    /// interpreter cannot evaluate (e.g. a `colorFilter` child, a struct
+    /// value, or a call chain deeper than the interpreter's limits).
+    Unsupported(String),
 }
 
 impl std::fmt::Display for ValidationError {
@@ -156,6 +169,10 @@ impl std::fmt::Display for ValidationError {
             Self::NotAssignable(ctx) => {
                 write!(f, "expression is not assignable: {ctx}")
             }
+            Self::RecursiveCall(n) => {
+                write!(f, "recursion is not allowed: function '{n}' calls itself")
+            }
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
         }
     }
 }
@@ -187,25 +204,31 @@ struct Validator<'a> {
     /// parameter scope; pushes happen on `{}` blocks, `if`, `for`, etc.
     scopes: Vec<HashMap<String, SkslType>>,
     /// Top-level user functions indexed by name.
-    functions: HashMap<String, (Vec<SkslType>, SkslType)>,
-    /// Uniforms (including child shader/color filter/blender slots)
-    /// indexed by name. These are visible from all function bodies.
+    functions: HashMap<String, &'a FnDecl>,
+    /// Uniforms (including child shader slots) indexed by name. These are
+    /// visible from all function bodies. Array uniforms are recorded as
+    /// [`SkslType::Array`].
     uniforms: HashMap<String, SkslType>,
     /// Name of the function currently being checked. Populated while
     /// walking `validate_function`.
     current_fn: Option<String>,
+    /// Declared return type of the function currently being checked.
+    current_ret: SkslType,
 }
 
 impl<'a> Validator<'a> {
     fn new(program: &'a SkslProgram) -> Self {
         let mut functions = HashMap::new();
         for f in &program.functions {
-            let params: Vec<SkslType> = f.params.iter().map(|p| p.ty.clone()).collect();
-            functions.insert(f.name.clone(), (params, f.return_type.clone()));
+            functions.insert(f.name.clone(), f);
         }
         let mut uniforms = HashMap::new();
         for u in &program.uniforms {
-            uniforms.insert(u.name.clone(), u.ty.clone());
+            let ty = u.array_size.map_or_else(
+                || u.ty.clone(),
+                |n| SkslType::Array(Box::new(u.ty.clone()), n),
+            );
+            uniforms.insert(u.name.clone(), ty);
         }
         Self {
             program,
@@ -213,21 +236,116 @@ impl<'a> Validator<'a> {
             functions,
             uniforms,
             current_fn: None,
+            current_ret: SkslType::Void,
         }
     }
 
     fn validate(&mut self) -> Result<(), ValidationError> {
-        for f in &self.program.functions {
+        let program = self.program;
+        if program.functions.len() != self.functions.len() {
+            return Err(ValidationError::Unsupported(
+                "duplicate function definition (overloads are not supported)".into(),
+            ));
+        }
+        self.check_call_graph()?;
+        for f in &program.functions {
             self.validate_function(f)?;
         }
         Ok(())
     }
 
+    /// Reject recursion (direct or mutual — `SkSL` forbids it and the
+    /// interpreter would never terminate) and call chains deeper than the
+    /// interpreter's limits, so that everything accepted here can actually
+    /// be evaluated.
+    fn check_call_graph(&self) -> Result<(), ValidationError> {
+        const UNVISITED: u8 = 0;
+        const ACTIVE: u8 = 1;
+        const DONE: u8 = 2;
+
+        let program = self.program;
+        let mut callees: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut heights: HashMap<&str, usize> = HashMap::new();
+        for f in &program.functions {
+            let mut called = Vec::new();
+            collect_calls_stmt(&f.body, &mut called);
+            called.retain(|n| self.functions.contains_key(*n));
+            callees.insert(f.name.as_str(), called);
+            heights.insert(f.name.as_str(), stmt_height(&f.body));
+        }
+
+        let empty: &[&str] = &[];
+        let mut state: HashMap<&str, u8> = HashMap::new();
+        // (evaluation depth, call-chain length) of each finished function.
+        let mut cost: HashMap<&str, (usize, usize)> = HashMap::new();
+
+        for f in &program.functions {
+            let root = f.name.as_str();
+            if state.get(root).copied().unwrap_or(UNVISITED) != UNVISITED {
+                continue;
+            }
+            // Iterative depth-first search: the number of functions is
+            // only bounded by the source length, so no native recursion.
+            let mut stack: Vec<(&str, usize)> = vec![(root, 0)];
+            state.insert(root, ACTIVE);
+            while let Some((name, next)) = stack.last().copied() {
+                let edges = callees.get(name).map_or(empty, Vec::as_slice);
+                if let Some(&callee) = edges.get(next) {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 += 1;
+                    }
+                    match state.get(callee).copied().unwrap_or(UNVISITED) {
+                        UNVISITED => {
+                            state.insert(callee, ACTIVE);
+                            stack.push((callee, 0));
+                        }
+                        ACTIVE => {
+                            return Err(ValidationError::RecursiveCall(callee.to_string()));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let (mut depth, mut chain) = (0, 0);
+                    for callee in edges {
+                        let (d, c) = cost.get(callee).copied().unwrap_or((0, 0));
+                        depth = depth.max(d);
+                        chain = chain.max(c);
+                    }
+                    let depth = depth + heights.get(name).copied().unwrap_or(0);
+                    let chain = chain + 1;
+                    if depth > MAX_EVAL_DEPTH || chain > MAX_CALL_DEPTH {
+                        return Err(ValidationError::Unsupported(format!(
+                            "function '{name}' nests too deeply to evaluate \
+                             (depth {depth}, call chain {chain})"
+                        )));
+                    }
+                    cost.insert(name, (depth, chain));
+                    state.insert(name, DONE);
+                    stack.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_function(&mut self, f: &FnDecl) -> Result<(), ValidationError> {
+        if !matches!(f.return_type, SkslType::Void) && !is_value_type(&f.return_type) {
+            return Err(ValidationError::Unsupported(format!(
+                "function '{}' returns unsupported type {}",
+                f.name, f.return_type
+            )));
+        }
         self.current_fn = Some(f.name.clone());
+        self.current_ret = f.return_type.clone();
         self.scopes.clear();
         self.push_scope();
         for p in &f.params {
+            if !is_value_type(&p.ty) {
+                return Err(ValidationError::Unsupported(format!(
+                    "parameter '{}' of function '{}' has unsupported type {}",
+                    p.name, f.name, p.ty
+                )));
+            }
             self.declare(&p.name, p.ty.clone());
         }
 
@@ -235,26 +353,12 @@ impl<'a> Validator<'a> {
         self.pop_scope();
         self.current_fn = None;
 
-        returned.map_or_else(
-            || {
-                if matches!(f.return_type, SkslType::Void) {
-                    Ok(())
-                } else {
-                    Err(ValidationError::MissingReturn(f.name.clone()))
-                }
-            },
-            |actual| {
-                if types_compatible(&f.return_type, &actual) {
-                    Ok(())
-                } else {
-                    Err(ValidationError::ReturnTypeMismatch {
-                        function: f.name.clone(),
-                        expected: f.return_type.to_string(),
-                        actual: actual.to_string(),
-                    })
-                }
-            },
-        )
+        // Every `return` was already checked against the signature where
+        // it appears; here we only need to know one is always reached.
+        if returned.is_none() && !matches!(f.return_type, SkslType::Void) {
+            return Err(ValidationError::MissingReturn(f.name.clone()));
+        }
+        Ok(())
     }
 
     fn validate_stmts(&mut self, stmts: &[Stmt]) -> Result<ReturnSignal, ValidationError> {
@@ -275,6 +379,11 @@ impl<'a> Validator<'a> {
                 Ok(None)
             }
             Stmt::VarDecl { ty, name, init } => {
+                if !is_value_type(ty) {
+                    return Err(ValidationError::Unsupported(format!(
+                        "variable '{name}' has unsupported type {ty}"
+                    )));
+                }
                 if let Some(init_expr) = init {
                     let init_ty = self.validate_expr(init_expr)?;
                     if !types_compatible(ty, &init_ty) {
@@ -312,6 +421,15 @@ impl<'a> Validator<'a> {
                     Some(e) => self.validate_expr(e)?,
                     None => SkslType::Void,
                 };
+                // Check every return where it appears, not only the one
+                // the fall-through analysis happens to pick.
+                if !types_compatible(&self.current_ret, &ty) {
+                    return Err(ValidationError::ReturnTypeMismatch {
+                        function: self.current_fn.clone().unwrap_or_default(),
+                        expected: self.current_ret.to_string(),
+                        actual: ty.to_string(),
+                    });
+                }
                 Ok(Some(ty))
             }
             Stmt::Break | Stmt::Continue | Stmt::Discard => Ok(None),
@@ -332,9 +450,16 @@ impl<'a> Validator<'a> {
                 context: "if condition".into(),
             });
         }
+        // A branch that is a bare declaration must not leak its variable
+        // into the enclosing scope, so each branch gets its own.
+        self.push_scope();
         let then_ret = self.validate_stmt(then_branch)?;
+        self.pop_scope();
         let else_ret = if let Some(eb) = else_branch {
-            self.validate_stmt(eb)?
+            self.push_scope();
+            let r = self.validate_stmt(eb)?;
+            self.pop_scope();
+            r
         } else {
             None
         };
@@ -391,7 +516,9 @@ impl<'a> Validator<'a> {
                 context: "while condition".into(),
             });
         }
+        self.push_scope();
         let _ = self.validate_stmt(body)?;
+        self.pop_scope();
         Ok(None)
     }
 
@@ -400,7 +527,9 @@ impl<'a> Validator<'a> {
         body: &Stmt,
         cond: &Expr,
     ) -> Result<ReturnSignal, ValidationError> {
+        self.push_scope();
         let _ = self.validate_stmt(body)?;
+        self.pop_scope();
         let ct = self.validate_expr(cond)?;
         if !matches!(ct, SkslType::Bool) {
             return Err(ValidationError::TypeMismatch {
@@ -418,9 +547,20 @@ impl<'a> Validator<'a> {
             Expr::FloatLit(_) => Ok(SkslType::Float),
             Expr::BoolLit(_) => Ok(SkslType::Bool),
 
-            Expr::Var(name) => self
-                .lookup(name)
-                .ok_or_else(|| ValidationError::UndeclaredVariable(name.clone())),
+            Expr::Var(name) => {
+                let ty = self
+                    .lookup(name)
+                    .ok_or_else(|| ValidationError::UndeclaredVariable(name.clone()))?;
+                // Children, arrays and other opaque types are not values:
+                // children are only usable through `.eval()` and arrays
+                // only through indexing.
+                if !is_value_type(&ty) {
+                    return Err(ValidationError::Unsupported(format!(
+                        "'{name}' of type {ty} cannot be used as a value"
+                    )));
+                }
+                Ok(ty)
+            }
 
             Expr::Binary { left, op, right } => {
                 let lt = self.validate_expr(left)?;
@@ -451,16 +591,7 @@ impl<'a> Validator<'a> {
                 args,
             } => self.validate_method_call(receiver, method, args),
 
-            Expr::Constructor { ty, args } => {
-                for a in args {
-                    self.validate_expr(a)?;
-                }
-                // We don't verify component counts strictly because
-                // SkSL allows e.g. `vec4(v3, 1.0)` where a vec3 supplies
-                // three components. Constructors produce exactly the
-                // declared type regardless of argument shape.
-                Ok(ty.clone())
-            }
+            Expr::Constructor { ty, args } => self.validate_constructor(ty, args),
 
             Expr::Field { expr, field } => self.validate_field(expr, field),
 
@@ -479,9 +610,7 @@ impl<'a> Validator<'a> {
             }
 
             Expr::PostIncDec { expr, .. } | Expr::PreIncDec { expr, .. } => {
-                if !is_assignable(expr) {
-                    return Err(ValidationError::NotAssignable(format!("{expr:?}")));
-                }
+                self.check_lvalue(expr)?;
                 let t = self.validate_expr(expr)?;
                 if !is_numeric(&t) {
                     return Err(ValidationError::InvalidOperator {
@@ -495,25 +624,99 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// Type-check a constructor call. The accepted shapes are exactly the
+    /// ones the interpreter's `construct` evaluates faithfully:
+    ///
+    /// - scalar from one scalar
+    /// - vector from one scalar (splat), from scalars/vectors supplying
+    ///   exactly its component count, or from one larger vector (GLSL
+    ///   truncation)
+    /// - matrix from one scalar (diagonal), from scalars/vectors supplying
+    ///   exactly its element count, or from one matrix of the same size
+    fn validate_constructor(
+        &mut self,
+        ty: &SkslType,
+        args: &[Expr],
+    ) -> Result<SkslType, ValidationError> {
+        let mut arg_types = Vec::with_capacity(args.len());
+        for a in args {
+            arg_types.push(self.validate_expr(a)?);
+        }
+        let bad = || ValidationError::TypeMismatch {
+            expected: format!("valid arguments for {ty}"),
+            actual: format!(
+                "({})",
+                arg_types
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            context: format!("constructor '{ty}'"),
+        };
+
+        let single_scalar = arg_types.len() == 1 && component_count(&arg_types[0]) == Some(1);
+        let has_matrix = arg_types.iter().any(SkslType::is_matrix);
+        let total: usize = arg_types.iter().filter_map(component_count).sum();
+
+        let ok = match ty {
+            SkslType::Bool | SkslType::Int | SkslType::Float | SkslType::Half => single_scalar,
+            _ if ty.is_vector() => {
+                let want = component_count(ty).unwrap_or(0);
+                let single_wider_vector = arg_types.len() == 1
+                    && arg_types[0].is_vector()
+                    && component_count(&arg_types[0]).is_some_and(|n| n >= want);
+                single_scalar
+                    || single_wider_vector
+                    || (total == want && (!has_matrix || arg_types.len() == 1))
+            }
+            _ if ty.is_matrix() => {
+                let want = component_count(ty).unwrap_or(0);
+                single_scalar
+                    || (arg_types.len() == 1 && arg_types[0] == *ty)
+                    || (total == want && !has_matrix)
+            }
+            _ => false,
+        };
+        if ok { Ok(ty.clone()) } else { Err(bad()) }
+    }
+
     fn validate_method_call(
         &mut self,
         receiver: &Expr,
         method: &str,
         args: &[Expr],
     ) -> Result<SkslType, ValidationError> {
-        // `child.eval(coord)` on a child shader/colorFilter/blender.
+        // `child.eval(coord)` on a child shader. Color-filter and blender
+        // children are not evaluable by the interpreter, so they are
+        // rejected rather than sampled as if they were shaders.
         if method == "eval" {
             if let Expr::Var(name) = receiver {
-                if let Some(ty) = self.uniforms.get(name).cloned() {
-                    if matches!(
-                        ty,
-                        SkslType::Shader | SkslType::ColorFilter | SkslType::Blender
-                    ) {
-                        for a in args {
-                            self.validate_expr(a)?;
+                match self.uniforms.get(name) {
+                    Some(SkslType::Shader) => {
+                        if args.len() != 1 {
+                            return Err(ValidationError::ArityMismatch {
+                                function: format!("{name}.eval"),
+                                expected: 1,
+                                actual: args.len(),
+                            });
+                        }
+                        let at = self.validate_expr(&args[0])?;
+                        if !types_compatible(&SkslType::Vec2, &at) {
+                            return Err(ValidationError::TypeMismatch {
+                                expected: "vec2".into(),
+                                actual: at.to_string(),
+                                context: format!("argument to '{name}.eval'"),
+                            });
                         }
                         return Ok(SkslType::Half4);
                     }
+                    Some(SkslType::ColorFilter | SkslType::Blender) => {
+                        return Err(ValidationError::Unsupported(format!(
+                            "'{name}.eval': colorFilter and blender children are not supported"
+                        )));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -526,13 +729,6 @@ impl<'a> Validator<'a> {
 
     fn validate_field(&mut self, expr: &Expr, field: &str) -> Result<SkslType, ValidationError> {
         let base_ty = self.validate_expr(expr)?;
-        // Structs are a documented limitation: we accept any field name
-        // and assume Float, because the AST doesn't carry enough
-        // information for the validator to look the field up in the
-        // enclosing struct declaration.
-        if matches!(base_ty, SkslType::Struct(_)) {
-            return Ok(SkslType::Float);
-        }
         swizzle_result_type(&base_ty, field).ok_or_else(|| ValidationError::InvalidSwizzle {
             field: field.to_string(),
             base: base_ty.to_string(),
@@ -540,7 +736,15 @@ impl<'a> Validator<'a> {
     }
 
     fn validate_index(&mut self, expr: &Expr, index: &Expr) -> Result<SkslType, ValidationError> {
-        let base_ty = self.validate_expr(expr)?;
+        // An array is not a value, but naming one as the base of an index
+        // expression is exactly how it is meant to be used.
+        let base_ty = match expr {
+            Expr::Var(name) => match self.lookup(name) {
+                Some(ty @ SkslType::Array(..)) => ty,
+                _ => self.validate_expr(expr)?,
+            },
+            _ => self.validate_expr(expr)?,
+        };
         let idx_ty = self.validate_expr(index)?;
         if !matches!(idx_ty, SkslType::Int) {
             return Err(ValidationError::TypeMismatch {
@@ -549,7 +753,11 @@ impl<'a> Validator<'a> {
                 context: "array/vector index".into(),
             });
         }
-        Ok(index_result_type(&base_ty))
+        index_result_type(&base_ty).ok_or_else(|| ValidationError::InvalidOperator {
+            op: "[]".into(),
+            lhs: base_ty.to_string(),
+            rhs: String::new(),
+        })
     }
 
     fn validate_ternary(
@@ -584,9 +792,7 @@ impl<'a> Validator<'a> {
         target: &Expr,
         value: &Expr,
     ) -> Result<SkslType, ValidationError> {
-        if !is_assignable(target) {
-            return Err(ValidationError::NotAssignable(format!("{target:?}")));
-        }
+        self.check_lvalue(target)?;
         let tt = self.validate_expr(target)?;
         let vt = self.validate_expr(value)?;
         if !types_compatible(&tt, &vt) {
@@ -605,77 +811,94 @@ impl<'a> Validator<'a> {
         op: BinaryOp,
         value: &Expr,
     ) -> Result<SkslType, ValidationError> {
-        if !is_assignable(target) {
-            return Err(ValidationError::NotAssignable(format!("{target:?}")));
-        }
+        self.check_lvalue(target)?;
         let tt = self.validate_expr(target)?;
         let vt = self.validate_expr(value)?;
-        result_type_for_binop(op, &tt, &vt).ok_or_else(|| ValidationError::InvalidOperator {
-            op: op.glsl_str().to_string(),
+        let invalid = || ValidationError::InvalidOperator {
+            op: format!("{}=", op.glsl_str()),
             lhs: tt.to_string(),
             rhs: vt.to_string(),
-        })?;
+        };
+        // The result is stored back into the target, so it must have the
+        // target's type (`float *= vec2` is not assignable).
+        let result = result_type_for_binop(op, &tt, &vt).ok_or_else(invalid)?;
+        if !types_compatible(&tt, &result) {
+            return Err(invalid());
+        }
         Ok(tt)
+    }
+
+    /// Check that `expr` is something the interpreter can write to: a
+    /// local variable or parameter, optionally narrowed by index or by a
+    /// swizzle that names each component at most once. Uniforms are
+    /// read-only.
+    fn check_lvalue(&self, expr: &Expr) -> Result<(), ValidationError> {
+        match expr {
+            Expr::Var(name) => {
+                if self.scopes.iter().any(|s| s.contains_key(name)) {
+                    Ok(())
+                } else if self.uniforms.contains_key(name) {
+                    Err(ValidationError::NotAssignable(format!(
+                        "uniform '{name}' is read-only"
+                    )))
+                } else {
+                    Err(ValidationError::UndeclaredVariable(name.clone()))
+                }
+            }
+            Expr::Field { expr: base, field } => {
+                let mut seen = [false; 4];
+                for c in field.chars() {
+                    if let Some(i) = swizzle_component(c) {
+                        if seen[i] {
+                            return Err(ValidationError::NotAssignable(format!(
+                                "swizzle '.{field}' repeats a component"
+                            )));
+                        }
+                        seen[i] = true;
+                    }
+                }
+                self.check_lvalue(base)
+            }
+            Expr::Index { expr: base, .. } => self.check_lvalue(base),
+            _ => Err(ValidationError::NotAssignable(format!("{expr:?}"))),
+        }
     }
 
     fn validate_call(&mut self, name: &str, args: &[Expr]) -> Result<SkslType, ValidationError> {
         // User-declared functions are looked up first so users can
-        // shadow built-ins (matches SkSL semantics).
-        if let Some((params, ret)) = self.functions.get(name).cloned() {
-            if args.len() != params.len() {
+        // shadow built-ins (the interpreter resolves in the same order).
+        if let Some(func) = self.functions.get(name).copied() {
+            if args.len() != func.params.len() {
                 return Err(ValidationError::ArityMismatch {
                     function: name.to_string(),
-                    expected: params.len(),
+                    expected: func.params.len(),
                     actual: args.len(),
                 });
             }
-            for (arg, expected) in args.iter().zip(params.iter()) {
+            for (arg, param) in args.iter().zip(func.params.iter()) {
+                // `out`/`inout` arguments are written back by the callee.
+                if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
+                    self.check_lvalue(arg)?;
+                }
                 let actual = self.validate_expr(arg)?;
-                if !types_compatible(expected, &actual) {
+                if !types_compatible(&param.ty, &actual) {
                     return Err(ValidationError::TypeMismatch {
-                        expected: expected.to_string(),
+                        expected: param.ty.to_string(),
                         actual: actual.to_string(),
                         context: format!("argument to '{name}'"),
                     });
                 }
             }
-            return Ok(ret);
+            return Ok(func.return_type.clone());
         }
 
-        // Scalar/vector-to-scalar coercions that the parser emits as
-        // Call (rather than Constructor) when the type name is reused.
-        if matches!(name, "float" | "int" | "bool" | "half") {
-            if args.len() != 1 {
+        // Built-in SkSL/GLSL functions — exactly the set the interpreter
+        // implements, with the argument shapes it evaluates correctly.
+        if let Some((min_args, max_args)) = builtin_arity(name) {
+            if args.len() < min_args || args.len() > max_args {
                 return Err(ValidationError::ArityMismatch {
                     function: name.to_string(),
-                    expected: 1,
-                    actual: args.len(),
-                });
-            }
-            self.validate_expr(&args[0])?;
-            return Ok(match name {
-                "float" | "half" => SkslType::Float,
-                "int" => SkslType::Int,
-                "bool" => SkslType::Bool,
-                _ => unreachable!(),
-            });
-        }
-
-        // Vector constructors that arrive as Call (e.g. user wrote
-        // `vec4(...)` in a position the parser tokenised as ident).
-        if let Some(ty) = vector_constructor_type(name) {
-            for a in args {
-                self.validate_expr(a)?;
-            }
-            return Ok(ty);
-        }
-
-        // Built-in SkSL/GLSL functions.
-        if let Some((arity, return_rule)) = builtin_signature(name) {
-            if !arity.accepts(args.len()) {
-                return Err(ValidationError::ArityMismatch {
-                    function: name.to_string(),
-                    expected: arity.canonical(),
+                    expected: max_args,
                     actual: args.len(),
                 });
             }
@@ -683,9 +906,8 @@ impl<'a> Validator<'a> {
             for a in args {
                 arg_types.push(self.validate_expr(a)?);
             }
-            return return_rule
-                .apply(&arg_types)
-                .ok_or_else(|| ValidationError::InvalidOperator {
+            return builtin_result_type(name, &arg_types).ok_or_else(|| {
+                ValidationError::InvalidOperator {
                     op: name.to_string(),
                     lhs: arg_types
                         .first()
@@ -695,24 +917,8 @@ impl<'a> Validator<'a> {
                         .get(1)
                         .map(std::string::ToString::to_string)
                         .unwrap_or_default(),
-                });
-        }
-
-        // `sample(child, coord)` style calls on child shaders.
-        if args.len() == 2 {
-            if let Some(ty) = self.uniforms.get(name).cloned() {
-                if matches!(
-                    ty,
-                    SkslType::Shader | SkslType::ColorFilter | SkslType::Blender
-                ) {
-                    // Treat `child(coord)` style call — accepted with
-                    // a vec4 result.
-                    for a in args {
-                        self.validate_expr(a)?;
-                    }
-                    return Ok(SkslType::Vec4);
                 }
-            }
+            });
         }
 
         Err(ValidationError::UndeclaredVariable(name.to_string()))
@@ -742,13 +948,175 @@ impl<'a> Validator<'a> {
     }
 }
 
-/// Is this expression a legal lvalue target?
-fn is_assignable(expr: &Expr) -> bool {
-    match expr {
-        Expr::Var(_) => true,
-        Expr::Field { expr, .. } | Expr::Index { expr, .. } => is_assignable(expr),
-        _ => false,
+/// Collect the names of all functions called anywhere inside `stmt`.
+fn collect_calls_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
+    match stmt {
+        Stmt::Expr(e) => collect_calls_expr(e, out),
+        Stmt::VarDecl { init, .. } => {
+            if let Some(e) = init {
+                collect_calls_expr(e, out);
+            }
+        }
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_calls_stmt(s, out);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_calls_expr(cond, out);
+            collect_calls_stmt(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_calls_stmt(eb, out);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_calls_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_calls_expr(c, out);
+            }
+            if let Some(u) = update {
+                collect_calls_expr(u, out);
+            }
+            collect_calls_stmt(body, out);
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            collect_calls_expr(cond, out);
+            collect_calls_stmt(body, out);
+        }
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                collect_calls_expr(e, out);
+            }
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Discard => {}
     }
+}
+
+/// Collect the names of all functions called anywhere inside `expr`.
+fn collect_calls_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::Binary { left, right, .. } => {
+            collect_calls_expr(left, out);
+            collect_calls_expr(right, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Field { expr, .. }
+        | Expr::PostIncDec { expr, .. }
+        | Expr::PreIncDec { expr, .. } => collect_calls_expr(expr, out),
+        Expr::Call { name, args } => {
+            out.push(name.as_str());
+            for a in args {
+                collect_calls_expr(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_calls_expr(receiver, out);
+            for a in args {
+                collect_calls_expr(a, out);
+            }
+        }
+        Expr::Constructor { args, .. } => {
+            for a in args {
+                collect_calls_expr(a, out);
+            }
+        }
+        Expr::Index { expr, index } => {
+            collect_calls_expr(expr, out);
+            collect_calls_expr(index, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_calls_expr(cond, out);
+            collect_calls_expr(then_expr, out);
+            collect_calls_expr(else_expr, out);
+        }
+        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+            collect_calls_expr(target, out);
+            collect_calls_expr(value, out);
+        }
+    }
+}
+
+/// Height of a statement tree (statements and expressions), i.e. how deep
+/// the interpreter recurses while evaluating it.
+fn stmt_height(stmt: &Stmt) -> usize {
+    let inner = match stmt {
+        Stmt::Expr(e) => expr_height(e),
+        Stmt::VarDecl { init, .. } => init.as_ref().map_or(0, expr_height),
+        Stmt::Block(stmts) => stmts.iter().map(stmt_height).max().unwrap_or(0),
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => expr_height(cond)
+            .max(stmt_height(then_branch))
+            .max(else_branch.as_deref().map_or(0, stmt_height)),
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => init
+            .as_deref()
+            .map_or(0, stmt_height)
+            .max(cond.as_ref().map_or(0, expr_height))
+            .max(update.as_ref().map_or(0, expr_height))
+            .max(stmt_height(body)),
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_height(cond).max(stmt_height(body))
+        }
+        Stmt::Return(e) => e.as_ref().map_or(0, expr_height),
+        Stmt::Break | Stmt::Continue | Stmt::Discard => 0,
+    };
+    inner + 1
+}
+
+/// Height of an expression tree.
+fn expr_height(expr: &Expr) -> usize {
+    let inner = match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => 0,
+        Expr::Binary { left, right, .. } => expr_height(left).max(expr_height(right)),
+        Expr::Unary { expr, .. }
+        | Expr::Field { expr, .. }
+        | Expr::PostIncDec { expr, .. }
+        | Expr::PreIncDec { expr, .. } => expr_height(expr),
+        Expr::Call { args, .. } | Expr::Constructor { args, .. } => {
+            args.iter().map(expr_height).max().unwrap_or(0)
+        }
+        Expr::MethodCall { receiver, args, .. } => args
+            .iter()
+            .map(expr_height)
+            .max()
+            .unwrap_or(0)
+            .max(expr_height(receiver)),
+        Expr::Index { expr, index } => expr_height(expr).max(expr_height(index)),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_height(cond)
+            .max(expr_height(then_expr))
+            .max(expr_height(else_expr)),
+        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+            expr_height(target).max(expr_height(value))
+        }
+    };
+    inner + 1
 }
 
 /// Our "compatibility" predicate. Strict equality with a couple of
@@ -790,54 +1158,69 @@ const fn is_numeric(ty: &SkslType) -> bool {
     )
 }
 
+/// Types the interpreter can hold in a variable: `bool` plus every
+/// numeric scalar, vector and matrix.
+const fn is_value_type(ty: &SkslType) -> bool {
+    matches!(ty, SkslType::Bool) || is_numeric(ty)
+}
+
 const fn is_integer(ty: &SkslType) -> bool {
     matches!(ty, SkslType::Int)
 }
 
+const fn is_float_scalar(ty: &SkslType) -> bool {
+    matches!(ty, SkslType::Float | SkslType::Half)
+}
+
+/// `float`/`half` or a vector of them — GLSL's `genType`.
+const fn is_float_shape(ty: &SkslType) -> bool {
+    is_float_scalar(ty) || ty.is_vector()
+}
+
+/// Number of scalar components in a value type.
+const fn component_count(ty: &SkslType) -> Option<usize> {
+    match ty {
+        SkslType::Bool | SkslType::Int | SkslType::Float | SkslType::Half => Some(1),
+        SkslType::Vec2 | SkslType::Half2 => Some(2),
+        SkslType::Vec3 | SkslType::Half3 => Some(3),
+        SkslType::Vec4 | SkslType::Half4 | SkslType::Mat2 => Some(4),
+        SkslType::Mat3 => Some(9),
+        SkslType::Mat4 => Some(16),
+        _ => None,
+    }
+}
+
+/// Dimension of a square matrix type.
+const fn matrix_dim(ty: &SkslType) -> Option<usize> {
+    match ty {
+        SkslType::Mat2 => Some(2),
+        SkslType::Mat3 => Some(3),
+        SkslType::Mat4 => Some(4),
+        _ => None,
+    }
+}
+
 /// Binary op result typing. Returns None when the operator/types pair
-/// is invalid (e.g. `bool + bool`).
+/// is invalid (e.g. `bool + bool`) or is one the interpreter cannot
+/// evaluate (e.g. `vec2 + vec3`).
 fn result_type_for_binop(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Option<SkslType> {
     use BinaryOp::{
         Add, And, BitAnd, BitOr, BitXor, Div, Eq, Gt, GtEq, Lt, LtEq, Mod, Mul, NotEq, Or, Shl,
         Shr, Sub,
     };
     match op {
-        Add | Sub | Mul | Div | Mod => {
-            if !is_numeric(lhs) || !is_numeric(rhs) {
-                return None;
-            }
-            // Scalar * vector or vector * scalar is legal in SkSL and
-            // yields the vector type.
-            if lhs == rhs {
-                return Some(lhs.clone());
-            }
-            if is_scalar_numeric(lhs) && is_vector_or_matrix(rhs) {
-                return Some(rhs.clone());
-            }
-            if is_scalar_numeric(rhs) && is_vector_or_matrix(lhs) {
-                return Some(lhs.clone());
-            }
-            // Float/half interchangeable, so pick the float-family wider
-            // type if they differ only by precision.
-            if types_compatible(lhs, rhs) {
-                return Some(lhs.clone());
-            }
-            // Matrix * vector where sizes agree is common in SkSL; we
-            // approximate by returning the vector type.
-            if is_vector_or_matrix(lhs) && is_vector_or_matrix(rhs) {
-                return Some(lhs.clone());
-            }
-            None
-        }
+        Add | Sub | Mul | Div | Mod => arithmetic_result_type(op, lhs, rhs),
         Eq | NotEq => {
-            if types_compatible(lhs, rhs) {
+            if is_value_type(lhs) && types_compatible(lhs, rhs) {
                 Some(SkslType::Bool)
             } else {
                 None
             }
         }
         Lt | LtEq | Gt | GtEq => {
-            if is_numeric(lhs) && is_numeric(rhs) {
+            // Relational operators are scalar-only; vectors need the
+            // (unsupported) `lessThan` family.
+            if is_scalar_numeric(lhs) && is_scalar_numeric(rhs) {
                 Some(SkslType::Bool)
             } else {
                 None
@@ -858,6 +1241,45 @@ fn result_type_for_binop(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Option
             }
         }
     }
+}
+
+/// Result type of `+ - * / %`.
+fn arithmetic_result_type(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Option<SkslType> {
+    if !is_numeric(lhs) || !is_numeric(rhs) {
+        return None;
+    }
+    let (lm, rm) = (lhs.is_matrix(), rhs.is_matrix());
+    // `%` has no matrix form.
+    if matches!(op, BinaryOp::Mod) && (lm || rm) {
+        return None;
+    }
+    // Same shape: scalar∘scalar, vecN∘vecN (component-wise), matN∘matN
+    // (linear-algebra `*`, component-wise otherwise). `float` and `half`
+    // are interchangeable; `int` and `float` scalars are not.
+    if types_compatible(lhs, rhs) {
+        return Some(lhs.clone());
+    }
+    // Scalar broadcast over a vector or matrix.
+    if is_scalar_numeric(lhs) && is_vector_or_matrix(rhs) {
+        return Some(rhs.clone());
+    }
+    if is_scalar_numeric(rhs) && is_vector_or_matrix(lhs) {
+        return Some(lhs.clone());
+    }
+    // Linear algebra: matN * vecN and vecN * matN both yield vecN.
+    if matches!(op, BinaryOp::Mul) {
+        if let (Some(dim), Some(n)) = (matrix_dim(lhs), rhs.vector_size()) {
+            if dim == n {
+                return Some(rhs.clone());
+            }
+        }
+        if let (Some(n), Some(dim)) = (lhs.vector_size(), matrix_dim(rhs)) {
+            if dim == n {
+                return Some(lhs.clone());
+            }
+        }
+    }
+    None
 }
 
 fn result_type_for_unop(op: UnaryOp, t: &SkslType) -> Option<SkslType> {
@@ -891,145 +1313,98 @@ const fn is_scalar_numeric(ty: &SkslType) -> bool {
 }
 
 const fn is_vector_or_matrix(ty: &SkslType) -> bool {
-    matches!(
-        ty,
-        SkslType::Vec2
-            | SkslType::Vec3
-            | SkslType::Vec4
-            | SkslType::Half2
-            | SkslType::Half3
-            | SkslType::Half4
-            | SkslType::Mat2
-            | SkslType::Mat3
-            | SkslType::Mat4
-    )
+    ty.is_vector() || ty.is_matrix()
 }
 
-/// Expected arity pattern for a built-in. Most built-ins have a fixed
-/// number of parameters; a few (e.g. `atan`) accept 1 or 2.
-#[derive(Debug, Clone, Copy)]
-enum BuiltinArity {
-    Exact(usize),
-    Range(usize, usize),
-}
-
-impl BuiltinArity {
-    const fn accepts(self, n: usize) -> bool {
-        match self {
-            Self::Exact(k) => n == k,
-            Self::Range(lo, hi) => n >= lo && n <= hi,
-        }
-    }
-
-    const fn canonical(self) -> usize {
-        match self {
-            Self::Exact(k) => k,
-            Self::Range(_, hi) => hi,
-        }
-    }
-}
-
-/// Rule for computing the return type of a built-in. We don't attempt
-/// to prove argument types line up with each other (e.g. that all
-/// `clamp` arguments share the same shape) beyond insisting they are
-/// numeric where numeric is required. This matches the interpreter's
-/// permissive behaviour and keeps the validator pragmatic.
-#[derive(Debug, Clone, Copy)]
-enum BuiltinReturn {
-    /// Constant return type, independent of arguments.
-    Fixed(SkslTypeTag),
-    /// Return type equals the first argument's type.
-    SameAsFirst,
-    /// Return type equals `length`/`distance`/`dot` result: Float when
-    /// the input is a vector, Float for scalar inputs.
-    ScalarFromVec,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum SkslTypeTag {
-    #[allow(dead_code)]
-    Float,
-    Vec3,
-    Vec4,
-    #[allow(dead_code)]
-    Bool,
-    #[allow(dead_code)]
-    Int,
-}
-
-impl BuiltinReturn {
-    fn apply(self, args: &[SkslType]) -> Option<SkslType> {
-        match self {
-            Self::Fixed(tag) => Some(tag_to_type(tag)),
-            Self::SameAsFirst => args
-                .first()
-                .cloned()
-                .map(|t| if is_numeric(&t) { t } else { SkslType::Float }),
-            Self::ScalarFromVec => {
-                let first = args.first()?;
-                if is_numeric(first) {
-                    Some(SkslType::Float)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-}
-
-const fn tag_to_type(tag: SkslTypeTag) -> SkslType {
-    match tag {
-        SkslTypeTag::Float => SkslType::Float,
-        SkslTypeTag::Vec3 => SkslType::Vec3,
-        SkslTypeTag::Vec4 => SkslType::Vec4,
-        SkslTypeTag::Bool => SkslType::Bool,
-        SkslTypeTag::Int => SkslType::Int,
-    }
-}
-
-/// Registry of SkSL/GLSL built-ins supported by the interpreter (plus a
-/// few type coercion helpers). Each entry states the accepted arity
-/// and a rule for computing the return type.
-fn builtin_signature(name: &str) -> Option<(BuiltinArity, BuiltinReturn)> {
-    use BuiltinArity::{Exact, Range};
-    use BuiltinReturn::{Fixed, SameAsFirst, ScalarFromVec};
+/// Accepted argument-count range `(min, max)` of a built-in, or `None` if
+/// `name` is not a built-in the interpreter implements.
+fn builtin_arity(name: &str) -> Option<(usize, usize)> {
     Some(match name {
-        // Component-wise scalar/vector ops: result shape == arg shape.
         "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "tan" | "asin" | "acos"
-        | "exp" | "exp2" | "log" | "log2" | "sqrt" | "inversesqrt" | "radians" | "degrees" => {
-            (Exact(1), SameAsFirst)
-        }
-        "atan" => (Range(1, 2), SameAsFirst),
-        "atan2" | "pow" | "mod" | "min" | "max" | "step" | "reflect" => (Exact(2), SameAsFirst),
-        "clamp" | "mix" | "smoothstep" | "refract" => (Exact(3), SameAsFirst),
-        // Vector-returning. `normalize`/`transpose`/`inverse` preserve shape.
-        "normalize" | "transpose" | "inverse" => (Exact(1), SameAsFirst),
-        // Geometry built-ins that collapse to a scalar.
-        "length" => (Exact(1), ScalarFromVec),
-        "distance" | "dot" => (Exact(2), ScalarFromVec),
-        "cross" => (Exact(2), Fixed(SkslTypeTag::Vec3)),
-        // Sampler / child invocation style calls — treat as vec4 for
-        // shaders. Parsers usually desugar these to child-shader calls,
-        // but if they reach here we still type them sensibly.
-        "texture" | "texture2D" | "sample" => (Exact(2), Fixed(SkslTypeTag::Vec4)),
+        | "exp" | "exp2" | "log" | "log2" | "sqrt" | "inversesqrt" | "radians" | "degrees"
+        | "normalize" | "length" => (1, 1),
+        "atan" => (1, 2),
+        "atan2" | "pow" | "mod" | "min" | "max" | "step" | "reflect" | "distance" | "dot"
+        | "cross" => (2, 2),
+        "clamp" | "mix" | "smoothstep" | "refract" => (3, 3),
         _ => return None,
     })
 }
 
-/// Is `name` a vector/matrix constructor? Returns the result type.
-fn vector_constructor_type(name: &str) -> Option<SkslType> {
-    Some(match name {
-        "vec2" | "float2" => SkslType::Vec2,
-        "vec3" | "float3" => SkslType::Vec3,
-        "vec4" | "float4" => SkslType::Vec4,
-        "half2" => SkslType::Half2,
-        "half3" => SkslType::Half3,
-        "half4" => SkslType::Half4,
-        "mat2" | "float2x2" => SkslType::Mat2,
-        "mat3" | "float3x3" => SkslType::Mat3,
-        "mat4" | "float4x4" => SkslType::Mat4,
-        _ => return None,
-    })
+/// Result type of a built-in call, or `None` if the argument types are
+/// not a shape the interpreter evaluates correctly.
+///
+/// In the comments, `genType` is `float`/`half` or a vector of them.
+fn builtin_result_type(name: &str, args: &[SkslType]) -> Option<SkslType> {
+    let same = types_compatible;
+    match (name, args) {
+        // Integer overloads.
+        ("abs" | "sign", [x]) if is_integer(x) => Some(SkslType::Int),
+        ("min" | "max", [x, y]) if is_integer(x) && is_integer(y) => Some(SkslType::Int),
+        ("clamp", [x, lo, hi]) if is_integer(x) && is_integer(lo) && is_integer(hi) => {
+            Some(SkslType::Int)
+        }
+        // genType f(genType)
+        (
+            "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "tan" | "asin" | "acos"
+            | "exp" | "exp2" | "log" | "log2" | "sqrt" | "inversesqrt" | "radians" | "degrees"
+            | "atan" | "normalize",
+            [x],
+        ) if is_float_shape(x) => Some(x.clone()),
+        // float f(genType)
+        ("length", [x]) if is_float_shape(x) => Some(SkslType::Float),
+        // genType f(genType, genType)
+        ("atan" | "atan2" | "reflect", [x, y]) if is_float_shape(x) && same(x, y) => {
+            Some(x.clone())
+        }
+        // genType f(genType, genType-or-float)
+        ("pow" | "mod" | "min" | "max", [x, y])
+            if is_float_shape(x) && (same(x, y) || is_float_scalar(y)) =>
+        {
+            Some(x.clone())
+        }
+        // genType step(genType-or-float edge, genType x)
+        ("step", [edge, x]) if is_float_shape(x) && (same(edge, x) || is_float_scalar(edge)) => {
+            Some(x.clone())
+        }
+        // float f(genType, genType)
+        ("distance" | "dot", [x, y]) if is_float_shape(x) && same(x, y) => Some(SkslType::Float),
+        ("cross", [x, y]) if x.vector_size() == Some(3) && same(x, y) => Some(x.clone()),
+        // genType clamp(genType x, genType-or-float lo, same hi)
+        ("clamp", [x, lo, hi])
+            if is_float_shape(x) && same(lo, hi) && (same(x, lo) || is_float_scalar(lo)) =>
+        {
+            Some(x.clone())
+        }
+        // genType mix(genType a, genType b, genType-or-float t)
+        ("mix", [a, b, t])
+            if is_float_shape(a) && same(a, b) && (same(a, t) || is_float_scalar(t)) =>
+        {
+            Some(a.clone())
+        }
+        // genType smoothstep(genType-or-float e0, same e1, genType x)
+        ("smoothstep", [e0, e1, x])
+            if is_float_shape(x) && same(e0, e1) && (same(e0, x) || is_float_scalar(e0)) =>
+        {
+            Some(x.clone())
+        }
+        // genType refract(genType I, genType N, float eta)
+        ("refract", [i, n, eta]) if is_float_shape(i) && same(i, n) && is_float_scalar(eta) => {
+            Some(i.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Index of a swizzle component character.
+const fn swizzle_component(c: char) -> Option<usize> {
+    match c {
+        'x' | 'r' | 's' => Some(0),
+        'y' | 'g' | 't' => Some(1),
+        'z' | 'b' | 'p' => Some(2),
+        'w' | 'a' | 'q' => Some(3),
+        _ => None,
+    }
 }
 
 /// Swizzle result type: e.g. `vec3.xy -> vec2`, `vec4.r -> float`.
@@ -1047,14 +1422,7 @@ fn swizzle_result_type(base: &SkslType, field: &str) -> Option<SkslType> {
         return None;
     }
     for c in field.chars() {
-        let idx = match c {
-            'x' | 'r' | 's' => 0,
-            'y' | 'g' | 't' => 1,
-            'z' | 'b' | 'p' => 2,
-            'w' | 'a' | 'q' => 3,
-            _ => return None,
-        };
-        if idx >= components {
+        if swizzle_component(c)? >= components {
             return None;
         }
     }
@@ -1071,18 +1439,18 @@ fn swizzle_result_type(base: &SkslType, field: &str) -> Option<SkslType> {
     })
 }
 
-/// Result type of indexing into a vector/matrix/array.
-fn index_result_type(base: &SkslType) -> SkslType {
-    match base {
+/// Result type of indexing into a vector, matrix or array, or `None` if
+/// the base type is not indexable.
+fn index_result_type(base: &SkslType) -> Option<SkslType> {
+    Some(match base {
+        SkslType::Vec2 | SkslType::Vec3 | SkslType::Vec4 => SkslType::Float,
         SkslType::Half2 | SkslType::Half3 | SkslType::Half4 => SkslType::Half,
         SkslType::Mat2 => SkslType::Vec2,
         SkslType::Mat3 => SkslType::Vec3,
         SkslType::Mat4 => SkslType::Vec4,
-        SkslType::Array(inner, _) => (**inner).clone(),
-        // Vec2/Vec3/Vec4 index to Float; unknown base also falls back to
-        // Float so we don't cascade errors.
-        _ => SkslType::Float,
-    }
+        SkslType::Array(inner, _) if is_value_type(inner) => (**inner).clone(),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -1231,5 +1599,235 @@ mod tests {
         );
         let err = validate_program(&p).unwrap_err();
         assert!(matches!(err, ValidationError::UndeclaredVariable(ref n) if n == "i"));
+    }
+    // --- Regression tests for the full-code-review findings ---
+
+    fn check(body: &str) -> Result<(), ValidationError> {
+        validate_program(&parse(&format!("vec4 main(vec2 coord) {{ {body} }}")))
+    }
+
+    #[test]
+    fn rejects_direct_and_mutual_recursion() {
+        let p = parse(
+            "float f(float x) { return f(x); } \
+             vec4 main(vec2 coord) { return vec4(f(1.0)); }",
+        );
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::RecursiveCall(ref n) if n == "f"
+        ));
+        let p = parse(
+            "float a(float x) { return b(x); } \
+             float b(float x) { if (x > 0.0) { return a(x - 1.0); } return 0.0; } \
+             vec4 main(vec2 coord) { return vec4(a(1.0)); }",
+        );
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::RecursiveCall(_)
+        ));
+        // A diamond-shaped (acyclic) call graph is fine.
+        let p = parse(
+            "float leaf(float x) { return x; } \
+             float l(float x) { return leaf(x); } \
+             float r(float x) { return leaf(x); } \
+             vec4 main(vec2 coord) { return vec4(l(1.0) + r(1.0)); }",
+        );
+        validate_program(&p).unwrap();
+    }
+
+    #[test]
+    fn rejects_call_chains_deeper_than_the_interpreter_allows() {
+        // f0 -> f1 -> ... -> f40: acyclic, but deeper than MAX_CALL_DEPTH,
+        // so the interpreter would halt. Must be a compile-time error.
+        let mut src = String::from("float f0(float x) { return x; } ");
+        for i in 1..=40 {
+            let prev = i - 1;
+            src = format!("{src}float f{i}(float x) {{ return f{prev}(x); }} ");
+        }
+        src.push_str("vec4 main(vec2 coord) { return vec4(f40(1.0)); }");
+        assert!(matches!(
+            validate_program(&parse(&src)).unwrap_err(),
+            ValidationError::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn matrix_times_vector_is_a_vector() {
+        // Used to be typed as the left operand (mat2) and rejected.
+        check("mat2 m = mat2(1.0); vec2 p = m * coord; vec2 q = coord * m; return vec4(p, q);")
+            .unwrap();
+        check("mat2 m = mat2(1.0); m = m * m; m = m * 2.0; m = m + m; return vec4(m[0], m[1]);")
+            .unwrap();
+        // Mismatched shapes the interpreter cannot evaluate.
+        for body in [
+            "vec3 v = vec3(1.0) * mat2(1.0); return vec4(0.0);",
+            "vec3 v = vec2(1.0) + vec3(1.0); return vec4(0.0);",
+            "mat2 m = mat2(1.0) + mat3(1.0); return vec4(0.0);",
+            "mat2 m = mat2(1.0) % 2.0; return vec4(0.0);",
+            "mat2 m = mat2(1.0); m *= coord; return vec4(0.0);",
+            "float f = 1.0; f *= coord; return vec4(0.0);",
+        ] {
+            assert!(
+                matches!(check(body), Err(ValidationError::InvalidOperator { .. })),
+                "should reject: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_and_smoothstep_take_the_type_of_x() {
+        check("vec2 s = step(0.5, coord); return vec4(s, 0.0, 1.0);").unwrap();
+        check("vec2 s = smoothstep(0.0, 1.0, coord); return vec4(s, 0.0, 1.0);").unwrap();
+        check("vec2 s = clamp(coord, 0.0, 1.0); return vec4(s, 0.0, 1.0);").unwrap();
+        check("vec2 s = mix(coord, coord, 0.5); return vec4(s, 0.0, 1.0);").unwrap();
+        check("int i = clamp(abs(-3), 0, max(1, 2)); return vec4(float(i));").unwrap();
+        // ...and a vector result no longer fits a float.
+        assert!(matches!(
+            check("float f = smoothstep(0.0, 1.0, coord); return vec4(f);"),
+            Err(ValidationError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn every_return_is_checked_against_the_signature() {
+        // Returns inside an `if` without `else`, in the `else` arm and in
+        // loops used to escape the check.
+        for body in [
+            "if (coord.x > 0.0) { return; } return vec4(1.0);",
+            "if (coord.x > 0.0) { return 1.0; } return vec4(1.0);",
+            "if (coord.x > 0.0) { return vec4(0.0); } else { return 1.0; }",
+            "for (int i = 0; i < 2; i++) { return coord; } return vec4(1.0);",
+        ] {
+            assert!(
+                matches!(check(body), Err(ValidationError::ReturnTypeMismatch { .. })),
+                "should reject: {body}"
+            );
+        }
+        check("if (coord.x > 0.0) { return vec4(0.0); } return vec4(1.0);").unwrap();
+    }
+
+    #[test]
+    fn rejects_builtins_the_interpreter_does_not_implement() {
+        for body in [
+            "mat2 t = transpose(mat2(1.0)); return vec4(0.0);",
+            "mat2 t = inverse(mat2(1.0)); return vec4(0.0);",
+            "return texture(coord, coord);",
+            "return sample(coord, coord);",
+        ] {
+            assert!(
+                matches!(check(body), Err(ValidationError::UndeclaredVariable(_))),
+                "should reject: {body}"
+            );
+        }
+        // Legacy `sample(child, coord)` / `child(coord, x)` call forms.
+        let p =
+            parse("uniform shader child; vec4 main(vec2 coord) { return sample(child, coord); }");
+        assert!(validate_program(&p).is_err());
+        let p =
+            parse("uniform shader child; vec4 main(vec2 coord) { return child(coord, coord); }");
+        assert!(validate_program(&p).is_err());
+    }
+
+    #[test]
+    fn rejects_shapes_the_interpreter_cannot_evaluate() {
+        for body in [
+            // relational operators are scalar-only
+            "bool b = vec2(1.0) < vec2(2.0); return vec4(0.0);",
+            // constructors
+            "return vec4(coord, 0.5);",
+            "return vec4(vec3(1.0));",
+            "int i = int(coord); return vec4(0.0);",
+            "bool b = bool(coord); return vec4(0.0);",
+            "mat3 m = mat3(mat2(1.0)); return vec4(0.0);",
+            "float f = float(); return vec4(0.0);",
+            // builtin argument shapes
+            "float l = length(mat2(1.0)); return vec4(0.0);",
+            "float d = dot(coord, vec3(1.0)); return vec4(0.0);",
+            "float s = sin(true); return vec4(0.0);",
+            "vec3 x = cross(coord, coord); return vec4(0.0);",
+            // indexing a scalar
+            "float f = 1.0; return vec4(f[0]);",
+        ] {
+            assert!(check(body).is_err(), "should reject: {body}");
+        }
+        // Shapes that are fine.
+        check("return vec4(coord, 0.0, 1.0);").unwrap();
+        check("return vec4(vec3(coord, 0.0), 1.0);").unwrap();
+        check("vec2 v = vec2(vec4(1.0)); return vec4(v, v);").unwrap();
+        check("mat2 m = mat2(coord, coord); return vec4(m[0], m[1]);").unwrap();
+        check("bool e = mat2(1.0) == mat2(1.0); return vec4(0.0);").unwrap();
+    }
+
+    #[test]
+    fn uniforms_are_read_only_and_out_arguments_must_be_lvalues() {
+        let p = parse("uniform float u; vec4 main(vec2 coord) { u = 1.0; return vec4(u); }");
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::NotAssignable(_)
+        ));
+        let helper = "void set(out float x) { x = 1.0; } ";
+        let p = parse(&format!(
+            "{helper} vec4 main(vec2 coord) {{ float y = 0.0; set(y); set(coord.x); return vec4(y); }}"
+        ));
+        validate_program(&p).unwrap();
+        let p = parse(&format!(
+            "{helper} vec4 main(vec2 coord) {{ set(1.0); return vec4(0.0); }}"
+        ));
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::NotAssignable(_)
+        ));
+        assert!(matches!(
+            check("vec4 c = vec4(0.0); c.xx = vec2(1.0); return c;"),
+            Err(ValidationError::NotAssignable(_))
+        ));
+    }
+
+    #[test]
+    fn only_shader_children_can_be_evaluated() {
+        let p = parse(
+            "uniform colorFilter cf; \
+             half4 main(float2 coord) { return cf.eval(half4(1.0)); }",
+        );
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::Unsupported(_)
+        ));
+        // A child is not a value, and eval takes exactly one vec2.
+        for main in [
+            "half4 main(float2 coord) { return half4(sin(child)); }",
+            "half4 main(float2 coord) { return child.eval(); }",
+            "half4 main(float2 coord) { return child.eval(1.0); }",
+        ] {
+            let p = parse(&format!("uniform shader child; {main}"));
+            assert!(validate_program(&p).is_err(), "should reject: {main}");
+        }
+    }
+
+    #[test]
+    fn uniform_arrays_index_to_their_element_type() {
+        let p = parse(
+            "uniform vec4 cols[3]; uniform float k[4]; \
+             vec4 main(vec2 coord) { vec4 c = cols[1]; return c * k[2]; }",
+        );
+        validate_program(&p).unwrap();
+        // An array itself is not a value.
+        let p = parse("uniform float k[4]; vec4 main(vec2 coord) { return vec4(k); }");
+        assert!(matches!(
+            validate_program(&p).unwrap_err(),
+            ValidationError::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn declarations_in_unbraced_branches_do_not_leak() {
+        assert!(matches!(
+            check("if (coord.x > 0.0) float x = 1.0; return vec4(x);"),
+            Err(ValidationError::UndeclaredVariable(_))
+        ));
+        assert!(matches!(
+            check("while (coord.x > 0.0) float x = 1.0; return vec4(x);"),
+            Err(ValidationError::UndeclaredVariable(_))
+        ));
     }
 }
