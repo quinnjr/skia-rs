@@ -2380,7 +2380,7 @@ impl sk_canvas_t {
         }
         for (y, row) in (0..src.height).zip(src.pixels.chunks_exact(src.stride)) {
             let device_y = origin_y + y;
-            for (x, px) in (0..src.width).zip(row[..row_len].chunks_exact(4)) {
+            for (x, px) in (0..src.width).zip(row[..row_len].as_chunks::<4>().0) {
                 if px[3] == 0 && skip_transparent {
                     // Fully transparent pixels contribute nothing under
                     // over-style blends.

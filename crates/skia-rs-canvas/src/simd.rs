@@ -429,7 +429,7 @@ fn blend_pixels_src_over_scalar(dst: &mut [u8], src: &[u8]) {
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip(src.chunks_exact(4))
+        .zip(src.as_chunks::<4>().0)
     {
         let sa = u32::from(s[3]);
         if sa == 0 {
