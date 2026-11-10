@@ -9,7 +9,24 @@
 
 use crate::dom::{MAX_NESTING_DEPTH, SvgDom, SvgNode, SvgPaint};
 use skia_rs_core::{Matrix, Scalar};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Maximum number of rules kept from parsed CSS.
+///
+/// [`Stylesheet::parse`] stops adding rules once it has this many, and the
+/// SVG parser applies the same cap to the merged `<style>` content of a
+/// document. Real stylesheets have at most a few thousand rules.
+pub const MAX_STYLESHEET_RULES: usize = 10_000;
+
+/// Maximum number of selector evaluations in one [`apply_stylesheet`] call.
+///
+/// Rules are indexed by the tag, class or id their subject must
+/// have, so only documents built to defeat the index (for example thousands
+/// of universal rules over a huge tree) get near this; once it is spent the
+/// remaining elements receive their inline `style` only.
+pub const MAX_SELECTOR_EVALUATIONS: u64 = 20_000_000;
 
 /// A CSS stylesheet containing multiple rules.
 #[derive(Debug, Clone, Default)]
@@ -30,24 +47,25 @@ impl Stylesheet {
     /// Comments are stripped before parsing, at-rules (`@import`, `@media`,
     /// …) are skipped, and all selectors of a comma-separated selector list
     /// share a single copy of the rule's declarations. Selectors with more
-    /// than [`MAX_SELECTOR_COMPOUNDS`] compound parts are dropped.
+    /// than [`MAX_SELECTOR_COMPOUNDS`] compound parts are dropped, as are
+    /// all rules after the first [`MAX_STYLESHEET_RULES`].
     #[must_use]
     pub fn parse(css: &str) -> Self {
         let mut stylesheet = Self::new();
         let css = strip_css_comments(css);
         let mut rest = css.trim();
 
-        while !rest.is_empty() {
+        while !rest.is_empty() && stylesheet.rules.len() < MAX_STYLESHEET_RULES {
             let brace = rest.find('{');
 
             // Statement at-rules (`@import url(x);`) end at the first `;`
-            // that precedes any block.
+            // that precedes any block. Only the text before that block is
+            // searched, so a run of block at-rules stays linear.
             if rest.starts_with('@') {
-                if let Some(semi) = rest.find(';') {
-                    if brace.is_none_or(|b| semi < b) {
-                        rest = rest[semi + 1..].trim_start();
-                        continue;
-                    }
+                let prelude = &rest[..brace.unwrap_or(rest.len())];
+                if let Some(semi) = prelude.find(';') {
+                    rest = rest[semi + 1..].trim_start();
+                    continue;
                 }
             }
 
@@ -87,6 +105,9 @@ impl Stylesheet {
                 let sel = sel.trim();
                 if sel.is_empty() {
                     continue;
+                }
+                if stylesheet.rules.len() >= MAX_STYLESHEET_RULES {
+                    break;
                 }
                 if let Some(selector) = CssSelector::parse_checked(sel) {
                     stylesheet.rules.push(CssRule {
@@ -427,7 +448,10 @@ impl StyleDeclarations {
 /// (importance itself is not modelled).
 #[must_use]
 pub fn parse_declarations(s: &str) -> StyleDeclarations {
-    let mut declarations = StyleDeclarations::new();
+    // Built with a name → position map so a block with very many distinct
+    // properties stays linear (`StyleDeclarations::insert` scans).
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
 
     let stripped;
     let s = if s.contains("/*") {
@@ -450,11 +474,18 @@ pub fn parse_declarations(s: &str) -> StyleDeclarations {
                 .strip_suffix("!important")
                 .map_or(value, str::trim_end)
                 .to_string();
-            declarations.insert(property, value);
+            if let Some(&at) = positions.get(&property) {
+                ordered[at].1 = value;
+            } else {
+                positions.insert(property.clone(), ordered.len());
+                ordered.push((property, value));
+            }
         }
     }
 
-    declarations
+    StyleDeclarations {
+        decls: (!ordered.is_empty()).then(|| Arc::new(ordered)),
+    }
 }
 
 /// Parse an inline style attribute.
@@ -463,26 +494,133 @@ pub fn parse_inline_style(style: &str) -> StyleDeclarations {
     parse_declarations(style)
 }
 
-/// Apply a stylesheet to an SVG DOM.
-pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
-    apply_stylesheet_to_node(&mut dom.root, stylesheet, &[]);
+/// The key a selector's subject (rightmost compound) can be indexed under:
+/// an element can only match the selector if it has that id, class or tag.
+enum SubjectKey<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    /// No usable key (universal selector): every element is a candidate.
+    Any,
 }
 
-fn apply_stylesheet_to_node(node: &mut SvgNode, stylesheet: &Stylesheet, ancestors: &[&SvgNode]) {
-    // Collect matching rules with their specificity
-    let mut matching_rules: Vec<(&CssRule, (u32, u32, u32))> = stylesheet
-        .rules
-        .iter()
-        .filter(|rule| rule.selector.matches(node, ancestors))
-        .map(|rule| (rule, rule.selector.specificity()))
-        .collect();
+fn subject_key(selector: &CssSelector) -> SubjectKey<'_> {
+    match selector {
+        CssSelector::Universal => SubjectKey::Any,
+        CssSelector::Element(tag) => SubjectKey::Tag(tag),
+        CssSelector::Class(class) => SubjectKey::Class(class),
+        CssSelector::Id(id) => SubjectKey::Id(id),
+        CssSelector::Descendant(_, subject) | CssSelector::Child(_, subject) => {
+            subject_key(subject)
+        }
+        CssSelector::And(parts) => {
+            // Most selective first: id, then class, then tag.
+            let rank = |key: &SubjectKey<'_>| match key {
+                SubjectKey::Id(_) => 3,
+                SubjectKey::Class(_) => 2,
+                SubjectKey::Tag(_) => 1,
+                SubjectKey::Any => 0,
+            };
+            let mut best = SubjectKey::Any;
+            for part in parts {
+                let key = subject_key(part);
+                if rank(&key) > rank(&best) {
+                    best = key;
+                }
+            }
+            best
+        }
+    }
+}
 
-    // Sort by specificity (lower first, so later rules override)
-    matching_rules.sort_by_key(|(_, spec)| *spec);
+/// Rules of a stylesheet grouped by [`SubjectKey`], each with its position
+/// in the sheet (for source-order tie-breaking) and specificity.
+struct RuleIndex<'a> {
+    rules: &'a [CssRule],
+    specificity: Vec<(u32, u32, u32)>,
+    by_id: HashMap<&'a str, Vec<usize>>,
+    by_class: HashMap<&'a str, Vec<usize>>,
+    by_tag: HashMap<&'a str, Vec<usize>>,
+    any: Vec<usize>,
+    /// Remaining selector evaluations (see [`MAX_SELECTOR_EVALUATIONS`]).
+    budget: Cell<u64>,
+}
 
-    // Apply declarations in order
-    for (rule, _) in matching_rules {
-        apply_declarations_to_node(node, &rule.declarations);
+impl<'a> RuleIndex<'a> {
+    fn new(stylesheet: &'a Stylesheet) -> Self {
+        let mut index = Self {
+            rules: &stylesheet.rules,
+            specificity: Vec::with_capacity(stylesheet.rules.len()),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            any: Vec::new(),
+            budget: Cell::new(MAX_SELECTOR_EVALUATIONS),
+        };
+        for (i, rule) in stylesheet.rules.iter().enumerate() {
+            index.specificity.push(rule.selector.specificity());
+            match subject_key(&rule.selector) {
+                SubjectKey::Id(id) => index.by_id.entry(id).or_default().push(i),
+                SubjectKey::Class(class) => index.by_class.entry(class).or_default().push(i),
+                SubjectKey::Tag(tag) => index.by_tag.entry(tag).or_default().push(i),
+                SubjectKey::Any => index.any.push(i),
+            }
+        }
+        index
+    }
+
+    /// Positions of the rules matching `node`, in cascade order (ascending
+    /// specificity, then source order).
+    fn matching(&self, node: &SvgNode, ancestors: &[&SvgNode]) -> Vec<usize> {
+        let mut candidates: Vec<&[usize]> = vec![&self.any];
+        if let Some(list) = self.by_tag.get(node_tag_name(node)) {
+            candidates.push(list);
+        }
+        if let Some(list) = node.id.as_deref().and_then(|id| self.by_id.get(id)) {
+            candidates.push(list);
+        }
+        // A class repeated in the attribute must not apply its rules twice.
+        let mut seen: Vec<&str> = Vec::new();
+        for class in &node.classes {
+            if seen.contains(&class.as_str()) {
+                continue;
+            }
+            seen.push(class);
+            if let Some(list) = self.by_class.get(class.as_str()) {
+                candidates.push(list);
+            }
+        }
+
+        let mut matched: Vec<usize> = Vec::new();
+        for &i in candidates.into_iter().flatten() {
+            let left = self.budget.get();
+            if left == 0 {
+                break;
+            }
+            self.budget.set(left - 1);
+            if self.rules[i].selector.matches(node, ancestors) {
+                matched.push(i);
+            }
+        }
+        matched.sort_unstable_by_key(|&i| (self.specificity[i], i));
+        matched
+    }
+}
+
+/// Apply a stylesheet to an SVG DOM.
+///
+/// Every element gets the declarations of the rules matching it (in cascade
+/// order) and then those of its inline `style` attribute. The work is
+/// bounded by [`MAX_SELECTOR_EVALUATIONS`].
+pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
+    let index = RuleIndex::new(stylesheet);
+    apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+}
+
+fn apply_stylesheet_to_node(node: &mut SvgNode, index: &RuleIndex<'_>, ancestors: &[&SvgNode]) {
+    // Apply the matching rules' declarations in cascade order.
+    for i in index.matching(node, ancestors) {
+        apply_declarations_to_node(node, &index.rules[i].declarations);
     }
 
     // Also parse and apply inline style attribute if present
@@ -505,7 +643,7 @@ fn apply_stylesheet_to_node(node: &mut SvgNode, stylesheet: &Stylesheet, ancesto
         chain.extend_from_slice(ancestors);
         chain.push(&*node);
         for child in &mut children {
-            apply_stylesheet_to_node(child, stylesheet, &chain);
+            apply_stylesheet_to_node(child, index, &chain);
         }
     }
     node.children = children;
@@ -1052,5 +1190,124 @@ mod tests {
         );
         apply_style_property(&mut node, "display", "inline");
         assert!(node.visible);
+    }
+
+    #[test]
+    fn test_rule_count_is_capped() {
+        let css = "a{fill:red}".repeat(MAX_STYLESHEET_RULES + 50);
+        assert_eq!(Stylesheet::parse(&css).rules.len(), MAX_STYLESHEET_RULES);
+        // A comma list cannot overshoot the cap either.
+        let css = format!("{}{{fill:red}}", "a,".repeat(MAX_STYLESHEET_RULES + 50));
+        assert_eq!(Stylesheet::parse(&css).rules.len(), MAX_STYLESHEET_RULES);
+    }
+
+    #[test]
+    fn test_hostile_stylesheets_are_processed_in_bounded_time() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_secs(20);
+
+        // 200k block at-rules with no `;` anywhere: the statement-at-rule
+        // scan used to walk the whole remainder for each one.
+        let start = Instant::now();
+        let css = format!("{} rect{{fill:red}}", "@a{}".repeat(200_000));
+        assert_eq!(Stylesheet::parse(&css).rules.len(), 1);
+        assert!(start.elapsed() < limit, "at-rules: {:?}", start.elapsed());
+
+        // 100k distinct properties in one block (quadratic insert before).
+        let start = Instant::now();
+        let mut body = String::new();
+        for i in 0..100_000 {
+            use std::fmt::Write as _;
+            write!(body, "p{i}:v;").unwrap();
+        }
+        body.push_str("p7:last");
+        let decls = parse_declarations(&body);
+        assert_eq!(decls.len(), 100_000);
+        assert_eq!(decls.get("p7"), Some(&"last".to_string()));
+        assert_eq!(decls.iter().nth(7).map(|(p, _)| p.as_str()), Some("p7"));
+        assert!(
+            start.elapsed() < limit,
+            "declarations: {:?}",
+            start.elapsed()
+        );
+
+        // 100k rules x 100k elements: every rule used to be evaluated
+        // against every element (10^10 selector matches).
+        let start = Instant::now();
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>{}rect{{fill:red}}</style>{}<rect/></svg>",
+            "a{}".repeat(100_000),
+            "<g/>".repeat(100_000)
+        );
+        let mut dom = crate::parser::parse_svg(&svg).unwrap();
+        assert_eq!(dom.stylesheet.rules.len(), MAX_STYLESHEET_RULES);
+        let sheet = Stylesheet::parse("rect { fill: red }");
+        apply_stylesheet(&mut dom, &sheet);
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        assert_eq!(
+            fill_of(dom.root.children.last().unwrap()),
+            Some(Color::from_rgb(255, 0, 0))
+        );
+        assert!(start.elapsed() < limit, "cascade: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn test_selector_evaluation_budget_bounds_universal_rules() {
+        use crate::dom::SvgNodeKind;
+        use std::time::{Duration, Instant};
+        // Universal rules defeat the index: 10k rules x 50k elements would
+        // be 5 * 10^8 evaluations without the budget.
+        let css = format!("{}*{{fill:red}}", "*{}".repeat(MAX_STYLESHEET_RULES - 1));
+        let sheet = Stylesheet::parse(&css);
+        assert_eq!(sheet.rules.len(), MAX_STYLESHEET_RULES);
+        let mut dom = SvgDom::new();
+        for _ in 0..50_000 {
+            dom.root.add_child(SvgNode::new(SvgNodeKind::Group));
+        }
+        let start = Instant::now();
+        apply_stylesheet(&mut dom, &sheet);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            start.elapsed()
+        );
+        // Elements reached before the budget ran out are styled; the tail
+        // is left alone rather than processed without bound.
+        assert_eq!(
+            fill_of(&dom.root.children[0]),
+            Some(Color::from_rgb(255, 0, 0))
+        );
+        assert_eq!(fill_of(dom.root.children.last().unwrap()), None);
+    }
+
+    #[test]
+    fn test_indexed_cascade_keeps_specificity_and_source_order() {
+        use crate::dom::{SvgNodeKind, SvgRect};
+        let mut dom = SvgDom::new();
+        let mut rect = SvgNode::new(SvgNodeKind::Rect(SvgRect::default()));
+        rect.id = Some("r".to_string());
+        rect.classes = vec!["c".to_string(), "c".to_string(), "d".to_string()];
+        dom.root.add_child(rect);
+        // Rules land in different index buckets (id, class, tag, any); the
+        // cascade must still be specificity first, then source order.
+        let sheet = Stylesheet::parse(
+            "#r { fill: lime } rect.c { stroke: red } .d { fill: blue; stroke: blue } \
+             rect { fill: red; opacity: 0.5 } * { fill: black; stroke-width: 3 } \
+             .c { stroke: lime } defs rect { opacity: 0.25 }",
+        );
+        apply_stylesheet(&mut dom, &sheet);
+        let rect = &dom.root.children[0];
+        assert_eq!(fill_of(rect), Some(Color::from_rgb(0, 255, 0)), "id wins");
+        assert!(
+            matches!(rect.stroke, Some(SvgPaint::Color(c)) if c == Color::from_rgb(255, 0, 0)),
+            "rect.c (0,1,1) beats the later .c (0,1,0): {:?}",
+            rect.stroke
+        );
+        assert_eq!(rect.stroke_width, Some(3.0));
+        assert!(
+            (rect.opacity - 0.5).abs() < 0.001,
+            "`defs rect` must not match"
+        );
     }
 }

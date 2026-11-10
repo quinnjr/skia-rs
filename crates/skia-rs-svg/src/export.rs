@@ -7,7 +7,7 @@ use crate::dom::{
     AlignX, AlignY, GradientStop, GradientUnits, MAX_NESTING_DEPTH, MeetOrSlice,
     PreserveAspectRatio, SpreadMethod, SvgDom, SvgNode, SvgNodeKind, SvgPaint, TextAnchor,
 };
-use crate::parser::{ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
+use crate::parser::{GRADIENT_HREF_ATTR, ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
 use skia_rs_core::{Color, Matrix, Scalar};
 use std::fmt::Write;
 
@@ -137,7 +137,10 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
     if depth > MAX_NESTING_DEPTH {
         return;
     }
-    if !node.visible && !options.include_defaults {
+    // A hidden subtree is not rendered, but anything in it that carries an
+    // id can still be referenced (a gradient, a clip path, a `<use>`
+    // target), so only subtrees without ids are safe to leave out.
+    if !node.visible && !options.include_defaults && !subtree_has_id(node, depth) {
         return;
     }
 
@@ -393,6 +396,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             .unwrap();
 
             export_gradient_attrs(output, grad.spread, grad.units);
+            export_gradient_href(output, node);
 
             if !grad.transform.is_identity() {
                 export_gradient_transform_attr(output, &grad.transform, options);
@@ -437,6 +441,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             }
 
             export_gradient_attrs(output, grad.spread, grad.units);
+            export_gradient_href(output, node);
 
             if !grad.transform.is_identity() {
                 export_gradient_transform_attr(output, &grad.transform, options);
@@ -510,6 +515,24 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             }
             output.push_str(newline);
         }
+    }
+}
+
+/// Whether `node` or any descendant (within the nesting limit) has an id.
+fn subtree_has_id(node: &SvgNode, depth: usize) -> bool {
+    node.id.is_some()
+        || (depth < MAX_NESTING_DEPTH
+            && node
+                .children
+                .iter()
+                .any(|child| subtree_has_id(child, depth + 1)))
+}
+
+/// Write the `href` of the gradient a gradient element inherits its stops
+/// from, if it names one.
+fn export_gradient_href(output: &mut String, node: &SvgNode) {
+    if let Some(href) = node.attributes.get(GRADIENT_HREF_ATTR) {
+        write!(output, " href=\"{}\"", escape_xml(href)).unwrap();
     }
 }
 
@@ -1459,5 +1482,62 @@ mod tests {
         let attrs = attrs_of_first(&exported, "svg");
         assert_eq!(attr(&attrs, "width"), Some("100"));
         assert_eq!(attr(&attrs, "height"), Some("250"));
+    }
+
+    #[test]
+    fn test_export_keeps_hidden_subtrees_that_hold_ids() {
+        use crate::parser::parse_svg;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+            <g display="none">
+                <linearGradient id="grad"><stop offset="0" stop-color="red"/></linearGradient>
+            </g>
+            <g display="none"><circle r="3"/></g>
+            <rect width="20" height="20" fill="url(#grad)"/>
+        </svg>"#;
+        let dom = parse_svg(svg).unwrap();
+        let exported = export_svg(&dom);
+        // The hidden group holding the referenced gradient survives (still
+        // hidden); the hidden group with nothing referenceable is dropped.
+        assert_eq!(
+            element_names(&exported),
+            vec!["svg", "g", "linearGradient", "stop", "rect"]
+        );
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "g"), "display"),
+            Some("none")
+        );
+        let reparsed = parse_svg(&exported).unwrap();
+        assert!(!reparsed.root.children[0].visible);
+        assert!(matches!(
+            reparsed.root.find_by_id("grad").map(|n| &n.kind),
+            Some(SvgNodeKind::LinearGradient(g)) if g.stops.len() == 1
+        ));
+    }
+
+    #[test]
+    fn test_export_round_trips_gradient_href() {
+        use crate::parser::parse_svg;
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <linearGradient id="a"><stop offset="0" stop-color="red"/></linearGradient>
+            <radialGradient id="b" xlink:href="#a"/>
+        </svg>"##;
+        let exported = export_svg(&parse_svg(svg).unwrap());
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "radialGradient"), "href"),
+            Some("#a")
+        );
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "linearGradient"), "href"),
+            None
+        );
+        let reparsed = parse_svg(&exported).unwrap();
+        assert_eq!(
+            reparsed
+                .root
+                .find_by_id("b")
+                .and_then(|n| n.attributes.get(GRADIENT_HREF_ATTR))
+                .map(String::as_str),
+            Some("#a")
+        );
     }
 }

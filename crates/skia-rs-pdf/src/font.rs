@@ -372,6 +372,28 @@ impl PdfFont {
         }
     }
 
+    /// Advance of the font's `.notdef` glyph (glyph 0) in PDF glyph units
+    /// (1/1000 em), or 0 when the font carries no parseable data. This is
+    /// the width of every character code the font has no glyph for.
+    pub(crate) fn notdef_width(&self) -> u16 {
+        let Some(face) = self
+            .font_data
+            .as_deref()
+            .and_then(|data| ttf_parser::Face::parse(data, 0).ok())
+        else {
+            return 0;
+        };
+        let upem = face.units_per_em();
+        if upem == 0 {
+            return 0;
+        }
+        face.glyph_hor_advance(ttf_parser::GlyphId(0))
+            .map_or(0, |advance| {
+                let scaled = Scalar::from(advance) * 1000.0 / Scalar::from(upem);
+                u16::try_from(floor_to_i32(scaled)).unwrap_or(0)
+            })
+    }
+
     /// Whether this font's outlines are embedded in the PDF as a
     /// `FontFile2` stream: true for TrueType / Type0 fonts that carry font
     /// data, false for the standard 14 fonts and for any font whose data is
@@ -476,6 +498,15 @@ impl PdfFont {
         let _ = writeln!(dict, "/Descent {}", saturate_to_i32(self.descender));
         let _ = writeln!(dict, "/CapHeight {}", saturate_to_i32(self.cap_height));
         let _ = writeln!(dict, "/StemV {}", saturate_to_i32(self.stem_v));
+        // Width of the codes outside `/FirstChar`..`/LastChar` of a simple
+        // font (PDF 32000-1 table 122): they have no glyph and are drawn
+        // with `.notdef`. The default of 0 would stack them on one spot.
+        if self.font_type == PdfFontType::TrueType {
+            let missing = self.notdef_width();
+            if missing > 0 {
+                let _ = writeln!(dict, "/MissingWidth {missing}");
+            }
+        }
 
         if let Some(file_id) = font_file_id {
             match self.font_type {
@@ -787,15 +818,23 @@ impl PdfFontManager {
     }
 
     /// Register a standard font.
+    ///
+    /// Registering the same standard font again returns the existing index.
+    /// An embedded font that happens to be registered under the same name
+    /// (a TrueType "Helvetica", say) is a different font and is never
+    /// returned in its place.
     pub fn register_standard(&mut self, font: StandardFont) -> usize {
-        let name = font.pdf_name().to_string();
-        if let Some(&idx) = self.name_to_index.get(&name) {
+        let name = font.pdf_name();
+        let existing = self.fonts.iter().position(|f| {
+            f.font_type == PdfFontType::Type1 && f.font_data.is_none() && f.base_font == name
+        });
+        if let Some(idx) = existing {
             return idx;
         }
 
         let idx = self.fonts.len();
         self.fonts.push(PdfFont::standard(font));
-        self.name_to_index.insert(name, idx);
+        self.name_to_index.entry(name.to_string()).or_insert(idx);
         idx
     }
 

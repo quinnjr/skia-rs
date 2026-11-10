@@ -52,14 +52,108 @@ pub enum SvgError {
 ///
 /// Returns [`SvgError::XmlError`] if `svg` is not well-formed XML or exceeds
 /// the node limit, and [`SvgError::Unsupported`] if the root element is not
-/// `<svg>` or elements are nested deeper than [`MAX_NESTING_DEPTH`].
+/// `<svg>`, elements are nested deeper than [`MAX_NESTING_DEPTH`], or the
+/// DOCTYPE declares an entity whose value contains markup (a `<`, literal or
+/// as a character reference).
 pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
-    // `roxmltree` parses nested elements recursively, so the nesting depth
-    // has to be bounded before handing it the text.
-    if exceeds_nesting_limit(svg, MAX_NESTING_DEPTH + 1) {
-        return Err(nesting_error());
+    // `roxmltree` parses nested elements recursively and has no depth limit
+    // of its own, so the document is vetted before it gets the text:
+    //
+    // 1. Entity values containing markup are refused outright. Elements can
+    //    then only come from tags written literally in the document.
+    // 2. Those tags are counted by a tokenizer that follows the grammar
+    //    `roxmltree` implements.
+    // 3. The parse itself runs on a thread whose stack is sized for the
+    //    number of tags in the text (see `parse_document_guarded`).
+    if declares_markup_entity(svg) {
+        return Err(SvgError::Unsupported(
+            "entity declarations whose value contains markup".to_string(),
+        ));
     }
+    let malformed = match scan_nesting(svg, MAX_NESTING_DEPTH + 1) {
+        NestingScan::TooDeep => return Err(nesting_error()),
+        NestingScan::Within => false,
+        NestingScan::Malformed => true,
+    };
+    parse_document_guarded(svg, malformed)
+}
 
+/// Stack reserved per element nesting level for the XML parser thread. One
+/// level costs two small `roxmltree` tokenizer frames; this is several times
+/// what an optimised or unoptimised build needs.
+#[cfg(not(target_family = "wasm"))]
+const PARSER_STACK_PER_LEVEL: usize = 2048;
+
+/// Fixed part of the XML parser thread's stack (DOM construction, CSS
+/// parsing and everything else that does not grow with the nesting depth).
+#[cfg(not(target_family = "wasm"))]
+const PARSER_STACK_BASE: usize = 1024 * 1024;
+
+/// Upper bound on the nesting levels the parser thread's stack is sized for
+/// (64 MiB of stack at [`PARSER_STACK_PER_LEVEL`]).
+#[cfg(not(target_family = "wasm"))]
+const PARSER_STACK_MAX_LEVELS: usize = 32 * 1024;
+
+/// Stack size for the thread that runs the XML parser over `svg`.
+///
+/// A document cannot nest deeper than it has `<` bytes, so sizing the stack
+/// for that count makes the parse safe even if the nesting pre-scan were
+/// wrong — up to [`PARSER_STACK_MAX_LEVELS`] tags; beyond that the pre-scan
+/// is what bounds the depth.
+#[cfg(not(target_family = "wasm"))]
+fn parser_stack_size(svg: &str) -> usize {
+    let tags = svg.bytes().filter(|b| *b == b'<').count();
+    let levels = tags.clamp(MAX_NESTING_DEPTH * 2, PARSER_STACK_MAX_LEVELS);
+    PARSER_STACK_BASE + levels * PARSER_STACK_PER_LEVEL
+}
+
+/// Run [`parse_document`] on a dedicated thread with an explicitly sized
+/// stack, so the recursive XML parser depends neither on how much stack the
+/// caller happens to have left nor (for all but enormous documents) on the
+/// pre-scan having counted the nesting correctly.
+///
+/// `malformed` is the pre-scan's verdict that the text is not well-formed;
+/// the parser is still run to produce the precise error, unless no thread
+/// can be started, in which case the document is refused.
+#[cfg(not(target_family = "wasm"))]
+fn parse_document_guarded(svg: &str, malformed: bool) -> Result<SvgDom, SvgError> {
+    let spawned = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("skia-rs-svg-parse".to_string())
+            .stack_size(parser_stack_size(svg))
+            .spawn_scoped(scope, || parse_document(svg))
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(SvgError::XmlError("XML parser panicked".to_string())))
+            })
+    });
+    match spawned {
+        Ok(result) => result,
+        Err(_) if malformed => Err(malformed_error()),
+        // No thread available: the pre-scan has bounded the nesting, so the
+        // caller's stack will do.
+        Err(_) => parse_document(svg),
+    }
+}
+
+/// Without threads the pre-scan is the only guard, so a document it could
+/// not follow is refused instead of being handed to the recursive parser.
+#[cfg(target_family = "wasm")]
+fn parse_document_guarded(svg: &str, malformed: bool) -> Result<SvgDom, SvgError> {
+    if malformed {
+        return Err(malformed_error());
+    }
+    parse_document(svg)
+}
+
+fn malformed_error() -> SvgError {
+    SvgError::XmlError("document is not well-formed XML".to_string())
+}
+
+/// Parse `svg` with `roxmltree` and build the DOM. Callers must have bounded
+/// the element nesting first (see [`parse_svg`]).
+fn parse_document(svg: &str) -> Result<SvgDom, SvgError> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         nodes_limit: MAX_XML_NODES,
@@ -139,11 +233,6 @@ pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
 /// [`parse_svg`].
 pub const MAX_XML_NODES: u32 = 1_000_000;
 
-/// Maximum number of element start tags allowed inside entity values of a
-/// DOCTYPE's internal subset. Entity values are parsed as content when
-/// referenced, so markup hidden there adds to the element nesting.
-const MAX_DTD_MARKUP: usize = 32;
-
 fn nesting_error() -> SvgError {
     SvgError::Unsupported(format!(
         "elements nested deeper than {MAX_NESTING_DEPTH} levels"
@@ -160,108 +249,404 @@ fn find_bytes(bytes: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
         .map(|p| p + from)
 }
 
-/// Cheap pre-scan of raw XML text: `true` if elements are nested deeper
-/// than `limit` (the root element is depth 1), if a DOCTYPE hides more than
-/// [`MAX_DTD_MARKUP`] start tags in entity values, or if a DOCTYPE is
-/// unterminated.
-///
-/// This does not validate the document (the XML parser does that); it only
-/// tokenizes enough — comments, CDATA, processing instructions, quoted
-/// attribute values — to count open elements the way the parser will.
-fn exceeds_nesting_limit(xml: &str, limit: usize) -> bool {
-    let b = xml.as_bytes();
-    let len = b.len();
-    let mut depth = 0usize;
-    let mut dtd_markup = 0usize;
-    let mut i = 0usize;
+/// XML whitespace (`S` in the XML grammar).
+const fn is_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
 
-    while let Some(lt) = find_bytes(b, i, b"<") {
-        let rest = &b[lt..];
-        if rest.starts_with(b"<!--") {
-            i = find_bytes(b, lt + 4, b"-->").map_or(len, |p| p + 3);
-        } else if rest.starts_with(b"<![CDATA[") {
-            i = find_bytes(b, lt + 9, b"]]>").map_or(len, |p| p + 3);
-        } else if rest.starts_with(b"<?") {
-            i = find_bytes(b, lt + 2, b"?>").map_or(len, |p| p + 2);
-        } else if rest.starts_with(b"<!") {
-            // DOCTYPE: runs to the `>` outside quotes and outside the
-            // `[...]` internal subset.
-            let mut j = lt + 2;
-            let mut brackets = 0usize;
-            let mut quote: Option<u8> = None;
-            let mut closed = false;
-            while j < len {
-                let c = b[j];
-                if let Some(q) = quote {
-                    if c == q {
-                        quote = None;
-                    } else if c == b'<'
-                        && b.get(j + 1)
-                            .is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, b'_' | b':'))
-                    {
-                        dtd_markup += 1;
-                        if dtd_markup > MAX_DTD_MARKUP {
-                            return true;
-                        }
-                    }
-                } else if b[j..].starts_with(b"<!--") {
-                    j = find_bytes(b, j + 4, b"-->").map_or(len, |p| p + 3);
-                    continue;
-                } else {
-                    match c {
-                        b'"' | b'\'' => quote = Some(c),
-                        b'[' => brackets += 1,
-                        b']' => brackets = brackets.saturating_sub(1),
-                        b'>' if brackets == 0 => {
-                            closed = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                j += 1;
-            }
-            if !closed {
-                return true;
-            }
-            i = j + 1;
-        } else if rest.starts_with(b"</") {
-            depth = depth.saturating_sub(1);
-            i = find_bytes(b, lt + 2, b">").map_or(len, |p| p + 1);
-        } else {
-            // Start tag: runs to the first `>` outside a quoted value.
-            let mut j = lt + 1;
-            let mut quote: Option<u8> = None;
-            let mut end = None;
-            while j < len {
-                let c = b[j];
-                if let Some(q) = quote {
-                    if c == q {
-                        quote = None;
-                    }
-                } else if c == b'"' || c == b'\'' {
-                    quote = Some(c);
-                } else if c == b'>' {
-                    end = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            let Some(end) = end else {
-                // Unterminated tag: the XML parser stops here too.
+/// `true` if `value` contains a `<`, written literally or as a character
+/// reference (`&#60;`, `&#x3C;`, with any number of leading zeros).
+fn contains_markup_start(value: &[u8]) -> bool {
+    if value.contains(&b'<') {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(at) = find_bytes(value, from, b"&#") {
+        let rest = &value[at + 2..];
+        let (digits, radix) = match rest.first() {
+            Some(b'x' | b'X') => (&rest[1..], 16),
+            _ => (rest, 10),
+        };
+        let mut code: u32 = 0;
+        let mut len = 0;
+        for &d in digits {
+            let Some(v) = char::from(d).to_digit(radix) else {
                 break;
             };
-            if b[end - 1] != b'/' {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
+            code = code.saturating_mul(radix).saturating_add(v);
+            len += 1;
+        }
+        if len > 0 && code == u32::from(b'<') {
+            return true;
+        }
+        from = at + 2;
+    }
+    false
+}
+
+/// `true` if the text declares an entity whose value contains markup.
+///
+/// Deliberately not a tokenizer: *every* occurrence of the bytes `<!ENTITY`
+/// is inspected, wherever it appears, and its quoted value is delimited the
+/// way `roxmltree` delimits it (up to the next matching quote). An entity
+/// declaration the XML parser honours always starts with those bytes, so
+/// this cannot miss one whatever surrounds it; at worst it refuses a
+/// document that merely quotes such a declaration in a comment.
+fn declares_markup_entity(xml: &str) -> bool {
+    const KEYWORD: &[u8] = b"<!ENTITY";
+    let b = xml.as_bytes();
+    let mut from = 0;
+    while let Some(at) = find_bytes(b, from, KEYWORD) {
+        let mut i = at + KEYWORD.len();
+        from = i;
+        let skip_spaces = |i: &mut usize| {
+            while b.get(*i).copied().is_some_and(is_xml_space) {
+                *i += 1;
             }
-            i = end + 1;
+        };
+        skip_spaces(&mut i);
+        if b.get(i) == Some(&b'%') {
+            i += 1;
+            skip_spaces(&mut i);
+        }
+        // The entity name: everything up to the next whitespace.
+        while b.get(i).is_some_and(|c| !is_xml_space(*c)) {
+            i += 1;
+        }
+        skip_spaces(&mut i);
+        let Some(&quote) = b.get(i).filter(|c| matches!(c, b'"' | b'\'')) else {
+            continue;
+        };
+        let start = i + 1;
+        let end = b[start..]
+            .iter()
+            .position(|c| *c == quote)
+            .map_or(b.len(), |p| start + p);
+        if contains_markup_start(&b[start..end]) {
+            return true;
         }
     }
     false
 }
+
+/// Verdict of [`scan_nesting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NestingScan {
+    /// Element nesting stays within the limit.
+    Within,
+    /// Elements are nested deeper than the limit.
+    TooDeep,
+    /// The text is not well-formed XML (the XML parser will reject it too).
+    Malformed,
+}
+
+/// Cursor over raw XML text for [`scan_nesting`]. Every method mirrors the
+/// `roxmltree` tokenizer function of the same purpose and returns `None`
+/// where that function would fail.
+struct XmlScanner<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl XmlScanner<'_> {
+    const fn at_end(&self) -> bool {
+        self.pos >= self.b.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, pat: &[u8]) -> bool {
+        self.b[self.pos.min(self.b.len())..].starts_with(pat)
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.peek().is_some_and(is_xml_space) {
+            self.pos += 1;
+        }
+    }
+
+    /// At least one whitespace byte, then any more.
+    fn consume_spaces(&mut self) -> Option<()> {
+        self.peek().filter(|c| is_xml_space(*c))?;
+        self.skip_spaces();
+        Some(())
+    }
+
+    fn consume_byte(&mut self, byte: u8) -> Option<()> {
+        (self.peek()? == byte).then(|| self.pos += 1)
+    }
+
+    /// Skip `prefix_len` bytes, then everything up to and including the
+    /// next occurrence of `terminator`.
+    fn skip_through(&mut self, prefix_len: usize, terminator: &[u8]) -> Option<()> {
+        let at = find_bytes(self.b, self.pos + prefix_len, terminator)?;
+        self.pos = at + terminator.len();
+        Some(())
+    }
+
+    /// Skip a name: a non-empty run of bytes that cannot end one. (The XML
+    /// parser is stricter; where it stops earlier it reports an error.)
+    fn skip_name(&mut self) -> Option<()> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| {
+            !is_xml_space(c) && !matches!(c, b'=' | b'/' | b'>' | b'<' | b'"' | b'\'' | b'[')
+        }) {
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(())
+    }
+
+    /// A quoted literal that runs to the matching quote.
+    fn skip_quoted(&mut self) -> Option<()> {
+        let quote = self.peek().filter(|c| matches!(c, b'"' | b'\''))?;
+        self.pos += 1;
+        self.skip_through(0, &[quote])
+    }
+
+    /// `Name Eq AttValue`; the value may not contain `<`.
+    fn skip_attribute(&mut self) -> Option<()> {
+        self.skip_name()?;
+        self.skip_spaces();
+        self.consume_byte(b'=')?;
+        self.skip_spaces();
+        let quote = self.peek().filter(|c| matches!(c, b'"' | b'\''))?;
+        self.pos += 1;
+        while let Some(c) = self.peek() {
+            if c == quote {
+                self.pos += 1;
+                return Some(());
+            }
+            if c == b'<' {
+                return None;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn skip_comment(&mut self) -> Option<()> {
+        self.skip_through(4, b"-->")
+    }
+
+    fn skip_pi(&mut self) -> Option<()> {
+        self.skip_through(2, b"?>")
+    }
+
+    /// `Misc*`: whitespace, comments and processing instructions.
+    fn skip_misc(&mut self) -> Option<()> {
+        loop {
+            self.skip_spaces();
+            if self.starts_with(b"<!--") {
+                self.skip_comment()?;
+            } else if self.starts_with(b"<?") {
+                self.skip_pi()?;
+            } else {
+                return Some(());
+            }
+        }
+    }
+
+    /// `<?xml version=… encoding=… standalone=… ?>`.
+    fn skip_xml_declaration(&mut self) -> Option<()> {
+        self.pos += 5;
+        loop {
+            self.skip_spaces();
+            if self.starts_with(b"?>") {
+                self.pos += 2;
+                return Some(());
+            }
+            self.skip_attribute()?;
+        }
+    }
+
+    /// `'SYSTEM' S literal | 'PUBLIC' S literal S literal`, if present.
+    fn skip_external_id(&mut self) -> Option<bool> {
+        let public = self.starts_with(b"PUBLIC");
+        if !public && !self.starts_with(b"SYSTEM") {
+            return Some(false);
+        }
+        self.pos += 6;
+        self.consume_spaces()?;
+        self.skip_quoted()?;
+        if public {
+            self.consume_spaces()?;
+            self.skip_quoted()?;
+        }
+        Some(true)
+    }
+
+    /// `<!ENTITY …>`: only here is a quoted value honoured inside the
+    /// internal subset.
+    fn skip_entity_declaration(&mut self) -> Option<()> {
+        self.pos += 8;
+        self.consume_spaces()?;
+        let general = if self.peek() == Some(b'%') {
+            self.pos += 1;
+            self.consume_spaces()?;
+            false
+        } else {
+            true
+        };
+        self.skip_name()?;
+        self.consume_spaces()?;
+        if matches!(self.peek()?, b'"' | b'\'') {
+            self.skip_quoted()?;
+        } else {
+            if !self.skip_external_id()? {
+                return None;
+            }
+            if general {
+                self.skip_spaces();
+                if self.starts_with(b"NDATA") {
+                    self.pos += 5;
+                    self.consume_spaces()?;
+                    self.skip_name()?;
+                }
+            }
+        }
+        self.skip_spaces();
+        self.consume_byte(b'>')
+    }
+
+    /// `<!DOCTYPE …>` including an internal subset. Element, attribute-list
+    /// and notation declarations end at the first `>`, quotes or not.
+    fn skip_doctype(&mut self) -> Option<()> {
+        self.pos += 9;
+        self.consume_spaces()?;
+        self.skip_name()?;
+        self.skip_spaces();
+        self.skip_external_id()?;
+        self.skip_spaces();
+        if self.peek()? == b'>' {
+            self.pos += 1;
+            return Some(());
+        }
+        self.consume_byte(b'[')?;
+        loop {
+            self.skip_spaces();
+            if self.starts_with(b"<!ENTITY") {
+                self.skip_entity_declaration()?;
+            } else if self.starts_with(b"<!--") {
+                self.skip_comment()?;
+            } else if self.starts_with(b"<?") {
+                self.skip_pi()?;
+            } else if self.starts_with(b"]") {
+                self.pos += 1;
+                self.skip_spaces();
+                return self.consume_byte(b'>');
+            } else if self.starts_with(b"<!ELEMENT")
+                || self.starts_with(b"<!ATTLIST")
+                || self.starts_with(b"<!NOTATION")
+            {
+                self.skip_through(0, b">")?;
+            } else {
+                return None;
+            }
+        }
+    }
+
+    /// A start tag, positioned on its `<`. `Some(true)` if it opens an
+    /// element (`<a …>`), `Some(false)` if it is empty (`<a …/>`).
+    fn skip_start_tag(&mut self) -> Option<bool> {
+        self.pos += 1;
+        self.skip_name()?;
+        loop {
+            let had_space = self.peek().is_some_and(is_xml_space);
+            self.skip_spaces();
+            match self.peek()? {
+                b'/' => {
+                    self.pos += 1;
+                    self.consume_byte(b'>')?;
+                    return Some(false);
+                }
+                b'>' => {
+                    self.pos += 1;
+                    return Some(true);
+                }
+                _ if had_space => self.skip_attribute()?,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The root element and everything in it. `Some(true)` if the nesting
+    /// exceeds `limit`.
+    fn scan_root(&mut self, limit: usize) -> Option<bool> {
+        let mut depth = usize::from(self.skip_start_tag()?);
+        while depth > 0 {
+            if depth > limit {
+                return Some(true);
+            }
+            // Character data up to the next markup.
+            self.pos = find_bytes(self.b, self.pos, b"<")?;
+            if self.starts_with(b"<!--") {
+                self.skip_comment()?;
+            } else if self.starts_with(b"<![CDATA[") {
+                self.skip_through(9, b"]]>")?;
+            } else if self.starts_with(b"<!") {
+                return None;
+            } else if self.starts_with(b"<?") {
+                self.skip_pi()?;
+            } else if self.starts_with(b"</") {
+                self.skip_through(2, b">")?;
+                depth -= 1;
+            } else if self.skip_start_tag()? {
+                depth += 1;
+            }
+        }
+        Some(false)
+    }
+
+    /// `prolog element Misc*`. `Some(true)` if the nesting exceeds `limit`.
+    fn scan_document(&mut self, limit: usize) -> Option<bool> {
+        if self.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.pos += 3;
+        }
+        if self.starts_with(b"<?xml ") {
+            self.skip_xml_declaration()?;
+        }
+        self.skip_misc()?;
+        if self.starts_with(b"<!DOCTYPE") {
+            self.skip_doctype()?;
+            self.skip_misc()?;
+        }
+        if self.peek()? != b'<' {
+            return None;
+        }
+        if self.scan_root(limit)? {
+            return Some(true);
+        }
+        self.skip_misc()?;
+        self.at_end().then_some(false)
+    }
+}
+
+/// Pre-scan of raw XML text: how deep do its elements nest (the root
+/// element is depth 1) relative to `limit`?
+///
+/// Follows the grammar `roxmltree` implements — the XML declaration,
+/// comments, CDATA sections, processing instructions, quoted attribute
+/// values and every DOCTYPE declaration end exactly where that parser ends
+/// them — so the two agree on which `<` opens an element. It relies on
+/// entity values holding no markup, which [`declares_markup_entity`]
+/// establishes first.
+fn scan_nesting(xml: &str, limit: usize) -> NestingScan {
+    let mut scanner = XmlScanner {
+        b: xml.as_bytes(),
+        pos: 0,
+    };
+    match scanner.scan_document(limit) {
+        Some(true) => NestingScan::TooDeep,
+        Some(false) => NestingScan::Within,
+        None => NestingScan::Malformed,
+    }
+}
+
+/// Attribute (in `SvgNode::attributes`) under which a gradient node keeps
+/// the `href` of the gradient it inherits its stops from.
+pub(crate) const GRADIENT_HREF_ATTR: &str = "href";
 
 /// Internal root-node attribute holding a percentage root `width` verbatim.
 pub(crate) const ROOT_WIDTH_PERCENT_ATTR: &str = "__width";
@@ -335,6 +720,31 @@ fn collect_text(node: roxmltree::Node) -> String {
     out
 }
 
+/// Text content of a `<text>` element as it is rendered: like
+/// [`collect_text`], but without the content of descriptive children
+/// (`<title>`, `<desc>`, `<metadata>`), which is never drawn.
+fn collect_rendered_text(node: roxmltree::Node) -> String {
+    let is_descriptive = |n: &roxmltree::Node| {
+        n.is_element() && matches!(n.tag_name().name(), "title" | "desc" | "metadata")
+    };
+    let mut out = String::new();
+    for desc in node.descendants() {
+        if !desc.is_text() {
+            continue;
+        }
+        let hidden = desc
+            .ancestors()
+            .take_while(|a| *a != node)
+            .any(|a| is_descriptive(&a));
+        if !hidden {
+            if let Some(t) = desc.text() {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
 /// Build an `SvgNode` from a roxmltree element. Returns `None` for text or
 /// non-element nodes at the position being iterated. Stop elements are
 /// handled by their parent gradient builder and are skipped here.
@@ -386,7 +796,8 @@ fn build_node(
     if tag == "style" {
         let css_text = collect_text(xml_node);
         let parsed = Stylesheet::parse(&css_text);
-        stylesheet.rules.extend(parsed.rules);
+        let room = crate::css::MAX_STYLESHEET_RULES.saturating_sub(stylesheet.rules.len());
+        stylesheet.rules.extend(parsed.rules.into_iter().take(room));
 
         let mut node = SvgNode::new(SvgNodeKind::Unknown("style".to_string()));
         apply_common_attrs(&mut node, &attrs);
@@ -460,11 +871,16 @@ fn build_node(
             // Default XML whitespace handling: collapse runs of whitespace
             // (including the newlines/indentation of pretty-printed source)
             // to single spaces and trim, unless `xml:space="preserve"`.
-            let raw = collect_text(xml_node);
+            // Only XML whitespace collapses: a no-break space (U+00A0) is
+            // content.
+            let raw = collect_rendered_text(xml_node);
             let content = if attrs.get("xml:space").is_some_and(|v| v == "preserve") {
                 raw
             } else {
-                raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                raw.split([' ', '\t', '\n', '\r'])
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
             };
             SvgNode::new(SvgNodeKind::Text(SvgText {
                 x: hlen("x", "0"),
@@ -562,6 +978,18 @@ fn build_node(
     };
 
     apply_common_attrs(&mut node, &attrs);
+
+    // A gradient may name a template gradient to take its stops from
+    // (`href`, or the SVG 1.1 `xlink:href`); the renderer resolves it.
+    if matches!(
+        node.kind,
+        SvgNodeKind::LinearGradient(_) | SvgNodeKind::RadialGradient(_)
+    ) {
+        if let Some(href) = attrs.get("href").or_else(|| attrs.get("xlink:href")) {
+            node.attributes
+                .insert(GRADIENT_HREF_ATTR.to_string(), href.clone());
+        }
+    }
 
     // `<use x y>` applies an additional translate after the element's own
     // transform, before rendering the referenced content (SkSVGUse).
@@ -1734,13 +2162,167 @@ mod tests {
     fn test_nesting_prescan_tokenizes_like_the_parser() {
         // Comments, CDATA, PIs and quoted `>` do not open elements.
         let doc = "<a><b/><c x='>' y=\"/>\"></c><!-- <d><d> --><![CDATA[<e><e>]]><?p <f>?></a>";
-        assert!(!exceeds_nesting_limit(doc, 2));
-        assert!(exceeds_nesting_limit(doc, 1));
+        assert_eq!(scan_nesting(doc, 2), NestingScan::Within);
+        assert_eq!(scan_nesting(doc, 1), NestingScan::TooDeep);
         // A DOCTYPE with an internal subset (and an apostrophe in a
         // comment) is skipped as a unit.
         let doc = "<!DOCTYPE svg [<!-- don't --><!ENTITY a \"x > y\">]><svg><g/></svg>";
-        assert!(!exceeds_nesting_limit(doc, 1));
-        assert!(exceeds_nesting_limit("<!DOCTYPE svg [<!ENTITY a 'x'>", 100));
+        assert_eq!(scan_nesting(doc, 1), NestingScan::Within);
+        assert_eq!(scan_nesting(doc, 0), NestingScan::TooDeep);
+        // Anything the XML parser would reject is reported as malformed,
+        // never as "within the limit".
+        for bad in [
+            "<!DOCTYPE svg [<!ENTITY a 'x'>",
+            "<a><b></a",
+            "<a x=1/>",
+            "<a><!x></a>",
+            "<a/><b/>",
+            "",
+        ] {
+            assert_eq!(scan_nesting(bad, 100), NestingScan::Malformed, "{bad:?}");
+        }
+        // The XML declaration and a BOM are part of the prolog.
+        let doc = "\u{FEFF}<?xml version=\"1.0\" encoding='UTF-8'?>\n<!-- c --><a><b/></a>\n";
+        assert_eq!(scan_nesting(doc, 1), NestingScan::Within);
+    }
+
+    #[test]
+    fn test_markup_entity_detection() {
+        assert!(declares_markup_entity(
+            "<!DOCTYPE s [<!ENTITY a \"<g>\">]><s/>"
+        ));
+        assert!(declares_markup_entity(
+            "<!DOCTYPE s [<!ENTITY a '<\u{e9}>'>]><s/>"
+        ));
+        assert!(declares_markup_entity(
+            "<!DOCTYPE s [<!ENTITY % a \"x<\">]><s/>"
+        ));
+        // Character references to `<`, decimal and hexadecimal.
+        for reference in ["&#60;", "&#060;", "&#x3c;", "&#x3C;", "&#x003c;"] {
+            let doc = format!("<!DOCTYPE s [<!ENTITY a \"{reference}g>\">]><s/>");
+            assert!(declares_markup_entity(&doc), "{reference}");
+        }
+        // Ordinary entities (Illustrator namespaces, text) are fine.
+        assert!(!declares_markup_entity(
+            "<!DOCTYPE s [<!ENTITY ns \"http://x/&#38;y\"><!ENTITY t 'a &gt; b &#62; c'>]><s a=\"&ns;\"/>"
+        ));
+        assert!(!declares_markup_entity("<s/>"));
+    }
+
+    /// `n` nested elements named `é` (a non-ASCII XML name).
+    fn nested_non_ascii(n: usize) -> (String, String) {
+        ("<\u{e9}>".repeat(n), "</\u{e9}>".repeat(n))
+    }
+
+    #[test]
+    fn test_entity_markup_with_non_ascii_names_rejected() {
+        // The old pre-scan only counted `<` followed by an ASCII letter in
+        // entity values, so this reached the recursive XML parser and
+        // overflowed its stack.
+        let (open, close) = nested_non_ascii(20_000);
+        let svg = format!("<!DOCTYPE svg [<!ENTITY a \"{open}{close}\">]><svg>&a;</svg>");
+        assert!(matches!(parse_svg(&svg), Err(SvgError::Unsupported(_))));
+        // Even a single element in an entity value is refused.
+        let svg = "<!DOCTYPE svg [<!ENTITY a \"<g/>\">]><svg>&a;</svg>";
+        assert!(matches!(parse_svg(svg), Err(SvgError::Unsupported(_))));
+    }
+
+    #[test]
+    fn test_doctype_quote_desync_rejected() {
+        // A lone quote in a declaration the XML parser ends at the first
+        // `>` (or in a PI) used to make the pre-scan swallow the whole
+        // document body as part of the DOCTYPE.
+        let (open, close) = nested_non_ascii(20_000);
+        for decl in ["<!ELEMENT x '>", "<?p ' ?>", "<!ATTLIST x y CDATA \">"] {
+            let svg = format!("<!DOCTYPE svg [{decl}]><svg>{open}{close}</svg><!-- '\"] -->");
+            assert_eq!(
+                scan_nesting(&svg, MAX_NESTING_DEPTH + 1),
+                NestingScan::TooDeep,
+                "{decl}"
+            );
+            assert!(
+                matches!(parse_svg(&svg), Err(SvgError::Unsupported(_))),
+                "{decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_doctype_with_apostrophe_in_pi_accepted() {
+        // Formerly rejected as "too deeply nested".
+        let svg = "<!DOCTYPE svg [<?p it's ?><!ENTITY ns \"http://x\"><!ELEMENT x (#PCDATA)>]>\
+                   <svg xmlns=\"http://www.w3.org/2000/svg\"><rect id=\"&ns;\" width=\"1\" height=\"1\"/></svg>";
+        let dom = parse_svg(svg).expect("legitimate DOCTYPE must parse");
+        assert_eq!(dom.root.children.len(), 1);
+        assert_eq!(dom.root.children[0].id.as_deref(), Some("http://x"));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_parser_thread_survives_unscanned_deep_document() {
+        // The backstop: even with the pre-scan bypassed entirely, nesting
+        // far beyond the limit must come back as an error from the parser
+        // thread (whose stack is sized for the tag count), not abort.
+        let n = PARSER_STACK_MAX_LEVELS - 8;
+        let svg = format!("<svg>{}{}</svg>", "<g>".repeat(n), "</g>".repeat(n));
+        assert!(matches!(
+            parse_document_guarded(&svg, false),
+            Err(SvgError::Unsupported(_))
+        ));
+        assert_eq!(
+            parser_stack_size("<svg/>"),
+            PARSER_STACK_BASE + 2 * MAX_NESTING_DEPTH * PARSER_STACK_PER_LEVEL
+        );
+    }
+
+    #[test]
+    fn test_malformed_xml_still_reports_xml_error() {
+        for bad in ["<svg><g></svg>", "<svg", "not xml", "<svg/><svg/>"] {
+            assert!(
+                matches!(parse_svg(bad), Err(SvgError::XmlError(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_text_keeps_no_break_spaces_and_skips_descriptions() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\">\
+            <text> A&#160;&#160;B \n C </text>\
+            <text><title>tooltip</title>Shown<desc>hidden</desc> <tspan>too</tspan></text>\
+            </svg>";
+        let dom = parse_svg(svg).unwrap();
+        let contents: Vec<&str> = dom
+            .root
+            .children
+            .iter()
+            .map(|n| match &n.kind {
+                SvgNodeKind::Text(t) => t.content.as_str(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(contents, vec!["A\u{a0}\u{a0}B C", "Shown too"]);
+    }
+
+    #[test]
+    fn test_gradient_href_recorded() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <linearGradient id="a"><stop offset="0" stop-color="red"/></linearGradient>
+            <linearGradient id="b" xlink:href="#a"/>
+            <radialGradient id="c" href="#b"/>
+        </svg>"##;
+        let dom = parse_svg(svg).unwrap();
+        let href = |id: &str| {
+            dom.root
+                .find_by_id(id)
+                .unwrap()
+                .attributes
+                .get(GRADIENT_HREF_ATTR)
+                .cloned()
+        };
+        assert_eq!(href("a"), None);
+        assert_eq!(href("b").as_deref(), Some("#a"));
+        assert_eq!(href("c").as_deref(), Some("#b"));
     }
 
     #[test]

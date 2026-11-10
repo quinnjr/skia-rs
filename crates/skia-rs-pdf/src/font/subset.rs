@@ -144,10 +144,12 @@ pub fn validate_truetype(data: &[u8]) -> Result<(), SubsetError> {
 /// would require re-hashing the entire output file.
 ///
 /// The input is treated as untrusted: every offset is bounds-checked with
-/// overflow-safe arithmetic, and fonts whose table directory is implausible
+/// overflow-safe arithmetic. Fonts whose table directory is implausible
 /// (too many records, duplicate tags, overlapping bodies, bodies inside the
-/// directory) are rejected so the output can never be larger than the
-/// input plus alignment padding.
+/// directory) are rejected, and so are fonts whose `loca` offsets decrease
+/// or point past the end of `glyf` — with monotonic offsets no two glyphs
+/// share bytes, so the rebuilt `glyf` (and with it the output) can never be
+/// larger than the input plus alignment padding.
 pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u8>, SubsetError> {
     let face = read_face(data)?;
     check_subsettable(&face)?;
@@ -158,6 +160,7 @@ pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u
     if glyf_offsets.len() != core.num_glyphs + 1 {
         return Err(SubsetError::Malformed("loca length mismatch"));
     }
+    check_loca(core.glyf, &glyf_offsets)?;
 
     // Compute the transitive closure of used glyphs — composite glyphs pull
     // in their components. Always include glyph 0 (.notdef).
@@ -334,6 +337,29 @@ fn parse_loca(loca: &[u8], long: bool, num_glyphs: usize) -> Result<Vec<u32>, Su
     Ok(out)
 }
 
+/// Require `loca` offsets to be non-decreasing and inside `glyf`.
+///
+/// A valid font always satisfies this. One that does not can make many
+/// glyphs alias the same bytes, so that keeping them multiplies the data:
+/// a few hundred kilobytes of font used to expand to gigabytes.
+fn check_loca(glyf: &[u8], offsets: &[u32]) -> Result<(), SubsetError> {
+    if offsets.windows(2).any(|pair| pair[0] > pair[1]) {
+        return Err(SubsetError::Malformed("loca offsets are not monotonic"));
+    }
+    let in_range = offsets
+        .last()
+        .is_none_or(|&last| usize::try_from(last).is_ok_and(|last| last <= glyf.len()));
+    if !in_range {
+        return Err(SubsetError::Malformed("loca offsets exceed the glyf table"));
+    }
+    Ok(())
+}
+
+/// Maximum nesting of composite glyphs followed when collecting components.
+/// Fonts declare their own limit in `maxp.maxComponentDepth`, in practice a
+/// single digit; rasterizers refuse deeper nesting.
+const MAX_COMPOSITE_DEPTH: usize = 64;
+
 /// Byte range of glyph `gid` inside `glyf`, or `None` when the glyph is
 /// empty or its `loca` entries are out of range / non-monotonic.
 fn glyph_range(glyf: &[u8], offsets: &[u32], gid: usize) -> Option<std::ops::Range<usize>> {
@@ -349,61 +375,53 @@ const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 
-/// Walk the `keep` set and add component glyphs that any composite glyph
-/// in the set references. Iterates to a fixed point so that composite
-/// chains (glyph A refs B which refs C) are fully captured.
+/// Add to `keep` the component glyphs referenced — directly or through
+/// further composites — by the composite glyphs already in it.
+///
+/// Each glyph is visited once (a worklist, not repeated passes over the
+/// whole set), and components nested deeper than [`MAX_COMPOSITE_DEPTH`]
+/// below a glyph of the original set are not followed, so the work is
+/// bounded by the size of `glyf` whatever the font claims.
 fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num_glyphs: u16) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let snapshot: Vec<u16> = keep.iter().copied().collect();
-        for gid in snapshot {
-            let Some(range) = glyph_range(glyf, offsets, usize::from(gid)) else {
-                continue;
+    let mut pending: Vec<(u16, usize)> = keep.iter().map(|&gid| (gid, 0)).collect();
+    while let Some((gid, depth)) = pending.pop() {
+        let Some(range) = glyph_range(glyf, offsets, usize::from(gid)) else {
+            continue;
+        };
+        let body = &glyf[range];
+        // numberOfContours (i16) at offset 0. Negative = composite.
+        if body.len() < 10 || read_i16_be(body, 0) >= 0 {
+            continue;
+        }
+
+        // Walk composite components starting after the 10-byte header
+        // (numberOfContours + xMin/yMin/xMax/yMax).
+        let mut cursor = 10;
+        while cursor + 4 <= body.len() {
+            let flags = read_u16_be(body, cursor);
+            let child_gid = read_u16_be(body, cursor + 2);
+            cursor += 4;
+
+            if child_gid < num_glyphs && depth < MAX_COMPOSITE_DEPTH && keep.insert(child_gid) {
+                pending.push((child_gid, depth + 1));
+            }
+
+            // Skip over argument payload.
+            cursor += if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+                4
+            } else {
+                2
             };
-            let body = &glyf[range];
-            // numberOfContours (i16) at offset 0. Negative = composite.
-            if body.len() < 10 {
-                continue;
-            }
-            let num_contours = read_i16_be(body, 0);
-            if num_contours >= 0 {
-                continue;
-            }
-
-            // Walk composite components starting after the 10-byte header
-            // (numberOfContours + xMin/yMin/xMax/yMax).
-            let mut cursor = 10;
-            loop {
-                if cursor + 4 > body.len() {
-                    break;
-                }
-                let flags = read_u16_be(body, cursor);
-                let child_gid = read_u16_be(body, cursor + 2);
+            if flags & WE_HAVE_A_SCALE != 0 {
+                cursor += 2;
+            } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
                 cursor += 4;
+            } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
+                cursor += 8;
+            }
 
-                if child_gid < num_glyphs && !keep.contains(&child_gid) {
-                    keep.insert(child_gid);
-                    changed = true;
-                }
-
-                // Skip over argument payload.
-                cursor += if flags & ARG_1_AND_2_ARE_WORDS != 0 {
-                    4
-                } else {
-                    2
-                };
-                if flags & WE_HAVE_A_SCALE != 0 {
-                    cursor += 2;
-                } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
-                    cursor += 4;
-                } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
-                    cursor += 8;
-                }
-
-                if flags & MORE_COMPONENTS == 0 {
-                    break;
-                }
+            if flags & MORE_COMPONENTS == 0 {
+                break;
             }
         }
     }
@@ -411,9 +429,11 @@ fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num
 
 /// Rebuild the glyf and loca tables retaining only glyphs in `keep`.
 ///
-/// Fails (rather than clamping) when the rebuilt `glyf` no longer fits the
+/// Fails (rather than clamping or growing) when the rebuilt `glyf` would
+/// exceed the source `glyf` plus per-glyph padding, or no longer fit the
 /// source font's `loca` format — only possible for malformed fonts whose
-/// `loca` entries overlap, so kept glyphs duplicate data.
+/// `loca` entries overlap, so kept glyphs duplicate data. (`subset_truetype`
+/// rejects such fonts up front; this is the second line of defence.)
 fn rebuild_glyf_and_loca(
     glyf: &[u8],
     offsets: &[u32],
@@ -424,13 +444,15 @@ fn rebuild_glyf_and_loca(
 
     let num_glyphs = offsets.len().saturating_sub(1);
     // Kept glyphs can only duplicate data when loca entries overlap; cap the
-    // rebuilt table at what the loca format can address so a hostile loca
-    // cannot make the output grow without bound.
-    let max_len: usize = if long_loca {
+    // rebuilt table at the size of the source (plus one padding byte per
+    // glyph) and at what the loca format can address, so a hostile loca
+    // cannot make the output grow.
+    let format_max: usize = if long_loca {
         usize::try_from(u32::MAX).unwrap_or(usize::MAX)
     } else {
         usize::from(u16::MAX) * 2
     };
+    let max_len = format_max.min(glyf.len().saturating_add(num_glyphs));
     let mut new_glyf: Vec<u8> = Vec::with_capacity(glyf.len());
     let mut new_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
     new_offsets.push(0);
@@ -775,15 +797,166 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_fails_instead_of_clamping_short_loca() {
+    fn rebuild_fails_instead_of_duplicating_aliased_glyphs() {
         // Non-monotonic loca: glyphs 0 and 2 both cover the same 70 KB, so
-        // keeping both needs 140 KB — more than a short loca can address.
+        // keeping both would emit 140 KB from a 70 KB table.
         let glyf = vec![0u8; 70_000];
         let offsets = [0u32, 70_000, 0, 70_000];
         let keep: BTreeSet<u16> = [0u16, 2].into_iter().collect();
         assert!(rebuild_glyf_and_loca(&glyf, &offsets, &keep, false).is_err());
-        // The same data fits a long loca.
-        assert!(rebuild_glyf_and_loca(&glyf, &offsets, &keep, true).is_ok());
+        // A long loca could address the duplicate, but it is still refused.
+        assert!(rebuild_glyf_and_loca(&glyf, &offsets, &keep, true).is_err());
+        // Keeping just one of them is the whole table, which is fine.
+        let one: BTreeSet<u16> = std::iter::once(0u16).collect();
+        let (new_glyf, _) = rebuild_glyf_and_loca(&glyf, &offsets, &one, true).unwrap();
+        assert_eq!(new_glyf.len(), 70_000);
+    }
+
+    /// A long-loca font with `loca` and `glyf` as given (plus the `head`,
+    /// `hhea`, `hmtx` and `maxp` tables `ttf-parser` insists on).
+    fn font_with_glyphs(loca: &[u32], glyf: &[u8]) -> Vec<u8> {
+        let num_glyphs = u16::try_from(loca.len() - 1).unwrap();
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let hmtx = vec![0u8; 4 + 2 * (usize::from(num_glyphs) - 1)];
+        let mut maxp = vec![0, 0, 0x50, 0, 0, 0];
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let loca_bytes: Vec<u8> = loca.iter().flat_map(|o| o.to_be_bytes()).collect();
+
+        let mut tables: Vec<(Tag, Vec<u8>)> = vec![
+            (*b"glyf", glyf.to_vec()),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca_bytes),
+            (*b"maxp", maxp),
+        ];
+        let mut records: Vec<RawRecord> = Vec::new();
+        let mut payload: Vec<u8> = Vec::new();
+        let directory = 12 + tables.len() * 16;
+        for (tag, body) in &mut tables {
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            records.push((
+                *tag,
+                u32::try_from(directory + payload.len()).unwrap(),
+                u32::try_from(body.len()).unwrap(),
+            ));
+            payload.extend_from_slice(body);
+        }
+        raw_sfnt(&records, &payload)
+    }
+
+    /// A composite glyph (16 bytes) whose single component is `child`.
+    fn composite_referencing(child: u16) -> [u8; 16] {
+        let mut glyph = [0u8; 16];
+        glyph[0..2].copy_from_slice(&(-1i16).to_be_bytes());
+        glyph[12..14].copy_from_slice(&child.to_be_bytes());
+        glyph
+    }
+
+    #[test]
+    fn subset_rejects_aliasing_loca() {
+        // Glyph 0 is a composite naming every even glyph, and every even
+        // glyph's loca range is the whole glyf table: 72 KB of font used to
+        // subset to 96 MB (and a 360 KB one to 2.4 GB).
+        let components: u16 = 4000;
+        let mut glyf = vec![0u8; 10];
+        glyf[0..2].copy_from_slice(&(-1i16).to_be_bytes());
+        for c in 0..components {
+            let flags: u16 = if c + 1 < components { 0x0020 } else { 0 };
+            glyf.extend_from_slice(&flags.to_be_bytes());
+            glyf.extend_from_slice(&((c + 1) * 2).to_be_bytes());
+            glyf.extend_from_slice(&[0, 0]);
+        }
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+        let whole = u32::try_from(glyf.len()).unwrap();
+        let num_glyphs = usize::from(components) * 2 + 2;
+        let loca: Vec<u32> = (0..=num_glyphs)
+            .map(|i| if i % 2 == 0 { 0 } else { whole })
+            .collect();
+        let font = font_with_glyphs(&loca, &glyf);
+        assert!(font.len() < 80_000);
+        validate_truetype(&font).expect("the table directory itself is sound");
+
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SubsetError::Malformed("loca offsets are not monotonic")
+            ),
+            "unexpected error: {err}"
+        );
+
+        // An offset past the end of glyf is rejected too.
+        let font = font_with_glyphs(&[0, 16, 4096], &[0u8; 16]);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SubsetError::Malformed("loca offsets exceed the glyf table")
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subset_output_never_exceeds_input() {
+        // A well-formed font with a composite: glyph 0 -> 1 -> 2 (simple).
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&composite_referencing(1));
+        glyf.extend_from_slice(&composite_referencing(2));
+        glyf.extend_from_slice(&[0u8; 32]);
+        glyf.extend_from_slice(&[0u8; 64]); // glyph 3, unused
+        let font = font_with_glyphs(&[0, 16, 32, 64, 128], &glyf);
+        let out = subset_truetype(&font, &BTreeSet::new()).expect("subset");
+        assert_eq!(out.len(), font.len() - 64, "only glyph 3 is dropped");
+        ttf_parser::Face::parse(&out, 0).expect("subset parses");
+    }
+
+    #[test]
+    fn composite_chain_is_expanded_once_with_a_depth_cap() {
+        use std::time::{Duration, Instant};
+        // Glyph g is a composite of glyph g + 1: a 60 000-link chain from
+        // .notdef. The fixed-point loop used to rescan the whole keep-set
+        // once per link (8 s for 20 000 links in an optimised build).
+        let links: u16 = 60_000;
+        let mut glyf = Vec::with_capacity(usize::from(links) * 16);
+        let mut offsets: Vec<u32> = vec![0];
+        for g in 0..links {
+            glyf.extend_from_slice(&composite_referencing(g + 1));
+            offsets.push(u32::try_from(glyf.len()).unwrap());
+        }
+        offsets.push(u32::try_from(glyf.len()).unwrap());
+
+        let start = Instant::now();
+        let mut keep: BTreeSet<u16> = std::iter::once(0u16).collect();
+        expand_composites(&glyf, &offsets, &mut keep, links + 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        // The chain is followed MAX_COMPOSITE_DEPTH links deep and no more.
+        let expected: Vec<u16> = (0..=u16::try_from(MAX_COMPOSITE_DEPTH).unwrap()).collect();
+        assert_eq!(keep.into_iter().collect::<Vec<_>>(), expected);
+
+        // A cycle (0 -> 1 -> 0) terminates, and a shallow tree is complete.
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&composite_referencing(1));
+        glyf.extend_from_slice(&composite_referencing(0));
+        let mut keep: BTreeSet<u16> = std::iter::once(0u16).collect();
+        expand_composites(&glyf, &[0, 16, 32], &mut keep, 2);
+        assert_eq!(keep.into_iter().collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]

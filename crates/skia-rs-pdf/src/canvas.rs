@@ -97,6 +97,11 @@ impl Default for GraphicsState {
     }
 }
 
+/// `GraphicsState::applied_alpha` value meaning "not known": it equals no
+/// [`alpha_key`], so the next drawing operation always selects a complete
+/// `ExtGState`.
+const UNKNOWN_ALPHA: i32 = -1;
+
 /// Quantise an alpha to thousandths — the precision `ExtGState` dictionaries
 /// are written with — for change detection.
 fn alpha_key(alpha: Scalar) -> i32 {
@@ -748,12 +753,20 @@ impl<'a> PdfCanvas<'a> {
     /// Any alpha or blend mode the state carries becomes the canvas-level
     /// alpha / blend mode, exactly as if set through
     /// [`set_alpha`](Self::set_alpha) / [`set_blend_mode`](Self::set_blend_mode).
+    /// A state that sets only one of the fill / stroke alphas (or two
+    /// different ones) leaves the two out of step; the next drawing
+    /// operation then selects a complete state again, so neither alpha is
+    /// left over from before.
     /// Returns `false` (and emits nothing) if `index` names no state.
     pub fn use_ext_gstate(&mut self, index: usize) -> bool {
         let Some(gs) = self.transparency.ext_gstates().get(index) else {
             return false;
         };
         let alpha = gs.fill_alpha.or(gs.stroke_alpha);
+        let uniform = match (gs.fill_alpha, gs.stroke_alpha) {
+            (Some(fill), Some(stroke)) => alpha_key(fill) == alpha_key(stroke),
+            _ => false,
+        };
         let blend = gs.blend_mode;
         self.used_ext_gstates.insert(index);
         self.write_op(&format!("/GS{} gs\n", index + 1));
@@ -765,7 +778,10 @@ impl<'a> PdfCanvas<'a> {
                 1.0
             };
             state.user_alpha = a;
-            state.applied_alpha = alpha_key(a);
+            // The tracker holds one alpha for both `/ca` and `/CA`; when the
+            // state did not set them to the same value it no longer knows
+            // what is in effect.
+            state.applied_alpha = if uniform { alpha_key(a) } else { UNKNOWN_ALPHA };
         }
         if let Some(mode) = blend {
             state.user_blend = mode;
@@ -1578,5 +1594,49 @@ mod tests {
     fn test_utf16be_hex() {
         assert_eq!(utf16be_hex("A"), "FEFF0041");
         assert_eq!(utf16be_hex("é"), "FEFF00E9");
+    }
+
+    #[test]
+    fn use_ext_gstate_with_one_alpha_does_not_leave_the_other_stale() {
+        let mut fonts = PdfFontManager::new();
+        let mut images = PdfImageManager::new();
+        let mut transparency = TransparencyManager::new();
+        // Sets `/ca` only: `/CA` keeps whatever it was (here: opaque).
+        let mut fill_only = ExtGraphicsState::default();
+        fill_only.set_fill_alpha(0.5);
+        let fill_only = transparency.add_ext_gstate(fill_only);
+
+        let content = {
+            let mut canvas =
+                PdfCanvas::new(100.0, 100.0, 1, &mut fonts, &mut images, &mut transparency);
+            canvas.set_alpha(0.5);
+            canvas.set_alpha(1.0);
+            assert!(canvas.use_ext_gstate(fill_only));
+            // Canvas alpha is now 0.5; the stroke must not be drawn with the
+            // opaque `/CA` that is still in the graphics state.
+            let mut stroke = Paint::new();
+            stroke.set_style(Style::Stroke);
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &stroke);
+            String::from_utf8(canvas.finish().content).unwrap()
+        };
+
+        let complete = transparency
+            .ext_gstates()
+            .iter()
+            .position(|gs| {
+                gs.fill_alpha == Some(0.5)
+                    && gs.stroke_alpha == Some(0.5)
+                    && gs.blend_mode == Some(PdfBlendMode::Normal)
+            })
+            .expect("a complete half-transparent state is registered");
+        let select_fill_only = format!("/GS{} gs\n", fill_only + 1);
+        let select_complete = format!("/GS{} gs\n", complete + 1);
+        let partial_at = content.find(&select_fill_only).expect("fill-only state");
+        let complete_at = content.rfind(&select_complete).expect("complete state");
+        let stroke_at = content.find("S\n").expect("stroke operator");
+        assert!(
+            partial_at < complete_at && complete_at < stroke_at,
+            "a complete state must be selected between the partial one and the stroke: {content}"
+        );
     }
 }

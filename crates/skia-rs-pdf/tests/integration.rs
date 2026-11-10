@@ -198,29 +198,41 @@ fn truetype_subset_length1_matches_stream_length() {
     let mut buf = Vec::new();
     doc.write_to(&mut buf).expect("write should succeed");
 
-    let s = String::from_utf8_lossy(&buf);
+    // The FontFile2 stream header is
+    // `<< /Length C /Length1 U /Filter /FlateDecode >>`: C is the size of
+    // the compressed stream data, U the size of the font once decoded.
+    let l1_pos = find_from(&buf, b"/Length1 ", 0).expect("FontFile2 must declare /Length1");
+    let (length1, _) = parse_uint(&buf[l1_pos + 9..]).expect("/Length1 value");
+    let dict_start = buf[..l1_pos]
+        .windows(2)
+        .rposition(|w| w == b"<<")
+        .expect("start of the FontFile2 dictionary");
+    let len_pos = find_from(&buf, b"/Length ", dict_start).expect("/Length");
+    assert!(len_pos < l1_pos, "/Length belongs to the same dictionary");
+    let (length, _) = parse_uint(&buf[len_pos + 8..]).expect("/Length value");
 
-    // Parse /Length1 from the FontFile2 stream header. We look for the
-    // "/Length1 " literal and read the unsigned integer that follows.
-    let l1_pos = s
-        .find("/Length1 ")
-        .expect("FontFile2 must declare /Length1");
-    let after = &s[l1_pos + "/Length1 ".len()..];
-    let end = after
-        .find(|c: char| !c.is_ascii_digit())
-        .expect("Length1 must be followed by a non-digit");
-    let length1: usize = after[..end].parse().expect("Length1 must be a valid u32");
-
-    // For a fixture this small (400 B, 2 glyphs) the subset is usually
-    // comparable. Assert only the invariant: never exceed the input.
+    let data_start = find_from(&buf, b"stream\n", l1_pos).expect("stream keyword") + 7;
+    let data = &buf[data_start..data_start + length];
     assert!(
-        length1 <= DEMO_TTF.len(),
-        "subset Length1 ({}) must not exceed full font size ({})",
-        length1,
-        DEMO_TTF.len()
+        buf[data_start + length..].starts_with(b"\nendstream"),
+        "/Length must be the exact size of the compressed data"
     );
-    // Sanity: Length1 is nonzero (we embedded *something*).
-    assert!(length1 > 0, "Length1 must be nonzero");
+
+    let mut font = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(data), &mut font)
+        .expect("FontFile2 data must be valid FlateDecode data");
+    assert_eq!(
+        font.len(),
+        length1,
+        "/Length1 must be the decoded size of the embedded font"
+    );
+    // demo.ttf is tiny and both its glyphs are kept, so the subset is the
+    // same size as the input give or take table padding — never larger.
+    assert!(length1 > 0 && length1 <= DEMO_TTF.len() + 16, "{length1}");
+    // And what was embedded is the font, still parseable, same glyph count.
+    let embedded = ttf_parser::Face::parse(&font, 0).expect("embedded font parses");
+    let original = ttf_parser::Face::parse(DEMO_TTF, 0).expect("demo.ttf parses");
+    assert_eq!(embedded.number_of_glyphs(), original.number_of_glyphs());
 }
 
 /// The subsetter strips glyph outlines for glyphs we didn't use. This
@@ -1390,4 +1402,141 @@ fn unbalanced_save_is_closed_in_the_written_page() {
     let s = String::from_utf8_lossy(&buf);
     assert_eq!(s.matches("q\n").count(), s.matches("Q\n").count());
     assert_eq!(s.matches("Q\n").count(), 2);
+}
+
+/// A minimal JPEG header announcing a 1x1 image with `components` channels.
+fn jpeg_header(components: u8) -> Vec<u8> {
+    let mut jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x14, 0x08, 0x00, 0x01, 0x00, 0x01,
+    ];
+    jpeg.push(components);
+    jpeg.extend_from_slice(&[0u8; 12]);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    jpeg
+}
+
+#[test]
+fn pdfa_rejects_device_cmyk_images() {
+    for level in [PdfALevel::A1b, PdfALevel::A2b] {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(level);
+        let cmyk = doc.images_mut().add_jpeg(1, 1, jpeg_header(4));
+        doc.images_mut().get_mut(cmyk).unwrap().interpolate = false;
+        add_page(&mut doc, |c| c.draw_image(cmyk, 0.0, 0.0, 10.0, 10.0));
+
+        let errors = doc
+            .validate_pdfa()
+            .expect_err("DeviceCMYK under an sRGB output intent");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].code,
+            skia_rs_pdf::PdfAErrorCode::UncalibratedColorSpace
+        );
+        assert_eq!(errors[0].location.as_deref(), Some("Image: 0"));
+        assert!(matches!(doc.to_bytes(), Err(PdfError::Validation(_))));
+    }
+
+    // The same JPEG as RGB is fine, and without PDF/A CMYK is written as is.
+    let mut doc = PdfDocument::new();
+    doc.set_pdfa_conformance(PdfALevel::A2b);
+    let rgb = doc.images_mut().add_jpeg(1, 1, jpeg_header(3));
+    doc.images_mut().get_mut(rgb).unwrap().interpolate = false;
+    add_page(&mut doc, |c| c.draw_image(rgb, 0.0, 0.0, 10.0, 10.0));
+    write_checked(&mut doc);
+
+    let mut doc = PdfDocument::new();
+    let cmyk = doc.images_mut().add_jpeg(1, 1, jpeg_header(4));
+    add_page(&mut doc, |c| c.draw_image(cmyk, 0.0, 0.0, 10.0, 10.0));
+    let buf = write_checked(&mut doc);
+    assert!(String::from_utf8_lossy(&buf).contains("/ColorSpace /DeviceCMYK"));
+}
+
+#[test]
+fn pdfa_checks_every_font_even_when_names_collide() {
+    // The standard Helvetica (not embedded) and an embedded TrueType font
+    // registered under the same name: the embedded one used to overwrite
+    // the other in the validation model, so the document passed.
+    for standard_first in [true, false] {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(PdfALevel::A2b);
+        let (standard, embedded) = if standard_first {
+            let standard = doc.fonts_mut().register_standard(StandardFont::Helvetica);
+            let embedded = doc
+                .fonts_mut()
+                .register_truetype("Helvetica", DEMO_TTF.to_vec());
+            (standard, embedded)
+        } else {
+            let embedded = doc
+                .fonts_mut()
+                .register_truetype("Helvetica", DEMO_TTF.to_vec());
+            let standard = doc.fonts_mut().register_standard(StandardFont::Helvetica);
+            (standard, embedded)
+        };
+        assert_ne!(standard, embedded);
+        add_page(&mut doc, |c| {
+            c.set_font(standard);
+            c.draw_text("x", 0.0, 10.0, 10.0, &Paint::new()).unwrap();
+        });
+
+        let errors = doc.validate_pdfa().expect_err("Helvetica is not embedded");
+        let unembedded = errors
+            .iter()
+            .filter(|e| e.code == skia_rs_pdf::PdfAErrorCode::FontNotEmbedded)
+            .count();
+        assert_eq!(unembedded, 1, "{errors:?}");
+        assert!(matches!(doc.to_bytes(), Err(PdfError::Validation(_))));
+    }
+}
+
+#[test]
+fn register_standard_never_returns_a_same_named_truetype_font() {
+    let mut doc = PdfDocument::new();
+    let embedded = doc
+        .fonts_mut()
+        .register_truetype("Helvetica", DEMO_TTF.to_vec());
+    let standard = doc.fonts_mut().register_standard(StandardFont::Helvetica);
+    assert_ne!(standard, embedded);
+    let font = doc.fonts_mut().get(standard).unwrap();
+    assert_eq!(font.font_type, skia_rs_pdf::PdfFontType::Type1);
+    assert!(!font.is_embedded());
+    // Idempotent, and `use_standard_font` selects the standard font too.
+    assert_eq!(
+        doc.fonts_mut().register_standard(StandardFont::Helvetica),
+        standard
+    );
+    let mut selected = None;
+    add_page(&mut doc, |c| {
+        selected = Some(c.use_standard_font(StandardFont::Helvetica));
+    });
+    assert_eq!(selected, Some(standard));
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(s.contains("/Subtype /Type1\n/BaseFont /Helvetica\n"), "{s}");
+}
+
+#[test]
+fn codes_without_a_glyph_get_the_notdef_width() {
+    // Only U+20AC (WinAnsi code 128) is mapped; every glyph, .notdef
+    // included, advances a full em (1000 PDF units).
+    let font_data = build_synthetic_ttf_with_char(3, 16, 0x20AC);
+    let mut doc = PdfDocument::new();
+    let font = doc.fonts_mut().register_truetype("Euro", font_data);
+    {
+        // Widen the declared range so it has codes with no glyph.
+        let f = doc.fonts_mut().get_mut(font).unwrap();
+        f.first_char = 126;
+        f.last_char = 129;
+    }
+    add_page(&mut doc, |c| {
+        c.set_font(font);
+        // 'A' (code 65) is outside FirstChar..LastChar and has no glyph.
+        c.draw_text("\u{20AC}A", 0.0, 10.0, 10.0, &Paint::new())
+            .unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    // In range: drawn as .notdef, so listed with its width (was 0).
+    assert!(s.contains("/Widths [1000 1000 1000 1000 ]"), "{s}");
+    // Out of range: covered by /MissingWidth (absent, i.e. 0, before).
+    assert!(s.contains("/MissingWidth 1000\n"), "{s}");
 }

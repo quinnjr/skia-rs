@@ -16,7 +16,7 @@ use crate::dom::{
     PreserveAspectRatio, SpreadMethod, SvgDom, SvgImage, SvgNode, SvgNodeKind, SvgPaint, SvgRect,
     SvgText, TextAnchor,
 };
-use crate::parser::{ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
+use crate::parser::{GRADIENT_HREF_ATTR, ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
@@ -49,6 +49,10 @@ const MAX_RENDER_NODES: u32 = 1_000_000;
 /// allocates a canvas-sized buffer, so deeper nesting renders without group
 /// compositing rather than allocating without bound.
 const MAX_LAYER_DEPTH: u32 = 16;
+
+/// Maximum length of a gradient `href` chain followed to find inherited
+/// stops. Also what terminates a reference cycle.
+const MAX_GRADIENT_HREF_DEPTH: usize = 16;
 
 /// Maximum `<use>` indirection followed while collecting clip geometry.
 const MAX_CLIP_USE_DEPTH: usize = 32;
@@ -284,8 +288,10 @@ impl<'a> RenderContext<'a> {
 }
 
 fn collect_defs<'a>(node: &'a SvgNode, defs: &mut HashMap<String, &'a SvgNode>, depth: usize) {
+    // Ids are meant to be unique; when they are not, the first element in
+    // document order wins, as with `getElementById`.
     if let Some(ref id) = node.id {
-        defs.insert(id.clone(), node);
+        defs.entry(id.clone()).or_insert(node);
     }
     if depth >= MAX_RENDER_DEPTH {
         return;
@@ -1162,7 +1168,7 @@ fn build_paint(
             if fallback.is_none() && server.is_some_and(|r| gradient_needs_bbox(r, node_bounds)) {
                 return None;
             }
-            let shader = server.and_then(|r| build_gradient_shader(r, node_bounds));
+            let shader = server.and_then(|r| build_gradient_shader(r, node_bounds, ctx));
             if let Some(shader) = shader {
                 paint.set_shader(Some(shader));
             } else {
@@ -1186,13 +1192,18 @@ fn build_paint(
 /// `bbox × gradientTransform`), which yields the correct elliptical mapping
 /// for non-square bounds. For `userSpaceOnUse` the coordinates are already in
 /// user space and only `gradientTransform` applies.
-fn build_gradient_shader(node: &SvgNode, object_bounds: Rect) -> Option<ShaderRef> {
+fn build_gradient_shader(
+    node: &SvgNode,
+    object_bounds: Rect,
+    ctx: &RenderContext<'_>,
+) -> Option<ShaderRef> {
     if gradient_needs_bbox(node, object_bounds) {
         return None;
     }
+    let stops = gradient_stops(node, ctx);
     match &node.kind {
         SvgNodeKind::LinearGradient(grad) => {
-            let (colors, positions) = stops_to_colors(&grad.stops);
+            let (colors, positions) = stops_to_colors(stops);
             if colors.is_empty() {
                 return None;
             }
@@ -1216,7 +1227,7 @@ fn build_gradient_shader(node: &SvgNode, object_bounds: Rect) -> Option<ShaderRe
             Some(Arc::new(gradient) as ShaderRef)
         }
         SvgNodeKind::RadialGradient(grad) => {
-            let (colors, positions) = stops_to_colors(&grad.stops);
+            let (colors, positions) = stops_to_colors(stops);
             if colors.is_empty() {
                 return None;
             }
@@ -1244,6 +1255,37 @@ fn build_gradient_shader(node: &SvgNode, object_bounds: Rect) -> Option<ShaderRe
         }
         _ => None,
     }
+}
+
+/// The stops a gradient element paints with: its own, or — when it has
+/// none — those of the gradient its `href` names, followed transitively
+/// (SVG 1.1 §13.2.2; the template may be of the other gradient type). This
+/// is how Inkscape writes every gradient: the stops live on one element and
+/// the geometry on another that references it. Only stops are inherited.
+///
+/// Returns an empty slice when no gradient in the chain has stops. The chain
+/// is cut after [`MAX_GRADIENT_HREF_DEPTH`] links, which also ends a cycle.
+fn gradient_stops<'a>(node: &'a SvgNode, ctx: &RenderContext<'a>) -> &'a [GradientStop] {
+    let mut current = node;
+    for _ in 0..=MAX_GRADIENT_HREF_DEPTH {
+        let stops: &[GradientStop] = match &current.kind {
+            SvgNodeKind::LinearGradient(grad) => &grad.stops,
+            SvgNodeKind::RadialGradient(grad) => &grad.stops,
+            _ => return &[],
+        };
+        if !stops.is_empty() {
+            return stops;
+        }
+        let next = current
+            .attributes
+            .get(GRADIENT_HREF_ATTR)
+            .and_then(|href| ctx.lookup(href));
+        match next {
+            Some(next) if !std::ptr::eq(next, current) => current = next,
+            _ => return &[],
+        }
+    }
+    &[]
 }
 
 /// True when `node` is an `objectBoundingBox` gradient but `object_bounds`
@@ -2392,5 +2434,73 @@ mod tests {
         let all = render("glyph99");
         assert!(is_red(at(&all, 10, 20)));
         assert!(at(&all, 30, 20).blue() > 200);
+    }
+
+    #[test]
+    fn test_gradient_inherits_stops_through_href() {
+        // The Inkscape layout: stops on a template, geometry on gradients
+        // that reference it (here through a two-link chain, and across
+        // gradient types). Without inheritance the fill was black.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="40">
+          <defs>
+            <linearGradient id="stops">
+              <stop offset="0" stop-color="red"/>
+              <stop offset="1" stop-color="blue"/>
+            </linearGradient>
+            <linearGradient id="mid" xlink:href="#stops"/>
+            <linearGradient id="lin" href="#mid" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="0"/>
+            <radialGradient id="rad" xlink:href="#stops" gradientUnits="userSpaceOnUse" cx="50" cy="30" r="50"/>
+          </defs>
+          <rect width="100" height="20" fill="url(#lin)"/>
+          <rect y="20" width="100" height="20" fill="url(#rad)"/>
+        </svg>"##;
+        let surface = render_svg_string(svg, 100, 40).unwrap();
+        let left = pixel_at(&surface, 3, 10).unwrap();
+        let right = pixel_at(&surface, 96, 10).unwrap();
+        assert!(
+            left.red() > 200 && left.blue() < 60,
+            "left red, got {left:?}"
+        );
+        assert!(
+            right.blue() > 200 && right.red() < 60,
+            "right blue, got {right:?}"
+        );
+        let centre = pixel_at(&surface, 50, 30).unwrap();
+        let edge = pixel_at(&surface, 2, 30).unwrap();
+        assert!(centre.red() > 200, "radial centre red, got {centre:?}");
+        assert!(edge.blue() > 200, "radial edge blue, got {edge:?}");
+    }
+
+    #[test]
+    fn test_gradient_href_cycle_and_dangling_reference_terminate() {
+        // a -> b -> a with no stops anywhere, a self reference and a
+        // dangling reference: all unresolvable, so the fallback colour
+        // paints (and the walk terminates).
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20">
+          <linearGradient id="a" href="#b"/>
+          <linearGradient id="b" href="#a"/>
+          <linearGradient id="self" href="#self"/>
+          <linearGradient id="dangling" href="#nowhere"/>
+          <rect width="20" height="20" fill="url(#a) red"/>
+          <rect x="20" width="20" height="20" fill="url(#self) red"/>
+          <rect x="40" width="20" height="20" fill="url(#dangling) red"/>
+        </svg>"##;
+        let surface = render_svg_string(svg, 60, 20).unwrap();
+        for x in [10, 30, 50] {
+            assert!(is_red(pixel_at(&surface, x, 10).unwrap()), "x = {x}");
+        }
+    }
+
+    #[test]
+    fn test_duplicate_id_resolves_to_first_element() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+          <defs>
+            <rect id="dup" width="20" height="20" fill="red"/>
+            <rect id="dup" width="20" height="20" fill="blue"/>
+          </defs>
+          <use href="#dup"/>
+        </svg>"##;
+        let surface = render_svg_string(svg, 20, 20).unwrap();
+        assert!(is_red(pixel_at(&surface, 10, 10).unwrap()));
     }
 }

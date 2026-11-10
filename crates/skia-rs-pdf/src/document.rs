@@ -177,6 +177,10 @@ impl PdfDocument {
     /// - no image may set `/Interpolate true` (ISO 19005-1 §6.2.4,
     ///   19005-2 §6.2.8.3), reported as
     ///   [`PdfAErrorCode::DisallowedImageCompression`];
+    /// - no image may be `DeviceCMYK`: the only output intent this writer
+    ///   emits is the sRGB (RGB) profile, and device CMYK is only allowed
+    ///   under a CMYK destination profile (ISO 19005-1 §6.2.3.3, 19005-2
+    ///   §6.2.4.3) — reported as [`PdfAErrorCode::UncalibratedColorSpace`];
     /// - soft-masked images and soft-mask `ExtGState`s count as
     ///   transparency, which PDF/A-1 forbids.
     ///
@@ -202,6 +206,19 @@ impl PdfDocument {
                     message: format!(
                         "Image {i} sets /Interpolate true, which PDF/A forbids \
                          (set PdfImage::interpolate to false)"
+                    ),
+                    location: Some(format!("Image: {i}")),
+                });
+            }
+            let device_cmyk = !image.is_mask
+                && image.color_space == crate::image::PdfColorSpace::DeviceCMYK
+                && !image.is_zero_sized();
+            if device_cmyk {
+                errors.push(PdfAError {
+                    code: PdfAErrorCode::UncalibratedColorSpace,
+                    message: format!(
+                        "Image {i} uses DeviceCMYK, which PDF/A only allows under a CMYK \
+                         output intent (this document's output intent is sRGB)"
                     ),
                     location: Some(format!("Image: {i}")),
                 });
@@ -328,8 +345,11 @@ impl PdfDocument {
 
         // Fonts. Only fonts whose outlines are really written as a
         // FontFile2 stream count as embedded; the standard 14 do not.
+        // Every font gets its own entry: two fonts may share a `BaseFont`
+        // name (an embedded "Helvetica" next to the standard one), and one
+        // must not hide the other from validation.
         doc.fonts.clear();
-        for font in self.fonts.fonts() {
+        for (i, font) in self.fonts.fonts().iter().enumerate() {
             let embedded = font.is_embedded();
             let info = PdfAFontInfo {
                 is_embedded: embedded,
@@ -338,7 +358,12 @@ impl PdfDocument {
                 // alongside an embedded font program.
                 has_widths: embedded,
             };
-            doc.register_font(&font.base_font, info);
+            let key = if doc.fonts.contains_key(&font.base_font) {
+                format!("{} (font {i})", font.base_font)
+            } else {
+                font.base_font.clone()
+            };
+            doc.register_font(&key, info);
         }
 
         // Colors: anything with DeviceRGB/Gray/CMYK images counts.
@@ -1090,9 +1115,12 @@ impl<'a> WriteCtx<'a> {
                 let _ = writeln!(dict, "/FirstChar {first}");
                 let _ = writeln!(dict, "/LastChar {last}");
 
+                // A code the font has no glyph for is drawn with `.notdef`,
+                // so that is the width it must be listed with.
+                let missing = font.notdef_width();
                 dict.push_str("/Widths [");
                 for code in first..=last {
-                    let w = font.widths.get(&code).copied().unwrap_or(0);
+                    let w = font.widths.get(&code).copied().unwrap_or(missing);
                     let _ = write!(dict, "{w} ");
                 }
                 dict.push_str("]\n");
