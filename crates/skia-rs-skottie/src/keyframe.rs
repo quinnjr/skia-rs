@@ -54,9 +54,15 @@ impl Easing {
                 in_x,
                 in_y,
             } => {
+                if !(out_x.is_finite() && out_y.is_finite() && in_x.is_finite() && in_y.is_finite())
+                {
+                    return t;
+                }
                 // Cubic bezier: P0=(0,0), P1=(out_x,out_y), P2=(in_x,in_y), P3=(1,1)
-                // Find t for given x, then evaluate y
-                let x_t = solve_cubic_bezier_t(*out_x, *in_x, t);
+                // Find t for given x, then evaluate y. The x control points
+                // are pinned to [0, 1] (as CSS/AE require) so x(t) is
+                // monotonic and the solver always has a unique root.
+                let x_t = solve_cubic_bezier_t(out_x.clamp(0.0, 1.0), in_x.clamp(0.0, 1.0), t);
                 cubic_bezier_y(*out_y, *in_y, x_t)
             }
         }
@@ -64,27 +70,54 @@ impl Easing {
 }
 
 /// Solve for t in cubic bezier given x.
+///
+/// `p1`/`p2` must lie in `[0, 1]` so that `x(t)` is monotonic. Newton-Raphson
+/// is tried first; whenever it stalls on a flat derivative or steps outside
+/// `[0, 1]` (e.g. the 100%-influence easing `(1, 0, 0, 1)` near its
+/// midpoint) the solver falls back to bisection, which always converges.
 fn solve_cubic_bezier_t(p1: Scalar, p2: Scalar, x: Scalar) -> Scalar {
-    // Newton-Raphson iteration to find t where B(t).x = x
+    const TOLERANCE: Scalar = 1e-5;
+
+    if x.is_nan() {
+        return 0.0;
+    }
+    let x = x.clamp(0.0, 1.0);
     let mut t = x;
 
     for _ in 0..8 {
-        let x_at_t = cubic_bezier_x(p1, p2, t);
-        let error = x_at_t - x;
-
-        if error.abs() < 0.0001 {
+        let error = cubic_bezier_x(p1, p2, t) - x;
+        if error.abs() < TOLERANCE {
             return t;
         }
 
         let dx = cubic_bezier_dx(p1, p2, t);
-        if dx.abs() < 0.0001 {
+        if dx.abs() < 1e-4 {
             break;
         }
 
-        t -= error / dx;
+        let next = t - error / dx;
+        if !(0.0..=1.0).contains(&next) {
+            break;
+        }
+        t = next;
     }
 
-    t.clamp(0.0, 1.0)
+    let mut lo: Scalar = 0.0;
+    let mut hi: Scalar = 1.0;
+    for _ in 0..32 {
+        let mid = lo.midpoint(hi);
+        let error = cubic_bezier_x(p1, p2, mid) - x;
+        if error.abs() < TOLERANCE {
+            return mid;
+        }
+        if error < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    lo.midpoint(hi)
 }
 
 /// Cubic bezier x coordinate.
@@ -453,10 +486,19 @@ impl AnimatedProperty {
         match value {
             AnimatedValue::Animated { keyframes, .. } => {
                 let mut prop = Self::new();
+                // Legacy (pre-5.x Bodymovin) keyframes carry both a start
+                // ("s") and an end ("e") value; the end value of a segment
+                // is the value reached at the *next* keyframe's time.
+                let mut prev_end: Option<&serde_json::Value> = None;
 
                 for kf in keyframes {
                     let value = if let Some(ref start) = kf.start {
                         parse_json_value(start)
+                    } else if let Some(end) = prev_end {
+                        // A trailing `{"t":N}`-only keyframe closes the
+                        // previous legacy segment at that segment's end
+                        // value.
+                        parse_json_value(end)
                     } else if let Some(ref end) = kf.end {
                         parse_json_value(end)
                     } else if let Some(prev) = prop.keyframes.last() {
@@ -467,6 +509,7 @@ impl AnimatedProperty {
                     } else {
                         KeyframeValue::Scalar(0.0)
                     };
+                    prev_end = kf.end.as_ref();
 
                     let easing = if kf.hold == Some(1) {
                         Easing::Hold
@@ -487,7 +530,7 @@ impl AnimatedProperty {
                         .filter(|v| v.len() >= 2)
                         .map(|v| [v[0], v[1]]);
 
-                    prop.add_keyframe(Keyframe {
+                    prop.keyframes.push(Keyframe {
                         time: kf.time,
                         value,
                         easing,
@@ -495,6 +538,10 @@ impl AnimatedProperty {
                         spatial_in,
                     });
                 }
+
+                // Sort once (stable) rather than on every insertion, which
+                // made loading quadratic in the keyframe count.
+                prop.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
 
                 prop
             }
@@ -636,12 +683,14 @@ fn parse_json_value(value: &serde_json::Value) -> KeyframeValue {
 fn parse_path_object(value: &serde_json::Value) -> Option<PathData> {
     let obj = value.as_object()?;
 
-    let get_points = |key: &str| -> Vec<[Scalar; 2]> {
+    // Each entry stays `None` when malformed so that the three parallel
+    // arrays keep their indices aligned.
+    let get_points = |key: &str| -> Vec<Option<[Scalar; 2]>> {
         obj.get(key)
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|p| {
+                    .map(|p| {
                         let pa = p.as_array()?;
                         let x = scalar_from_f64(pa.first()?.as_f64()?);
                         let y = scalar_from_f64(pa.get(1)?.as_f64()?);
@@ -652,15 +701,34 @@ fn parse_path_object(value: &serde_json::Value) -> Option<PathData> {
             .unwrap_or_default()
     };
 
-    Some(PathData {
-        vertices: get_points("v"),
-        in_tangents: get_points("i"),
-        out_tangents: get_points("o"),
+    let raw_vertices = get_points("v");
+    let raw_in = get_points("i");
+    let raw_out = get_points("o");
+
+    let mut data = PathData {
+        vertices: Vec::with_capacity(raw_vertices.len()),
+        in_tangents: Vec::with_capacity(raw_vertices.len()),
+        out_tangents: Vec::with_capacity(raw_vertices.len()),
         closed: obj
             .get("c")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-    })
+    };
+
+    // A malformed vertex is dropped together with its tangents; a malformed
+    // or missing tangent reads as zero.
+    for (index, vertex) in raw_vertices.iter().enumerate() {
+        let Some(vertex) = vertex else {
+            continue;
+        };
+        data.vertices.push(*vertex);
+        data.in_tangents
+            .push(raw_in.get(index).copied().flatten().unwrap_or([0.0, 0.0]));
+        data.out_tangents
+            .push(raw_out.get(index).copied().flatten().unwrap_or([0.0, 0.0]));
+    }
+
+    Some(data)
 }
 
 #[cfg(test)]
@@ -852,6 +920,91 @@ mod tests {
 
         assert_eq!(prop.value_at(15.0).as_scalar(), Some(100.0));
         assert_eq!(prop.value_at(20.0).as_scalar(), Some(100.0));
+    }
+
+    #[test]
+    fn test_full_influence_easing_is_monotonic_near_midpoint() {
+        // AE "100% influence" easing: cubic-bezier(1, 0, 0, 1). Plain
+        // Newton iteration diverges just off the midpoint, where the x
+        // derivative vanishes.
+        let easing = Easing::Bezier {
+            out_x: 1.0,
+            out_y: 0.0,
+            in_x: 0.0,
+            in_y: 1.0,
+        };
+
+        // x(t) = 3t(1-t)^2 + t^3 = 0.49 at t ~= 0.3643; y(t) = 3(1-t)t^2 + t^3.
+        let v = easing.evaluate(0.49);
+        assert!((v - 0.3015).abs() < 0.01, "got {v}");
+
+        let mut prev = 0.0;
+        for i in 0..=200u8 {
+            let x = Scalar::from(i) / 200.0;
+            let y = easing.evaluate(x);
+            assert!(
+                y >= prev - 1e-3,
+                "easing went backwards at x={x}: {y} < {prev}"
+            );
+            prev = y;
+        }
+        assert!((easing.evaluate(1.0) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_legacy_end_values_close_the_last_segment() {
+        use crate::model::AnimatedValue;
+
+        // Legacy format: each keyframe has "s" and "e"; the final keyframe
+        // has only "t" and must take the previous keyframe's END value.
+        let json = r#"{"a":1,"k":[
+            {"t":0,"s":[0],"e":[50]},
+            {"t":10,"s":[50],"e":[100]},
+            {"t":20}
+        ]}"#;
+        let av: AnimatedValue = serde_json::from_str(json).unwrap();
+        let prop = AnimatedProperty::from_lottie(&av);
+
+        assert_eq!(prop.value_at(5.0).as_scalar(), Some(25.0));
+        assert_eq!(prop.value_at(15.0).as_scalar(), Some(75.0));
+        assert_eq!(prop.value_at(20.0).as_scalar(), Some(100.0));
+    }
+
+    #[test]
+    fn test_unsorted_keyframes_are_sorted_on_load() {
+        use crate::model::AnimatedValue;
+
+        let json = r#"{"a":1,"k":[
+            {"t":10,"s":[100]},
+            {"t":0,"s":[0]}
+        ]}"#;
+        let av: AnimatedValue = serde_json::from_str(json).unwrap();
+        let prop = AnimatedProperty::from_lottie(&av);
+        assert_eq!(prop.value_at(5.0).as_scalar(), Some(50.0));
+    }
+
+    #[test]
+    fn test_malformed_path_points_keep_tangents_aligned() {
+        use crate::model::AnimatedValue;
+
+        // The first in-tangent is malformed. It must read as zero rather
+        // than shifting the remaining tangents down by one index; the
+        // malformed middle vertex is dropped with its own tangents.
+        let json = r#"{"a":0,"k":{
+            "v":[[0,0],["bad",1],[20,0]],
+            "i":[[],[1,1],[3,4]],
+            "o":[[5,6],[2,2],[7,8]],
+            "c":false}}"#;
+        let av: AnimatedValue = serde_json::from_str(json).unwrap();
+        let prop = AnimatedProperty::from_lottie(&av);
+        match prop.value_at(0.0) {
+            KeyframeValue::Path(p) => {
+                assert_eq!(p.vertices, vec![[0.0, 0.0], [20.0, 0.0]]);
+                assert_eq!(p.in_tangents, vec![[0.0, 0.0], [3.0, 4.0]]);
+                assert_eq!(p.out_tangents, vec![[5.0, 6.0], [7.0, 8.0]]);
+            }
+            other => panic!("expected Path, got {other:?}"),
+        }
     }
 
     #[test]

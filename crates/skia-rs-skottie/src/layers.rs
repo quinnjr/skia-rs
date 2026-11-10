@@ -124,6 +124,10 @@ pub struct Layer {
     pub time_stretch: Scalar,
     /// Time remapping.
     pub time_remap: Option<AnimatedProperty>,
+    /// Layer width (`w`); the clip width of a precomp layer's content.
+    pub width: Option<Scalar>,
+    /// Layer height (`h`); the clip height of a precomp layer's content.
+    pub height: Option<Scalar>,
 }
 
 /// Layer content variants.
@@ -400,6 +404,8 @@ impl Layer {
             // layer types simply carry through the defaults.
             time_stretch: model.stretch.unwrap_or(1.0),
             time_remap: model.time_remap.as_ref().map(AnimatedProperty::from_lottie),
+            width: model.width,
+            height: model.height,
         }
     }
 
@@ -460,17 +466,25 @@ impl Layer {
 }
 
 /// Parse a hex color string to Color.
+///
+/// Works on bytes so that a non-ASCII string (whose multi-byte characters
+/// would not fall on the 2-byte channel boundaries) cannot panic; any
+/// channel that is not valid hex reads as 0.
 fn parse_color_string(s: &str) -> Color {
-    let s = s.trim_start_matches('#');
+    let hex = s.trim_start_matches('#').as_bytes();
 
-    if s.len() >= 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
-        Color::from_rgb(r, g, b)
-    } else {
-        Color::WHITE
+    if hex.len() < 6 {
+        return Color::WHITE;
     }
+
+    let channel = |start: usize| -> u8 {
+        std::str::from_utf8(&hex[start..start + 2])
+            .ok()
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+            .unwrap_or(0)
+    };
+
+    Color::from_rgb(channel(0), channel(2), channel(4))
 }
 
 #[cfg(test)]
@@ -504,6 +518,31 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_color_string_non_ascii_does_not_panic() {
+        // Six bytes, but the 2-byte channel boundaries fall inside the
+        // 3-byte characters.
+        let color = parse_color_string("\u{20ac}\u{20ac}");
+        assert_eq!((color.red(), color.green(), color.blue()), (0, 0, 0));
+
+        // Reachable at load time through a solid layer's "sc".
+        let json = r##"{"ty":1,"ind":1,"ip":0,"op":1,"sc":"#\u20ac\u20ac","sw":10,"sh":10}"##;
+        let model: crate::model::LayerModel = serde_json::from_str(json).unwrap();
+        let layer = Layer::from_lottie(&model);
+        assert!(matches!(layer.content, LayerContent::Solid(_)));
+
+        assert_eq!(parse_color_string("#12"), Color::WHITE);
+    }
+
+    #[test]
+    fn test_precomp_layer_size_carried_to_layer() {
+        let json = r#"{"ty":0,"ind":1,"ip":0,"op":60,"refId":"c","w":120,"h":80}"#;
+        let model: crate::model::LayerModel = serde_json::from_str(json).unwrap();
+        let layer = Layer::from_lottie(&model);
+        assert_eq!(layer.width, Some(120.0));
+        assert_eq!(layer.height, Some(80.0));
+    }
+
+    #[test]
     fn test_layer_visibility() {
         let layer = Layer {
             name: "test".to_string(),
@@ -525,6 +564,8 @@ mod tests {
             matte_source_hidden: false,
             time_stretch: 1.0,
             time_remap: None,
+            width: None,
+            height: None,
         };
 
         assert!(!layer.is_visible_at(5.0));

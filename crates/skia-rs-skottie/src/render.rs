@@ -6,7 +6,8 @@
 use crate::animation::{Asset, PrecompAsset};
 use crate::layers::{Layer, LayerContent};
 use crate::mask;
-use crate::shapes::{GradientFillShape, GradientStrokeShape, Shape, StrokeShape, TrimPathShape};
+use crate::shapes::{Shape, StrokeShape, TrimPathShape, opacity_factor};
+use crate::transform::Transform;
 use skia_rs_core::{Color4f, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{LinearGradient, Paint, Style, TileMode, TwoPointConicalGradient};
 use skia_rs_path::{Path, PathMeasure};
@@ -33,6 +34,15 @@ pub struct RenderContext<'a> {
     /// Current precomp nesting depth, guarding against self-referencing or
     /// cyclic `refId` chains (see [`MAX_PRECOMP_DEPTH`]).
     precomp_depth: u32,
+    /// Addresses of the precomp assets currently being rendered, outermost
+    /// first; re-entering one of them is a `refId` cycle.
+    precomp_stack: Vec<usize>,
+    /// Remaining precomp instantiations allowed in the current frame (see
+    /// [`MAX_PRECOMP_INSTANCES_PER_FRAME`]).
+    precomp_budget: u32,
+    /// Whether an [`crate::Animation`] frame is in progress (the budget is
+    /// then scoped to the whole frame rather than to one top-level layer).
+    in_frame: bool,
 }
 
 /// Maximum precomp nesting depth. A cyclic or self-referencing `refId`
@@ -40,6 +50,17 @@ pub struct RenderContext<'a> {
 /// thread stack overflows (mirrors `skia-rs-svg`'s `MAX_USE_DEPTH`
 /// convention for `<use>` cycles).
 const MAX_PRECOMP_DEPTH: u32 = 64;
+
+/// Maximum number of precomp instantiations rendered per frame. The depth
+/// cap alone does not bound the work: a precomp that is referenced several
+/// times at each of several nesting levels multiplies out exponentially
+/// (ten references at each of ten levels is 10^10 instantiations from a
+/// few kilobytes of JSON). Past the budget, further precomps are skipped.
+const MAX_PRECOMP_INSTANCES_PER_FRAME: u32 = 10_000;
+
+/// Maximum number of dash intervals a single stroke may be split into,
+/// matching Skia's `kMaxDashCount`. Past it the stroke is drawn undashed.
+const MAX_DASH_COUNT: Scalar = 1_000_000.0;
 
 /// Canvas trait for rendering.
 pub trait Canvas {
@@ -88,7 +109,22 @@ impl<'a> RenderContext<'a> {
             frame_rate: 30.0,
             bounds: Rect::from_xywh(0.0, 0.0, 100_000.0, 100_000.0),
             precomp_depth: 0,
+            precomp_stack: Vec::new(),
+            precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
+            in_frame: false,
         }
+    }
+
+    /// Start a frame: resets the per-frame precomp budget and scopes it to
+    /// everything rendered until [`RenderContext::end_frame`].
+    pub(crate) const fn begin_frame(&mut self) {
+        self.in_frame = true;
+        self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+    }
+
+    /// End the frame started by [`RenderContext::begin_frame`].
+    pub(crate) const fn end_frame(&mut self) {
+        self.in_frame = false;
     }
 
     /// Set the frame rate (fps) used for precomp `tm` remapping.
@@ -186,6 +222,12 @@ impl<'a> RenderContext<'a> {
         assets: &HashMap<String, Asset>,
         siblings: &[Layer],
     ) {
+        // Called directly (outside `Animation::render_frame`) for a
+        // top-level layer: that call gets a fresh precomp budget.
+        if !self.in_frame && self.precomp_depth == 0 {
+            self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+        }
+
         // A legacy `td`-hidden matte source layer is excluded from the main
         // render list (it still renders when pulled in as a matte input by
         // `render_matte_composite`, below).
@@ -235,7 +277,21 @@ impl<'a> RenderContext<'a> {
         // Apply masks: Add unions, Subtract subtracts, Intersect
         // intersects (see `mask::build_clip`).
         if layer.has_masks() {
-            if let Some(clip) = mask::build_clip(&layer.masks, frame, self.bounds) {
+            // The clip is applied in the layer's local space (the layer
+            // matrix is already concatenated), so the composition bounds
+            // that inverted masks are resolved against must be mapped into
+            // that space too.
+            let local_bounds = matrix
+                .invert()
+                .map(|inverse| inverse.map_rect(&self.bounds))
+                .filter(|r| {
+                    r.left.is_finite()
+                        && r.top.is_finite()
+                        && r.right.is_finite()
+                        && r.bottom.is_finite()
+                })
+                .unwrap_or(self.bounds);
+            if let Some(clip) = mask::build_clip(&layer.masks, frame, local_bounds) {
                 self.clip_path(&clip);
             }
         }
@@ -261,7 +317,24 @@ impl<'a> RenderContext<'a> {
             LayerContent::Precomp(content) => {
                 if let Some(Asset::Precomp(precomp)) = assets.get(&content.ref_id) {
                     let content_frame = layer.precomp_content_frame(frame, self.frame_rate);
+
+                    // A precomp layer clips its content to its own size
+                    // (the layer's `w`/`h`, falling back to the asset's),
+                    // as upstream `PrecompLayer.cpp` does.
+                    let usable = |v: &Scalar| *v > 0.0 && v.is_finite();
+                    let width = layer.width.filter(usable).unwrap_or(precomp.width);
+                    let height = layer.height.filter(usable).unwrap_or(precomp.height);
+                    let outer_bounds = self.bounds;
+                    if usable(&width) && usable(&height) {
+                        let clip = Rect::from_xywh(0.0, 0.0, width, height);
+                        self.clip_rect(&clip);
+                        // Inverted masks inside the precomp resolve against
+                        // the precomp's own bounds.
+                        self.bounds = clip;
+                    }
+
                     self.render_precomp(precomp, content_frame, assets);
+                    self.bounds = outer_bounds;
                 }
             }
             LayerContent::Image(_content) => {
@@ -334,115 +407,232 @@ impl<'a> RenderContext<'a> {
         self.restore_layer(); // composite the outer layer onto the real backdrop.
     }
 
-    /// Render shapes.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "mirrors upstream skottie shape-group rendering (fills/strokes/gradients/trim collected per group before compositing); splitting would obscure the single-pass structure"
-    )]
+    /// Render a shape layer's items.
+    ///
+    /// The item tree is first resolved into a flat list of paint
+    /// operations (see [`collect_shape_draws`]) in Lottie's top-to-bottom
+    /// list order, then painted bottom-up so that the first item in the
+    /// JSON ends up on top.
     fn render_shapes(&mut self, shapes: &[Shape], frame: Scalar) {
-        // Collect geometry and style
-        let mut paths: Vec<Path> = Vec::new();
-        let mut fills: Vec<&crate::shapes::FillShape> = Vec::new();
-        let mut strokes: Vec<&StrokeShape> = Vec::new();
-        let mut gradient_fills: Vec<&GradientFillShape> = Vec::new();
-        let mut gradient_strokes: Vec<&GradientStrokeShape> = Vec::new();
-        let mut trim: Option<&TrimPathShape> = None;
-
-        for shape in shapes {
-            match shape {
-                Shape::Group(group) => {
-                    self.save();
-
-                    // Apply group transform; group opacity multiplies into
-                    // the accumulated opacity.
-                    if let Some(ref transform) = group.transform {
-                        let matrix = transform.matrix_at(frame);
-                        self.concat(&matrix);
-                        self.multiply_opacity(transform.opacity_at(frame));
-                    }
-
-                    self.render_shapes(&group.shapes, frame);
-
-                    self.restore();
-                }
-                Shape::Rectangle(rect) => {
-                    if let Some(path) = rect.to_path(frame) {
-                        paths.push(path);
-                    }
-                }
-                Shape::Ellipse(ellipse) => {
-                    if let Some(path) = ellipse.to_path(frame) {
-                        paths.push(path);
-                    }
-                }
-                Shape::Path(path_shape) => {
-                    if let Some(path) = path_shape.to_path(frame) {
-                        paths.push(path);
-                    }
-                }
-                Shape::Polystar(star) => {
-                    if let Some(path) = star.to_path(frame) {
-                        paths.push(path);
-                    }
-                }
-                Shape::Fill(fill) => {
-                    fills.push(fill);
-                }
-                Shape::Stroke(stroke) => {
-                    strokes.push(stroke);
-                }
-                Shape::GradientFill(gf) => {
-                    gradient_fills.push(gf);
-                }
-                Shape::GradientStroke(gs) => {
-                    gradient_strokes.push(gs);
-                }
-                Shape::TrimPath(tp) => {
-                    trim = Some(tp);
-                }
-                Shape::Transform(st) => {
-                    let matrix = st.transform.matrix_at(frame);
-                    self.concat(&matrix);
-                    self.multiply_opacity(st.transform.opacity_at(frame));
-                }
-                _ => {}
-            }
-        }
-
-        // Apply trim (path measure based) if present.
-        let final_paths: Vec<Path> = if let Some(trim_shape) = trim {
-            apply_trim(paths, trim_shape, frame)
-        } else {
-            paths
+        let mut draws = Vec::new();
+        let scope = ShapeScope {
+            frame,
+            matrix: Matrix::IDENTITY,
+            opacity: self.current_opacity,
+            pending_trims: &[],
         };
+        // The geometry returned for the (non-existent) parent is unused.
+        let _ = collect_shape_draws(shapes, None, &scope, &mut draws);
 
-        // Draw fills
-        for fill in &fills {
-            let mut paint = Paint::new();
-            let color = fill.color_at(frame);
-            paint.set_color(Color4f::new(
-                color.r,
-                color.g,
-                color.b,
-                color.a * self.current_opacity,
-            ));
-            paint.set_style(Style::Fill);
+        for draw in draws.iter().rev() {
+            self.save();
+            self.concat(&draw.matrix);
+            self.draw_path(&draw.path, &draw.paint);
+            self.restore();
+        }
+    }
 
-            for path in &final_paths {
-                let mut p = path.clone();
-                p.set_fill_type(fill.path_fill_type());
-                self.draw_path(&p, &paint);
+    /// Render a precomposition.
+    fn render_precomp(
+        &mut self,
+        precomp: &PrecompAsset,
+        frame: Scalar,
+        assets: &HashMap<String, Asset>,
+    ) {
+        // Guard against a self-referencing or cyclic `refId` chain: without
+        // this cap, a precomp asset that (directly or transitively)
+        // references itself would recurse via `render_layer` ->
+        // `render_layer_content` -> `render_precomp` until the thread stack
+        // overflows and aborts (uncatchable).
+        if self.precomp_depth >= MAX_PRECOMP_DEPTH {
+            return;
+        }
+        // A precomp that is already being rendered further up the stack is
+        // a cycle: no finite composition contains itself.
+        let identity = std::ptr::from_ref(precomp).addr();
+        if self.precomp_stack.contains(&identity) {
+            return;
+        }
+        // Bound the total work per frame as well as the depth.
+        if self.precomp_budget == 0 {
+            return;
+        }
+        self.precomp_budget -= 1;
+
+        self.precomp_depth += 1;
+        self.precomp_stack.push(identity);
+        for layer in precomp.layers.iter().rev() {
+            if layer.is_visible_at(frame) {
+                self.render_layer(layer, frame, assets, &precomp.layers);
             }
         }
+        self.precomp_stack.pop();
+        self.precomp_depth -= 1;
+    }
+}
 
-        // Draw gradient fills
-        for gf in &gradient_fills {
-            let mut paint = Paint::new();
+/// One resolved paint operation of a shape layer: `path` filled or stroked
+/// with `paint` under `matrix` (relative to the layer).
+struct ShapeDraw {
+    /// Accumulated group transform, relative to the layer.
+    matrix: Matrix,
+    /// Merged (and trimmed/dashed) geometry, in the group's own space.
+    path: Path,
+    /// Fully resolved paint.
+    paint: Paint,
+}
+
+/// State a shape group inherits from its ancestors.
+struct ShapeScope<'a> {
+    /// Frame being rendered.
+    frame: Scalar,
+    /// Accumulated transform of the enclosing groups.
+    matrix: Matrix,
+    /// Accumulated opacity of the layer and the enclosing groups.
+    opacity: Scalar,
+    /// Trim-path modifiers of enclosing groups that sit *below* this group
+    /// in their own list (nearest group first). They apply to everything
+    /// this group paints.
+    pending_trims: &'a [&'a TrimPathShape],
+}
+
+/// Resolve a list of shape items into paint operations, appended to
+/// `draws` in top-to-bottom (JSON list) order, and return the list's
+/// geometry in the *parent's* coordinate space.
+///
+/// This mirrors upstream `ShapeBuilder::attachShape` (`ShapeLayer.cpp`):
+///
+/// - items are listed top to bottom; a paint (fill/stroke) applies to all
+///   geometry that precedes it in its own list, *including* the geometry
+///   of preceding child groups (which is why groups return their geometry);
+/// - all geometry under one paint is merged into a single path, so
+///   overlapping contours interact through the fill rule (holes);
+/// - a trim modifier applies to the geometry accumulated before it, to
+///   paints anywhere in its list, and to everything painted inside child
+///   groups that precede it;
+/// - a group's `tr` transform and opacity apply to everything in the group.
+fn collect_shape_draws<'s>(
+    shapes: &'s [Shape],
+    group_transform: Option<&Transform>,
+    scope: &ShapeScope<'s>,
+    draws: &mut Vec<ShapeDraw>,
+) -> Vec<Path> {
+    let frame = scope.frame;
+
+    let (mut local, mut local_opacity) = group_transform
+        .map_or((Matrix::IDENTITY, 1.0), |transform| {
+            (transform.matrix_at(frame), transform.opacity_at(frame))
+        });
+    for shape in shapes {
+        if let Shape::Transform(st) = shape {
+            local = local.concat(&st.transform.matrix_at(frame));
+            local_opacity *= st.transform.opacity_at(frame);
+        }
+    }
+    let matrix = scope.matrix.concat(&local);
+    let opacity = scope.opacity * local_opacity;
+
+    let own_trims: Vec<&TrimPathShape> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::TrimPath(trim) => Some(trim),
+            _ => None,
+        })
+        .collect();
+    let mut reached_trims = 0;
+    let mut geometry: Vec<Path> = Vec::new();
+
+    for shape in shapes {
+        match shape {
+            Shape::Rectangle(rect) => geometry.extend(rect.to_path(frame)),
+            Shape::Ellipse(ellipse) => geometry.extend(ellipse.to_path(frame)),
+            Shape::Path(path_shape) => geometry.extend(path_shape.to_path(frame)),
+            Shape::Polystar(star) => geometry.extend(star.to_path(frame)),
+            Shape::Group(group) => {
+                let mut pending: Vec<&TrimPathShape> = own_trims[reached_trims..].to_vec();
+                pending.extend_from_slice(scope.pending_trims);
+                let child_scope = ShapeScope {
+                    frame,
+                    matrix,
+                    opacity,
+                    pending_trims: &pending,
+                };
+                geometry.extend(collect_shape_draws(
+                    &group.shapes,
+                    group.transform.as_ref(),
+                    &child_scope,
+                    draws,
+                ));
+            }
+            Shape::TrimPath(trim) => {
+                geometry = apply_trim(std::mem::take(&mut geometry), trim, frame);
+                reached_trims += 1;
+            }
+            Shape::Fill(_)
+            | Shape::Stroke(_)
+            | Shape::GradientFill(_)
+            | Shape::GradientStroke(_) => {
+                let mut painted = geometry.clone();
+                for trim in own_trims[reached_trims..].iter().chain(scope.pending_trims) {
+                    painted = apply_trim(painted, trim, frame);
+                }
+                let merged = merge_paths(&painted);
+                if merged.is_empty() {
+                    continue;
+                }
+                if let Some((path, paint)) = resolve_shape_paint(shape, merged, frame, opacity) {
+                    draws.push(ShapeDraw {
+                        matrix,
+                        path,
+                        paint,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    geometry
+        .into_iter()
+        .map(|path| path.transformed(&local))
+        .collect()
+}
+
+/// Merge geometry into a single path (upstream `sksg::Merge` in `kMerge`
+/// mode), so that one paint covers all of it in a single draw.
+fn merge_paths(paths: &[Path]) -> Path {
+    if let [single] = paths {
+        return single.clone();
+    }
+    let mut builder = skia_rs_path::PathBuilder::new();
+    for path in paths {
+        builder.add_path(path);
+    }
+    builder.build()
+}
+
+/// Resolve a paint item (`Fill`, `Stroke`, `GradientFill`,
+/// `GradientStroke`) into the final path and paint for `geometry`.
+/// Returns `None` for any other shape item.
+fn resolve_shape_paint(
+    shape: &Shape,
+    mut geometry: Path,
+    frame: Scalar,
+    opacity: Scalar,
+) -> Option<(Path, Paint)> {
+    let mut paint = Paint::new();
+
+    match shape {
+        Shape::Fill(fill) => {
+            let color = fill.color_at(frame);
+            paint.set_color(Color4f::new(color.r, color.g, color.b, color.a * opacity));
             paint.set_style(Style::Fill);
-
-            let opacity = gf.opacity.value_at(frame).as_scalar().unwrap_or(100.0) / 100.0;
-            paint.set_color(Color4f::new(1.0, 1.0, 1.0, opacity * self.current_opacity));
-
+            geometry.set_fill_type(fill.path_fill_type());
+        }
+        Shape::GradientFill(gf) => {
+            paint.set_style(Style::Fill);
+            let alpha = opacity_factor(&gf.opacity, frame) * opacity;
+            paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
             if let Some(shader) = build_gradient_shader(
                 gf.gradient_type,
                 gf.start_point
@@ -462,45 +652,25 @@ impl<'a> RenderContext<'a> {
             ) {
                 paint.set_shader(Some(shader));
             }
-
-            for path in &final_paths {
-                self.draw_path(path, &paint);
-            }
+            geometry.set_fill_type(gf.path_fill_type());
         }
-
-        // Draw strokes
-        for stroke in &strokes {
-            let mut paint = Paint::new();
+        Shape::Stroke(stroke) => {
             let color = stroke.color_at(frame);
-            paint.set_color(Color4f::new(
-                color.r,
-                color.g,
-                color.b,
-                color.a * self.current_opacity,
-            ));
+            paint.set_color(Color4f::new(color.r, color.g, color.b, color.a * opacity));
             paint.set_style(Style::Stroke);
             paint.set_stroke_width(stroke.width_at(frame));
             paint.set_stroke_cap(stroke.line_cap);
             paint.set_stroke_join(stroke.line_join);
             paint.set_stroke_miter(stroke.miter_limit);
-
-            for path in &final_paths {
-                let dashed = apply_dash(path, stroke, frame);
-                self.draw_path(&dashed, &paint);
-            }
+            geometry = apply_dash(&geometry, stroke, frame);
         }
-
-        // Draw gradient strokes
-        for gs in &gradient_strokes {
-            let mut paint = Paint::new();
+        Shape::GradientStroke(gs) => {
             paint.set_style(Style::Stroke);
             paint.set_stroke_width(gs.width.value_at(frame).as_scalar().unwrap_or(1.0));
             paint.set_stroke_cap(gs.line_cap);
             paint.set_stroke_join(gs.line_join);
-
-            let opacity = gs.opacity.value_at(frame).as_scalar().unwrap_or(100.0) / 100.0;
-            paint.set_color(Color4f::new(1.0, 1.0, 1.0, opacity * self.current_opacity));
-
+            let alpha = opacity_factor(&gs.opacity, frame) * opacity;
+            paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
             if let Some(shader) = build_gradient_shader(
                 gs.gradient_type,
                 gs.start_point
@@ -520,36 +690,11 @@ impl<'a> RenderContext<'a> {
             ) {
                 paint.set_shader(Some(shader));
             }
-
-            for path in &final_paths {
-                self.draw_path(path, &paint);
-            }
         }
+        _ => return None,
     }
 
-    /// Render a precomposition.
-    fn render_precomp(
-        &mut self,
-        precomp: &PrecompAsset,
-        frame: Scalar,
-        assets: &HashMap<String, Asset>,
-    ) {
-        // Guard against a self-referencing or cyclic `refId` chain: without
-        // this cap, a precomp asset that (directly or transitively)
-        // references itself would recurse via `render_layer` ->
-        // `render_layer_content` -> `render_precomp` until the thread stack
-        // overflows and aborts (uncatchable).
-        if self.precomp_depth >= MAX_PRECOMP_DEPTH {
-            return;
-        }
-        self.precomp_depth += 1;
-        for layer in precomp.layers.iter().rev() {
-            if layer.is_visible_at(frame) {
-                self.render_layer(layer, frame, assets, &precomp.layers);
-            }
-        }
-        self.precomp_depth -= 1;
-    }
+    Some((geometry, paint))
 }
 
 /// Compose a layer's own transform with its ancestor chain (`parent`
@@ -585,7 +730,15 @@ fn resolve_matte_source<'s>(layer: &Layer, siblings: &'s [Layer]) -> Option<&'s 
     if let Some(explicit) = layer.matte_layer {
         return siblings.iter().find(|l| l.index == explicit);
     }
-    let pos = siblings.iter().position(|l| l.index == layer.index)?;
+    // Locate the consumer by identity first: `ind` is optional in Lottie,
+    // and when layers omit it (all default to 0) an index search would
+    // always land on the first layer. The index search remains as a
+    // fallback for a `layer` that is a copy rather than an element of
+    // `siblings`.
+    let pos = siblings
+        .iter()
+        .position(|l| std::ptr::eq(l, layer))
+        .or_else(|| siblings.iter().position(|l| l.index == layer.index))?;
     pos.checked_sub(1).map(|prev| &siblings[prev])
 }
 
@@ -671,12 +824,29 @@ fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
 }
 
 /// Apply a stroke's dash pattern (if any) to a path, splitting it into
-/// dash segments via Task 2's `DashEffect`.
+/// dash segments via `DashEffect`.
+///
+/// The intervals come straight from (possibly animated, possibly hostile)
+/// JSON, so they are validated first: a pattern that is not finite and
+/// non-negative, or that would split the path into more than
+/// [`MAX_DASH_COUNT`] pieces (e.g. a dash animating up from zero), leaves
+/// the stroke undashed instead of generating unbounded geometry.
 fn apply_dash(path: &Path, stroke: &StrokeShape, frame: Scalar) -> Path {
     let Some(intervals) = stroke.dash_intervals_at(frame) else {
         return path.clone();
     };
+    let Some(period) = dash_period(path, &intervals) else {
+        return path.clone();
+    };
+    // The pattern repeats every `period`, so the phase can be reduced into
+    // one period; a non-finite phase reads as no offset.
     let phase = stroke.dash_offset_at(frame);
+    let phase = if phase.is_finite() {
+        phase.rem_euclid(period)
+    } else {
+        0.0
+    };
+
     skia_rs_path::DashEffect::new(intervals, phase).map_or_else(
         || path.clone(),
         |dash| {
@@ -684,6 +854,36 @@ fn apply_dash(path: &Path, stroke: &StrokeShape, frame: Scalar) -> Path {
             dash.apply(path).unwrap_or_else(|| path.clone())
         },
     )
+}
+
+/// Validate a dash pattern against `path` and return its period (the
+/// length after which it repeats), or `None` when the pattern must not be
+/// applied.
+fn dash_period(path: &Path, intervals: &[Scalar]) -> Option<Scalar> {
+    if intervals.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let sum: Scalar = intervals.iter().sum();
+    if !(sum > 0.0 && sum.is_finite()) {
+        return None;
+    }
+
+    let count = Scalar::from(u16::try_from(intervals.len()).ok()?);
+    let length = PathMeasure::new(path).length();
+    // `length / sum` repetitions of `count` intervals each; a NaN estimate
+    // is rejected along with an excessive one.
+    let dash_count = length / sum * count;
+    if dash_count.is_nan() || dash_count > MAX_DASH_COUNT {
+        return None;
+    }
+
+    // An odd interval count repeats only after two passes (on/off roles
+    // swap on the second pass).
+    Some(if intervals.len() % 2 == 0 {
+        sum
+    } else {
+        sum * 2.0
+    })
 }
 
 /// Build a gradient shader from resolved Lottie gradient parameters.
@@ -818,56 +1018,170 @@ impl Canvas for SkiaCanvas<'_, '_> {
 )]
 mod tests {
     use super::*;
+    use crate::animation::Animation;
+    use skia_rs_canvas::Canvas as RasterCanvas;
+    use skia_rs_canvas::PixelBuffer;
+    use skia_rs_path::FillType;
 
-    struct MockCanvas {
-        save_count: usize,
-        draw_count: usize,
+    /// A draw call captured by [`RecordingCanvas`].
+    #[derive(Debug, Clone)]
+    struct Draw {
+        /// Geometry as passed to the canvas (local space).
+        path: Path,
+        /// Paint as passed to the canvas.
+        paint: Paint,
+        /// Total canvas matrix at the time of the call.
+        matrix: Matrix,
     }
 
-    impl MockCanvas {
-        fn new() -> Self {
-            Self {
-                save_count: 0,
-                draw_count: 0,
-            }
+    impl Draw {
+        fn rgb(&self) -> [Scalar; 3] {
+            let c = self.paint.color();
+            [c.r, c.g, c.b]
+        }
+
+        /// Where the local origin lands on the canvas.
+        fn origin(&self) -> [Scalar; 2] {
+            let p = self.matrix.map_point(Point::new(0.0, 0.0));
+            [p.x, p.y]
+        }
+
+        fn bounds(&self) -> [Scalar; 4] {
+            let b = self.path.bounds();
+            [b.left, b.top, b.right, b.bottom]
+        }
+
+        fn length(&self) -> Scalar {
+            PathMeasure::new(&self.path).length()
         }
     }
 
-    impl Canvas for MockCanvas {
+    /// Canvas that records what is drawn and clipped, with the matrix in
+    /// effect at each call.
+    #[derive(Default)]
+    struct RecordingCanvas {
+        matrix: Option<Matrix>,
+        stack: Vec<Matrix>,
+        draws: Vec<Draw>,
+        rects: Vec<(Rect, Paint, Matrix)>,
+        clip_paths: Vec<(Path, Matrix)>,
+        clip_rects: Vec<(Rect, Matrix)>,
+        concats: Vec<Matrix>,
+    }
+
+    impl RecordingCanvas {
+        fn total(&self) -> Matrix {
+            self.matrix.unwrap_or(Matrix::IDENTITY)
+        }
+
+        fn render(json: &str, frame: Scalar) -> Self {
+            let anim = Animation::from_json(json).unwrap();
+            let mut canvas = Self::default();
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, frame);
+            canvas
+        }
+    }
+
+    impl Canvas for RecordingCanvas {
         fn save(&mut self) {
-            self.save_count += 1;
+            self.stack.push(self.total());
         }
 
         fn restore(&mut self) {
-            if self.save_count > 0 {
-                self.save_count -= 1;
+            if let Some(m) = self.stack.pop() {
+                self.matrix = Some(m);
             }
         }
 
-        fn concat(&mut self, _matrix: &Matrix) {}
-
-        fn draw_path(&mut self, _path: &Path, _paint: &Paint) {
-            self.draw_count += 1;
+        fn concat(&mut self, matrix: &Matrix) {
+            self.concats.push(*matrix);
+            self.matrix = Some(self.total().concat(matrix));
         }
 
-        fn draw_rect(&mut self, _rect: &Rect, _paint: &Paint) {
-            self.draw_count += 1;
+        fn draw_path(&mut self, path: &Path, paint: &Paint) {
+            self.draws.push(Draw {
+                path: path.clone(),
+                paint: paint.clone(),
+                matrix: self.total(),
+            });
         }
 
-        fn clip_path(&mut self, _path: &Path) {}
+        fn draw_rect(&mut self, rect: &Rect, paint: &Paint) {
+            self.rects.push((*rect, paint.clone(), self.total()));
+        }
 
-        fn clip_rect(&mut self, _rect: &Rect) {}
+        fn clip_path(&mut self, path: &Path) {
+            self.clip_paths.push((path.clone(), self.total()));
+        }
+
+        fn clip_rect(&mut self, rect: &Rect) {
+            self.clip_rects.push((*rect, self.total()));
+        }
 
         fn get_transform(&self) -> Matrix {
-            Matrix::IDENTITY
+            self.total()
         }
 
-        fn set_transform(&mut self, _matrix: &Matrix) {}
+        fn set_transform(&mut self, matrix: &Matrix) {
+            self.matrix = Some(*matrix);
+        }
+    }
+
+    /// Render `json` at `frame` into a real raster buffer.
+    fn rasterize(json: &str, frame: Scalar, width: i32, height: i32) -> PixelBuffer {
+        let anim = Animation::from_json(json).unwrap();
+        let mut buffer = PixelBuffer::new(width, height);
+        {
+            let mut raster = RasterCanvas::new_raster(&mut buffer);
+            let mut canvas = SkiaCanvas::new(&mut raster);
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, frame);
+        }
+        buffer
+    }
+
+    const RED: &str = r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#;
+    const BLUE: &str = r#"{"ty":"fl","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100}}"#;
+    const BLUE_STROKE: &str =
+        r#"{"ty":"st","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":4}}"#;
+    /// Open horizontal line from (0,0) to (100,0).
+    const LINE_100: &str = r#"{"ty":"sh","ks":{"a":0,"k":{
+        "i":[[0,0],[0,0]],"o":[[0,0],[0,0]],"v":[[0,0],[100,0]],"c":false}}}"#;
+
+    /// Rectangle shape item centred at (`cx`, `cy`).
+    fn rc(cx: Scalar, cy: Scalar, w: Scalar, h: Scalar, extra: &str) -> String {
+        format!(r#"{{"ty":"rc","p":{{"a":0,"k":[{cx},{cy}]}},"s":{{"a":0,"k":[{w},{h}]}}{extra}}}"#)
+    }
+
+    fn group(items: &[&str]) -> String {
+        format!(r#"{{"ty":"gr","it":[{}]}}"#, items.join(","))
+    }
+
+    /// One shape layer (with `layer_extra` spliced into the layer object).
+    fn shape_layer(shapes: &[&str], layer_extra: &str) -> String {
+        format!(
+            r#"{{"ty":4,"ip":0,"op":60,"shapes":[{}]{layer_extra}}}"#,
+            shapes.join(",")
+        )
+    }
+
+    /// A 100x100, 60-frame animation with the given layers and assets.
+    fn animation(layers: &[&str], assets: &str) -> String {
+        format!(
+            r#"{{"v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
+                "assets":[{assets}],"layers":[{}]}}"#,
+            layers.join(",")
+        )
+    }
+
+    fn shapes_animation(shapes: &[&str]) -> String {
+        animation(&[&shape_layer(shapes, "")], "")
     }
 
     #[test]
     fn test_render_context() {
-        let mut canvas = MockCanvas::new();
+        let mut canvas = RecordingCanvas::default();
         let mut ctx = RenderContext::new(&mut canvas);
 
         ctx.save();
@@ -879,7 +1193,7 @@ mod tests {
 
     #[test]
     fn test_opacity_stack() {
-        let mut canvas = MockCanvas::new();
+        let mut canvas = RecordingCanvas::default();
         let mut ctx = RenderContext::new(&mut canvas);
 
         ctx.multiply_opacity(0.5);
@@ -920,79 +1234,467 @@ mod tests {
         let b = layer_at(2, Some(1), 0.0, 5.0);
         let siblings = vec![a.clone(), b];
 
-        // Must terminate rather than infinite-loop/stack-overflow.
-        let _ = compose_ancestor_matrix(&a, 0.0, &siblings);
+        // Must terminate; each transform is applied exactly once.
+        let m = compose_ancestor_matrix(&a, 0.0, &siblings);
+        let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [5.0, 5.0]);
+    }
+
+    // ---- Shape z-order -------------------------------------------------
+
+    /// Lottie lists shape items top to bottom: the FIRST group is on top,
+    /// so it must be painted LAST.
+    #[test]
+    fn test_first_shape_group_is_painted_on_top() {
+        let red_group = group(&[&rc(50.0, 50.0, 40.0, 40.0, ""), RED]);
+        let blue_group = group(&[&rc(50.0, 50.0, 100.0, 100.0, ""), BLUE]);
+        let json = shapes_animation(&[&red_group, &blue_group]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        let order: Vec<[Scalar; 3]> = canvas.draws.iter().map(Draw::rgb).collect();
+        assert_eq!(order, vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]);
+
+        // And on real pixels: the small red square shows over the blue one.
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        let centre = buffer.get_pixel(50, 50).unwrap();
+        assert!(centre.red() > 200 && centre.blue() < 50, "got {centre:?}");
+        let edge = buffer.get_pixel(5, 5).unwrap();
+        assert!(edge.blue() > 200 && edge.red() < 50, "got {edge:?}");
+    }
+
+    /// Paints in one group follow list order too: whichever of fill/stroke
+    /// is listed first is on top (painted last).
+    #[test]
+    fn test_fill_and_stroke_follow_list_order() {
+        let rect = rc(50.0, 50.0, 40.0, 40.0, "");
+
+        let fill_on_top = shapes_animation(&[&group(&[&rect, RED, BLUE_STROKE])]);
+        let canvas = RecordingCanvas::render(&fill_on_top, 0.0);
+        let styles: Vec<Style> = canvas.draws.iter().map(|d| d.paint.style()).collect();
+        assert_eq!(styles, vec![Style::Stroke, Style::Fill]);
+
+        let stroke_on_top = shapes_animation(&[&group(&[&rect, BLUE_STROKE, RED])]);
+        let canvas = RecordingCanvas::render(&stroke_on_top, 0.0);
+        let styles: Vec<Style> = canvas.draws.iter().map(|d| d.paint.style()).collect();
+        assert_eq!(styles, vec![Style::Fill, Style::Stroke]);
+    }
+
+    // ---- Merged geometry -----------------------------------------------
+
+    /// Two contours under one fill are ONE draw of a merged path, so the
+    /// opposite-winding inner contour cuts a hole.
+    #[test]
+    fn test_compound_geometry_is_merged_so_holes_survive() {
+        let outer = rc(50.0, 50.0, 100.0, 100.0, "");
+        let inner = rc(50.0, 50.0, 50.0, 50.0, r#","d":3"#);
+        let json = shapes_animation(&[&group(&[&outer, &inner, RED])]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1, "one fill => one draw call");
+        assert_eq!(canvas.draws[0].path.contour_count(), 2);
+        assert_eq!(canvas.draws[0].path.fill_type(), FillType::Winding);
+
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        let hole = buffer.get_pixel(50, 50).unwrap();
+        assert_eq!(
+            hole.alpha(),
+            0,
+            "the inner contour must cut a hole, got {hole:?}"
+        );
+        let ring = buffer.get_pixel(10, 10).unwrap();
+        assert!(ring.alpha() > 200 && ring.red() > 200, "got {ring:?}");
+    }
+
+    /// The fill rule applies across the merged contours: even-odd cuts a
+    /// hole even when both contours wind the same way.
+    #[test]
+    fn test_even_odd_fill_rule_applies_across_merged_contours() {
+        let outer = rc(50.0, 50.0, 100.0, 100.0, "");
+        let inner = rc(50.0, 50.0, 50.0, 50.0, "");
+        let even_odd = r#"{"ty":"fl","r":2,"c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#;
+        let json = shapes_animation(&[&group(&[&outer, &inner, even_odd])]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert_eq!(canvas.draws[0].path.fill_type(), FillType::EvenOdd);
+
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        assert_eq!(buffer.get_pixel(50, 50).unwrap().alpha(), 0);
+        assert!(buffer.get_pixel(10, 10).unwrap().alpha() > 200);
+
+        // Same geometry with the default non-zero rule: no hole.
+        let json = shapes_animation(&[&group(&[&outer, &inner, RED])]);
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        assert!(buffer.get_pixel(50, 50).unwrap().alpha() > 200);
+    }
+
+    // ---- Paints and modifiers across group nesting ---------------------
+
+    /// The standard AE layout: Trim Paths at the layer root, below a group
+    /// that holds the path and its stroke. The trim must reach the stroke.
+    #[test]
+    fn test_root_trim_applies_to_strokes_in_preceding_groups() {
+        let trim = r#"{"ty":"tm","s":{"a":0,"k":0},"e":{"a":0,"k":50},"o":{"a":0,"k":0}}"#;
+        let stroked_line = group(&[LINE_100, BLUE_STROKE]);
+
+        let json = shapes_animation(&[&stroked_line, trim]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        let length = canvas.draws[0].length();
+        assert!(
+            (length - 50.0).abs() < 0.01,
+            "expected a half line, got {length}"
+        );
+
+        // A trim only reaches geometry listed before it: a group that
+        // FOLLOWS the trim is left whole.
+        let json = shapes_animation(&[trim, &stroked_line]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        let length = canvas.draws[0].length();
+        assert!(
+            (length - 100.0).abs() < 0.01,
+            "expected the full line, got {length}"
+        );
+    }
+
+    /// A trim listed after the paint in the same group still trims it.
+    #[test]
+    fn test_trim_listed_after_stroke_in_same_group_applies() {
+        let trim = r#"{"ty":"tm","s":{"a":0,"k":0},"e":{"a":0,"k":25},"o":{"a":0,"k":0}}"#;
+        let json = shapes_animation(&[&group(&[LINE_100, BLUE_STROKE, trim])]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert!((canvas.draws[0].length() - 25.0).abs() < 0.01);
+    }
+
+    /// A fill at the parent level paints the geometry of preceding child
+    /// groups, positioned by each child group's transform.
+    #[test]
+    fn test_parent_fill_paints_child_group_geometry() {
+        let moved = r#"{"ty":"tr","p":{"a":0,"k":[30,40]}}"#;
+        let geometry_only = group(&[&rc(0.0, 0.0, 10.0, 10.0, ""), moved]);
+        let json = shapes_animation(&[&geometry_only, RED]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        let draw = &canvas.draws[0];
+        assert_eq!(draw.rgb(), [1.0, 0.0, 0.0]);
+        // The fill lives at the root, so it draws untransformed; the
+        // geometry carries the child group's translation.
+        assert_eq!(draw.origin(), [0.0, 0.0]);
+        assert_eq!(draw.bounds(), [25.0, 35.0, 35.0, 45.0]);
+    }
+
+    /// A fill inside a group draws under the group's transform and
+    /// opacity.
+    #[test]
+    fn test_group_transform_and_opacity_apply_to_group_paints() {
+        let tr = r#"{"ty":"tr","p":{"a":0,"k":[30,40]},"o":{"a":0,"k":50}}"#;
+        let json = shapes_animation(&[&group(&[&rc(0.0, 0.0, 10.0, 10.0, ""), RED, tr])]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        let draw = &canvas.draws[0];
+        assert_eq!(draw.origin(), [30.0, 40.0]);
+        assert_eq!(draw.bounds(), [-5.0, -5.0, 5.0, 5.0]);
+        assert_eq!(draw.paint.color().a, 0.5);
+    }
+
+    /// Paints listed before any geometry have nothing to paint.
+    #[test]
+    fn test_paint_before_geometry_draws_nothing() {
+        let json = shapes_animation(&[RED, &rc(50.0, 50.0, 10.0, 10.0, "")]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert!(canvas.draws.is_empty());
+    }
+
+    // ---- Gradients -----------------------------------------------------
+
+    #[test]
+    fn test_gradient_fill_uses_s_and_e_points_end_to_end() {
+        // Horizontal red -> blue gradient across the canvas, with the
+        // start/end points under Lottie's real "s"/"e" keys.
+        let gradient = r#"{"ty":"gf","t":1,
+            "s":{"a":0,"k":[0,50]},"e":{"a":0,"k":[100,50]},
+            "g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},
+            "o":{"a":0,"k":100}}"#;
+        let json = shapes_animation(&[&group(&[&rc(50.0, 50.0, 100.0, 100.0, ""), gradient])]);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert!(canvas.draws[0].paint.has_shader());
+
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        let left = buffer.get_pixel(5, 50).unwrap();
+        let right = buffer.get_pixel(95, 50).unwrap();
+        assert!(left.red() > 200 && left.blue() < 60, "left {left:?}");
+        assert!(right.blue() > 200 && right.red() < 60, "right {right:?}");
+    }
+
+    // ---- Dashes --------------------------------------------------------
+
+    fn dashed_stroke(dash: &str, gap: &str) -> String {
+        format!(
+            r#"{{"ty":"st","c":{{"a":0,"k":[0,0,0,1]}},"w":{{"a":0,"k":2}},"d":[
+                {{"n":"d","v":{{"a":0,"k":{dash}}}}},
+                {{"n":"g","v":{{"a":0,"k":{gap}}}}},
+                {{"n":"o","v":{{"a":0,"k":0}}}}]}}"#
+        )
+    }
+
+    /// Dash intervals far below the path length (e.g. a dash animating up
+    /// from zero) must not generate unbounded geometry.
+    #[test]
+    fn test_degenerate_dash_pattern_is_not_applied() {
+        for (dash, gap) in [("1e-5", "1e-5"), ("1e-9", "1e-9"), ("-4", "2"), ("0", "0")] {
+            let json = shapes_animation(&[&group(&[LINE_100, &dashed_stroke(dash, gap)])]);
+            let canvas = RecordingCanvas::render(&json, 0.0);
+            assert_eq!(canvas.draws.len(), 1, "dash {dash}/{gap}");
+            let path = &canvas.draws[0].path;
+            assert_eq!(
+                path.contour_count(),
+                1,
+                "dash {dash}/{gap} must stay undashed"
+            );
+            assert!((canvas.draws[0].length() - 100.0).abs() < 0.01);
+        }
     }
 
     #[test]
-    fn test_trim_path_extracts_partial_segment() {
-        let mut builder = skia_rs_path::PathBuilder::new();
-        builder.move_to(0.0, 0.0);
-        builder.line_to(100.0, 0.0);
-        let path = builder.build();
-
-        let trimmed = trim_path(&path, 0.0, 0.5, false);
-        let measure = PathMeasure::new(&trimmed);
-        assert!((measure.length() - 50.0).abs() < 0.01);
+    fn test_ordinary_dash_pattern_still_dashes() {
+        let json = shapes_animation(&[&group(&[LINE_100, &dashed_stroke("10", "10")])]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert_eq!(canvas.draws[0].path.contour_count(), 5);
+        assert!((canvas.draws[0].length() - 50.0).abs() < 0.5);
     }
 
     #[test]
-    fn test_layer_own_transform_ignores_precomp_remap_end_to_end() {
-        use crate::animation::Animation;
+    fn test_dash_period_rejects_excessive_dash_counts() {
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(1000.0, 0.0);
+        let path = b.build();
 
-        // A precomp layer with st/sr set; its own position must NOT be
-        // affected, but its child content time should be remapped.
-        let json = r#"{
-            "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
-            "assets":[{"id":"comp_0","layers":[
-                {"ty":4,"nm":"inner","ind":1,"ip":0,"op":100,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[20,20]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
-                 ]}
-            ]}],
-            "layers":[
-                {"ty":0,"nm":"precomp","ind":1,"ip":0,"op":60,"st":10,"sr":2,
-                 "refId":"comp_0","w":100,"h":100,
-                 "ks":{"p":{"a":0,"k":[5,5]}}}
-            ]
-        }"#;
-
-        let anim = Animation::from_json(json).unwrap();
-        let mut canvas = MockCanvas::new();
-        let mut ctx = RenderContext::new(&mut canvas);
-        // Should render without panicking across the remapped range.
-        anim.render_frame(&mut ctx, 0.0);
-        anim.render_frame(&mut ctx, 30.0);
-        anim.render_frame(&mut ctx, 59.0);
+        assert_eq!(dash_period(&path, &[10.0, 5.0]), Some(15.0));
+        // Odd counts repeat after two passes.
+        assert_eq!(dash_period(&path, &[10.0, 5.0, 5.0]), Some(40.0));
+        assert_eq!(dash_period(&path, &[1e-5, 1e-5]), None);
+        assert_eq!(dash_period(&path, &[Scalar::NAN, 1.0]), None);
+        assert_eq!(dash_period(&path, &[Scalar::INFINITY, 1.0]), None);
+        assert_eq!(dash_period(&path, &[-1.0, 2.0]), None);
+        assert_eq!(dash_period(&path, &[0.0, 0.0]), None);
     }
 
+    // ---- Precomps ------------------------------------------------------
+
+    fn precomp_layer(ref_id: &str, extra: &str) -> String {
+        format!(r#"{{"ty":0,"ip":0,"op":60,"refId":"{ref_id}"{extra}}}"#)
+    }
+
+    fn precomp_asset(id: &str, layers: &[&str], extra: &str) -> String {
+        format!(r#"{{"id":"{id}","layers":[{}]{extra}}}"#, layers.join(","))
+    }
+
+    fn red_square_layer() -> String {
+        shape_layer(&[&rc(50.0, 50.0, 20.0, 20.0, ""), RED], "")
+    }
+
+    /// A precomp whose only precomp layer references itself.
     #[test]
-    fn test_self_referencing_precomp_does_not_overflow_stack() {
-        use crate::animation::Animation;
+    fn test_self_referencing_precomp_renders_its_content_once() {
+        let asset = precomp_asset("c", &[&red_square_layer(), &precomp_layer("c", "")], "");
+        let json = animation(&[&precomp_layer("c", "")], &asset);
 
-        // A precomp asset "c" whose only layer is itself a comp layer
-        // referencing "c" — a self-referencing `refId` cycle. Rendering
-        // must bail out past MAX_PRECOMP_DEPTH rather than recursing until
-        // the thread stack overflows.
-        let json = r#"{
-            "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
-            "assets":[{"id":"c","layers":[
-                {"ty":0,"nm":"self","ind":1,"ip":0,"op":100,"refId":"c",
-                 "w":100,"h":100}
-            ]}],
-            "layers":[
-                {"ty":0,"nm":"root","ind":1,"ip":0,"op":60,"refId":"c",
-                 "w":100,"h":100}
-            ]
-        }"#;
-
-        let anim = Animation::from_json(json).unwrap();
-        let mut canvas = MockCanvas::new();
-        let mut ctx = RenderContext::new(&mut canvas);
-        // Must complete and return rather than overflowing the stack.
-        anim.render_frame(&mut ctx, 0.0);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1, "the cycle must be cut at re-entry");
     }
+
+    /// A self-referencing precomp with TWO references to itself: a depth
+    /// cap alone lets this fan out to 2^depth instantiations.
+    #[test]
+    fn test_cyclic_precomp_with_fan_out_terminates() {
+        let asset = precomp_asset(
+            "c",
+            &[
+                &red_square_layer(),
+                &precomp_layer("c", ""),
+                &precomp_layer("c", ""),
+            ],
+            "",
+        );
+        let json = animation(&[&precomp_layer("c", "")], &asset);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+    }
+
+    /// A mutual cycle (a -> b -> a) is cut as well.
+    #[test]
+    fn test_mutually_recursive_precomps_terminate() {
+        let a = precomp_asset(
+            "a",
+            &[
+                &red_square_layer(),
+                &precomp_layer("b", ""),
+                &precomp_layer("b", ""),
+            ],
+            "",
+        );
+        let b = precomp_asset(
+            "b",
+            &[
+                &red_square_layer(),
+                &precomp_layer("a", ""),
+                &precomp_layer("a", ""),
+            ],
+            "",
+        );
+        let json = animation(&[&precomp_layer("a", "")], &format!("{a},{b}"));
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        // a once, then b twice (each b's references back to a are cut).
+        assert_eq!(canvas.draws.len(), 3);
+    }
+
+    /// Acyclic but explosive: six levels, each referencing the next ten
+    /// times, is 111,111 instantiations from under 2 KB of JSON. The
+    /// per-frame budget bounds it, and is reset for the next frame.
+    #[test]
+    fn test_precomp_fan_out_is_bounded_by_per_frame_budget() {
+        let mut assets = Vec::new();
+        for level in 0..5 {
+            let child = precomp_layer(&format!("a{}", level + 1), "");
+            let children: Vec<&str> = std::iter::repeat_n(child.as_str(), 10).collect();
+            assets.push(precomp_asset(&format!("a{level}"), &children, ""));
+        }
+        assets.push(precomp_asset("a5", &[&red_square_layer()], ""));
+        let json = animation(&[&precomp_layer("a0", "")], &assets.join(","));
+
+        let anim = Animation::from_json(&json).unwrap();
+        let mut canvas = RecordingCanvas::default();
+        let budget = usize::try_from(MAX_PRECOMP_INSTANCES_PER_FRAME).unwrap();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, 0.0);
+        }
+        let first_frame = canvas.draws.len();
+        assert!(first_frame > 0, "the budget must not suppress everything");
+        assert!(
+            first_frame <= budget,
+            "{first_frame} draws exceed the budget"
+        );
+
+        // The budget is per frame: a second frame renders just as much.
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, 0.0);
+            anim.render_frame(&mut ctx, 1.0);
+        }
+        assert_eq!(canvas.draws.len(), first_frame * 3);
+    }
+
+    /// A precomp layer clips its content to its own `w`/`h`.
+    #[test]
+    fn test_precomp_layer_clips_content_to_layer_size() {
+        // Content fills 100x100; the precomp layer is only 60x30.
+        let content = shape_layer(&[&rc(50.0, 50.0, 100.0, 100.0, ""), RED], "");
+        let asset = precomp_asset("c", &[&content], r#","w":50,"h":40"#);
+        let json = animation(&[&precomp_layer("c", r#","w":60,"h":30"#)], &asset);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.clip_rects.len(), 1);
+        let (clip, _) = canvas.clip_rects[0];
+        assert_eq!(
+            [clip.left, clip.top, clip.right, clip.bottom],
+            [0.0, 0.0, 60.0, 30.0]
+        );
+
+        let buffer = rasterize(&json, 0.0, 100, 100);
+        assert!(buffer.get_pixel(10, 10).unwrap().alpha() > 200);
+        assert_eq!(
+            buffer.get_pixel(80, 10).unwrap().alpha(),
+            0,
+            "right of the clip"
+        );
+        assert_eq!(
+            buffer.get_pixel(10, 60).unwrap().alpha(),
+            0,
+            "below the clip"
+        );
+
+        // Without a size on the layer, the asset's size is used.
+        let json = animation(&[&precomp_layer("c", "")], &asset);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        let (clip, _) = canvas.clip_rects[0];
+        assert_eq!(
+            [clip.left, clip.top, clip.right, clip.bottom],
+            [0.0, 0.0, 50.0, 40.0]
+        );
+    }
+
+    /// `st`/`sr` remap the time of a precomp's CONTENT only: the precomp
+    /// layer's own (animated) transform is evaluated at the composition
+    /// frame.
+    #[test]
+    fn test_precomp_remaps_content_time_but_not_its_own_transform() {
+        // Content is visible for content frames [0, 10). With st=10, sr=2
+        // the content frame is (frame - 10) / 2, i.e. comp frames [10, 30).
+        let content = shape_layer(&[&rc(50.0, 50.0, 20.0, 20.0, ""), RED], "")
+            .replace(r#""ip":0,"op":60"#, r#""ip":0,"op":10"#);
+        let asset = precomp_asset("c", &[&content], "");
+        let layer = precomp_layer(
+            "c",
+            r#","st":10,"sr":2,"w":100,"h":100,
+               "ks":{"p":{"a":1,"k":[{"t":0,"s":[0,7]},{"t":60,"s":[60,7]}]}}"#,
+        );
+        let json = animation(&[&layer], &asset);
+
+        assert!(RecordingCanvas::render(&json, 0.0).draws.is_empty());
+        assert!(RecordingCanvas::render(&json, 9.0).draws.is_empty());
+        assert!(RecordingCanvas::render(&json, 30.0).draws.is_empty());
+        assert!(RecordingCanvas::render(&json, 40.0).draws.is_empty());
+
+        for frame in [10.0, 20.0, 29.0] {
+            let canvas = RecordingCanvas::render(&json, frame);
+            assert_eq!(canvas.draws.len(), 1, "frame {frame}");
+            // Own position is x = frame (unremapped); remapping it like the
+            // content would give (frame - 10) / 2.
+            assert_eq!(canvas.draws[0].origin(), [frame, 7.0], "frame {frame}");
+        }
+    }
+
+    // ---- Masks ---------------------------------------------------------
+
+    /// An inverted mask on a translated layer: "everything except the
+    /// mask" must cover the whole composition, not just the composition
+    /// rectangle re-interpreted in the layer's local coordinates.
+    #[test]
+    fn test_inverted_mask_covers_composition_on_translated_layer() {
+        let mask = r#","ks":{"p":{"a":0,"k":[200,200]}},
+            "masksProperties":[{"mode":"a","inv":true,"o":{"a":0,"k":100},
+              "pt":{"a":0,"k":{"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],
+                    "v":[[-10,-10],[10,-10],[10,10],[-10,10]],"c":true}}}]"#;
+        let layer = shape_layer(&[&rc(0.0, 0.0, 400.0, 400.0, ""), RED], mask);
+        let json =
+            format!(r#"{{"v":"5.5.7","fr":30,"ip":0,"op":60,"w":400,"h":400,"layers":[{layer}]}}"#);
+
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.clip_paths.len(), 1);
+        let (clip, matrix) = &canvas.clip_paths[0];
+        let origin = matrix.map_point(Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [200.0, 200.0]);
+
+        // Local (-150,-150) is composition (50,50): visible, outside the mask.
+        assert!(clip.contains(Point::new(-150.0, -150.0)));
+        assert!(clip.contains(Point::new(150.0, 150.0)));
+        assert!(clip.contains(Point::new(-150.0, 150.0)));
+        // Inside the (inverted) mask shape: clipped out.
+        assert!(!clip.contains(Point::new(0.0, 0.0)));
+    }
+
+    // ---- Track mattes --------------------------------------------------
 
     #[test]
     fn test_resolve_matte_source_prefers_explicit_tp() {
@@ -1028,7 +1730,7 @@ mod tests {
             Layer::from_lottie(&model)
         };
 
-        let source = mk(1, r#","td":true"#);
+        let source = mk(1, r#","td":1"#);
         let consumer = mk(2, r#","tt":1"#);
         let siblings = vec![source, consumer.clone()];
 
@@ -1037,49 +1739,73 @@ mod tests {
         assert!(resolved.matte_source_hidden);
     }
 
-    /// End-to-end alpha track matte: a full-canvas red fill (`tt`:1) masked
-    /// by a left-half-only white shape (`td`:true, hidden as a standalone
-    /// layer). Per upstream `AttachMatteLayer`, the matte source is the
-    /// layer immediately preceding the consumer in the JSON `layers` array.
+    /// `ind` is optional. Without it every layer has index 0, and the
+    /// implicit "previous layer" matte source must still be found by
+    /// position.
     #[test]
-    fn test_alpha_track_matte_composites_end_to_end() {
-        use crate::animation::Animation;
-        use skia_rs_canvas::Canvas as RasterCanvas;
-        use skia_rs_canvas::PixelBuffer;
+    fn test_resolve_matte_source_without_layer_indices() {
+        use crate::model::LayerModel;
 
-        let json = r#"{
+        let mk = |name: &str, extra: &str| -> Layer {
+            let json = format!(r#"{{"ty":4,"nm":"{name}","ip":0,"op":100,"shapes":[]{extra}}}"#);
+            let model: LayerModel = serde_json::from_str(&json).unwrap();
+            Layer::from_lottie(&model)
+        };
+
+        let siblings = vec![
+            mk("other", ""),
+            mk("source", r#","td":1"#),
+            mk("consumer", r#","tt":1"#),
+        ];
+
+        let resolved = resolve_matte_source(&siblings[2], &siblings).unwrap();
+        assert_eq!(resolved.name, "source");
+        assert!(resolve_matte_source(&siblings[0], &siblings).is_none());
+    }
+
+    /// Two-layer matte animation: `source` (a `td`:1 matte source filling
+    /// `source_rect` with `source_color`) followed by a full-canvas red
+    /// consumer with track matte type `tt`.
+    fn matte_animation(
+        source_extra: &str,
+        source_rect: &str,
+        source_color: &str,
+        tt: i32,
+        indices: bool,
+    ) -> String {
+        let (ind1, ind2) = if indices {
+            (r#""ind":1,"#, r#""ind":2,"#)
+        } else {
+            ("", "")
+        };
+        format!(
+            r#"{{
             "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
             "layers":[
-                {"ty":4,"nm":"source","ind":1,"ip":0,"op":60,"td":true,
+                {{"ty":4,"nm":"source",{ind1}"ip":0,"op":60,"td":1{source_extra},
                  "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[25,50]},"s":{"a":0,"k":[50,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
-                 ]},
-                {"ty":4,"nm":"consumer","ind":2,"ip":0,"op":60,"tt":1,
+                    {{"ty":"rc",{source_rect}}},
+                    {{"ty":"fl","c":{{"a":0,"k":[{source_color}]}},"o":{{"a":0,"k":100}}}}
+                 ]}},
+                {{"ty":4,"nm":"consumer",{ind2}"ip":0,"op":60,"tt":{tt},
                  "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
-                 ]}
+                    {{"ty":"rc","p":{{"a":0,"k":[50,50]}},"s":{{"a":0,"k":[100,100]}}}},
+                    {{"ty":"fl","c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":100}}}}
+                 ]}}
             ]
-        }"#;
+        }}"#
+        )
+    }
 
-        let anim = Animation::from_json(json).unwrap();
-        let mut buffer = PixelBuffer::new(100, 100);
-        let mut raster = RasterCanvas::new_raster(&mut buffer);
-        let mut canvas = SkiaCanvas::new(&mut raster);
-        let mut ctx = RenderContext::new(&mut canvas);
+    const LEFT_HALF: &str = r#""p":{"a":0,"k":[25,50]},"s":{"a":0,"k":[50,100]}"#;
+    const FULL: &str = r#""p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}"#;
 
-        anim.render_frame(&mut ctx, 0.0);
-
+    fn assert_left_half_matte(buffer: &PixelBuffer) {
         // Under the matte (left half): red, fully opaque.
         let inside = buffer.get_pixel(10, 50).unwrap();
         assert!(
-            inside.alpha() > 200,
-            "expected opaque pixel under the matte, got {inside:?}"
-        );
-        assert!(
-            inside.red() > 200,
-            "expected red under the matte, got {inside:?}"
+            inside.alpha() > 200 && inside.red() > 200,
+            "expected opaque red under the matte, got {inside:?}"
         );
 
         // Outside the matte (right half): fully masked out (transparent).
@@ -1090,13 +1816,97 @@ mod tests {
             "expected transparent pixel outside the matte, got {outside:?}"
         );
 
-        // The (legacy-hidden) source itself must not be rendered standalone
+        // The (`td`-hidden) source itself must not be rendered standalone
         // — no white pixels anywhere.
         let source_area = buffer.get_pixel(10, 10).unwrap();
         assert!(
             !(source_area.red() > 200 && source_area.green() > 200 && source_area.blue() > 200),
             "matte source should not render standalone, got {source_area:?}"
         );
+    }
+
+    /// End-to-end alpha track matte: a full-canvas red fill (`tt`:1) masked
+    /// by a left-half-only white shape (`td`:1 as Bodymovin writes it,
+    /// hidden as a standalone layer). Per upstream `AttachMatteLayer`, the
+    /// matte source is the layer immediately preceding the consumer in the
+    /// JSON `layers` array.
+    #[test]
+    fn test_alpha_track_matte_composites_end_to_end() {
+        let json = matte_animation("", LEFT_HALF, "1,1,1,1", 1, true);
+        assert_left_half_matte(&rasterize(&json, 0.0, 100, 100));
+    }
+
+    /// The same matte with no `ind` on either layer.
+    #[test]
+    fn test_alpha_track_matte_without_layer_indices() {
+        let json = matte_animation("", LEFT_HALF, "1,1,1,1", 1, false);
+        assert_left_half_matte(&rasterize(&json, 0.0, 100, 100));
+    }
+
+    /// A matte source that is not visible at the frame contributes ZERO
+    /// coverage (per `sksg::MaskEffect`: content composited `SrcIn` against
+    /// nothing) — the consumer must render nothing, not render unmasked.
+    #[test]
+    fn test_alpha_matte_with_invisible_source_masks_everything_out() {
+        // Source is only visible on frames [30, 60); we render frame 0.
+        let json = matte_animation("", FULL, "1,1,1,1", 1, true)
+            .replace(r#""ind":1,"ip":0"#, r#""ind":1,"ip":30"#);
+        assert!(json.contains(r#""ip":30"#));
+        let buffer = rasterize(&json, 0.0, 100, 100);
+
+        let pixel = buffer.get_pixel(50, 50).unwrap();
+        assert_eq!(
+            pixel.alpha(),
+            0,
+            "zero matte coverage must mask the consumer out entirely, got {pixel:?}"
+        );
+    }
+
+    /// Inverted alpha matte (`tt`:2) with an invisible source: zero
+    /// coverage inverts to FULL coverage — the consumer renders fully.
+    #[test]
+    fn test_inverted_alpha_matte_with_invisible_source_shows_consumer_fully() {
+        let json = matte_animation("", FULL, "1,1,1,1", 2, true)
+            .replace(r#""ind":1,"ip":0"#, r#""ind":1,"ip":30"#);
+        assert!(json.contains(r#""ip":30"#));
+        let buffer = rasterize(&json, 0.0, 100, 100);
+
+        let pixel = buffer.get_pixel(50, 50).unwrap();
+        assert!(
+            pixel.alpha() > 200 && pixel.red() > 200,
+            "inverted matte with zero coverage must show the consumer fully, got {pixel:?}"
+        );
+    }
+
+    /// End-to-end luma track matte (`tt`:3): a 50%-gray source produces
+    /// ~50% mask coverage (BT.709 luma of an equal-channel gray is that
+    /// channel's value, independent of the exact weights).
+    #[test]
+    fn test_luma_track_matte_composites_end_to_end() {
+        let json = matte_animation("", FULL, "0.5,0.5,0.5,1", 3, true);
+        let buffer = rasterize(&json, 0.0, 100, 100);
+
+        let pixel = buffer.get_pixel(50, 50).unwrap();
+        // ~50% coverage -> alpha roughly in [96, 160] (127 +/- slop for
+        // sRGB-vs-linear luma weighting/AA differences).
+        assert!(
+            (96..=160).contains(&i32::from(pixel.alpha())),
+            "expected ~50% alpha from luma matte, got {pixel:?}"
+        );
+    }
+
+    // ---- Trim ----------------------------------------------------------
+
+    #[test]
+    fn test_trim_path_extracts_partial_segment() {
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.line_to(100.0, 0.0);
+        let path = builder.build();
+
+        let trimmed = trim_path(&path, 0.0, 0.5, false);
+        let measure = PathMeasure::new(&trimmed);
+        assert!((measure.length() - 50.0).abs() < 0.01);
     }
 
     fn trim_shape(mode: i32, start_pct: Scalar, end_pct: Scalar) -> TrimPathShape {
@@ -1159,126 +1969,41 @@ mod tests {
         }
     }
 
-    /// A matte source that is not visible at the frame contributes ZERO
-    /// coverage (per `sksg::MaskEffect`: content composited `SrcIn` against
-    /// nothing) — the consumer must render nothing, not render unmasked.
+    // ---- render_to_rect ------------------------------------------------
+
+    /// A zero-sized animation or target has no finite fit scale; nothing
+    /// may reach the canvas (in particular no NaN/infinite matrix).
     #[test]
-    fn test_alpha_matte_with_invisible_source_masks_everything_out() {
-        use crate::animation::Animation;
-        use skia_rs_canvas::Canvas as RasterCanvas;
-        use skia_rs_canvas::PixelBuffer;
+    fn test_render_to_rect_with_zero_size_draws_nothing() {
+        let solid = r##"{"ty":1,"ip":0,"op":60,"sc":"#ff0000","sw":10,"sh":10}"##;
 
-        // Source is only visible on frames [30, 60); we render frame 0.
-        let json = r#"{
-            "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
-            "layers":[
-                {"ty":4,"nm":"source","ind":1,"ip":30,"op":60,"td":true,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
-                 ]},
-                {"ty":4,"nm":"consumer","ind":2,"ip":0,"op":60,"tt":1,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
-                 ]}
-            ]
-        }"#;
+        let zero_sized =
+            format!(r#"{{"v":"5.5.7","fr":30,"ip":0,"op":60,"w":0,"h":0,"layers":[{solid}]}}"#);
+        let anim = Animation::from_json(&zero_sized).unwrap();
+        let mut canvas = RecordingCanvas::default();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_to_rect(&mut ctx, &Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+        }
+        assert!(canvas.rects.is_empty() && canvas.concats.is_empty());
 
-        let anim = Animation::from_json(json).unwrap();
-        let mut buffer = PixelBuffer::new(100, 100);
-        let mut raster = RasterCanvas::new_raster(&mut buffer);
-        let mut canvas = SkiaCanvas::new(&mut raster);
-        let mut ctx = RenderContext::new(&mut canvas);
+        let anim = Animation::from_json(&animation(&[solid], "")).unwrap();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_to_rect(&mut ctx, &Rect::from_xywh(0.0, 0.0, 0.0, 50.0));
+        }
+        assert!(canvas.rects.is_empty() && canvas.concats.is_empty());
 
-        anim.render_frame(&mut ctx, 0.0);
-
-        let pixel = buffer.get_pixel(50, 50).unwrap();
-        assert_eq!(
-            pixel.alpha(),
-            0,
-            "zero matte coverage must mask the consumer out entirely, got {pixel:?}"
-        );
-    }
-
-    /// Inverted alpha matte (`tt`:2) with an invisible source: zero
-    /// coverage inverts to FULL coverage — the consumer renders fully.
-    #[test]
-    fn test_inverted_alpha_matte_with_invisible_source_shows_consumer_fully() {
-        use crate::animation::Animation;
-        use skia_rs_canvas::Canvas as RasterCanvas;
-        use skia_rs_canvas::PixelBuffer;
-
-        let json = r#"{
-            "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
-            "layers":[
-                {"ty":4,"nm":"source","ind":1,"ip":30,"op":60,"td":true,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}
-                 ]},
-                {"ty":4,"nm":"consumer","ind":2,"ip":0,"op":60,"tt":2,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
-                 ]}
-            ]
-        }"#;
-
-        let anim = Animation::from_json(json).unwrap();
-        let mut buffer = PixelBuffer::new(100, 100);
-        let mut raster = RasterCanvas::new_raster(&mut buffer);
-        let mut canvas = SkiaCanvas::new(&mut raster);
-        let mut ctx = RenderContext::new(&mut canvas);
-
-        anim.render_frame(&mut ctx, 0.0);
-
-        let pixel = buffer.get_pixel(50, 50).unwrap();
-        assert!(
-            pixel.alpha() > 200 && pixel.red() > 200,
-            "inverted matte with zero coverage must show the consumer fully, got {pixel:?}"
-        );
-    }
-
-    /// End-to-end luma track matte (`tt`:3): a 50%-gray source produces
-    /// ~50% mask coverage (BT.709 luma of an equal-channel gray is that
-    /// channel's value, independent of the exact weights).
-    #[test]
-    fn test_luma_track_matte_composites_end_to_end() {
-        use crate::animation::Animation;
-        use skia_rs_canvas::Canvas as RasterCanvas;
-        use skia_rs_canvas::PixelBuffer;
-
-        let json = r#"{
-            "v":"5.5.7","fr":30,"ip":0,"op":60,"w":100,"h":100,
-            "layers":[
-                {"ty":4,"nm":"source","ind":1,"ip":0,"op":60,"td":true,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[0.5,0.5,0.5,1]},"o":{"a":0,"k":100}}
-                 ]},
-                {"ty":4,"nm":"consumer","ind":2,"ip":0,"op":60,"tt":3,
-                 "shapes":[
-                    {"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[100,100]}},
-                    {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
-                 ]}
-            ]
-        }"#;
-
-        let anim = Animation::from_json(json).unwrap();
-        let mut buffer = PixelBuffer::new(100, 100);
-        let mut raster = RasterCanvas::new_raster(&mut buffer);
-        let mut canvas = SkiaCanvas::new(&mut raster);
-        let mut ctx = RenderContext::new(&mut canvas);
-
-        anim.render_frame(&mut ctx, 0.0);
-
-        let pixel = buffer.get_pixel(50, 50).unwrap();
-        // ~50% coverage -> alpha roughly in [96, 160] (127 +/- slop for
-        // sRGB-vs-linear luma weighting/AA differences).
-        assert!(
-            (96..=160).contains(&i32::from(pixel.alpha())),
-            "expected ~50% alpha from luma matte, got {pixel:?}"
-        );
+        // A real target still renders, scaled to fit and centred.
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_to_rect(&mut ctx, &Rect::from_xywh(0.0, 0.0, 200.0, 400.0));
+        }
+        assert_eq!(canvas.rects.len(), 1);
+        let (_, _, matrix) = &canvas.rects[0];
+        let origin = matrix.map_point(Point::new(0.0, 0.0));
+        let corner = matrix.map_point(Point::new(100.0, 100.0));
+        assert_eq!([origin.x, origin.y], [0.0, 100.0]);
+        assert_eq!([corner.x, corner.y], [200.0, 300.0]);
     }
 }

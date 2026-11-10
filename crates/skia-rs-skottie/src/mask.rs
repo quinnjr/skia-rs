@@ -248,12 +248,15 @@ impl MaskGroup {
 pub fn build_clip(masks: &[Mask], frame: Scalar, bounds: Rect) -> Option<Path> {
     let mut result: Option<Path> = None;
 
-    for (i, mask) in masks.iter().filter(|m| m.is_active(frame)).enumerate() {
+    for mask in masks.iter().filter(|m| m.is_active(frame)) {
         let Some(path) = mask.path_at(frame) else {
             continue;
         };
 
-        let effective_inverted = if i == 0 {
+        // "First" means the mask that seeds the accumulated clip, i.e. the
+        // first active mask that actually has geometry — not merely the
+        // first active entry.
+        let effective_inverted = if result.is_none() {
             // First mask: always "source" mode; Subtract's geometry is
             // implicitly inverted, so an explicit `inv` flag flips it back.
             mask.inverted != (mask.mode == MaskMode::Subtract)
@@ -366,6 +369,23 @@ mod tests {
         // The subtracted center should no longer be inside the clip region.
         assert!(!clip.contains(skia_rs_core::Point::new(50.0, 50.0)));
         // A corner still inside the outer rect (but outside the hole) should remain.
+        assert!(clip.contains(skia_rs_core::Point::new(5.0, 5.0)));
+    }
+
+    #[test]
+    fn test_build_clip_seeding_skips_pathless_first_mask() {
+        // The first active mask has no path geometry at all; the Subtract
+        // mask that follows therefore seeds the clip and must be treated as
+        // the first mask (implicitly inverted), not as a plain region.
+        let pathless = Mask::new(MaskMode::Add);
+        let masks = vec![
+            pathless,
+            rect_mask(MaskMode::Subtract, 25.0, 25.0, 50.0, 50.0, false),
+        ];
+        let bounds = skia_rs_core::Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        let clip = build_clip(&masks, 0.0, bounds).unwrap();
+
+        assert!(!clip.contains(skia_rs_core::Point::new(50.0, 50.0)));
         assert!(clip.contains(skia_rs_core::Point::new(5.0, 5.0)));
     }
 

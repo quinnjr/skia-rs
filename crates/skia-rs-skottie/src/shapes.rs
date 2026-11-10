@@ -234,12 +234,18 @@ impl RectangleShape {
         // upstream `RectangleGeometryAdapter` (Rectangle.cpp).
         let ccw = self.direction == 3;
 
+        // The contour starts at the top-right corner (on the right edge,
+        // just below the corner arc when rounded), as AE/lottie-web and
+        // upstream's `setInitialPointIndex(2)` do. Trim paths and dashes
+        // are measured from this point.
         if roundness > 0.0 {
             let r = roundness.min(half_w).min(half_h);
             let k = r * KAPPA;
 
-            builder.move_to(left + r, top);
+            builder.move_to(right, top + r);
             if ccw {
+                builder.cubic_to(right, top + r - k, right - r + k, top, right - r, top);
+                builder.line_to(left + r, top);
                 builder.cubic_to(left + r - k, top, left, top + r - k, left, top + r);
                 builder.line_to(left, bottom - r);
                 builder.cubic_to(left, bottom - r + k, left + r - k, bottom, left + r, bottom);
@@ -252,11 +258,7 @@ impl RectangleShape {
                     right,
                     bottom - r,
                 );
-                builder.line_to(right, top + r);
-                builder.cubic_to(right, top + r - k, right - r + k, top, right - r, top);
             } else {
-                builder.line_to(right - r, top);
-                builder.cubic_to(right - r + k, top, right, top + r - k, right, top + r);
                 builder.line_to(right, bottom - r);
                 builder.cubic_to(
                     right,
@@ -270,17 +272,19 @@ impl RectangleShape {
                 builder.cubic_to(left + r - k, bottom, left, bottom - r + k, left, bottom - r);
                 builder.line_to(left, top + r);
                 builder.cubic_to(left, top + r - k, left + r - k, top, left + r, top);
+                builder.line_to(right - r, top);
+                builder.cubic_to(right - r + k, top, right, top + r - k, right, top + r);
             }
         } else {
-            builder.move_to(left, top);
+            builder.move_to(right, top);
             if ccw {
+                builder.line_to(left, top);
                 builder.line_to(left, bottom);
                 builder.line_to(right, bottom);
-                builder.line_to(right, top);
             } else {
-                builder.line_to(right, top);
                 builder.line_to(right, bottom);
                 builder.line_to(left, bottom);
+                builder.line_to(left, top);
             }
         }
 
@@ -349,12 +353,19 @@ impl EllipseShape {
         let kx = rx * k;
         let ky = ry * k;
 
+        // The contour starts at the top (12 o'clock) and runs clockwise,
+        // or counter-clockwise for "d": 3, as AE/lottie-web do. Trim paths
+        // and dashes are measured from this point. `sx` mirrors the
+        // horizontal direction of travel.
+        let sx: Scalar = if self.direction == 3 { -1.0 } else { 1.0 };
+        let (ex, ekx) = (rx * sx, kx * sx);
+
         let mut builder = PathBuilder::new();
-        builder.move_to(cx + rx, cy);
-        builder.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
-        builder.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
-        builder.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
-        builder.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        builder.move_to(cx, cy - ry);
+        builder.cubic_to(cx + ekx, cy - ry, cx + ex, cy - ky, cx + ex, cy);
+        builder.cubic_to(cx + ex, cy + ky, cx + ekx, cy + ry, cx, cy + ry);
+        builder.cubic_to(cx - ekx, cy + ry, cx - ex, cy + ky, cx - ex, cy);
+        builder.cubic_to(cx - ex, cy - ky, cx - ekx, cy - ry, cx, cy - ry);
         builder.close();
 
         Some(builder.build())
@@ -465,6 +476,11 @@ fn path_data_to_path(data: &PathData) -> Path {
     builder.build()
 }
 
+/// Upper bound on a polystar's point count. The count comes straight from
+/// (possibly animated, possibly hostile) JSON; without a cap a value such
+/// as 1e9 would allocate billions of path vertices.
+const MAX_POLYSTAR_POINTS: i32 = 10_000;
+
 /// Polystar shape (star or polygon).
 #[derive(Debug, Clone)]
 pub struct PolystarShape {
@@ -556,6 +572,7 @@ impl PolystarShape {
         if n < 3 {
             return None;
         }
+        let n = n.min(MAX_POLYSTAR_POINTS);
 
         let mut builder = PathBuilder::new();
         let rot_rad = (rotation - 90.0).to_radians();
@@ -565,7 +582,7 @@ impl PolystarShape {
         let angle_step = std::f32::consts::TAU / skia_rs_core::cast::scalar_from_i32(step_count);
 
         for i in 0..step_count {
-            let angle = rot_rad + angle_step * skia_rs_core::cast::scalar_from_i32(i);
+            let angle = angle_step.mul_add(skia_rs_core::cast::scalar_from_i32(i), rot_rad);
             let radius = if is_star && i % 2 == 1 {
                 inner_r
             } else {
@@ -584,6 +601,26 @@ impl PolystarShape {
 
         builder.close();
         Some(builder.build())
+    }
+}
+
+/// Parse a fill rule. "fl"/"gf" shapes reuse the "r" key (roundness on
+/// "rc" shapes) for it: 1 = non-zero (default), 2 = even-odd.
+fn parse_fill_rule(model: &ShapeModel) -> i32 {
+    model
+        .roundness
+        .as_ref()
+        .map(|v| AnimatedProperty::from_lottie(v).value_at(0.0))
+        .and_then(|v| v.as_scalar())
+        .map_or(1, skia_rs_core::cast::round_to_i32)
+}
+
+/// Map a Lottie fill rule (1 = non-zero, 2 = even-odd) to a path fill type.
+const fn fill_type_for_rule(fill_rule: i32) -> skia_rs_path::FillType {
+    if fill_rule == 2 {
+        skia_rs_path::FillType::EvenOdd
+    } else {
+        skia_rs_path::FillType::Winding
     }
 }
 
@@ -614,14 +651,7 @@ impl FillShape {
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
                 AnimatedProperty::from_lottie,
             ),
-            // "fl" shapes reuse the "r" key (roundness on "rc" shapes) for
-            // fill rule: 1 = non-zero (default), 2 = even-odd.
-            fill_rule: model
-                .roundness
-                .as_ref()
-                .map(|v| AnimatedProperty::from_lottie(v).value_at(0.0))
-                .and_then(|v| v.as_scalar())
-                .map_or(1, skia_rs_core::cast::round_to_i32),
+            fill_rule: parse_fill_rule(model),
         }
     }
 
@@ -633,19 +663,44 @@ impl FillShape {
             .value_at(frame)
             .as_color()
             .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let opacity = self.opacity.value_at(frame).as_scalar().unwrap_or(100.0) / 100.0;
-        Color4f::new(c[0], c[1], c[2], c[3] * opacity)
+        let opacity = opacity_factor(&self.opacity, frame);
+        Color4f::new(c[0], c[1], c[2], (c[3] * opacity).clamp(0.0, 1.0))
     }
 
     /// Get the `skia_rs_path::FillType` for this fill's rule.
     #[must_use]
     pub const fn path_fill_type(&self) -> skia_rs_path::FillType {
-        if self.fill_rule == 2 {
-            skia_rs_path::FillType::EvenOdd
-        } else {
-            skia_rs_path::FillType::Winding
-        }
+        fill_type_for_rule(self.fill_rule)
     }
+}
+
+/// Map a Lottie `lc` value to a stroke cap: 1 = butt, 2 = round,
+/// 3 = square. An absent value is butt, as in upstream `FillStroke.cpp`.
+const fn parse_line_cap(value: Option<i32>) -> StrokeCap {
+    match value {
+        Some(2) => StrokeCap::Round,
+        Some(3) => StrokeCap::Square,
+        _ => StrokeCap::Butt,
+    }
+}
+
+/// Map a Lottie `lj` value to a stroke join: 1 = miter, 2 = round,
+/// 3 = bevel. An absent value is miter, as in upstream `FillStroke.cpp`.
+const fn parse_line_join(value: Option<i32>) -> StrokeJoin {
+    match value {
+        Some(2) => StrokeJoin::Round,
+        Some(3) => StrokeJoin::Bevel,
+        _ => StrokeJoin::Miter,
+    }
+}
+
+/// Resolve an opacity property (0-100) to a `0.0..=1.0` factor.
+pub(crate) fn opacity_factor(opacity: &AnimatedProperty, frame: Scalar) -> Scalar {
+    let percent = opacity.value_at(frame).as_scalar().unwrap_or(100.0);
+    if percent.is_nan() {
+        return 0.0;
+    }
+    (percent / 100.0).clamp(0.0, 1.0)
 }
 
 /// Stroke shape.
@@ -674,17 +729,9 @@ pub struct StrokeShape {
 impl StrokeShape {
     /// Parse from Lottie model.
     pub fn from_lottie(model: &ShapeModel) -> Self {
-        let line_cap = match model.line_cap.unwrap_or(2) {
-            1 => StrokeCap::Butt,
-            3 => StrokeCap::Square,
-            _ => StrokeCap::Round,
-        };
+        let line_cap = parse_line_cap(model.line_cap);
 
-        let line_join = match model.line_join.unwrap_or(2) {
-            1 => StrokeJoin::Miter,
-            3 => StrokeJoin::Bevel,
-            _ => StrokeJoin::Round,
-        };
+        let line_join = parse_line_join(model.line_join);
 
         Self {
             name: model.name.clone(),
@@ -745,8 +792,8 @@ impl StrokeShape {
             .value_at(frame)
             .as_color()
             .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let opacity = self.opacity.value_at(frame).as_scalar().unwrap_or(100.0) / 100.0;
-        Color4f::new(c[0], c[1], c[2], c[3] * opacity)
+        let opacity = opacity_factor(&self.opacity, frame);
+        Color4f::new(c[0], c[1], c[2], (c[3] * opacity).clamp(0.0, 1.0))
     }
 
     /// Get the stroke width at a specific frame.
@@ -776,6 +823,20 @@ impl StrokeShape {
     }
 }
 
+/// Resolve a gradient start/end point. On "gf"/"gs" shapes Lottie stores
+/// the start point under `"s"` and the end point under `"e"` — the same
+/// JSON keys that mean size and trim end on other shape types. The
+/// non-standard `sp`/`ep` spelling is accepted as a fallback.
+fn gradient_point(
+    standard: Option<&crate::model::AnimatedValue>,
+    fallback: Option<&crate::model::AnimatedValue>,
+) -> AnimatedProperty {
+    standard
+        .or(fallback)
+        .map(AnimatedProperty::from_lottie)
+        .unwrap_or_default()
+}
+
 /// Gradient fill shape.
 #[derive(Debug, Clone)]
 pub struct GradientFillShape {
@@ -797,6 +858,8 @@ pub struct GradientFillShape {
     pub highlight_length: AnimatedProperty,
     /// Radial gradient highlight angle (degrees).
     pub highlight_angle: AnimatedProperty,
+    /// Fill rule (1=non-zero, 2=even-odd).
+    pub fill_rule: i32,
 }
 
 impl GradientFillShape {
@@ -805,16 +868,8 @@ impl GradientFillShape {
         Self {
             name: model.name.clone(),
             gradient_type: model.gradient_type.unwrap_or(1),
-            start_point: model
-                .gradient_start
-                .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
-            end_point: model
-                .gradient_end
-                .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+            start_point: gradient_point(model.size.as_ref(), model.gradient_start.as_ref()),
+            end_point: gradient_point(model.trim_end.as_ref(), model.gradient_end.as_ref()),
             colors: model
                 .gradient_colors
                 .as_ref()
@@ -837,6 +892,7 @@ impl GradientFillShape {
                 .as_ref()
                 .map(AnimatedProperty::from_lottie)
                 .unwrap_or_default(),
+            fill_rule: parse_fill_rule(model),
         }
     }
 
@@ -844,6 +900,12 @@ impl GradientFillShape {
     #[must_use]
     pub fn stops_at(&self, frame: Scalar) -> Vec<(Scalar, Color4f)> {
         resolve_gradient_stops(&self.colors, self.color_count, frame)
+    }
+
+    /// Get the `skia_rs_path::FillType` for this fill's rule.
+    #[must_use]
+    pub const fn path_fill_type(&self) -> skia_rs_path::FillType {
+        fill_type_for_rule(self.fill_rule)
     }
 }
 
@@ -879,30 +941,14 @@ pub struct GradientStrokeShape {
 impl GradientStrokeShape {
     /// Parse from Lottie model.
     pub fn from_lottie(model: &ShapeModel) -> Self {
-        let line_cap = match model.line_cap.unwrap_or(2) {
-            1 => StrokeCap::Butt,
-            3 => StrokeCap::Square,
-            _ => StrokeCap::Round,
-        };
-        let line_join = match model.line_join.unwrap_or(2) {
-            1 => StrokeJoin::Miter,
-            3 => StrokeJoin::Bevel,
-            _ => StrokeJoin::Round,
-        };
+        let line_cap = parse_line_cap(model.line_cap);
+        let line_join = parse_line_join(model.line_join);
 
         Self {
             name: model.name.clone(),
             gradient_type: model.gradient_type.unwrap_or(1),
-            start_point: model
-                .gradient_start
-                .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
-            end_point: model
-                .gradient_end
-                .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+            start_point: gradient_point(model.size.as_ref(), model.gradient_start.as_ref()),
+            end_point: gradient_point(model.trim_end.as_ref(), model.gradient_end.as_ref()),
             colors: model
                 .gradient_colors
                 .as_ref()
@@ -956,8 +1002,11 @@ fn resolve_gradient_stops(
         .or_else(|| value.as_color().map(|c| c.to_vec()))
         .unwrap_or_default();
 
-    let c_count = usize::try_from(color_count).unwrap_or(0);
-    let c_size = (c_count * 4).min(raw.len());
+    // The declared count is untrusted: bound it by what the table can
+    // actually hold so a huge "p" cannot drive a multi-billion-iteration
+    // loop (or overflow `c_count * 4` on 32-bit targets).
+    let c_count = usize::try_from(color_count).unwrap_or(0).min(raw.len() / 4);
+    let c_size = c_count * 4;
     let color_stops: Vec<(Scalar, [Scalar; 3])> = (0..c_count)
         .filter(|i| i * 4 + 3 < c_size)
         .map(|i| {
@@ -1229,6 +1278,185 @@ mod tests {
         ]));
         let stops = resolve_gradient_stops(&colors, 2, 0.0);
         assert_eq!(stops.len(), 2);
+    }
+
+    fn first_point(path: &Path) -> [Scalar; 2] {
+        match path.iter().next() {
+            Some(skia_rs_path::PathElement::Move(p)) => [p.x, p.y],
+            other => panic!("expected a leading move, got {other:?}"),
+        }
+    }
+
+    /// Point at `fraction` of the path's length.
+    fn point_along(path: &Path, fraction: Scalar) -> [Scalar; 2] {
+        let measure = skia_rs_path::PathMeasure::new(path);
+        let p = measure.get_point_at(measure.length() * fraction).unwrap();
+        [p.x, p.y]
+    }
+
+    fn ellipse_from_json(extra: &str) -> EllipseShape {
+        let json = format!(
+            r#"{{"ty":"el","p":{{"a":0,"k":[100,100]}},"s":{{"a":0,"k":[80,40]}}{extra}}}"#
+        );
+        let model: ShapeModel = serde_json::from_str(&json).unwrap();
+        EllipseShape::from_lottie(&model)
+    }
+
+    #[test]
+    fn test_ellipse_starts_at_top_and_runs_clockwise() {
+        let path = ellipse_from_json("").to_path(0.0).unwrap();
+        assert_eq!(first_point(&path), [100.0, 80.0]);
+
+        // A quarter of the way round, clockwise from the top, is the
+        // right-hand extreme.
+        let quarter = point_along(&path, 0.25);
+        assert!((quarter[0] - 140.0).abs() < 0.5, "got {quarter:?}");
+        assert!((quarter[1] - 100.0).abs() < 0.5, "got {quarter:?}");
+    }
+
+    #[test]
+    fn test_ellipse_direction_3_runs_counter_clockwise() {
+        let path = ellipse_from_json(r#","d":3"#).to_path(0.0).unwrap();
+        assert_eq!(first_point(&path), [100.0, 80.0]);
+
+        let quarter = point_along(&path, 0.25);
+        assert!((quarter[0] - 60.0).abs() < 0.5, "got {quarter:?}");
+        assert!((quarter[1] - 100.0).abs() < 0.5, "got {quarter:?}");
+    }
+
+    #[test]
+    fn test_rectangle_starts_at_top_right() {
+        let rect = |extra: &str| -> Path {
+            let json = format!(
+                r#"{{"ty":"rc","p":{{"a":0,"k":[50,50]}},"s":{{"a":0,"k":[100,60]}}{extra}}}"#
+            );
+            let model: ShapeModel = serde_json::from_str(&json).unwrap();
+            RectangleShape::from_lottie(&model).to_path(0.0).unwrap()
+        };
+
+        // Clockwise: top-right, then down the right edge.
+        let cw = rect("");
+        assert_eq!(first_point(&cw), [100.0, 20.0]);
+        let p = point_along(&cw, 0.1);
+        assert!((p[0] - 100.0).abs() < 0.01 && p[1] > 20.0, "got {p:?}");
+
+        // Counter-clockwise: top-right, then left along the top edge.
+        let ccw = rect(r#","d":3"#);
+        assert_eq!(first_point(&ccw), [100.0, 20.0]);
+        let p = point_along(&ccw, 0.1);
+        assert!((p[1] - 20.0).abs() < 0.01 && p[0] < 100.0, "got {p:?}");
+
+        // Rounded: starts on the right edge just below the corner arc.
+        let rounded = rect(r#","r":{"a":0,"k":10}"#);
+        assert_eq!(first_point(&rounded), [100.0, 30.0]);
+        let bounds = rounded.bounds();
+        assert_eq!(
+            [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            [0.0, 20.0, 100.0, 80.0]
+        );
+    }
+
+    #[test]
+    fn test_polystar_point_count_is_capped() {
+        for points in ["1000000000", "2000000000", "1e30"] {
+            let json = format!(
+                r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":{points}}},
+                    "or":{{"a":0,"k":10}},"ir":{{"a":0,"k":5}}}}"#
+            );
+            let model: ShapeModel = serde_json::from_str(&json).unwrap();
+            let path = PolystarShape::from_lottie(&model).to_path(0.0).unwrap();
+            let max_points = usize::try_from(MAX_POLYSTAR_POINTS).unwrap() * 2;
+            assert!(
+                path.point_count() <= max_points,
+                "pt={points} produced {} points",
+                path.point_count()
+            );
+        }
+    }
+
+    #[test]
+    fn test_gradient_points_parse_from_s_and_e() {
+        // Real Lottie: start point under "s", end point under "e".
+        let json = r#"{"ty":"gf","t":1,
+            "s":{"a":0,"k":[10,20]},"e":{"a":0,"k":[110,20]},
+            "g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},
+            "o":{"a":0,"k":100}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+
+        let fill = GradientFillShape::from_lottie(&model);
+        assert_eq!(fill.start_point.value_at(0.0).as_vec2(), Some([10.0, 20.0]));
+        assert_eq!(fill.end_point.value_at(0.0).as_vec2(), Some([110.0, 20.0]));
+
+        let stroke = GradientStrokeShape::from_lottie(&model);
+        assert_eq!(
+            stroke.start_point.value_at(0.0).as_vec2(),
+            Some([10.0, 20.0])
+        );
+        assert_eq!(
+            stroke.end_point.value_at(0.0).as_vec2(),
+            Some([110.0, 20.0])
+        );
+
+        // The previously accepted spelling keeps working.
+        let legacy = r#"{"ty":"gf","sp":{"a":0,"k":[1,2]},"ep":{"a":0,"k":[3,4]}}"#;
+        let model: ShapeModel = serde_json::from_str(legacy).unwrap();
+        let fill = GradientFillShape::from_lottie(&model);
+        assert_eq!(fill.start_point.value_at(0.0).as_vec2(), Some([1.0, 2.0]));
+        assert_eq!(fill.end_point.value_at(0.0).as_vec2(), Some([3.0, 4.0]));
+    }
+
+    #[test]
+    fn test_gradient_color_count_is_bounded_by_table_size() {
+        // "p" claims i32::MAX stops; only two fit in the table.
+        let json = r#"{"ty":"gf","s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[1,0]},
+            "g":{"p":2147483647,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        let fill = GradientFillShape::from_lottie(&model);
+
+        let started = std::time::Instant::now();
+        let stops = fill.stops_at(0.0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "stop resolution must not iterate the declared count"
+        );
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0].1.r, 1.0);
+        assert_eq!(stops[1].1.b, 1.0);
+    }
+
+    #[test]
+    fn test_stroke_cap_and_join_default_to_butt_and_miter() {
+        let json = r#"{"ty":"st","c":{"a":0,"k":[0,0,0,1]},"w":{"a":0,"k":2}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        let stroke = StrokeShape::from_lottie(&model);
+        assert_eq!(stroke.line_cap, StrokeCap::Butt);
+        assert_eq!(stroke.line_join, StrokeJoin::Miter);
+        let gradient = GradientStrokeShape::from_lottie(&model);
+        assert_eq!(gradient.line_cap, StrokeCap::Butt);
+        assert_eq!(gradient.line_join, StrokeJoin::Miter);
+
+        let json = r#"{"ty":"st","lc":2,"lj":3,"c":{"a":0,"k":[0,0,0,1]}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        let stroke = StrokeShape::from_lottie(&model);
+        assert_eq!(stroke.line_cap, StrokeCap::Round);
+        assert_eq!(stroke.line_join, StrokeJoin::Bevel);
+    }
+
+    #[test]
+    fn test_fill_and_stroke_opacity_are_clamped() {
+        let fill = |opacity: &str| -> Scalar {
+            let json =
+                format!(r#"{{"ty":"fl","c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":{opacity}}}}}"#);
+            let model: ShapeModel = serde_json::from_str(&json).unwrap();
+            FillShape::from_lottie(&model).color_at(0.0).a
+        };
+        assert_eq!(fill("250"), 1.0);
+        assert_eq!(fill("-50"), 0.0);
+        assert_eq!(fill("50"), 0.5);
+
+        let json = r#"{"ty":"st","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":250}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        assert_eq!(StrokeShape::from_lottie(&model).color_at(0.0).a, 1.0);
     }
 
     #[test]

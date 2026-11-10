@@ -7,11 +7,33 @@
 use serde::{Deserialize, Serialize};
 use skia_rs_core::Scalar;
 
+/// Deserialize a Lottie flag that exporters write either as a JSON boolean
+/// (`true`/`false`) or as a `0`/`1` number (Bodymovin writes `"td": 1`).
+/// `null` reads as `false`.
+fn deserialize_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Number(f64),
+    }
+
+    Ok(match Option::<Flag>::deserialize(deserializer)? {
+        Some(Flag::Bool(b)) => b,
+        Some(Flag::Number(n)) => n != 0.0,
+        None => false,
+    })
+}
+
 /// Root Lottie animation model.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LottieModel {
-    /// Lottie format version.
-    #[serde(rename = "v")]
+    /// Lottie format version (optional in the Lottie specification; empty
+    /// when absent).
+    #[serde(rename = "v", default)]
     pub version: String,
     /// Animation name.
     #[serde(rename = "nm", default)]
@@ -99,7 +121,7 @@ pub struct LayerModel {
     #[serde(rename = "ddd", default)]
     pub is_3d: i32,
     /// Hidden.
-    #[serde(rename = "hd", default)]
+    #[serde(rename = "hd", default, deserialize_with = "deserialize_flag")]
     pub hidden: bool,
     /// Shapes (for shape layers).
     #[serde(rename = "shapes", default)]
@@ -131,7 +153,7 @@ pub struct LayerModel {
     /// consulted when `hd` is absent; the layer is excluded from the main
     /// render list but its content tree is still built and used as a
     /// matte input.
-    #[serde(rename = "td", default)]
+    #[serde(rename = "td", default, deserialize_with = "deserialize_flag")]
     pub track_matte_source_hidden: bool,
     /// Explicit track matte source layer index (`tp`). When absent, the
     /// matte source defaults to the layer immediately preceding this one
@@ -148,6 +170,14 @@ pub struct LayerModel {
     /// Time remap (seconds, animated); only meaningful for precomp layers.
     #[serde(rename = "tm", default)]
     pub time_remap: Option<AnimatedValue>,
+    /// Layer width (`w`); for precomp layers this is the clip width of the
+    /// nested composition.
+    #[serde(rename = "w", default)]
+    pub width: Option<Scalar>,
+    /// Layer height (`h`); for precomp layers this is the clip height of
+    /// the nested composition.
+    #[serde(rename = "h", default)]
+    pub height: Option<Scalar>,
 }
 
 /// Transform model.
@@ -290,7 +320,7 @@ pub struct ShapeModel {
     #[serde(rename = "nm", default)]
     pub name: String,
     /// Hidden.
-    #[serde(rename = "hd", default)]
+    #[serde(rename = "hd", default, deserialize_with = "deserialize_flag")]
     pub hidden: bool,
     /// Match name.
     #[serde(rename = "mn", default)]
@@ -331,10 +361,14 @@ pub struct ShapeModel {
     /// Gradient type.
     #[serde(rename = "t", default)]
     pub gradient_type: Option<i32>,
-    /// Gradient start point.
+    /// Gradient start point under the non-standard `sp` key. Lottie itself
+    /// stores the gradient start point under `s` (see `size`); this field
+    /// is only kept as a fallback.
     #[serde(rename = "sp", default)]
     pub gradient_start: Option<AnimatedValue>,
-    /// Gradient end point.
+    /// Gradient end point under the non-standard `ep` key. Lottie itself
+    /// stores the gradient end point under `e` (see `trim_end`); this field
+    /// is only kept as a fallback.
     #[serde(rename = "ep", default)]
     pub gradient_end: Option<AnimatedValue>,
     /// Gradient colors.
@@ -447,7 +481,7 @@ pub struct MaskModel {
     #[serde(rename = "o")]
     pub opacity: AnimatedValue,
     /// Inverted.
-    #[serde(rename = "inv", default)]
+    #[serde(rename = "inv", default, deserialize_with = "deserialize_flag")]
     pub inverted: bool,
     /// Mask expansion.
     #[serde(rename = "x", default)]
@@ -660,6 +694,39 @@ mod tests {
         assert_eq!(model.frame_rate, 30.0);
         assert_eq!(model.total_frames(), 60.0);
         assert_eq!(model.duration(), 2.0);
+    }
+
+    #[test]
+    fn test_flags_accept_integers_and_booleans() {
+        // Bodymovin writes `td` as an integer; `true` stays accepted.
+        for (flag, expected) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+            let json = format!(r#"{{"ty":4,"ind":1,"ip":0,"op":60,"td":{flag},"hd":{flag}}}"#);
+            let layer: LayerModel = serde_json::from_str(&json).unwrap();
+            assert_eq!(layer.track_matte_source_hidden, expected, "td={flag}");
+            assert_eq!(layer.hidden, expected, "hd={flag}");
+        }
+
+        let mask: MaskModel = serde_json::from_str(
+            r#"{"mode":"a","inv":1,"pt":{"a":0,"k":{"i":[],"o":[],"v":[],"c":true}},"o":{"a":0,"k":100}}"#,
+        )
+        .unwrap();
+        assert!(mask.inverted);
+    }
+
+    #[test]
+    fn test_version_is_optional() {
+        let json = r#"{"fr":30,"ip":0,"op":60,"w":100,"h":100,"layers":[]}"#;
+        let model: LottieModel = serde_json::from_str(json).unwrap();
+        assert_eq!(model.version, "");
+        assert_eq!(model.total_frames(), 60.0);
+    }
+
+    #[test]
+    fn test_precomp_layer_size_parses() {
+        let json = r#"{"ty":0,"ind":1,"ip":0,"op":60,"refId":"c","w":120,"h":80}"#;
+        let layer: LayerModel = serde_json::from_str(json).unwrap();
+        assert_eq!(layer.width, Some(120.0));
+        assert_eq!(layer.height, Some(80.0));
     }
 
     #[test]

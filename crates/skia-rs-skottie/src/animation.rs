@@ -235,8 +235,25 @@ impl Animation {
     }
 
     /// Seek to a specific frame.
+    ///
+    /// The frame is pinned to `[in_point, out_point)`. A degenerate
+    /// animation (`out_point <= in_point`) or a NaN frame pins to
+    /// `in_point`.
     pub fn seek_frame(&mut self, frame: Scalar) {
-        self.current_frame = frame.clamp(self.in_point, self.out_point - 0.001);
+        // Not `f32::clamp`: that panics when the range is inverted or NaN,
+        // which a hostile or zero-length animation can produce.
+        let last = (self.out_point - 0.001).max(self.in_point);
+        self.current_frame = frame.max(self.in_point).min(last);
+    }
+
+    /// Wrap `frame` into `[in_point, out_point)`. Falls back to `in_point`
+    /// when the animation has no positive, finite duration.
+    fn wrap_frame(&self, frame: Scalar) -> Scalar {
+        let total = self.total_frames();
+        if !(total > 0.0 && total.is_finite() && frame.is_finite()) {
+            return self.in_point;
+        }
+        self.in_point + (frame - self.in_point).rem_euclid(total)
     }
 
     /// Seek to a normalized position (0.0 - 1.0).
@@ -257,11 +274,11 @@ impl Animation {
     pub fn advance(&mut self, delta_seconds: Scalar) {
         let new_frame = delta_seconds.mul_add(self.frame_rate, self.current_frame);
 
-        // Loop animation
-        if new_frame >= self.out_point {
-            self.current_frame = self.in_point + (new_frame - self.out_point) % self.total_frames();
-        } else {
+        // Loop animation (in both directions).
+        if new_frame >= self.in_point && new_frame < self.out_point {
             self.current_frame = new_frame;
+        } else {
+            self.current_frame = self.wrap_frame(new_frame);
         }
     }
 
@@ -269,22 +286,14 @@ impl Animation {
     pub fn advance_with_loop(&mut self, delta_seconds: Scalar, should_loop: bool) {
         let new_frame = delta_seconds.mul_add(self.frame_rate, self.current_frame);
 
-        if new_frame >= self.out_point {
-            if should_loop {
-                self.current_frame =
-                    self.in_point + (new_frame - self.out_point) % self.total_frames();
-            } else {
-                self.current_frame = self.out_point - 0.001;
-            }
-        } else if new_frame < self.in_point {
-            if should_loop {
-                self.current_frame =
-                    self.out_point - (self.in_point - new_frame) % self.total_frames();
-            } else {
-                self.current_frame = self.in_point;
-            }
-        } else {
+        if new_frame >= self.in_point && new_frame < self.out_point {
             self.current_frame = new_frame;
+        } else if should_loop {
+            self.current_frame = self.wrap_frame(new_frame);
+        } else {
+            // `seek_frame` pins to the first/last frame without panicking
+            // on a degenerate range.
+            self.seek_frame(new_frame);
         }
     }
 
@@ -297,6 +306,7 @@ impl Animation {
     pub fn render_frame(&self, ctx: &mut RenderContext, frame: Scalar) {
         ctx.set_frame_rate(self.frame_rate);
         ctx.set_bounds(Rect::from_xywh(0.0, 0.0, self.width, self.height));
+        ctx.begin_frame();
         ctx.save();
 
         // Render layers in reverse order (bottom to top)
@@ -307,10 +317,23 @@ impl Animation {
         }
 
         ctx.restore();
+        ctx.end_frame();
     }
 
     /// Render to a target rect (scales to fit).
+    ///
+    /// Nothing is drawn when the animation or the target rect has no
+    /// positive, finite size (the fit scale would be zero, infinite or NaN).
     pub fn render_to_rect(&self, ctx: &mut RenderContext, rect: &Rect) {
+        let drawable = |v: Scalar| v > 0.0 && v.is_finite();
+        if !(drawable(self.width)
+            && drawable(self.height)
+            && drawable(rect.width())
+            && drawable(rect.height()))
+        {
+            return;
+        }
+
         let scale_x = rect.width() / self.width;
         let scale_y = rect.height() / self.height;
         let scale = scale_x.min(scale_y);
@@ -545,6 +568,64 @@ mod tests {
         anim.seek_frame(55.0);
         anim.advance(0.5); // Should loop
         assert!(anim.current_frame() < 20.0); // Wrapped around
+    }
+
+    const ZERO_LENGTH: &str = r#"{"v":"5.5.7","fr":30,"ip":0,"op":0,"w":1,"h":1,"layers":[]}"#;
+    const INVERTED_RANGE: &str = r#"{"v":"5.5.7","fr":30,"ip":10,"op":5,"w":1,"h":1,"layers":[]}"#;
+
+    #[test]
+    fn test_seek_on_degenerate_range_does_not_panic() {
+        for json in [ZERO_LENGTH, INVERTED_RANGE] {
+            let mut anim = Animation::from_json(json).unwrap();
+            let ip = anim.in_point();
+
+            anim.seek_frame(3.0);
+            assert_eq!(anim.current_frame(), ip);
+            anim.seek(0.5);
+            assert_eq!(anim.current_frame(), ip);
+            anim.seek_time(1.0);
+            assert_eq!(anim.current_frame(), ip);
+            anim.seek_frame(Scalar::NAN);
+            assert_eq!(anim.current_frame(), ip);
+        }
+    }
+
+    #[test]
+    fn test_advance_on_degenerate_range_stays_finite() {
+        for json in [ZERO_LENGTH, INVERTED_RANGE] {
+            let mut anim = Animation::from_json(json).unwrap();
+            let ip = anim.in_point();
+
+            anim.advance(1.0);
+            assert_eq!(anim.current_frame(), ip);
+            anim.advance_with_loop(1.0, true);
+            assert_eq!(anim.current_frame(), ip);
+            anim.advance_with_loop(-1.0, true);
+            assert_eq!(anim.current_frame(), ip);
+            anim.advance_with_loop(1.0, false);
+            assert_eq!(anim.current_frame(), ip);
+        }
+    }
+
+    #[test]
+    fn test_advance_backwards_wraps_into_range() {
+        let mut anim = Animation::from_json(SIMPLE_ANIMATION).unwrap();
+
+        // 0 - 15 frames wraps to 45 rather than leaving the range.
+        anim.advance(-0.5);
+        assert_eq!(anim.current_frame(), 45.0);
+
+        anim.seek_frame(10.0);
+        anim.advance_with_loop(-0.5, true);
+        assert_eq!(anim.current_frame(), 55.0);
+
+        anim.seek_frame(10.0);
+        anim.advance_with_loop(-0.5, false);
+        assert_eq!(anim.current_frame(), 0.0);
+
+        anim.seek_frame(55.0);
+        anim.advance_with_loop(0.5, false);
+        assert!(anim.current_frame() < 60.0 && anim.current_frame() > 59.9);
     }
 
     #[test]
