@@ -62,23 +62,49 @@ pub struct TileInstance {
 }
 
 /// Generate tile instances for a given area.
+///
+/// Returns an empty list when nothing can be drawn (empty destination or
+/// source) **and** when the tiling cannot be expressed as tile instances at
+/// all: a `Repeat`/`Mirror` axis whose source is a sub-rect of the image and
+/// that needs more than [`MAX_TILES_PER_AXIS`] repetitions. Use
+/// [`generate_tiles_checked`] to tell those two cases apart.
 #[must_use]
 pub fn generate_tiles(
     image_width: u32,
     image_height: u32,
     config: &TileConfig,
 ) -> Vec<TileInstance> {
+    generate_tiles_checked(image_width, image_height, config).unwrap_or_default()
+}
+
+/// Generate tile instances for a given area, reporting the case that tile
+/// instances cannot represent.
+///
+/// `Some(tiles)` is the complete tiling (empty for an empty destination or
+/// source). `None` means a `Repeat`/`Mirror` axis needs more than
+/// [`MAX_TILES_PER_AXIS`] repetitions of a source that is only *part* of the
+/// image. Past that limit an axis is normally drawn as one quad sampled with
+/// a repeating sampler, but a sampler wraps over the whole texture, not over
+/// a sub-rect, so that shortcut would show texels outside `source_rect`.
+/// The caller must then wrap the coordinate in the shader (or copy the
+/// sub-rect into its own texture) instead.
+#[must_use]
+pub fn generate_tiles_checked(
+    image_width: u32,
+    image_height: u32,
+    config: &TileConfig,
+) -> Option<Vec<TileInstance>> {
     let mut tiles = Vec::new();
 
     if config.dest_rect.is_empty() || image_width == 0 || image_height == 0 {
-        return tiles;
+        return Some(tiles);
     }
 
     let src_width = config.source_rect.width() * scalar_from_u32(image_width);
     let src_height = config.source_rect.height() * scalar_from_u32(image_height);
 
     if src_width <= 0.0 || src_height <= 0.0 {
-        return tiles;
+        return Some(tiles);
     }
 
     // Tile modes are handled *per axis*. A Clamp (or Decal) axis is a single
@@ -93,7 +119,7 @@ pub fn generate_tiles(
         src_width,
         config.source_rect.left,
         config.source_rect.width(),
-    );
+    )?;
     let y_slots = axis_slots(
         config.tile_y,
         config.dest_rect.top,
@@ -101,7 +127,7 @@ pub fn generate_tiles(
         src_height,
         config.source_rect.top,
         config.source_rect.height(),
-    );
+    )?;
 
     for ys in &y_slots {
         for xs in &x_slots {
@@ -126,7 +152,7 @@ pub fn generate_tiles(
         }
     }
 
-    tiles
+    Some(tiles)
 }
 
 /// One slot along a single axis: its destination position/size and the UV
@@ -142,10 +168,17 @@ struct AxisSlot {
 
 /// Upper bound on the number of discrete tiles generated along one axis.
 ///
-/// Beyond this an axis is emitted as a single slot whose UV range extends
-/// past the source span (see [`axis_slots`]), so the instance count stays
-/// bounded however small the image is relative to the destination.
+/// Beyond this an axis whose source is the whole image is emitted as a single
+/// slot whose UV range extends past the source span (to be sampled with a
+/// repeating sampler), so the instance count stays bounded however small the
+/// image is relative to the destination. A sub-rect source cannot be drawn
+/// that way; see [`generate_tiles_checked`].
 pub const MAX_TILES_PER_AXIS: u32 = 256;
+
+/// How far `source_rect` may deviate from `[0, 1]` on an axis and still be
+/// treated as the whole image (one part in a million: far below a texel for
+/// any texture size a GPU supports).
+const WHOLE_AXIS_EPSILON: f32 = 1e-6;
 
 /// Compute the per-axis slots for a tile mode.
 ///
@@ -156,11 +189,16 @@ pub const MAX_TILES_PER_AXIS: u32 = 256;
 ///   final slot is clipped to the destination edge and its UV span shrunk to
 ///   match. `Mirror` flips alternate slots.
 ///
-/// If the destination needs more than [`MAX_TILES_PER_AXIS`] slots, a single
+/// If the destination needs more than [`MAX_TILES_PER_AXIS`] slots and the
+/// source span is the *whole* axis (`uv_min == 0`, `uv_size == 1`), a single
 /// slot spanning the whole destination is returned instead, with a UV span
-/// of `uv_size * dest_extent / src_extent`. Sampling it with a
-/// repeat (or mirror-repeat) sampler address mode reproduces the tiling
-/// without materialising one instance per repetition.
+/// of `dest_extent / src_extent`. Sampling it with a repeat (or
+/// mirror-repeat) sampler address mode reproduces the tiling without
+/// materialising one instance per repetition.
+///
+/// That shortcut is only valid for a whole-axis source: a sampler wraps at
+/// the texture edge, not at the edge of a sub-rect. For a sub-rect source
+/// over the limit there is no faithful slot list and `None` is returned.
 fn axis_slots(
     mode: TileMode,
     dest_start: f32,
@@ -168,30 +206,35 @@ fn axis_slots(
     src_extent: f32,
     uv_min: f32,
     uv_size: f32,
-) -> Vec<AxisSlot> {
+) -> Option<Vec<AxisSlot>> {
     match mode {
-        TileMode::Clamp | TileMode::Decal => vec![AxisSlot {
+        TileMode::Clamp | TileMode::Decal => Some(vec![AxisSlot {
             index: 0,
             pos: dest_start,
             size: dest_extent,
             uv0: uv_min,
             uv1: uv_min + uv_size,
             flip: false,
-        }],
+        }]),
         TileMode::Repeat | TileMode::Mirror => {
             let ratio = dest_extent / src_extent;
             if !(ratio.is_finite() && ratio > 0.0 && dest_start.is_finite()) {
-                return Vec::new();
+                return Some(Vec::new());
             }
             if ratio > scalar_from_u32(MAX_TILES_PER_AXIS) {
-                return vec![AxisSlot {
+                let whole_axis = uv_min.abs() <= WHOLE_AXIS_EPSILON
+                    && (uv_size - 1.0).abs() <= WHOLE_AXIS_EPSILON;
+                if !whole_axis {
+                    return None;
+                }
+                return Some(vec![AxisSlot {
                     index: 0,
                     pos: dest_start,
                     size: dest_extent,
-                    uv0: uv_min,
-                    uv1: uv_size.mul_add(ratio, uv_min),
+                    uv0: 0.0,
+                    uv1: ratio,
                     flip: false,
-                }];
+                }]);
             }
             // `ratio` is in (0, MAX_TILES_PER_AXIS], so this is 1..=256.
             let count = saturate_to_i32(ratio.ceil()).clamp(1, 256);
@@ -223,7 +266,7 @@ fn axis_slots(
                     flip,
                 });
             }
-            slots
+            Some(slots)
         }
     }
 }
@@ -634,5 +677,62 @@ mod tests {
         for t in generate_nine_patch(64, 64, &patch, &dest) {
             assert!(t.uv.iter().all(|u| u.is_finite()));
         }
+    }
+
+    #[test]
+    fn test_sub_rect_source_over_tile_limit_is_not_faked_with_a_sampler() {
+        // Regression: past MAX_TILES_PER_AXIS a sub-rect source was emitted
+        // as one quad with u in [0.25, 250.25]. A repeat sampler wraps over
+        // the whole texture, so that showed the full 4px image every 4px
+        // instead of the 2px sub-rect every 2px.
+        let config = TileConfig {
+            tile_x: TileMode::Repeat,
+            tile_y: TileMode::Clamp,
+            source_rect: Rect::new(0.25, 0.0, 0.75, 1.0),
+            dest_rect: Rect::from_xywh(0.0, 0.0, 1000.0, 4.0),
+            ..Default::default()
+        };
+        assert!(generate_tiles_checked(4, 4, &config).is_none());
+        assert!(generate_tiles(4, 4, &config).is_empty());
+        let mirrored = TileConfig {
+            tile_x: TileMode::Mirror,
+            ..config
+        };
+        assert!(generate_tiles_checked(4, 4, &mirrored).is_none());
+
+        // The same sub-rect below the limit is tiled discretely, every tile
+        // staying inside the source span.
+        let small = TileConfig {
+            dest_rect: Rect::from_xywh(0.0, 0.0, 5.0, 4.0),
+            ..config
+        };
+        let tiles = generate_tiles_checked(4, 4, &small).expect("representable");
+        assert_eq!(tiles.len(), 3, "ceil(5 / 2) columns");
+        for t in &tiles {
+            assert!(
+                t.uv[0] >= 0.25 - 1e-6 && t.uv[2] <= 0.75 + 1e-6,
+                "{:?}",
+                t.uv
+            );
+        }
+        assert!((tiles[2].size[0] - 1.0).abs() < 1e-5);
+        assert!((tiles[2].uv[2] - 0.5).abs() < 1e-6, "half of the 2px span");
+
+        // A whole-image source over the limit still uses the single
+        // repeat-sampled quad, with the repeat count as its UV span.
+        let whole = TileConfig {
+            source_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            ..config
+        };
+        let tiles = generate_tiles_checked(1, 4, &whole).expect("representable");
+        assert_eq!(tiles.len(), 1);
+        assert!(tiles[0].uv[0].abs() < 1e-6);
+        assert!((tiles[0].uv[2] - 1000.0).abs() < 1e-2);
+        // An empty destination is `Some(empty)`, not `None`.
+        let empty = TileConfig::default();
+        assert_eq!(
+            generate_tiles_checked(4, 4, &empty).map(|t| t.len()),
+            Some(0)
+        );
     }
 }

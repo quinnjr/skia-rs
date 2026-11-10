@@ -47,6 +47,9 @@ impl AtlasRegion {
     /// sampling never reaches into a neighbouring entry's texels (the classic
     /// atlas-bleed artifact). This matches Skia's convention of sampling at
     /// texel centers for atlased content.
+    ///
+    /// This is the right rect for content that is *scaled* when drawn. For a
+    /// quad drawn at exactly the region's size use [`Self::uv_rect_exact`].
     #[must_use]
     pub fn uv_rect(&self, atlas_width: u32, atlas_height: u32) -> [f32; 4] {
         let half_w = 0.5 / scalar_from_u32(atlas_width);
@@ -56,6 +59,25 @@ impl AtlasRegion {
             scalar_from_u32(self.y) / scalar_from_u32(atlas_height) + half_h,
             scalar_from_u32(self.x + self.width) / scalar_from_u32(atlas_width) - half_w,
             scalar_from_u32(self.y + self.height) / scalar_from_u32(atlas_height) - half_h,
+        ]
+    }
+
+    /// Get the UV coordinates of this region's *texel edges* (no inset).
+    ///
+    /// Use this for a quad drawn at the region's own size (one texel per
+    /// pixel, as glyphs are): every pixel center then lands exactly on a
+    /// texel center. Pairing such a full-size quad with the inset
+    /// [`Self::uv_rect`] instead stretches `width - 1` texels over `width`
+    /// pixels, so the outer columns/rows blend two neighbouring texels.
+    /// Bleed from adjacent entries is prevented by the atlas padding, not by
+    /// the UVs.
+    #[must_use]
+    pub fn uv_rect_exact(&self, atlas_width: u32, atlas_height: u32) -> [f32; 4] {
+        [
+            scalar_from_u32(self.x) / scalar_from_u32(atlas_width),
+            scalar_from_u32(self.y) / scalar_from_u32(atlas_height),
+            scalar_from_u32(self.x + self.width) / scalar_from_u32(atlas_width),
+            scalar_from_u32(self.y + self.height) / scalar_from_u32(atlas_height),
         ]
     }
 
@@ -845,5 +867,24 @@ mod tests {
         let after_b = *atlas.lookup(id_b).unwrap();
         assert_eq!(before_a.width, after_a.width);
         assert_eq!(before_b.width, after_b.width);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact binary fractions, no accumulated error"
+    )]
+    fn test_atlas_region_uv_exact_addresses_texel_edges() {
+        let region = AtlasRegion {
+            x: 64,
+            y: 128,
+            width: 16,
+            height: 32,
+            layer: 0,
+        };
+        assert_eq!(
+            region.uv_rect_exact(1024, 512),
+            [0.0625, 0.25, 0.078_125, 0.3125]
+        );
     }
 }

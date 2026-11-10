@@ -25,7 +25,56 @@ use crate::{
 };
 
 #[cfg(feature = "metal")]
+use metal::foreign_types::ForeignType;
+#[cfg(feature = "metal")]
+use metal::objc::runtime::{BOOL, NO, Sel};
+// `msg_send!` expands to `sel!`, which expands to `sel_impl!`; objc 0.2.7
+// names both unqualified, so all three must be in scope here.
+#[cfg(feature = "metal")]
+use metal::objc::{msg_send, sel, sel_impl};
+#[cfg(feature = "metal")]
 use metal::{Device, DeviceRef, MTLPixelFormat};
+
+/// Buffer length assumed when a device predates `-[MTLDevice maxBufferLength]`
+/// (macOS 10.14 / iOS 12): 256 MiB, the documented limit of those systems.
+#[cfg(feature = "metal")]
+const LEGACY_MAX_BUFFER_LENGTH: u64 = 256 * 1024 * 1024;
+
+/// True if `device` implements `selector`.
+///
+/// Several `MTLDevice` queries are newer than Metal itself; sending one to a
+/// device object that lacks it raises an Objective-C "unrecognized selector"
+/// exception, which aborts the process when it unwinds into Rust.
+// `sel!` (objc 0.2.7) expands to a `cfg_attr(feature = "cargo-clippy", ..)`
+// that the `unexpected_cfgs` lint attributes to this crate.
+#[cfg(feature = "metal")]
+#[allow(unexpected_cfgs)]
+fn responds_to(device: &DeviceRef, selector: Sel) -> bool {
+    // SAFETY: `device` is a live `id<MTLDevice>`; `respondsToSelector:` is an
+    // `NSObject` protocol method taking a `SEL` and returning `BOOL`.
+    let responds: BOOL = unsafe { msg_send![device, respondsToSelector: selector] };
+    responds != NO
+}
+
+/// `-[MTLDevice maxBufferLength]`, or [`LEGACY_MAX_BUFFER_LENGTH`] on systems
+/// that predate the property.
+#[cfg(feature = "metal")]
+#[allow(unexpected_cfgs)]
+fn device_max_buffer_length(device: &DeviceRef) -> u64 {
+    if responds_to(device, sel!(maxBufferLength)) {
+        device.max_buffer_length()
+    } else {
+        LEGACY_MAX_BUFFER_LENGTH
+    }
+}
+
+/// `-[MTLDevice supportsFamily:]` (macOS 10.15 / iOS 13), or `false` on
+/// systems that predate it.
+#[cfg(feature = "metal")]
+#[allow(unexpected_cfgs)]
+fn device_supports_family(device: &DeviceRef, family: metal::MTLGPUFamily) -> bool {
+    responds_to(device, sel!(supportsFamily:)) && device.supports_family(family)
+}
 
 /// Metal feature set levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -509,11 +558,12 @@ impl MetalContext {
     }
 
     /// Query device capabilities.
+    #[allow(unexpected_cfgs)] // see `responds_to`
     fn query_caps(device: &DeviceRef) -> MetalCaps {
         let is_apple_silicon = device.name().contains("Apple");
 
         // Query limits
-        let max_buffer_length = device.max_buffer_length();
+        let max_buffer_length = device_max_buffer_length(device);
         let max_threads = device.max_threads_per_threadgroup();
         let max_threadgroup_memory = device.max_threadgroup_memory_length();
 
@@ -562,8 +612,12 @@ impl MetalContext {
             // metal-rs 0.29 exposes no sparse-texture capability query on
             // `DeviceRef`, so report the conservative answer.
             sparse_textures: false,
-            function_pointers: device.supports_function_pointers(),
-            ray_tracing: device.supports_raytracing(),
+            // Both queries arrived with macOS 11 / iOS 14; an older system
+            // has neither the selector nor the feature.
+            function_pointers: responds_to(device, sel!(supportsFunctionPointers))
+                && device.supports_function_pointers(),
+            ray_tracing: responds_to(device, sel!(supportsRaytracing))
+                && device.supports_raytracing(),
             mesh_shaders: false, // Requires checking specific feature set
             argument_buffer_tier: match device.argument_buffers_support() {
                 metal::MTLArgumentBuffersTier::Tier1 => 1,
@@ -581,50 +635,50 @@ impl MetalContext {
     fn detect_feature_set(device: &DeviceRef) -> MetalFeatureSet {
         // Check from highest to lowest
         // Apple Silicon families (newest first)
-        if device.supports_family(metal::MTLGPUFamily::Apple9) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple9) {
             return MetalFeatureSet::AppleFamily9;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple8) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple8) {
             return MetalFeatureSet::AppleFamily8;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple7) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple7) {
             return MetalFeatureSet::AppleFamily7;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple6) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple6) {
             return MetalFeatureSet::AppleFamily6;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple5) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple5) {
             return MetalFeatureSet::AppleFamily5;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple4) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple4) {
             return MetalFeatureSet::AppleFamily4;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple3) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple3) {
             return MetalFeatureSet::AppleFamily3;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple2) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple2) {
             return MetalFeatureSet::AppleFamily2;
         }
-        if device.supports_family(metal::MTLGPUFamily::Apple1) {
+        if device_supports_family(device, metal::MTLGPUFamily::Apple1) {
             return MetalFeatureSet::AppleFamily1;
         }
 
         // Common families
-        if device.supports_family(metal::MTLGPUFamily::Common3) {
+        if device_supports_family(device, metal::MTLGPUFamily::Common3) {
             return MetalFeatureSet::CommonFamily3;
         }
-        if device.supports_family(metal::MTLGPUFamily::Common2) {
+        if device_supports_family(device, metal::MTLGPUFamily::Common2) {
             return MetalFeatureSet::CommonFamily2;
         }
-        if device.supports_family(metal::MTLGPUFamily::Common1) {
+        if device_supports_family(device, metal::MTLGPUFamily::Common1) {
             return MetalFeatureSet::CommonFamily1;
         }
 
         // macOS families (legacy)
-        if device.supports_family(metal::MTLGPUFamily::Mac2) {
+        if device_supports_family(device, metal::MTLGPUFamily::Mac2) {
             return MetalFeatureSet::MacosGpuFamily2V1;
         }
-        if device.supports_family(metal::MTLGPUFamily::Mac1) {
+        if device_supports_family(device, metal::MTLGPUFamily::Mac1) {
             return MetalFeatureSet::MacosGpuFamily1V4;
         }
 
@@ -700,8 +754,7 @@ impl MetalContext {
     /// Create a new buffer with data.
     ///
     /// Metal cannot create a zero-length buffer (`newBufferWithBytes:` with
-    /// length 0 returns `nil`, and metal-rs would wrap that `nil` in a
-    /// non-null handle type). An empty `data` therefore yields a 1-byte
+    /// length 0 returns `nil`). An empty `data` therefore yields a 1-byte
     /// zeroed buffer rather than an invalid handle. Use
     /// [`Self::try_new_buffer_with_data`] to have that case reported
     /// instead.
@@ -713,101 +766,140 @@ impl MetalContext {
         if data.is_empty() {
             return self.new_buffer(1);
         }
+        let limit = device_max_buffer_length(&self.device);
         assert!(
-            data.len() as u64 <= self.device.max_buffer_length(),
-            "buffer of {} bytes exceeds the Metal device limit of {} bytes",
-            data.len(),
-            self.device.max_buffer_length()
-        );
-        let buffer = self.device.new_buffer_with_data(
-            data.as_ptr().cast(),
-            data.len() as u64,
-            metal::MTLResourceOptions::StorageModeShared,
-        );
-        assert!(
-            !Self::is_nil(&buffer),
-            "Metal failed to allocate a {}-byte buffer",
+            data.len() as u64 <= limit,
+            "buffer of {} bytes exceeds the Metal device limit of {limit} bytes",
             data.len()
         );
-        buffer
+        self.raw_new_buffer_with_data(data)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {}-byte buffer", data.len()))
     }
 
     /// Create a new buffer with size.
     ///
     /// A `size` of 0 is rounded up to 1 byte: Metal returns `nil` for a
-    /// zero-length buffer, which must never be wrapped in a handle. Use
-    /// [`Self::try_new_buffer`] to have that case reported instead.
+    /// zero-length buffer. Use [`Self::try_new_buffer`] to have that case
+    /// reported instead.
     ///
     /// # Panics
     /// Panics if `size` exceeds the device's maximum buffer length or if
     /// Metal fails to allocate the buffer (out of memory).
     pub fn new_buffer(&self, size: u64) -> metal::Buffer {
         let size = size.max(1);
+        let limit = device_max_buffer_length(&self.device);
         assert!(
-            size <= self.device.max_buffer_length(),
-            "buffer of {size} bytes exceeds the Metal device limit of {} bytes",
-            self.device.max_buffer_length()
+            size <= limit,
+            "buffer of {size} bytes exceeds the Metal device limit of {limit} bytes"
         );
-        let buffer = self
-            .device
-            .new_buffer(size, metal::MTLResourceOptions::StorageModeShared);
-        assert!(
-            !Self::is_nil(&buffer),
-            "Metal failed to allocate a {size}-byte buffer"
-        );
-        buffer
+        self.raw_new_buffer(size)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {size}-byte buffer"))
     }
 
     /// Fallible buffer creation: returns `None` for an empty `data`, for a
     /// length above the device limit, or if Metal fails to allocate.
     pub fn try_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
-        if data.is_empty() || data.len() as u64 > self.device.max_buffer_length() {
+        if data.is_empty() || data.len() as u64 > device_max_buffer_length(&self.device) {
             return None;
         }
-        let buffer = self.device.new_buffer_with_data(
-            data.as_ptr().cast(),
-            data.len() as u64,
-            metal::MTLResourceOptions::StorageModeShared,
-        );
-        Self::non_nil(buffer)
+        self.raw_new_buffer_with_data(data)
     }
 
     /// Fallible buffer creation: returns `None` for `size == 0`, for a size
     /// above the device limit, or if Metal fails to allocate.
     pub fn try_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
-        if size == 0 || size > self.device.max_buffer_length() {
+        if size == 0 || size > device_max_buffer_length(&self.device) {
             return None;
         }
-        let buffer = self
-            .device
-            .new_buffer(size, metal::MTLResourceOptions::StorageModeShared);
-        Self::non_nil(buffer)
+        self.raw_new_buffer(size)
     }
 
-    /// True if a metal-rs handle wraps a `nil` Objective-C object.
-    fn is_nil(buffer: &metal::Buffer) -> bool {
-        use metal::foreign_types::ForeignType;
-        buffer.as_ptr().is_null()
+    // The three `raw_*` constructors below send the creation message
+    // themselves instead of calling `DeviceRef::new_buffer` /
+    // `new_buffer_with_data` / `new_texture`. metal-rs 0.29 returns the
+    // owned wrapper straight from `msg_send!`, and the wrapper is a
+    // `NonNull`: a `nil` result (allocation failure, invalid descriptor) is
+    // then an invalid value from the moment it exists, and a later
+    // `as_ptr().is_null()` check on it may legitimately be optimised to
+    // `false`. Receiving the raw pointer and testing it *before*
+    // `from_ptr` is the only sound order. Selectors and argument types are
+    // exactly those of the metal-rs 0.29 methods they replace.
+
+    /// `-[MTLDevice newBufferWithLength:options:]`, `None` on `nil`.
+    #[allow(unexpected_cfgs)] // see `responds_to`
+    fn raw_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: `device` is a live `id<MTLDevice>`; the message returns a
+        // +1 retained `id<MTLBuffer>` or `nil`, and ownership of a non-nil
+        // result passes to the `Buffer` (released on drop).
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithLength:size
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
+        }
     }
 
-    /// `Some(buffer)` unless the handle wraps `nil`. A `nil` handle is
-    /// forgotten rather than dropped so no message is ever sent through it.
-    fn non_nil(buffer: metal::Buffer) -> Option<metal::Buffer> {
-        if Self::is_nil(&buffer) {
-            std::mem::forget(buffer);
-            None
-        } else {
-            Some(buffer)
+    /// `-[MTLDevice newBufferWithBytes:length:options:]`, `None` on `nil`.
+    /// `data` must not be empty.
+    #[allow(unexpected_cfgs)] // see `responds_to`
+    fn raw_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let bytes: *const std::ffi::c_void = data.as_ptr().cast();
+        let length = data.len() as u64;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: as in `raw_new_buffer`; Metal copies `length` bytes from
+        // `bytes`, which is exactly the extent of `data`.
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithBytes:bytes
+                                                               length:length
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
         }
     }
 
     /// Create a new texture.
     ///
-    /// The descriptor must be valid for this device (non-zero dimensions
-    /// within the device limits, a supported pixel format); Metal returns
-    /// `nil` for an invalid descriptor.
+    /// Use [`Self::try_new_texture`] to have a rejected descriptor reported
+    /// instead.
+    ///
+    /// # Panics
+    /// Panics if Metal returns `nil`: the descriptor is not valid for this
+    /// device (zero or oversized dimensions, an unsupported pixel format)
+    /// or the allocation failed.
     pub fn new_texture(&self, descriptor: &metal::TextureDescriptorRef) -> metal::Texture {
-        self.device.new_texture(descriptor)
+        self.try_new_texture(descriptor)
+            .unwrap_or_else(|| panic!("Metal failed to create a texture for {descriptor:?}"))
+    }
+
+    /// Fallible texture creation: returns `None` if Metal returns `nil` for
+    /// the descriptor (invalid for this device, or out of memory).
+    #[allow(unexpected_cfgs)] // see `responds_to`
+    pub fn try_new_texture(
+        &self,
+        descriptor: &metal::TextureDescriptorRef,
+    ) -> Option<metal::Texture> {
+        let device: &DeviceRef = &self.device;
+        // SAFETY: `device` is a live `id<MTLDevice>` and `descriptor` a live
+        // `MTLTextureDescriptor`; the message returns a +1 retained
+        // `id<MTLTexture>` or `nil`.
+        unsafe {
+            let ptr: *mut metal::MTLTexture =
+                msg_send![device, newTextureWithDescriptor: descriptor];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Texture::from_ptr(ptr))
+            }
+        }
     }
 
     /// Create a new sampler state.

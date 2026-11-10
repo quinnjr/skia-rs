@@ -198,6 +198,18 @@ impl VulkanVersion {
     }
 }
 
+impl VulkanVersion {
+    /// True if this version is at least `min`, comparing `major.minor` only.
+    ///
+    /// The patch component of a device's `apiVersion` is the revision of the
+    /// specification its driver was built against; it does not add or remove
+    /// functionality, so it takes no part in a "minimum version" decision.
+    #[must_use]
+    pub const fn meets(&self, min: &Self) -> bool {
+        self.major > min.major || (self.major == min.major && self.minor >= min.minor)
+    }
+}
+
 impl std::fmt::Display for VulkanVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
@@ -211,7 +223,10 @@ pub struct VulkanContextConfig {
     pub app_name: String,
     /// Application version.
     pub app_version: VulkanVersion,
-    /// Minimum required Vulkan version.
+    /// Minimum required Vulkan version. Requested as the instance API
+    /// version, and physical devices whose own `apiVersion` is lower
+    /// (compared by `major.minor`, see [`VulkanVersion::meets`]) are not
+    /// considered.
     pub min_vulkan_version: VulkanVersion,
     /// Enable validation layers.
     ///
@@ -719,7 +734,10 @@ impl VulkanContext {
             }
 
             // Score and select best device. A device that lacks one of the
-            // caller's mandatory device extensions is not a candidate.
+            // caller's mandatory device extensions, or whose own API version
+            // is below the configured minimum, is not a candidate. (The
+            // instance version only bounds what the *loader* offers; each
+            // device reports its own, possibly lower, version.)
             let mut best: Option<(vk::PhysicalDevice, Vec<String>)> = None;
             let mut best_score = 0i32;
 
@@ -727,6 +745,11 @@ impl VulkanContext {
                 let props = instance.get_physical_device_properties(pdevice);
                 let score = Self::score_device(&instance, pdevice, &props, config.prefer_discrete);
                 if score <= best_score {
+                    continue;
+                }
+                if !VulkanVersion::from_vk_version(props.api_version)
+                    .meets(&config.min_vulkan_version)
+                {
                     continue;
                 }
                 let available = extension_names(
@@ -1407,6 +1430,42 @@ mod tests {
                 VulkanContext::with_config(config),
                 Err(GpuError::DeviceCreation(_))
             ));
+            // A mandatory *device* extension that cannot exist fails after
+            // the instance (and, with validation on, the debug messenger)
+            // has been created: no device qualifies, so this is the case
+            // that actually runs `InstanceGuard::drop`. The two cases above
+            // return before `vkCreateInstance`. Repeating it three times
+            // (and creating a real context in between) would crash or fail
+            // on a double destroy.
+            let config = VulkanContextConfig {
+                enable_validation: true,
+                device_extensions: vec!["VK_SKIA_RS_does_not_exist".to_string()],
+                ..Default::default()
+            };
+            match VulkanContext::with_config(config) {
+                Err(GpuError::DeviceCreation(msg)) => {
+                    // With a loader present the failure is the device
+                    // selection; without one it is the loader itself.
+                    assert!(
+                        msg.contains("No suitable Vulkan device")
+                            || msg.contains("No Vulkan devices")
+                            || msg.contains("Failed to"),
+                        "unexpected message: {msg}"
+                    );
+                }
+                Err(other) => panic!("unexpected error kind: {other:?}"),
+                Ok(_) => panic!("a device cannot support a made-up extension"),
+            }
+            // Likewise a minimum version no device has: every device is
+            // skipped after the instance exists.
+            let config = VulkanContextConfig {
+                min_vulkan_version: VulkanVersion::new(1, 99, 0),
+                ..Default::default()
+            };
+            assert!(matches!(
+                VulkanContext::with_config(config),
+                Err(GpuError::DeviceCreation(_))
+            ));
             let config = VulkanContextConfig {
                 app_name: "nul\0inside".to_string(),
                 ..Default::default()
@@ -1415,6 +1474,52 @@ mod tests {
                 VulkanContext::with_config(config),
                 Err(GpuError::DeviceCreation(_))
             ));
+        }
+    }
+
+    #[test]
+    fn test_vulkan_version_meets_minimum() {
+        // Regression: `min_vulkan_version` was only passed to the instance;
+        // a device reporting a lower version was still selected.
+        let v = VulkanVersion::new;
+        assert!(VulkanVersion::V1_1.meets(&VulkanVersion::V1_1));
+        assert!(VulkanVersion::V1_3.meets(&VulkanVersion::V1_1));
+        assert!(!VulkanVersion::V1_0.meets(&VulkanVersion::V1_1));
+        assert!(!VulkanVersion::V1_2.meets(&VulkanVersion::V1_3));
+        assert!(v(2, 0, 0).meets(&VulkanVersion::V1_3));
+        assert!(!VulkanVersion::V1_3.meets(&v(2, 0, 0)));
+        // The patch (header revision) is not part of the requirement.
+        assert!(v(1, 2, 0).meets(&v(1, 2, 198)));
+        assert!(v(1, 2, 300).meets(&v(1, 2, 0)));
+    }
+
+    /// The device's own API version, not the instance's, gates selection.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_context_respects_min_version_per_device() {
+        let Ok(ctx) = VulkanContext::new() else {
+            return; // no loader / device on this host
+        };
+        let device_version = ctx.vulkan_caps().vulkan_version.expect("reported");
+        assert!(device_version.meets(&VulkanVersion::V1_1));
+        drop(ctx);
+        // One minor version above what the best device offers: either
+        // another device qualifies (and then reports at least that version)
+        // or creation fails cleanly.
+        let wanted = VulkanVersion::new(device_version.major, device_version.minor + 1, 0);
+        let config = VulkanContextConfig {
+            min_vulkan_version: wanted,
+            ..Default::default()
+        };
+        match VulkanContext::with_config(config) {
+            Ok(ctx) => assert!(
+                ctx.vulkan_caps()
+                    .vulkan_version
+                    .expect("reported")
+                    .meets(&wanted)
+            ),
+            Err(GpuError::DeviceCreation(_)) => {}
+            Err(other) => panic!("unexpected error kind: {other:?}"),
         }
     }
 

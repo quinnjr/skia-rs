@@ -696,7 +696,14 @@ impl OpenGLContext {
 
             // Enable debug output if requested (without callback for simplicity)
             if config.debug && caps.debug_output {
-                gl.enable(glow::DEBUG_OUTPUT);
+                // `GL_DEBUG_OUTPUT` is a KHR_debug / GL 4.3 enum. A context
+                // that only has ARB_debug_output (where messages are always
+                // on) rejects it with GL_INVALID_ENUM, leaving a stale error
+                // for the caller's next `glGetError`.
+                if Self::has_debug_output_enable(version, gl.supported_extensions()) {
+                    gl.enable(glow::DEBUG_OUTPUT);
+                }
+                // Same value as `GL_DEBUG_OUTPUT_SYNCHRONOUS_ARB`.
                 gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
             }
 
@@ -713,22 +720,45 @@ impl OpenGLContext {
     }
 
     /// Parse OpenGL version string.
+    ///
+    /// Handles the three shapes drivers produce:
+    ///
+    /// * desktop: `"4.6.0 NVIDIA 550.54"`;
+    /// * OpenGL ES: `"OpenGL ES 3.2 Mesa 24.0"`;
+    /// * WebGL: `"WebGL 2.0 (OpenGL ES 3.0 Chromium)"`, or just `"WebGL 2.0"`.
+    ///
+    /// For WebGL the version that matters is the OpenGL ES one it is
+    /// equivalent to (WebGL 1 = ES 2.0, WebGL 2 = ES 3.0). Taking the first
+    /// two numbers of the string, as was done before, read every WebGL 2
+    /// context as "ES 2.0".
     fn parse_version(version: &str) -> GpuResult<(u32, u32, bool)> {
-        let is_es = version.contains("ES");
-        let numbers: Vec<&str> = version
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let numbers = |text: &str| -> Option<(u32, u32)> {
+            let mut parts = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty());
+            let major = parts.next()?.parse().unwrap_or(0);
+            let minor = parts.next()?.parse().unwrap_or(0);
+            Some((major, minor))
+        };
+        let unparsable =
+            || GpuError::DeviceCreation(format!("Failed to parse OpenGL version: {version}"));
 
-        if numbers.len() >= 2 {
-            let major = numbers[0].parse().unwrap_or(0);
-            let minor = numbers[1].parse().unwrap_or(0);
-            Ok((major, minor, is_es))
-        } else {
-            Err(GpuError::DeviceCreation(format!(
-                "Failed to parse OpenGL version: {version}"
-            )))
+        // An explicit "OpenGL ES x.y" wins wherever it appears.
+        if let Some(index) = version.find("OpenGL ES") {
+            let (major, minor) = numbers(&version[index..]).ok_or_else(unparsable)?;
+            return Ok((major, minor, true));
         }
+        // A bare "WebGL x.y": map to the equivalent OpenGL ES version.
+        if version.trim_start().starts_with("WebGL") {
+            let (webgl_major, _) = numbers(version).ok_or_else(unparsable)?;
+            return match webgl_major {
+                1 => Ok((2, 0, true)),
+                2 => Ok((3, 0, true)),
+                _ => Err(unparsable()),
+            };
+        }
+        let (major, minor) = numbers(version).ok_or_else(unparsable)?;
+        Ok((major, minor, version.contains("ES")))
     }
 
     /// Parse GLSL version string.
@@ -745,6 +775,18 @@ impl OpenGLContext {
         } else {
             None
         }
+    }
+
+    /// True if `glEnable(GL_DEBUG_OUTPUT)` is valid on this context: desktop
+    /// GL 4.3+, OpenGL ES 3.2+ or the `GL_KHR_debug` extension.
+    /// `GL_ARB_debug_output` alone does not define that enable.
+    fn has_debug_output_enable(
+        version: OpenGLVersion,
+        extensions: &std::collections::HashSet<String>,
+    ) -> bool {
+        version.meets(&OpenGLVersion::GL_4_3)
+            || version.meets(&OpenGLVersion::GLES_3_2)
+            || extensions.contains("GL_KHR_debug")
     }
 
     /// Detect device type from renderer/vendor strings.
@@ -808,7 +850,7 @@ impl OpenGLContext {
             let max_samples = get_int(glow::MAX_SAMPLES);
 
             // Check extension support
-            let extensions = Self::get_extensions(gl, version);
+            let extensions = Self::get_extensions(gl);
             let has_ext = |name: &str| extensions.iter().any(|e| e == name);
 
             let compute_shaders = version.meets(&OpenGLVersion::GL_4_3)
@@ -948,26 +990,13 @@ impl OpenGLContext {
 
     /// Get list of supported extensions.
     ///
-    /// `GL_NUM_EXTENSIONS` / `glGetStringi` only exist from GL 3.0 and
-    /// GLES 3.0. Older contexts (GLES 2.0 is an accepted `min_version`)
-    /// expose a single space-separated `GL_EXTENSIONS` string instead; using
-    /// the indexed query there panics in glow on the unloaded `glGetStringi`.
-    unsafe fn get_extensions(gl: &glow::Context, version: OpenGLVersion) -> Vec<String> {
-        // SAFETY: gl is valid per function contract
-        unsafe {
-            if version.major < 3 {
-                return gl
-                    .get_parameter_string(glow::EXTENSIONS)
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-            }
-            let num_extensions =
-                u32::try_from(gl.get_parameter_i32(glow::NUM_EXTENSIONS)).unwrap_or(0);
-            (0..num_extensions)
-                .map(|i| gl.get_parameter_indexed_string(glow::EXTENSIONS, i))
-                .collect()
-        }
+    /// Uses the set glow collected when the context was wrapped, which is
+    /// right on every flavour: glow itself picks `glGetStringi` (GL / GLES
+    /// 3.0+), the single `GL_EXTENSIONS` string (older contexts, where the
+    /// indexed query is not loaded) or `getSupportedExtensions()` (WebGL,
+    /// where neither GL query works).
+    fn get_extensions(gl: &glow::Context) -> Vec<String> {
+        gl.supported_extensions().iter().cloned().collect()
     }
 
     /// Get the glow context.
@@ -1385,6 +1414,141 @@ impl OpenGLContext {
     }
 }
 
+/// Compile-time proof that the raw GL wrappers are `unsafe fn`.
+///
+/// They forward unchecked arguments to the driver and require a current
+/// context, so calling one outside an `unsafe` block must not compile. (A
+/// unit test cannot check this: a safe `fn` item coerces to an `unsafe fn`
+/// pointer, so "does it coerce" passes either way.)
+///
+/// The first example is the control: it differs from each `compile_fail`
+/// example below only by the `unsafe` block, and must compile. That pins the
+/// failures to the missing `unsafe` (error E0133) rather than to a typo or a
+/// changed signature.
+///
+/// ```
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     // SAFETY: never executed; this only has to type-check.
+///     unsafe {
+///         ctx.draw_arrays(4, 0, 3);
+///         ctx.draw_elements(4, 3, 0x1405, 0);
+///         ctx.draw_arrays_instanced(4, 0, 3, 1);
+///         ctx.draw_elements_instanced(4, 3, 0x1405, 0, 1);
+///         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+///         ctx.clear_depth(1.0);
+///         ctx.viewport(0, 0, 4, 4);
+///         ctx.polygon_mode(skia_rs_gpu::opengl_backend::GLPolygonMode::Line);
+///         ctx.finish();
+///         ctx.flush_gl();
+///     }
+/// }
+/// ```
+///
+/// `draw_arrays` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_arrays(4, 0, 3);
+/// }
+/// ```
+///
+/// `draw_elements` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_elements(4, 3, 0x1405, 0);
+/// }
+/// ```
+///
+/// `draw_arrays_instanced` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_arrays_instanced(4, 0, 3, 1);
+/// }
+/// ```
+///
+/// `draw_elements_instanced` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_elements_instanced(4, 3, 0x1405, 0, 1);
+/// }
+/// ```
+///
+/// `clear_color` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+/// }
+/// ```
+///
+/// `clear_depth` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.clear_depth(1.0);
+/// }
+/// ```
+///
+/// `viewport` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.viewport(0, 0, 4, 4);
+/// }
+/// ```
+///
+/// `polygon_mode` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.polygon_mode(skia_rs_gpu::opengl_backend::GLPolygonMode::Line);
+/// }
+/// ```
+///
+/// `finish` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.finish();
+/// }
+/// ```
+///
+/// `flush_gl` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.flush_gl();
+/// }
+/// ```
+#[cfg(all(doctest, feature = "opengl"))]
+#[allow(dead_code)]
+struct UnsafeWrapperDoctests;
+
 #[cfg(feature = "opengl")]
 impl GpuContext for OpenGLContext {
     fn backend_type(&self) -> GpuBackendType {
@@ -1571,25 +1735,69 @@ mod tests {
         );
     }
 
-    /// The raw GL wrappers must be `unsafe fn`: they forward unchecked
-    /// arguments to the driver and require a current context. This fails to
-    /// compile if one of them becomes a safe fn again.
     #[cfg(feature = "opengl")]
     #[test]
-    fn test_raw_gl_wrappers_are_unsafe_fns() {
-        use std::hint::black_box;
-        black_box::<unsafe fn(&OpenGLContext, u32, i32, i32)>(OpenGLContext::draw_arrays);
-        black_box::<unsafe fn(&OpenGLContext, u32, i32, u32, i32)>(OpenGLContext::draw_elements);
-        black_box::<unsafe fn(&OpenGLContext, u32, i32, i32, i32)>(
-            OpenGLContext::draw_arrays_instanced,
+    fn test_parse_webgl_version_strings() {
+        // Regression: the first two numbers were taken, so WebGL 2 (which
+        // is OpenGL ES 3.0) parsed as ES 2.0.
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 2.0 (OpenGL ES 3.0 Chromium)").unwrap(),
+            (3, 0, true)
         );
-        black_box::<unsafe fn(&OpenGLContext, u32, i32, u32, i32, i32)>(
-            OpenGLContext::draw_elements_instanced,
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 1.0 (OpenGL ES 2.0 Chromium)").unwrap(),
+            (2, 0, true)
         );
-        black_box::<unsafe fn(&OpenGLContext, f32)>(OpenGLContext::clear_depth);
-        black_box::<unsafe fn(&OpenGLContext, i32, i32, i32, i32)>(OpenGLContext::viewport);
-        black_box::<unsafe fn(&OpenGLContext, GLPolygonMode)>(OpenGLContext::polygon_mode);
-        black_box::<unsafe fn(&OpenGLContext)>(OpenGLContext::finish);
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 2.0").unwrap(),
+            (3, 0, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 1.0").unwrap(),
+            (2, 0, true)
+        );
+        assert!(OpenGLContext::parse_version("WebGL 7.0").is_err());
+        assert!(OpenGLContext::parse_version("OpenGL ES").is_err());
+        // Unchanged shapes.
+        assert_eq!(
+            OpenGLContext::parse_version("OpenGL ES 3.1 v1.r32p1").unwrap(),
+            (3, 1, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("3.3 (Core Profile) Mesa 24.0.5").unwrap(),
+            (3, 3, false)
+        );
+    }
+
+    #[cfg(feature = "opengl")]
+    #[test]
+    fn test_debug_output_enable_needs_khr_debug_or_core() {
+        // Regression: `GL_DEBUG_OUTPUT` was enabled on contexts with only
+        // `GL_ARB_debug_output`, which do not define it.
+        let set = |names: &[&str]| -> std::collections::HashSet<String> {
+            names.iter().map(|n| (*n).to_string()).collect()
+        };
+        let arb_only = set(&["GL_ARB_debug_output"]);
+        let khr = set(&["GL_KHR_debug"]);
+        let gl33 = OpenGLVersion::GL_3_3;
+        assert!(!OpenGLContext::has_debug_output_enable(gl33, &arb_only));
+        assert!(OpenGLContext::has_debug_output_enable(gl33, &khr));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GL_4_3,
+            &set(&[])
+        ));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_2,
+            &set(&[])
+        ));
+        assert!(!OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_0,
+            &arb_only
+        ));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_0,
+            &khr
+        ));
     }
 
     /// The wgpu-routed OpenGL executor, end to end.

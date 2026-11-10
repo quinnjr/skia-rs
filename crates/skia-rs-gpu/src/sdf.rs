@@ -128,20 +128,27 @@ impl SdfRenderParams {
 ///
 /// A `mask` shorter than `width * height` is treated as if the missing
 /// texels were outside (0). `spread` is used by magnitude; NaN is treated
-/// as 0.
+/// as 0. If `width * height` does not fit in `usize` (only possible on
+/// 32-bit targets) the field cannot exist and an empty vector is returned.
 #[must_use]
 pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32) -> Vec<f32> {
     let w = width as usize;
     let h = height as usize;
+    // `w * h` (and the `y * w + x` indices below, all smaller than it) must
+    // not wrap: on a 32-bit target such as wasm32 a 65536 x 65536 request
+    // overflows `usize`.
+    let Some(texels) = checked_texel_count(width, height) else {
+        return Vec::new();
+    };
     let inf = f32::MAX / 4.0;
     // `clamp(-spread, spread)` below panics for NaN or negative spread.
     let spread = if spread.is_nan() { 0.0 } else { spread.abs() };
     let is_on = |idx: usize| mask.get(idx).is_some_and(|&m| m > 127);
 
     // Distance from each pixel to the nearest "off" pixel (outside region).
-    let mut d_out = vec![inf; w * h];
+    let mut d_out = vec![inf; texels];
     // Distance to the nearest "on" pixel.
-    let mut d_in = vec![inf; w * h];
+    let mut d_in = vec![inf; texels];
 
     for y in 0..h {
         for x in 0..w {
@@ -160,8 +167,8 @@ pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32)
     distance_transform_2d(&mut d_out, w, h);
     distance_transform_2d(&mut d_in, w, h);
 
-    let mut sdf = vec![0.0f32; w * h];
-    for i in 0..(w * h) {
+    let mut sdf = vec![0.0f32; texels];
+    for i in 0..texels {
         // d_out[i]: squared distance from i to nearest "outside" pixel (a
         //          pixel whose mask byte was 0). Non-zero iff i is inside.
         // d_in[i]:  squared distance from i to nearest "inside" pixel.
@@ -388,6 +395,12 @@ pub fn sample_sdf_bilinear(sdf: &[f32], width: u32, height: u32, x: f32, y: f32)
 /// cannot overflow `u32`.
 const fn texel_count(width: u32, height: u32) -> usize {
     (width as usize).saturating_mul(height as usize)
+}
+
+/// Number of texels in a `width` x `height` field, or `None` if it does not
+/// fit in `usize` (a 32-bit target with a huge field).
+const fn checked_texel_count(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)
 }
 
 /// Cap on the capacity reserved up front for a generated field; larger
@@ -921,5 +934,25 @@ mod tests {
         let mut msdf = MsdfData::new(2, 2);
         msdf.g.truncate(1);
         assert_eq!(msdf.to_texture(8.0).len(), 3);
+    }
+
+    #[test]
+    fn test_checked_texel_count_reports_overflow() {
+        // Regression: `generate_sdf_from_mask` computed `w * h` unchecked.
+        assert_eq!(checked_texel_count(4, 8), Some(32));
+        assert_eq!(checked_texel_count(0, u32::MAX), Some(0));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            checked_texel_count(u32::MAX, u32::MAX),
+            Some(18_446_744_065_119_617_025)
+        );
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(checked_texel_count(65_536, 65_536), None);
+            assert!(generate_sdf_from_mask(&[], 65_536, 65_536, 4.0).is_empty());
+        }
+        // Zero-sized fields are empty, not an error.
+        assert_eq!(generate_sdf_from_mask(&[], 0, 7, 4.0), Vec::<f32>::new());
+        assert_eq!(generate_sdf_from_mask(&[255], 1, 1, 4.0), vec![-4.0]);
     }
 }

@@ -93,6 +93,20 @@ const fn padded_row_bytes(unpadded: u32) -> Option<u32> {
     unpadded.div_ceil(align).checked_mul(align)
 }
 
+/// True if a device created with `limits` on an adapter with the given
+/// downlevel `flags` can run compute shaders.
+///
+/// Downlevel adapters (GLES 3.0, WebGL2) have no compute stage at all, and a
+/// device created with the downlevel limit sets has every compute limit at
+/// zero even on an adapter that could do better -- reporting
+/// `compute_support: true` there sent callers down a path whose first
+/// compute pipeline fails validation.
+const fn compute_supported(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> bool {
+    flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        && limits.max_compute_workgroups_per_dimension > 0
+        && limits.max_compute_invocations_per_workgroup > 0
+}
+
 /// wgpu-based GPU context.
 // Some fields (e.g. `instance`, `adapter`) are retained to keep the
 // underlying wgpu handles alive for the lifetime of the context even though
@@ -210,7 +224,7 @@ impl WgpuContext {
             max_render_target_size: limits.max_texture_dimension_2d,
             msaa_support: true,
             max_msaa_samples: 4, // Common max
-            compute_support: true,
+            compute_support: compute_supported(adapter.get_downlevel_capabilities().flags, &limits),
             instancing_support: true,
         };
 
@@ -1286,16 +1300,44 @@ impl WgpuExecutor {
     }
 
     /// Upload vertex or index bytes and register them under a stable id.
-    pub fn upload_buffer(&self, buffer_id: u64, data: &[u8], usage: wgpu::BufferUsages) {
-        use wgpu::util::DeviceExt;
-        let buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    ///
+    /// As with `wgpu::util::DeviceExt::create_buffer_init`, the buffer is
+    /// padded to a multiple of [`wgpu::COPY_BUFFER_ALIGNMENT`]; an empty
+    /// `data` registers a zero-sized buffer (which no command can bind).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::ResourceCreation`] -- and registers nothing,
+    /// leaving any buffer already registered under `buffer_id` in place -- if
+    /// `usage` is empty, `data` is larger than the device's maximum buffer
+    /// size, or wgpu rejects the buffer (for example an unsupported usage
+    /// combination such as `MAP_READ | VERTEX`). These used to reach wgpu's
+    /// panicking uncaptured-error handler.
+    pub fn upload_buffer(
+        &self,
+        buffer_id: u64,
+        data: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> GpuResult<()> {
+        let size = validate_buffer_upload(data.len(), usage, self.device.limits().max_buffer_size)?;
+        // Not `create_buffer_init`: it maps the buffer it has just created
+        // without checking that creation succeeded, and mapping an invalid
+        // buffer is a fatal (unscoped) wgpu error. Create inside a scope
+        // first, and only touch the mapping once the buffer is known good.
+        let buffer = with_error_scope(&self.device, || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skia-rs executor buffer"),
-                contents: data,
+                size,
                 usage,
-            });
+                mapped_at_creation: size > 0,
+            })
+        })
+        .map_err(GpuError::ResourceCreation)?;
+        if size > 0 {
+            buffer.slice(..).get_mapped_range_mut()[..data.len()].copy_from_slice(data);
+            buffer.unmap();
+        }
         self.buffers.lock().insert(buffer_id, Arc::new(buffer));
+        Ok(())
     }
 
     /// Register a bind group under a stable id.
@@ -1704,6 +1746,33 @@ fn validate_buffer_range(buffer_size: u64, offset: u64, size: Option<u64>) -> Gp
             "buffer range (offset {offset}, size {size:?}) is empty or outside a buffer of {buffer_size} bytes"
         )))
     }
+}
+
+/// Check an upload of `len` bytes with `usage` against what wgpu would
+/// reject outright, and return the buffer size to allocate: `len` rounded up
+/// to [`wgpu::COPY_BUFFER_ALIGNMENT`] (a buffer mapped at creation must have
+/// an aligned size), or 0 for an empty upload.
+fn validate_buffer_upload(
+    len: usize,
+    usage: wgpu::BufferUsages,
+    max_buffer_size: u64,
+) -> GpuResult<u64> {
+    if usage.is_empty() {
+        return Err(GpuError::ResourceCreation(
+            "buffer usage must not be empty".into(),
+        ));
+    }
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    let size = u64::try_from(len)
+        .ok()
+        .and_then(|len| len.div_ceil(align).checked_mul(align))
+        .filter(|size| *size <= max_buffer_size)
+        .ok_or_else(|| {
+            GpuError::ResourceCreation(format!(
+                "buffer of {len} bytes exceeds the device limit of {max_buffer_size} bytes"
+            ))
+        })?;
+    Ok(size)
 }
 
 /// Slice `buffer` after validating the range.
@@ -2213,6 +2282,108 @@ mod tests {
     }
 
     #[test]
+    fn test_compute_support_follows_downlevel_flags_and_limits() {
+        // Regression: `compute_support` was hard-coded to `true`.
+        let all = wgpu::DownlevelFlags::all();
+        let no_compute = all - wgpu::DownlevelFlags::COMPUTE_SHADERS;
+        assert!(compute_supported(all, &wgpu::Limits::default()));
+        assert!(compute_supported(all, &wgpu::Limits::downlevel_defaults()));
+        assert!(!compute_supported(no_compute, &wgpu::Limits::default()));
+        // WebGL2 limits zero every compute limit, whatever the adapter.
+        assert!(!compute_supported(
+            all,
+            &wgpu::Limits::downlevel_webgl2_defaults()
+        ));
+    }
+
+    #[test]
+    fn test_validate_buffer_upload() {
+        let max = 1 << 20;
+        let usage = wgpu::BufferUsages::VERTEX;
+        assert_eq!(validate_buffer_upload(0, usage, max).unwrap(), 0);
+        assert_eq!(validate_buffer_upload(1, usage, max).unwrap(), 4);
+        assert_eq!(validate_buffer_upload(16, usage, max).unwrap(), 16);
+        assert_eq!(
+            validate_buffer_upload(1 << 20, usage, max).unwrap(),
+            1 << 20
+        );
+        for (len, usage) in [
+            (16, wgpu::BufferUsages::empty()),
+            ((1 << 20) + 1, usage),
+            (usize::MAX, usage),
+        ] {
+            assert!(matches!(
+                validate_buffer_upload(len, usage, max),
+                Err(GpuError::ResourceCreation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_upload_buffer_reports_errors_instead_of_panicking() {
+        // Regression: `upload_buffer` had no error scope, so an empty or
+        // invalid usage reached wgpu's panicking uncaptured-error handler.
+        let Some(ctx) = test_context() else { return };
+        let executor = WgpuExecutor::new(&ctx);
+        let data = [1u8, 2, 3, 4, 5, 6];
+
+        assert!(matches!(
+            executor.upload_buffer(1, &data, wgpu::BufferUsages::empty()),
+            Err(GpuError::ResourceCreation(_))
+        ));
+        // Rejected by wgpu itself (MAP_READ may only be combined with
+        // COPY_DST), not by our own checks.
+        assert!(matches!(
+            executor.upload_buffer(
+                1,
+                &data,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::VERTEX
+            ),
+            Err(GpuError::ResourceCreation(_))
+        ));
+        assert!(executor.buffer(1).is_none(), "nothing registered on error");
+
+        executor
+            .upload_buffer(
+                1,
+                &data,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            )
+            .unwrap();
+        let buffer = executor.buffer(1).expect("registered");
+        assert_eq!(buffer.size(), 8, "padded to the copy alignment");
+        // A failed re-upload keeps the registered buffer.
+        assert!(
+            executor
+                .upload_buffer(1, &data, wgpu::BufferUsages::empty())
+                .is_err()
+        );
+        assert_eq!(executor.buffer(1).expect("still registered").size(), 8);
+        executor
+            .upload_buffer(2, &[], wgpu::BufferUsages::VERTEX)
+            .unwrap();
+        assert_eq!(executor.buffer(2).expect("registered").size(), 0);
+
+        // The uploaded bytes are really in the buffer: copy them into a
+        // mappable buffer through the executor and read them back.
+        let readback = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&buffer, 0, &readback, 0, 8);
+        ctx.queue().submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+        ctx.device().poll(wgpu::Maintain::Wait);
+        assert_eq!(&slice.get_mapped_range()[..6], &data);
+    }
+
+    #[test]
     fn test_image_layout_validation() {
         use skia_rs_core::{AlphaType, ColorType};
         let info = |w, h| CodecImageInfo::new(w, h, ColorType::Rgba8888, AlphaType::Premul);
@@ -2358,8 +2529,12 @@ mod tests {
             }
         }
         let index_bytes: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        executor.upload_buffer(10, &vertex_bytes, wgpu::BufferUsages::VERTEX);
-        executor.upload_buffer(11, &index_bytes, wgpu::BufferUsages::INDEX);
+        executor
+            .upload_buffer(10, &vertex_bytes, wgpu::BufferUsages::VERTEX)
+            .unwrap();
+        executor
+            .upload_buffer(11, &index_bytes, wgpu::BufferUsages::INDEX)
+            .unwrap();
 
         let identity: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,

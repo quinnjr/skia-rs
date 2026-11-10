@@ -422,6 +422,23 @@ fn create_cover_mesh(bounds: Rect) -> TessMesh {
     crate::tessellation::tessellate_rect(padded)
 }
 
+/// Cover-pass operation when the stencil test *fails*.
+///
+/// A normal fill tests `NotEqual 0`, so a failing pixel already holds 0 and
+/// is left alone. An inverse fill tests `Equal 0`: the pixels that fail are
+/// exactly the path interior, which still holds the winding count written by
+/// the stencil pass. They must be zeroed here, otherwise the count leaks
+/// into the next path drawn in the same render pass and its cover pass
+/// paints this path's interior too (Skia's inverse cover passes zero on both
+/// pass and fail for the same reason).
+const fn cover_fail_op(inverse: bool) -> StencilOp {
+    if inverse {
+        StencilOp::Zero
+    } else {
+        StencilOp::Keep
+    }
+}
+
 /// Cover-pass test function for the fill: `NotEqual 0` paints where the
 /// stencil winding count is non-zero (normal fill); `Equal 0` paints where
 /// it is zero (inverse fill — the region outside the path).
@@ -446,6 +463,7 @@ const fn create_nonzero_stencil_states(
     inverse: bool,
 ) -> (StencilState, StencilState) {
     let cover_test = cover_func(inverse);
+    let cover_fail = cover_fail_op(inverse);
     let stencil = StencilState {
         enabled: true,
         front_func: StencilFunc::Always,
@@ -469,13 +487,13 @@ const fn create_nonzero_stencil_states(
         enabled: true,
         front_func: cover_test,
         front_ops: StencilOps {
-            stencil_fail: StencilOp::Keep,
+            stencil_fail: cover_fail,
             depth_fail: StencilOp::Keep,
             pass: StencilOp::Zero,
         },
         back_func: cover_test,
         back_ops: StencilOps {
-            stencil_fail: StencilOp::Keep,
+            stencil_fail: cover_fail,
             depth_fail: StencilOp::Keep,
             pass: StencilOp::Zero,
         },
@@ -490,6 +508,7 @@ const fn create_nonzero_stencil_states(
 /// Create stencil states for even-odd rule.
 const fn create_evenodd_stencil_states(inverse: bool) -> (StencilState, StencilState) {
     let cover_test = cover_func(inverse);
+    let cover_fail = cover_fail_op(inverse);
     let stencil = StencilState {
         enabled: true,
         front_func: StencilFunc::Always,
@@ -513,13 +532,13 @@ const fn create_evenodd_stencil_states(inverse: bool) -> (StencilState, StencilS
         enabled: true,
         front_func: cover_test,
         front_ops: StencilOps {
-            stencil_fail: StencilOp::Keep,
+            stencil_fail: cover_fail,
             depth_fail: StencilOp::Keep,
             pass: StencilOp::Zero,
         },
         back_func: cover_test,
         back_ops: StencilOps {
-            stencil_fail: StencilOp::Keep,
+            stencil_fail: cover_fail,
             depth_fail: StencilOp::Keep,
             pass: StencilOp::Zero,
         },
@@ -881,5 +900,78 @@ mod tests {
             0.01,
         );
         assert!(finer.stencil_pass.mesh.vertices.len() > big.vertices.len());
+    }
+
+    /// Apply a cover-pass face state to one stencil value, as the GPU would.
+    fn cover_result(state: &StencilState, value: u32) -> (bool, u32) {
+        let masked = value & state.read_mask;
+        let passes = match state.front_func {
+            StencilFunc::Equal => masked == (state.reference & state.read_mask),
+            StencilFunc::NotEqual => masked != (state.reference & state.read_mask),
+            other => panic!("unexpected cover func {other:?}"),
+        };
+        let op = if passes {
+            state.front_ops.pass
+        } else {
+            state.front_ops.stencil_fail
+        };
+        let written = match op {
+            StencilOp::Keep => value,
+            StencilOp::Zero => value & !state.write_mask,
+            other => panic!("unexpected cover op {other:?}"),
+        };
+        (passes, written)
+    }
+
+    #[test]
+    fn test_cover_pass_always_leaves_stencil_clear() {
+        // Regression: the inverse cover pass kept the stencil where its
+        // `Equal 0` test failed -- i.e. inside the path -- so the winding
+        // count leaked into the next path drawn in the same render pass.
+        // Whatever the stencil pass wrote, the cover pass must leave 0.
+        for inverse in [false, true] {
+            let (_, nonzero_cover) = create_nonzero_stencil_states(true, inverse);
+            let (evenodd_stencil, evenodd_cover) = create_evenodd_stencil_states(inverse);
+            assert_eq!(
+                (
+                    nonzero_cover.front_ops.stencil_fail,
+                    nonzero_cover.back_ops.stencil_fail
+                ),
+                if inverse {
+                    (StencilOp::Zero, StencilOp::Zero)
+                } else {
+                    (StencilOp::Keep, StencilOp::Keep)
+                }
+            );
+            // Non-zero rule: any 8-bit winding count.
+            for value in [0u32, 1, 2, 0x7F, 0xFF] {
+                let (painted, after) = cover_result(&nonzero_cover, value);
+                assert_eq!(painted, (value != 0) != inverse, "value {value}");
+                assert_eq!(after, 0, "inverse={inverse} value={value} leaks");
+            }
+            // Even-odd rule: the stencil pass only ever toggles bit 0.
+            for value in [0u32, evenodd_stencil.write_mask] {
+                let (painted, after) = cover_result(&evenodd_cover, value);
+                assert_eq!(painted, (value != 0) != inverse);
+                assert_eq!(after, 0, "inverse={inverse} value={value} leaks");
+            }
+        }
+
+        let config = StencilCoverConfig::from_fill_type(FillType::InverseWinding, None);
+        let mut builder = PathBuilder::new();
+        builder
+            .move_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(0.0, 10.0)
+            .close();
+        let result = prepare_stencil_cover(&builder.build(), &config);
+        assert_eq!(
+            result.cover_pass.stencil_state.front_ops.stencil_fail,
+            StencilOp::Zero
+        );
+        assert_eq!(
+            result.cover_pass.stencil_state.back_ops.stencil_fail,
+            StencilOp::Zero
+        );
     }
 }

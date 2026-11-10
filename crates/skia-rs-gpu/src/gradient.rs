@@ -85,6 +85,21 @@ impl Default for GradientTextureConfig {
 /// textures still work; the buffer simply grows as texels are produced.
 const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
+/// Capacity hint for a `width` x `height` RGBA8 texture: its byte size,
+/// computed in saturating `usize` arithmetic (so `width * height * 4` cannot
+/// overflow, including on 32-bit targets) and capped at
+/// [`MAX_PREALLOC_BYTES`].
+const fn prealloc_bytes(width: u32, height: u32) -> usize {
+    let bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if bytes < MAX_PREALLOC_BYTES {
+        bytes
+    } else {
+        MAX_PREALLOC_BYTES
+    }
+}
+
 /// Encode a sampled gradient color into an RGBA8 texel.
 ///
 /// Order matters and follows Skia: the transfer function (sRGB) is applied
@@ -120,7 +135,7 @@ pub fn generate_gradient_texture_1d(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity(config.width as usize * 4);
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, 1));
 
     // Ensure stops are sorted
     let mut sorted_stops = stops.to_vec();
@@ -174,14 +189,7 @@ pub fn generate_radial_gradient_texture(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    // Computed in `usize`/saturating so a large `width * height` cannot
-    // overflow `u32`; this is only a capacity hint.
-    let mut pixels = Vec::with_capacity(
-        (config.width as usize)
-            .saturating_mul(config.height as usize)
-            .saturating_mul(4)
-            .min(MAX_PREALLOC_BYTES),
-    );
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, config.height));
 
     // Ensure stops are sorted
     let mut sorted_stops = stops.to_vec();
@@ -219,14 +227,7 @@ pub fn generate_sweep_gradient_texture(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    // Computed in `usize`/saturating so a large `width * height` cannot
-    // overflow `u32`; this is only a capacity hint.
-    let mut pixels = Vec::with_capacity(
-        (config.width as usize)
-            .saturating_mul(config.height as usize)
-            .saturating_mul(4)
-            .min(MAX_PREALLOC_BYTES),
-    );
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, config.height));
 
     let mut sorted_stops = stops.to_vec();
     sorted_stops.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -427,8 +428,9 @@ mod tests {
 
     #[test]
     fn test_gradient_sort_with_nan_position_does_not_panic() {
-        // GradientStop::new() clamps NaN to 0.0, so construct directly to
-        // bypass the constructor and exercise the sort with a NaN field.
+        // `GradientStop::new` leaves a NaN position as NaN (`f32::clamp`
+        // propagates NaN), and the fields are public anyway; exercise the
+        // sort and the generators with a NaN position.
         let stops = vec![
             GradientStop {
                 position: 0.5,
@@ -667,5 +669,29 @@ mod tests {
         assert_eq!(lut.data.len(), 0);
         let c = lut.sample(0.5);
         assert!(c.a.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_prealloc_bytes_is_capped_and_cannot_overflow() {
+        // Regression: the 1D generator reserved `width * 4` bytes unchecked
+        // (16 GiB for `u32::MAX`, and an overflow on 32-bit targets).
+        assert_eq!(prealloc_bytes(256, 1), 1024);
+        assert_eq!(prealloc_bytes(64, 64), 64 * 64 * 4);
+        assert_eq!(prealloc_bytes(0, 1), 0);
+        assert_eq!(prealloc_bytes(u32::MAX, 1), MAX_PREALLOC_BYTES);
+        assert_eq!(prealloc_bytes(u32::MAX, u32::MAX), MAX_PREALLOC_BYTES);
+        // The generated texture is exactly `width * 4` bytes whatever the
+        // capacity hint was.
+        let config = GradientTextureConfig {
+            width: 3,
+            ..Default::default()
+        };
+        let px = generate_gradient_texture_1d(&[], GradientTileMode::Clamp, &config);
+        assert_eq!(px.len(), 12);
+        assert!(
+            GradientStop::new(f32::NAN, Color4f::black())
+                .position
+                .is_nan()
+        );
     }
 }

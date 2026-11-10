@@ -525,7 +525,11 @@ impl GlyphBatch {
         color: [f32; 4],
         atlas_size: (u32, u32),
     ) {
-        let uv = glyph.region.uv_rect(atlas_size.0, atlas_size.1);
+        // The quad below is the glyph's full size (one texel per pixel), so
+        // its UVs must span the full region too. The half-texel-inset
+        // `uv_rect` squeezed `width - 1` texels into `width` pixels, blending
+        // neighbouring texels in the outer columns/rows of every glyph.
+        let uv = glyph.region.uv_rect_exact(atlas_size.0, atlas_size.1);
 
         self.instances.push(GlyphInstance {
             position: Point::new(position.x + glyph.offset.x, position.y + glyph.offset.y),
@@ -701,9 +705,11 @@ mod tests {
     }
 
     #[test]
-    fn test_atlas_full_reclaims_via_eviction() {
-        // Regression: when the atlas fills, eviction must free atlas regions
-        // (not just drop cache entries) so new glyphs keep being placeable.
+    fn test_atlas_full_resets_and_keeps_placing() {
+        // When the atlas fills, plain `insert` resets the whole cache (it
+        // cannot report relocations, so it never evicts + repacks -- that is
+        // `insert_with_relocations`). Every insert must still place, and the
+        // dropped glyphs are counted as evictions.
         let config = GlyphCacheConfig {
             max_glyphs: 100_000, // do not cap on cache size; force atlas pressure
             atlas_config: AtlasConfig {
@@ -717,19 +723,19 @@ mod tests {
         };
         let mut cache = GlyphCache::new(config);
 
-        // Insert many 30x30 glyphs; a 128x128 atlas holds ~16 at a time, so
-        // this forces repeated eviction/compaction. Every insert must place.
+        // Insert many 30x30 glyphs; a 128x128 atlas holds 16 at a time, so
+        // this forces repeated resets. Every insert must place.
         for i in 0..200u32 {
             let key = GlyphKey::new(1, i, 16.0, Point::zero());
             let r = cache.insert(key, 30, 30, Point::zero(), 5.0);
             assert!(r.is_some(), "insert {i} failed to place a fitting glyph");
         }
-        // The cache is bounded by atlas capacity via eviction, not unbounded.
-        assert!(
-            cache.len() <= 32,
-            "cache should be bounded by atlas capacity"
-        );
-        assert!(cache.stats().evictions > 0);
+        // The cache is bounded by atlas capacity (a reset empties it), not
+        // unbounded. 200 inserts at 16 per atlas: 12 resets of a full atlas,
+        // leaving the last 8 glyphs.
+        assert_eq!(cache.len(), 8);
+        assert_eq!(cache.stats().evictions, 12 * 16);
+        assert_eq!(cache.atlas_generation(), 12);
     }
 
     #[test]
@@ -952,5 +958,42 @@ mod tests {
                 .insert_with_relocations(big, 200, 10, Point::zero(), 5.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact binary fractions, no accumulated error"
+    )]
+    fn test_glyph_instance_uv_span_matches_quad_size() {
+        // Regression: the quad was the full glyph size but the UVs were
+        // inset by half a texel, so a 16px-wide quad sampled 15 texels.
+        let glyph = CachedGlyph {
+            entry_id: AtlasEntryId::new(0),
+            region: AtlasRegion {
+                x: 64,
+                y: 32,
+                width: 16,
+                height: 20,
+                layer: 1,
+            },
+            offset: Point::zero(),
+            advance: 10.0,
+            bounds: Rect::from_xywh(0.0, 0.0, 16.0, 20.0),
+        };
+        let mut batch = GlyphBatch::new(0);
+        batch.add_glyph(&glyph, Point::zero(), [1.0; 4], (1024, 1024));
+        let instance = batch.instances[0];
+        assert_eq!(instance.size, [16.0, 20.0]);
+        assert_eq!(instance.uv[0] * 1024.0, 64.0);
+        assert_eq!(instance.uv[1] * 1024.0, 32.0);
+        // One texel per pixel: the UV span in texels equals the quad size.
+        assert_eq!((instance.uv[2] - instance.uv[0]) * 1024.0, instance.size[0]);
+        assert_eq!((instance.uv[3] - instance.uv[1]) * 1024.0, instance.size[1]);
+        // So pixel `p`'s center samples texel `p`'s center.
+        let u_at =
+            |p: f32| ((p + 0.5) / 16.0).mul_add(instance.uv[2] - instance.uv[0], instance.uv[0]);
+        assert_eq!(u_at(0.0) * 1024.0, 64.5);
+        assert_eq!(u_at(15.0) * 1024.0, 79.5);
     }
 }

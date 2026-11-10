@@ -659,15 +659,14 @@ impl PathTessellator {
             return;
         }
 
-        // Drop a trailing duplicate of the first point (added by PathElement::Close)
-        // so the winding/ear tests don't see a zero-length final edge.
-        if self.contour_points.len() > 3 {
-            let first = self.contour_points[0];
-            let last = *self.contour_points.last().unwrap();
-            if (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6 {
-                self.contour_points.pop();
-            }
-        }
+        // Drop coincident points: consecutive repeats (a zero-length `Line`,
+        // a degenerate curve) and trailing copies of the first point (added
+        // by `PathElement::Close`, or by a curve that ends on the contour
+        // start). A repeated vertex has a different index from the ear's own
+        // corners but lies exactly on them, so it used to block every ear
+        // touching it; ear clipping then gave up and fan-filled the rest of
+        // a concave contour, painting outside the path.
+        dedup_ring(&mut self.contour_points);
 
         if self.contour_points.len() < 3 {
             self.contour_points.clear();
@@ -698,6 +697,15 @@ impl PathTessellator {
     fn flush_stroke_contour(&mut self, mesh: &mut TessMesh, style: &StrokeStyle, closed: bool) {
         let pts = std::mem::take(&mut self.contour_points);
         stroke_contour(&pts, style, closed, mesh);
+    }
+}
+
+/// Remove consecutive coincident points from a closed ring, including copies
+/// of the first point at the end (the ring is implicitly closed).
+fn dedup_ring(points: &mut Vec<Point>) {
+    points.dedup_by(|current, previous| dist2(*previous, *current) <= 1e-12);
+    while points.len() > 1 && dist2(points[0], points[points.len() - 1]) <= 1e-12 {
+        points.pop();
     }
 }
 
@@ -871,12 +879,16 @@ fn emit_join(
             if cos_half.abs() > 1e-4 {
                 let ratio = 1.0 / cos_half.abs();
                 if ratio <= style.miter_limit {
-                    // Extend the outer corner to the miter tip on both sides;
-                    // the inner tip is inside the body union (harmless).
-                    let tip_pos = offset(v, m, hw * ratio);
-                    let tip_neg = offset(v, m, -hw * ratio);
-                    emit_tri(mesh, offset(v, n0, hw), tip_pos, offset(v, n1, hw));
-                    emit_tri(mesh, offset(v, n0, -hw), tip_neg, offset(v, n1, -hw));
+                    // Extend only the *outer* corner to the miter tip. With
+                    // `turn < 0` the path bends towards `-normal`, so the
+                    // outer side is `+normal` (and vice versa). The inner
+                    // tip is not part of the stroke: when the adjoining
+                    // segments are shorter than the miter length it lies
+                    // outside both segment bodies, so emitting it painted a
+                    // spike on the inside of the corner.
+                    let side = if turn < 0.0 { hw } else { -hw };
+                    let tip = offset(v, m, side * ratio);
+                    emit_tri(mesh, offset(v, n0, side), tip, offset(v, n1, side));
                 }
                 // else: exceeds miter limit -> bevel only (already emitted).
             }
@@ -1132,7 +1144,14 @@ fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMe
                 if other == ia || other == ib || other == ic {
                     continue;
                 }
-                if point_in_triangle(points[other], a, b, c) {
+                // A vertex coincident with one of the ear's corners (a
+                // repeated point, or a contour that touches itself there)
+                // is not *inside* the ear and must not block it.
+                let q = points[other];
+                if q == a || q == b || q == c {
+                    continue;
+                }
+                if point_in_triangle(q, a, b, c) {
                     is_ear = false;
                     break;
                 }
@@ -1982,5 +2001,170 @@ mod tests {
             2.0,
         );
         assert_eq!(mesh.triangle_count(), 0);
+    }
+
+    /// True if `p` is strictly inside triangle `tri` of `mesh`.
+    fn strictly_inside(mesh: &TessMesh, tri: &[u32], p: Point) -> bool {
+        let at = |i: u32| {
+            let v = mesh.vertices[i as usize].position;
+            Point::new(v[0], v[1])
+        };
+        let (a, b, c) = (at(tri[0]), at(tri[1]), at(tri[2]));
+        let (d1, d2, d3) = (
+            triangle_cross(p, a, b),
+            triangle_cross(p, b, c),
+            triangle_cross(p, c, a),
+        );
+        (d1 > 0.0 && d2 > 0.0 && d3 > 0.0) || (d1 < 0.0 && d2 < 0.0 && d3 < 0.0)
+    }
+
+    fn mesh_area(mesh: &TessMesh) -> f32 {
+        let mut area = 0.0;
+        for tri in mesh.indices.chunks(3) {
+            let at = |i: u32| {
+                let v = mesh.vertices[i as usize].position;
+                Point::new(v[0], v[1])
+            };
+            area = triangle_cross(at(tri[0]), at(tri[1]), at(tri[2]))
+                .abs()
+                .mul_add(0.5, area);
+        }
+        area
+    }
+
+    #[test]
+    fn test_concave_fill_with_repeated_point_stays_inside_path() {
+        // Regression: an L-shape with a zero-length segment at its reflex
+        // corner (1,1). The repeated vertex blocked every ear touching the
+        // corner, ear clipping gave up and the fan fallback emitted
+        // (2,1) (1,1) (1,2) -- a triangle lying entirely in the notch.
+        let mut b = PathBuilder::new();
+        b.move_to(2.0, 1.0)
+            .line_to(1.0, 1.0)
+            .line_to(1.0, 1.0)
+            .line_to(1.0, 2.0)
+            .line_to(0.0, 2.0)
+            .line_to(0.0, 0.0)
+            .line_to(2.0, 0.0)
+            .close();
+        let mesh = PathTessellator::new().tessellate_fill(&b.build());
+
+        assert_eq!(mesh.vertices.len(), 6, "the repeated point is dropped");
+        assert_eq!(mesh.triangle_count(), 4, "six vertices -> four triangles");
+        assert!(
+            (mesh_area(&mesh) - 3.0).abs() < 1e-4,
+            "triangles must tile the L exactly (area 3), got {}",
+            mesh_area(&mesh)
+        );
+        for notch in [
+            Point::new(1.3, 1.3),
+            Point::new(1.6, 1.2),
+            Point::new(1.2, 1.6),
+        ] {
+            for tri in mesh.indices.chunks(3) {
+                assert!(
+                    !strictly_inside(&mesh, tri, notch),
+                    "triangle {tri:?} covers the notch at {notch:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ear_clip_ignores_vertices_coincident_with_ear_corners() {
+        // The same L with the duplicate left in place (as a contour that
+        // touches itself would have): the triangulation must still cover
+        // exactly the L and never fan across the notch.
+        let pts = [
+            Point::new(2.0, 1.0),
+            Point::new(1.0, 1.0),
+            Point::new(1.0, 1.0),
+            Point::new(1.0, 2.0),
+            Point::new(0.0, 2.0),
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 0.0),
+        ];
+        let mut mesh = TessMesh::new();
+        for p in &pts {
+            mesh.add_vertex(TessVertex::from_point(*p));
+        }
+        ear_clip_triangulate(&pts, 0, &mut mesh);
+        assert!(
+            (mesh_area(&mesh) - 3.0).abs() < 1e-4,
+            "area {}",
+            mesh_area(&mesh)
+        );
+        for tri in mesh.indices.chunks(3) {
+            assert!(!strictly_inside(&mesh, tri, Point::new(1.3, 1.3)));
+        }
+    }
+
+    #[test]
+    fn test_dedup_ring_drops_repeats_and_closing_copies() {
+        let mut ring = vec![
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(4.0, 0.0),
+            Point::new(4.0, 3.0),
+            Point::new(4.0, 3.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+        ];
+        dedup_ring(&mut ring);
+        assert_eq!(
+            ring,
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(4.0, 0.0),
+                Point::new(4.0, 3.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_miter_join_extends_only_the_outer_corner() {
+        // Regression: the miter tip was emitted on both sides. With segments
+        // shorter than the miter length the inner tip (here (5,5) for the
+        // corner (10,10)) lies outside both segment bodies.
+        let mut b = PathBuilder::new();
+        b.move_to(9.0, 10.0).line_to(10.0, 10.0).line_to(10.0, 9.0);
+        let path = b.build();
+        let stroke = |join| {
+            PathTessellator::new()
+                .tessellate_stroke_styled(&path, &StrokeStyle::new(10.0).with_join(join))
+        };
+        let miter = stroke(StrokeJoin::Miter);
+        let bevel = stroke(StrokeJoin::Bevel);
+        assert_eq!(
+            miter.triangle_count(),
+            bevel.triangle_count() + 1,
+            "exactly one miter triangle (the outer one)"
+        );
+
+        // Signed reach along the outer bisector (1,1)/sqrt2 from the corner.
+        let bx = std::f32::consts::FRAC_1_SQRT_2;
+        let reach = |m: &TessMesh| {
+            m.vertices
+                .iter()
+                .map(|v| (v.position[0] - 10.0).mul_add(bx, (v.position[1] - 10.0) * bx))
+                .fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d), hi.max(d)))
+        };
+        let (miter_lo, miter_hi) = reach(&miter);
+        let (bevel_lo, bevel_hi) = reach(&bevel);
+        // Outer tip at half-width * sqrt2 = 5 * 1.4142.
+        let outer_tip = 5.0 * std::f32::consts::SQRT_2;
+        assert!((miter_hi - outer_tip).abs() < 1e-3);
+        assert!(miter_hi > bevel_hi + 1.0);
+        assert!(
+            (miter_lo - bevel_lo).abs() < 1e-4,
+            "no vertex beyond the bevel on the inner side: {miter_lo} vs {bevel_lo}"
+        );
+        assert!(
+            !miter
+                .vertices
+                .iter()
+                .any(|v| (v.position[0] - 5.0).abs() < 1e-3 && (v.position[1] - 5.0).abs() < 1e-3),
+            "inner miter tip (5,5) must not be emitted"
+        );
     }
 }
