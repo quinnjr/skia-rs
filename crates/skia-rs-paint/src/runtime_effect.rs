@@ -1760,6 +1760,21 @@ fn validate_entry_point(program: &SkslProgram, kind: EffectKind) -> Result<(), R
         .find(|f| f.name == "main")
         .ok_or(RuntimeEffectError::MissingMain)?;
 
+    // The entry point's parameters are inputs supplied by the caller. An
+    // `out` parameter would start zeroed (silently discarding the sample
+    // coordinate or input color) and neither `out` nor `inout` has anywhere
+    // to be written back to, so both are rejected, as in SkSL.
+    if main.params.iter().any(|p| {
+        matches!(
+            p.qualifier,
+            crate::sksl::ParamQualifier::Out | crate::sksl::ParamQualifier::InOut
+        )
+    }) {
+        return Err(RuntimeEffectError::InvalidEntryPoint {
+            expected: "main parameters without 'out' or 'inout' qualifiers".into(),
+        });
+    }
+
     match kind {
         EffectKind::Shader => {
             // Expect main(vec2) -> vec4 or main(half2) -> half4
@@ -2993,31 +3008,289 @@ mod tests {
         assert_eq!(data.get_float(12), 1.5);
     }
 
-    #[test]
-    fn test_deepest_accepted_program_evaluates() {
-        // Programs right at the parser's nesting limit must still make it
-        // through validation, interpretation and code generation.
-        let unary = crate::sksl::MAX_NESTING_DEPTH - 8;
-        let src = format!(
-            "half4 main(float2 c) {{ return half4({}1.0); }}",
-            // Space-separated so the lexer sees unary minus, not `--`.
-            "- ".repeat(unary)
-        );
-        let effect = Arc::new(RuntimeEffect::make_for_shader(&src).unwrap());
-        let shader = effect
-            .make_shader(&UniformData::from_effect(&effect), &[])
-            .unwrap();
-        // An even number of negations.
-        assert_eq!(rgba(shader.sample(0.0, 0.0)), [1.0; 4]);
-        assert!(effect.compile_to(ShaderTarget::Glsl450).is_ok());
+    /// Run `f` on a thread with a 1 MiB stack (the smallest default stack
+    /// among supported platforms) and return its result.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(f)
+            .expect("spawn test thread")
+            .join()
+            .expect("the 1 MiB thread must not overflow or panic")
+    }
 
-        let parens = crate::sksl::MAX_NESTING_DEPTH / 2 - 4;
-        let src = format!(
-            "half4 main(float2 c) {{ return half4({}0.5{}); }}",
-            "(".repeat(parens),
-            ")".repeat(parens)
+    /// A postfix chain plus one chain per binary precedence level, each
+    /// `links` long, around `operand`.
+    fn precedence_ladder(operand: &str, links: usize) -> String {
+        let mut expr = String::from(operand);
+        expr.push_str(&".x".repeat(links));
+        for op in ["*", "+", "<<", "<", "==", "&", "^", "|", "&&", "||"] {
+            expr.push_str(&format!(" {op} 1").repeat(links));
+        }
+        expr
+    }
+
+    #[test]
+    fn test_mixed_precedence_bomb_is_a_clean_error_on_a_small_stack() {
+        // Regression: operator chains at different precedence levels (and
+        // in nested parentheses) each got a fresh nesting budget, so about
+        // 55 KiB of source parsed into a tree more than 23,000 levels deep.
+        // The validator's recursive walks and the tree's drop glue then
+        // overflowed the stack (always in unoptimised builds, and on 1 MiB
+        // stacks in optimised ones).
+        for (parens, links) in [(0usize, 90usize), (5, 85), (20, 50), (45, 90)] {
+            let mut expr = precedence_ladder("c", links);
+            for _ in 0..parens {
+                expr = precedence_ladder(&format!("({expr})"), links);
+            }
+            let src = format!("half4 main(float2 c) {{ return {expr}; }}");
+            assert!(src.len() < MAX_SKSL_SOURCE_LEN);
+            let result = on_small_stack(move || RuntimeEffect::make_for_shader(&src).map(|_| ()));
+            assert!(
+                matches!(&result, Err(RuntimeEffectError::ParseError(m)) if m.contains("Nesting too deep")),
+                "parens {parens} links {links}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deepest_accepted_programs_run_on_a_small_stack() {
+        use crate::sksl::{MAX_AST_HEIGHT, MAX_NESTING_DEPTH};
+        use crate::sksl_interp::MAX_EVAL_DEPTH;
+
+        // Compile (parse + validate), evaluate, generate code for and drop
+        // `src`, all on a 1 MiB thread.
+        fn run(src: String) -> Result<[f32; 4], RuntimeEffectError> {
+            on_small_stack(move || {
+                let effect = Arc::new(RuntimeEffect::make_for_shader(&src)?);
+                let shader = effect.make_shader(&UniformData::from_effect(&effect), &[])?;
+                let color = rgba(shader.sample(0.0, 0.0));
+                effect.compile_to(ShaderTarget::Glsl450)?;
+                effect.compile_to(ShaderTarget::Wgsl)?;
+                effect.compile_to(ShaderTarget::Msl)?;
+                drop(shader);
+                drop(effect);
+                Ok(color)
+            })
+        }
+        let main = |body: &str| format!("half4 main(float2 c) {{ {body} }}");
+
+        // Tallest tree from a prefix chain: block, return, constructor,
+        // MAX_AST_HEIGHT - 4 negations (an even number), literal.
+        let negations = |n: usize| main(&format!("return half4({}1.0);", "- ".repeat(n)));
+        assert_eq!(MAX_AST_HEIGHT % 2, 0);
+        assert_eq!(run(negations(MAX_AST_HEIGHT - 4)).unwrap(), [1.0; 4]);
+        assert!(matches!(
+            run(negations(MAX_AST_HEIGHT - 3)),
+            Err(RuntimeEffectError::ParseError(_))
+        ));
+
+        // Tallest tree from an operator chain: MAX_AST_HEIGHT - 3 terms.
+        let sum = |terms: usize| main(&format!("return half4(0.0{});", " + 1.0".repeat(terms - 1)));
+        let total = 93.0 - 1.0;
+        assert_eq!(MAX_AST_HEIGHT, 96, "update `total` with the limit");
+        assert_eq!(run(sum(MAX_AST_HEIGHT - 3)).unwrap(), [total; 4]);
+        assert!(matches!(
+            run(sum(MAX_AST_HEIGHT - 2)),
+            Err(RuntimeEffectError::ParseError(_))
+        ));
+
+        // Deepest parser recursion: MAX_NESTING_DEPTH - 3 parentheses.
+        let parens = |n: usize| {
+            main(&format!(
+                "return half4({}0.5{});",
+                "(".repeat(n),
+                ")".repeat(n)
+            ))
+        };
+        assert_eq!(run(parens(MAX_NESTING_DEPTH - 3)).unwrap(), [0.5; 4]);
+        assert!(matches!(
+            run(parens(MAX_NESTING_DEPTH - 2)),
+            Err(RuntimeEffectError::ParseError(_))
+        ));
+
+        // Deepest evaluation. The validator sums the heights of the bodies
+        // on a call chain: f0 is n + 3 (block, return, n negations, `x`),
+        // f1 is n + 4 (its call has an argument below it) and main is 5
+        // (block, return, constructor, call, argument).
+        let chain = |n: usize| {
+            let neg = "- ".repeat(n);
+            format!(
+                "float f0(float x) {{ return {neg}x; }} \
+                 float f1(float x) {{ return {neg}f0(x); }} \
+                 half4 main(float2 c) {{ return half4(f1(0.25)); }}"
+            )
+        };
+        let n = (MAX_EVAL_DEPTH - 12) / 2;
+        assert_eq!((n + 3) + (n + 4) + 5, MAX_EVAL_DEPTH);
+        // 2n negations: an even number.
+        assert_eq!(run(chain(n)).unwrap(), [0.25; 4]);
+        assert!(matches!(
+            run(chain(n + 1)),
+            Err(RuntimeEffectError::ValidationFailed(m)) if m.contains("nests too deeply")
+        ));
+    }
+
+    #[test]
+    fn test_main_parameters_must_not_be_out_or_inout() {
+        // `out` zeroed the coordinate (every pixel sampled at the origin)
+        // and neither qualifier has anything to be written back to.
+        for src in [
+            "half4 main(out float2 c) { return half4(c, 0.0, 1.0); }",
+            "half4 main(inout float2 c) { return half4(c, 0.0, 1.0); }",
+        ] {
+            assert!(
+                matches!(
+                    RuntimeEffect::make_for_shader(src),
+                    Err(RuntimeEffectError::InvalidEntryPoint { .. })
+                ),
+                "should reject: {src}"
+            );
+        }
+        assert!(matches!(
+            RuntimeEffect::make_for_color_filter("half4 main(out half4 c) { return c; }"),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+        assert!(matches!(
+            RuntimeEffect::make_for_blender("half4 main(half4 s, inout half4 d) { return s + d; }"),
+            Err(RuntimeEffectError::InvalidEntryPoint { .. })
+        ));
+        // An explicit `in` is the default and stays accepted.
+        let shader = shader_from("half4 main(in float2 c) { return half4(c, 0.0, 1.0); }");
+        assert_eq!(rgba(shader.sample(0.25, 0.5)), [0.25, 0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_child_eval_honors_the_childs_local_matrix() {
+        // Regression: the interpreter called `child.sample` directly, so a
+        // child's local matrix was dropped (LocalMatrixShader stopped
+        // applying its own matrix inside `sample`).
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform shader child; half4 main(float2 p) { return child.eval(p); }",
+            )
+            .unwrap(),
         );
-        let shader = shader_from(&src);
-        assert_eq!(rgba(shader.sample(0.0, 0.0)), [0.5; 4]);
+        let data = UniformData::from_effect(&effect);
+        let gradient = || {
+            crate::shader::LinearGradient::new(
+                skia_rs_core::Point::new(0.0, 0.0),
+                skia_rs_core::Point::new(100.0, 0.0),
+                vec![
+                    Color4f::new(1.0, 0.0, 0.0, 1.0),
+                    Color4f::new(0.0, 0.0, 1.0, 1.0),
+                ],
+                None,
+                crate::shader::TileMode::Clamp,
+            )
+        };
+        // Wrapper matrix: x = 100 -> local 50 -> t = 0.5.
+        let wrapped: Arc<dyn Shader> = Arc::new(crate::shader::LocalMatrixShader::new(
+            Arc::new(gradient()),
+            Matrix::translate(50.0, 0.0),
+        ));
+        let shader = effect.make_shader(&data, &[wrapped]).unwrap();
+        let c = shader.sample(100.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "wrapper matrix ignored: {c:?}"
+        );
+        // The gradient's own matrix: x = 100 -> local 50 -> t = 0.5.
+        let scaled: Arc<dyn Shader> =
+            Arc::new(gradient().with_local_matrix(Matrix::scale(2.0, 1.0)));
+        let shader = effect.make_shader(&data, &[scaled]).unwrap();
+        let c = shader.sample(100.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "gradient matrix ignored: {c:?}"
+        );
+    }
+
+    #[test]
+    fn test_child_runtime_shaders_share_the_parents_step_budget() {
+        // The child spends roughly 9,000 steps per sample.
+        let child_effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "half4 main(float2 c) { float s = 0.0; \
+                 for (int i = 0; i < 1000; i++) { s += 0.001; } return half4(1.0); }",
+            )
+            .unwrap(),
+        );
+        let child: Arc<dyn Shader> = Arc::new(
+            child_effect
+                .make_shader(&UniformData::from_effect(&child_effect), &[])
+                .unwrap(),
+        );
+        let parent = |evals: usize| {
+            let effect = Arc::new(
+                RuntimeEffect::make_for_shader(&format!(
+                    "uniform shader child; half4 main(float2 c) {{ half4 s = half4(0.0); \
+                     for (int i = 0; i < {evals}; i++) {{ s += child.eval(c); }} return s; }}"
+                ))
+                .unwrap(),
+            );
+            effect
+                .make_shader(&UniformData::from_effect(&effect), &[Arc::clone(&child)])
+                .unwrap()
+        };
+        // A few child samples fit the budget.
+        assert_eq!(rgba(parent(3).sample(0.0, 0.0)), [3.0; 4]);
+        // 400 of them need ~3.6 million steps. Each child used to get a
+        // fresh million-step budget (so this returned 400); now the whole
+        // sample shares one budget, runs out and yields transparent black.
+        assert_eq!(rgba(parent(400).sample(0.0, 0.0)), [0.0; 4]);
+        // The child sampled through a composite shader shares it as well.
+        let wrapped: Arc<dyn Shader> = Arc::new(crate::shader::LocalMatrixShader::new(
+            Arc::clone(&child),
+            Matrix::translate(1.0, 0.0),
+        ));
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform shader child; half4 main(float2 c) { half4 s = half4(0.0); \
+                 for (int i = 0; i < 400; i++) { s += child.eval(c); } return s; }",
+            )
+            .unwrap(),
+        );
+        let shader = effect
+            .make_shader(&UniformData::from_effect(&effect), &[wrapped])
+            .unwrap();
+        assert_eq!(rgba(shader.sample(0.0, 0.0)), [0.0; 4]);
+        // A halted sample leaves no budget behind for the next one on the
+        // same thread, and the child on its own is unaffected.
+        assert_eq!(rgba(parent(3).sample(0.0, 0.0)), [3.0; 4]);
+        assert_eq!(rgba(child.sample(0.0, 0.0)), [1.0; 4]);
+    }
+
+    #[test]
+    fn test_uniform_array_reads_do_not_copy_the_array() {
+        // Regression: every `k[i]` cloned the whole array (16,000 values,
+        // over 1 MiB) for three charged steps, so the ~250,000 reads below
+        // moved on the order of 300 GiB within one step budget.
+        let terms = " + k[i]".repeat(24);
+        let effect = Arc::new(
+            RuntimeEffect::make_for_shader(&format!(
+                "uniform float k[16000]; half4 main(float2 c) {{ float s = 0.0; \
+                 for (int i = 0; i < 10000; i++) {{ s += k[i]{terms}; }} \
+                 return half4(s, k[0], k[15999], 1.0); }}"
+            ))
+            .unwrap(),
+        );
+        let mut data = UniformData::from_effect(&effect);
+        for i in 0..16000 {
+            data.set_float(i * 4, 0.5);
+        }
+        data.set_float(0, 2.0);
+        data.set_float(15999 * 4, 3.0);
+        let shader = effect.make_shader(&data, &[]).unwrap();
+        let start = std::time::Instant::now();
+        let color = rgba(shader.sample(0.0, 0.0));
+        // i = 0 contributes 25 * 2.0, the other 9,999 iterations 25 * 0.5:
+        // 50 + 9,999 * 12.5.
+        assert_eq!(color, [125_037.5, 2.0, 3.0, 1.0]);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "250,000 array reads took {:?}",
+            start.elapsed()
+        );
     }
 }

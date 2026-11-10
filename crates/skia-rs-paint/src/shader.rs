@@ -243,7 +243,9 @@ fn apply_image_tile(coord: Scalar, size: Scalar, mode: TileMode) -> Scalar {
             if n < size {
                 n
             } else {
-                2.0f32.mul_add(size, -n) - 1e-4
+                // Stay inside [0, size): `n` just below `2 * size` would
+                // otherwise come out slightly negative and read as "outside".
+                (2.0f32.mul_add(size, -n) - 1e-4).max(0.0)
             }
         }
         TileMode::Decal => {
@@ -273,12 +275,21 @@ fn read_pixel_rgba8(
     use skia_rs_core::color::ColorType;
     let bpp = info.bytes_per_pixel();
     let row_bytes = info.min_row_bytes();
-    let x = usize::try_from(x).unwrap_or(usize::MAX);
-    let y = usize::try_from(y).unwrap_or(usize::MAX);
-    let offset = y * row_bytes + x * bpp;
-    if offset + bpp > pixels.len() {
+    // The dimensions in `info` are not tied to the buffer length (they can
+    // come straight from serialized data), so the offset arithmetic must not
+    // be allowed to overflow: an unaddressable pixel is transparent.
+    let in_bounds_offset = usize::try_from(x)
+        .ok()
+        .zip(usize::try_from(y).ok())
+        .and_then(|(x, y)| y.checked_mul(row_bytes)?.checked_add(x.checked_mul(bpp)?))
+        .filter(|offset| {
+            offset
+                .checked_add(bpp)
+                .is_some_and(|end| end <= pixels.len())
+        });
+    let Some(offset) = in_bounds_offset else {
         return Color4f::new(0.0, 0.0, 0.0, 0.0);
-    }
+    };
 
     // Straight-alpha sources are premultiplied on read so the result honors
     // the premultiplied `Shader::sample` contract.
@@ -1539,7 +1550,7 @@ impl Shader for ImageShader {
             let img_h = u32::try_from(info.height()).unwrap_or(0);
             buf.extend_from_slice(&img_w.to_le_bytes());
             buf.extend_from_slice(&img_h.to_le_bytes());
-            buf.push(info.color_type as u8);
+            buf.push(color_type_tag(info.color_type));
             buf.push(info.alpha_type as u8);
 
             // Pixel data length + data
@@ -2080,7 +2091,18 @@ impl Shader for ComposeShader {
     }
 
     fn is_opaque(&self) -> bool {
-        self.outer.is_opaque() && self.inner.is_opaque()
+        // With both children opaque the result alpha is 1 for every mode
+        // except the ones that keep only what the other layer does not
+        // cover, which come out fully transparent.
+        self.outer.is_opaque()
+            && self.inner.is_opaque()
+            && !matches!(
+                self.blend_mode,
+                crate::BlendMode::Clear
+                    | crate::BlendMode::SrcOut
+                    | crate::BlendMode::DstOut
+                    | crate::BlendMode::Xor
+            )
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -2144,6 +2166,84 @@ impl Shader for EmptyShader {
 // =============================================================================
 // Deserialization
 // =============================================================================
+
+/// Every [`ColorType`](skia_rs_core::color::ColorType) variant, for the
+/// serialized-tag mapping below.
+///
+/// Must list each variant once: [`color_type_tag`] matches exhaustively, so
+/// adding a variant upstream fails to compile there, and the variant then
+/// has to be added here too for it to round-trip.
+const ALL_COLOR_TYPES: [skia_rs_core::color::ColorType; 24] = {
+    use skia_rs_core::color::ColorType as C;
+    [
+        C::Unknown,
+        C::Alpha8,
+        C::Rgb565,
+        C::Argb4444,
+        C::Rgba8888,
+        C::Rgb888x,
+        C::Bgra8888,
+        C::Rgba1010102,
+        C::Bgra1010102,
+        C::Rgb101010x,
+        C::Bgr101010x,
+        C::Gray8,
+        C::RgbaF16,
+        C::RgbaF16Norm,
+        C::RgbaF32,
+        C::R8Unorm,
+        C::A16Float,
+        C::R16G16Float,
+        C::A16Unorm,
+        C::R16G16Unorm,
+        C::R16G16B16A16Unorm,
+        C::Srgba8888,
+        C::R8Unorm2,
+        C::Rgb888,
+    ]
+};
+
+/// Byte written for a color type in serialized image shaders.
+///
+/// The tags are part of the serialized format and therefore spelled out
+/// here rather than taken from the enum's discriminants.
+const fn color_type_tag(color_type: skia_rs_core::color::ColorType) -> u8 {
+    use skia_rs_core::color::ColorType as C;
+    match color_type {
+        C::Unknown => 0,
+        C::Alpha8 => 1,
+        C::Rgb565 => 2,
+        C::Argb4444 => 3,
+        C::Rgba8888 => 4,
+        C::Rgb888x => 5,
+        C::Bgra8888 => 6,
+        C::Rgba1010102 => 7,
+        C::Bgra1010102 => 8,
+        C::Rgb101010x => 9,
+        C::Bgr101010x => 10,
+        C::Gray8 => 11,
+        C::RgbaF16 => 12,
+        C::RgbaF16Norm => 13,
+        C::RgbaF32 => 14,
+        C::R8Unorm => 15,
+        C::A16Float => 16,
+        C::R16G16Float => 17,
+        C::A16Unorm => 18,
+        C::R16G16Unorm => 19,
+        C::R16G16B16A16Unorm => 20,
+        C::Srgba8888 => 21,
+        C::R8Unorm2 => 22,
+        C::Rgb888 => 23,
+    }
+}
+
+/// Inverse of [`color_type_tag`]: `None` for a byte that is no color type.
+fn color_type_from_tag(tag: u8) -> Option<skia_rs_core::color::ColorType> {
+    ALL_COLOR_TYPES
+        .iter()
+        .copied()
+        .find(|&color_type| color_type_tag(color_type) == tag)
+}
 
 /// Deserialize a shader from bytes.
 ///
@@ -2768,32 +2868,7 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
             bytes[*offset + 6],
             bytes[*offset + 7],
         ]);
-        let color_type = match bytes[*offset + 8] {
-            0 => skia_rs_core::color::ColorType::Unknown,
-            1 => skia_rs_core::color::ColorType::Alpha8,
-            2 => skia_rs_core::color::ColorType::Rgb565,
-            3 => skia_rs_core::color::ColorType::Argb4444,
-            4 => skia_rs_core::color::ColorType::Rgba8888,
-            5 => skia_rs_core::color::ColorType::Rgb888x,
-            6 => skia_rs_core::color::ColorType::Bgra8888,
-            7 => skia_rs_core::color::ColorType::Rgba1010102,
-            8 => skia_rs_core::color::ColorType::Bgra1010102,
-            9 => skia_rs_core::color::ColorType::Rgb101010x,
-            10 => skia_rs_core::color::ColorType::Bgr101010x,
-            11 => skia_rs_core::color::ColorType::Gray8,
-            12 => skia_rs_core::color::ColorType::RgbaF16,
-            13 => skia_rs_core::color::ColorType::RgbaF16Norm,
-            14 => skia_rs_core::color::ColorType::RgbaF32,
-            15 => skia_rs_core::color::ColorType::R8Unorm,
-            16 => skia_rs_core::color::ColorType::A16Float,
-            17 => skia_rs_core::color::ColorType::R16G16Float,
-            18 => skia_rs_core::color::ColorType::A16Unorm,
-            19 => skia_rs_core::color::ColorType::R16G16Unorm,
-            20 => skia_rs_core::color::ColorType::R16G16B16A16Unorm,
-            21 => skia_rs_core::color::ColorType::Srgba8888,
-            22 => skia_rs_core::color::ColorType::R8Unorm2,
-            _ => return None,
-        };
+        let color_type = color_type_from_tag(bytes[*offset + 8])?;
         let alpha_type = match bytes[*offset + 9] {
             0 => skia_rs_core::color::AlphaType::Unknown,
             1 => skia_rs_core::color::AlphaType::Opaque,
@@ -4104,5 +4179,154 @@ mod tests {
         // At a texel center filtering must return the texel itself.
         let c0 = shader.sample(0.5, 0.5);
         assert!(c0.r < 1e-3, "texel center must be exact, got {}", c0.r);
+    }
+
+    // --- Second-pass review regression tests ---
+
+    #[test]
+    fn test_color_type_tags_round_trip_for_every_variant() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+
+        // The tag table covers each variant exactly once, with the tags the
+        // format has always used (the enum's discriminants).
+        let mut seen = std::collections::HashSet::new();
+        for color_type in ALL_COLOR_TYPES {
+            let tag = color_type_tag(color_type);
+            assert_eq!(tag, color_type as u8, "{color_type:?}");
+            assert!(seen.insert(tag), "{color_type:?} listed twice");
+            assert_eq!(color_type_from_tag(tag), Some(color_type));
+        }
+        assert_eq!(seen.len(), ALL_COLOR_TYPES.len());
+        for tag in 0..=u8::MAX {
+            assert_eq!(color_type_from_tag(tag).is_some(), seen.contains(&tag));
+        }
+        // Regression: Rgb888 (tag 23) was written but not readable.
+        assert_eq!(color_type_from_tag(23), Some(ColorType::Rgb888));
+
+        // Every color type survives a serialized image shader.
+        for color_type in ALL_COLOR_TYPES {
+            let info = ImageInfo::new(2, 1, color_type, AlphaType::Premul).unwrap();
+            let pixels = vec![200u8; 2 * info.bytes_per_pixel()];
+            let shader = ImageShader::with_pixels(
+                Arc::new(pixels),
+                info,
+                TileMode::Clamp,
+                TileMode::Clamp,
+                SamplingOptions::NEAREST,
+            );
+            let bytes = shader.serialize().unwrap();
+            let mut offset = 0;
+            let restored = deserialize_shader(&bytes, &mut offset)
+                .unwrap_or_else(|| panic!("{color_type:?} image shader must deserialize"));
+            assert_eq!(offset, bytes.len());
+            assert_eq!(
+                restored.serialize().as_deref(),
+                Some(bytes.as_slice()),
+                "{color_type:?} changed across the round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn test_image_shader_huge_dimensions_do_not_overflow_offsets() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        // Dimensions as an untrusted serialized shader can declare them:
+        // `y * row_bytes` exceeds usize for the far rows (an arithmetic
+        // overflow panic in builds with overflow checks).
+        for color_type in [ColorType::RgbaF32, ColorType::RgbaF16, ColorType::Rgba8888] {
+            let info = ImageInfo::new(i32::MAX, i32::MAX, color_type, AlphaType::Premul).unwrap();
+            for sampling in [SamplingOptions::NEAREST, SamplingOptions::LINEAR] {
+                let shader = ImageShader::with_pixels(
+                    Arc::new(vec![255u8; 16]),
+                    info.clone(),
+                    TileMode::Clamp,
+                    TileMode::Clamp,
+                    sampling,
+                );
+                for &(x, y) in &[(0.5f32, 1.0e9f32), (3.0e9, 3.0e9), (1.0e9, 0.5)] {
+                    let c = shader.sample(x, y);
+                    assert_eq!(
+                        [c.r, c.g, c.b, c.a],
+                        [0.0; 4],
+                        "{color_type:?} at ({x}, {y}) is outside the pixel buffer"
+                    );
+                }
+            }
+        }
+        // The first pixel of the (short) buffer is still readable.
+        let info =
+            ImageInfo::new(i32::MAX, i32::MAX, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![255u8, 0, 0, 255]),
+            info,
+            TileMode::Clamp,
+            TileMode::Clamp,
+            SamplingOptions::NEAREST,
+        );
+        let c = shader.sample(0.5, 0.5);
+        assert_eq!([c.r, c.g, c.b, c.a], [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn test_image_shader_mirror_has_no_transparent_seam() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        // Red | green, mirrored. Just left of x = 0 (and of every even
+        // multiple of the width) is the mirror image of pixel 0; the
+        // reflected coordinate used to come out slightly negative there and
+        // sample as transparent.
+        let info = ImageInfo::new(2, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![255u8, 0, 0, 255, 0, 255, 0, 255]),
+            info,
+            TileMode::Mirror,
+            TileMode::Mirror,
+            SamplingOptions::NEAREST,
+        );
+        for x in [-0.000_05f32, 3.999_95, -4.000_05, 7.999_95] {
+            let c = shader.sample(x, 0.5);
+            assert_eq!(
+                [c.r, c.g, c.b, c.a],
+                [1.0, 0.0, 0.0, 1.0],
+                "x = {x} mirrors onto the red pixel"
+            );
+        }
+        assert_eq!(apply_image_tile(-0.000_05, 2.0, TileMode::Mirror), 0.0);
+        // The rest of the mirror pattern is unchanged: red green green red.
+        let reds: Vec<f32> = [0.5f32, 1.5, 2.5, 3.5, 4.5, -0.5, -1.5]
+            .iter()
+            .map(|&x| shader.sample(x, 0.5).r)
+            .collect();
+        assert_eq!(reds, [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn test_compose_shader_is_opaque_accounts_for_blend_mode() {
+        let a: ShaderRef = Arc::new(ColorShader::new(Color4f::new(1.0, 0.0, 0.0, 1.0)));
+        let b: ShaderRef = Arc::new(ColorShader::new(Color4f::new(0.0, 0.0, 1.0, 1.0)));
+        let translucent: ShaderRef = Arc::new(ColorShader::new(Color4f::new(0.0, 1.0, 0.0, 0.5)));
+        for tag in 0..29u8 {
+            let mode = crate::BlendMode::from_u8(tag).unwrap();
+            let compose = ComposeShader::new(a.clone(), b.clone(), mode);
+            let alpha = compose.sample(0.0, 0.0).a;
+            // Two opaque layers: the claim must match what is sampled.
+            assert_eq!(
+                compose.is_opaque(),
+                alpha >= 1.0,
+                "{mode:?} samples alpha {alpha}"
+            );
+            let transparent_result = matches!(
+                mode,
+                crate::BlendMode::Clear
+                    | crate::BlendMode::SrcOut
+                    | crate::BlendMode::DstOut
+                    | crate::BlendMode::Xor
+            );
+            assert_eq!(compose.is_opaque(), !transparent_result, "{mode:?}");
+            // A translucent child is never reported opaque.
+            assert!(!ComposeShader::new(a.clone(), translucent.clone(), mode).is_opaque());
+        }
     }
 }

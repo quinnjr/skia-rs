@@ -53,7 +53,9 @@
 //! `validate_entry_point` so callers see a single coherent validation
 //! pass.
 
-use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp};
+use crate::sksl::{
+    BinaryOp, Expr, FnDecl, MAX_AST_HEIGHT, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp,
+};
 use crate::sksl_interp::{MAX_CALL_DEPTH, MAX_EVAL_DEPTH};
 use std::collections::HashMap;
 
@@ -247,6 +249,11 @@ impl<'a> Validator<'a> {
                 "duplicate function definition (overloads are not supported)".into(),
             ));
         }
+        // Everything below recurses over the syntax tree. The parser never
+        // produces a tree taller than `MAX_AST_HEIGHT`, but `SkslProgram` is
+        // a public type that can be built by hand, so establish the bound
+        // (iteratively) before the first recursive walk.
+        check_tree_heights(program)?;
         self.check_call_graph()?;
         for f in &program.functions {
             self.validate_function(f)?;
@@ -497,8 +504,11 @@ impl<'a> Validator<'a> {
             self.validate_expr(u)?;
         }
         // Loop body may or may not execute — never treat as
-        // definitely-returning.
+        // definitely-returning. Like the other loop and branch bodies it
+        // gets a scope of its own (the interpreter does the same).
+        self.push_scope();
         let _ = self.validate_stmt(body)?;
+        self.pop_scope();
         self.pop_scope();
         Ok(None)
     }
@@ -654,6 +664,12 @@ impl<'a> Validator<'a> {
             ),
             context: format!("constructor '{ty}'"),
         };
+
+        // Every argument must be a value with components: a `void` call
+        // result contributes nothing and must not be silently skipped.
+        if arg_types.iter().any(|t| component_count(t).is_none()) {
+            return Err(bad());
+        }
 
         let single_scalar = arg_types.len() == 1 && component_count(&arg_types[0]) == Some(1);
         let has_matrix = arg_types.iter().any(SkslType::is_matrix);
@@ -945,6 +961,117 @@ impl<'a> Validator<'a> {
             }
         }
         self.uniforms.get(name).cloned()
+    }
+}
+
+/// A statement or expression node, for the iterative height check.
+enum Node<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+/// Reject any function body whose syntax tree is taller than
+/// [`MAX_AST_HEIGHT`].
+///
+/// Uses an explicit work list instead of recursion, so it is safe on trees
+/// of any shape; every other walk in this module (and in the interpreter and
+/// code generators) may then recurse freely.
+fn check_tree_heights(program: &SkslProgram) -> Result<(), ValidationError> {
+    let mut work: Vec<(Node<'_>, usize)> = Vec::new();
+    for f in &program.functions {
+        work.clear();
+        work.push((Node::Stmt(&f.body), 1));
+        while let Some((node, level)) = work.pop() {
+            if level > MAX_AST_HEIGHT {
+                return Err(ValidationError::Unsupported(format!(
+                    "function '{}' nests too deeply (more than {MAX_AST_HEIGHT} levels)",
+                    f.name
+                )));
+            }
+            push_children(&node, level + 1, &mut work);
+        }
+    }
+    Ok(())
+}
+
+/// Push the direct children of `node` onto `work`, tagged with `level`.
+fn push_children<'a>(node: &Node<'a>, level: usize, work: &mut Vec<(Node<'a>, usize)>) {
+    let mut expr = |e: &'a Expr| work.push((Node::Expr(e), level));
+    match node {
+        Node::Expr(e) => match e {
+            Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+            Expr::Binary { left, right, .. } => {
+                expr(left);
+                expr(right);
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Field { expr: inner, .. }
+            | Expr::PostIncDec { expr: inner, .. }
+            | Expr::PreIncDec { expr: inner, .. } => expr(inner),
+            Expr::Call { args, .. } | Expr::Constructor { args, .. } => {
+                args.iter().for_each(expr);
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                expr(receiver);
+                args.iter().for_each(expr);
+            }
+            Expr::Index { expr: base, index } => {
+                expr(base);
+                expr(index);
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                expr(cond);
+                expr(then_expr);
+                expr(else_expr);
+            }
+            Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+                expr(target);
+                expr(value);
+            }
+        },
+        Node::Stmt(s) => match s {
+            Stmt::Expr(e) => expr(e),
+            Stmt::VarDecl { init, .. } => init.iter().for_each(expr),
+            Stmt::Return(e) => e.iter().for_each(expr),
+            Stmt::Break | Stmt::Continue | Stmt::Discard => {}
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    work.push((Node::Stmt(s), level));
+                }
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                expr(cond);
+                work.push((Node::Stmt(then_branch), level));
+                if let Some(eb) = else_branch {
+                    work.push((Node::Stmt(eb), level));
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                cond.iter().for_each(&mut expr);
+                update.iter().for_each(&mut expr);
+                if let Some(i) = init {
+                    work.push((Node::Stmt(i), level));
+                }
+                work.push((Node::Stmt(body), level));
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                expr(cond);
+                work.push((Node::Stmt(body), level));
+            }
+        },
     }
 }
 
@@ -1829,5 +1956,102 @@ mod tests {
             check("while (coord.x > 0.0) float x = 1.0; return vec4(x);"),
             Err(ValidationError::UndeclaredVariable(_))
         ));
+    }
+
+    #[test]
+    fn rejects_void_constructor_arguments() {
+        // A `void` call result has no components and used to be skipped
+        // when counting them, so `vec2(nothing(), 1.0, 2.0)` validated.
+        let helper = "void nothing() { } ";
+        for main in [
+            "vec4 main(vec2 coord) { vec2 v = vec2(nothing(), 1.0, 2.0); return vec4(v, v); }",
+            "vec4 main(vec2 coord) { return vec4(1.0, 2.0, 3.0, 4.0, nothing()); }",
+            "vec4 main(vec2 coord) { float f = float(nothing()); return vec4(f); }",
+            "vec4 main(vec2 coord) { mat2 m = mat2(nothing(), coord, coord); return vec4(m[0], m[1]); }",
+        ] {
+            let p = parse(&format!("{helper}{main}"));
+            assert!(
+                matches!(
+                    validate_program(&p),
+                    Err(ValidationError::TypeMismatch { .. })
+                ),
+                "should reject: {main}"
+            );
+        }
+        // Calling the void function as a statement is still fine.
+        let p = parse(&format!(
+            "{helper}vec4 main(vec2 coord) {{ nothing(); return vec4(coord, coord); }}"
+        ));
+        validate_program(&p).unwrap();
+    }
+
+    #[test]
+    fn loop_bodies_are_scoped_like_the_interpreter() {
+        // An unbraced `for` body declaration is local to the body.
+        assert!(matches!(
+            check("for (int i = 0; i < 2; i++) float x = 1.0; return vec4(x);"),
+            Err(ValidationError::UndeclaredVariable(ref n)) if n == "x"
+        ));
+        // ...and shadowing an outer variable there is accepted.
+        check("float x = 1.0; for (int i = 0; i < 2; i++) float x = 2.0; return vec4(x);").unwrap();
+    }
+
+    #[test]
+    fn hand_built_deep_trees_are_rejected_without_recursion() {
+        // `SkslProgram` is a public type: a tree far taller than anything
+        // the parser produces must be rejected by the iterative height
+        // check before any recursive walk runs — on a 1 MiB stack.
+        let outcome = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut expr = Expr::FloatLit(1.0);
+                for _ in 0..200_000 {
+                    expr = Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(expr),
+                    };
+                }
+                let program = SkslProgram {
+                    functions: vec![FnDecl {
+                        name: "main".into(),
+                        return_type: SkslType::Float,
+                        params: Vec::new(),
+                        body: Stmt::Block(vec![Stmt::Return(Some(expr))]),
+                    }],
+                    ..SkslProgram::default()
+                };
+                let outcome = validate_program(&program);
+                // Dropping a hand-built tree this deep would itself recurse
+                // 200,000 levels; that is the builder's problem, not the
+                // validator's, so leak it here.
+                std::mem::forget(program);
+                outcome
+            })
+            .unwrap()
+            .join()
+            .expect("validation must not overflow the stack");
+        assert!(
+            matches!(&outcome, Err(ValidationError::Unsupported(m)) if m.contains("nests too deeply")),
+            "{outcome:?}"
+        );
+
+        // A tree of exactly the maximum height passes the height check.
+        let mut expr = Expr::FloatLit(1.0);
+        for _ in 0..MAX_AST_HEIGHT - 3 {
+            expr = Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(expr),
+            };
+        }
+        let program = SkslProgram {
+            functions: vec![FnDecl {
+                name: "main".into(),
+                return_type: SkslType::Float,
+                params: Vec::new(),
+                body: Stmt::Block(vec![Stmt::Return(Some(expr))]),
+            }],
+            ..SkslProgram::default()
+        };
+        validate_program(&program).unwrap();
     }
 }

@@ -1290,6 +1290,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_paint_round_trips_image_shaders_of_every_color_type() {
+        use crate::shader::{ImageShader, SamplingOptions, TileMode};
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        use std::sync::Arc;
+
+        // Regression: an Rgb888 image shader serialized with a color-type
+        // tag the reader did not know, so the whole paint failed to load.
+        let all = [
+            ColorType::Unknown,
+            ColorType::Alpha8,
+            ColorType::Rgb565,
+            ColorType::Argb4444,
+            ColorType::Rgba8888,
+            ColorType::Rgb888x,
+            ColorType::Bgra8888,
+            ColorType::Rgba1010102,
+            ColorType::Bgra1010102,
+            ColorType::Rgb101010x,
+            ColorType::Bgr101010x,
+            ColorType::Gray8,
+            ColorType::RgbaF16,
+            ColorType::RgbaF16Norm,
+            ColorType::RgbaF32,
+            ColorType::R8Unorm,
+            ColorType::A16Float,
+            ColorType::R16G16Float,
+            ColorType::A16Unorm,
+            ColorType::R16G16Unorm,
+            ColorType::R16G16B16A16Unorm,
+            ColorType::Srgba8888,
+            ColorType::R8Unorm2,
+            ColorType::Rgb888,
+        ];
+        for color_type in all {
+            // Exhaustive on purpose: a new variant must be added to `all`.
+            match color_type {
+                ColorType::Unknown
+                | ColorType::Alpha8
+                | ColorType::Rgb565
+                | ColorType::Argb4444
+                | ColorType::Rgba8888
+                | ColorType::Rgb888x
+                | ColorType::Bgra8888
+                | ColorType::Rgba1010102
+                | ColorType::Bgra1010102
+                | ColorType::Rgb101010x
+                | ColorType::Bgr101010x
+                | ColorType::Gray8
+                | ColorType::RgbaF16
+                | ColorType::RgbaF16Norm
+                | ColorType::RgbaF32
+                | ColorType::R8Unorm
+                | ColorType::A16Float
+                | ColorType::R16G16Float
+                | ColorType::A16Unorm
+                | ColorType::R16G16Unorm
+                | ColorType::R16G16B16A16Unorm
+                | ColorType::Srgba8888
+                | ColorType::R8Unorm2
+                | ColorType::Rgb888 => {}
+            }
+            let info = ImageInfo::new(1, 1, color_type, AlphaType::Opaque).unwrap();
+            let pixels = vec![77u8; info.bytes_per_pixel()];
+            let mut paint = Paint::new();
+            paint.set_shader(Some(Arc::new(ImageShader::with_pixels(
+                Arc::new(pixels),
+                info,
+                TileMode::Repeat,
+                TileMode::Mirror,
+                SamplingOptions::LINEAR,
+            ))));
+            let bytes = paint.serialize();
+            let restored = Paint::deserialize(&bytes)
+                .unwrap_or_else(|| panic!("paint with a {color_type:?} image must deserialize"));
+            assert_eq!(restored.serialize(), bytes, "{color_type:?}");
+        }
+    }
 }
 
 // Property-based tests for T-7

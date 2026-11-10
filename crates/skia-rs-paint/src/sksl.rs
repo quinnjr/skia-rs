@@ -1107,18 +1107,95 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     peeked: Option<Token>,
-    /// Current nesting depth, charged by [`Parser::enter`].
+    /// Current recursion depth of the parser, charged by [`Parser::enter`].
     depth: usize,
+    /// Height of the subtree produced by the most recent statement or
+    /// expression parse (see [`Parser::node`]). After
+    /// [`Parser::parse_call_args`] it is the height of the tallest argument.
+    last_height: usize,
 }
 
-/// Maximum nesting depth the parser accepts.
+/// Maximum recursion depth of the parser itself.
 ///
-/// Every nested statement, parenthesised or unary sub-expression, and every
-/// link of an operator or postfix chain counts as one level. The parser, the
-/// validator, the interpreter and the code generators all recurse over the
-/// resulting tree, so bounding it here keeps hostile source (thousands of
-/// `(` or a 100k-term sum) from overflowing the stack.
-pub const MAX_NESTING_DEPTH: usize = 96;
+/// Every nested statement and every nested expression context (a
+/// parenthesised sub-expression, a call or constructor argument, an index,
+/// the right-hand side of an assignment, a ternary arm) recurses in the
+/// parser and counts as one level, which keeps hostile source (thousands of
+/// `(`) from overflowing the stack while parsing. Operator, prefix and
+/// postfix chains are parsed iteratively and are bounded by
+/// [`MAX_AST_HEIGHT`] instead.
+///
+/// The value is derived from stack usage measured in unoptimised builds
+/// (`opt-level = 0`), where frames are largest: one level of expression
+/// nesting costs about 13 KiB of parser stack there (the chain
+/// assignment -> ternary -> binary -> unary -> postfix -> primary), so the
+/// deepest accepted nesting needs roughly 420 KiB — under half of a 1 MiB
+/// stack, the smallest default among supported platforms. Optimised builds
+/// use a small fraction of that.
+pub const MAX_NESTING_DEPTH: usize = 32;
+
+/// Maximum height of a function body's syntax tree (statements and
+/// expressions together, counted in nodes from the body block down to the
+/// deepest leaf).
+///
+/// The validator, the interpreter, the code generators and the tree's own
+/// drop glue all recurse once per level of the tree, so this is the bound
+/// that keeps them off the end of the stack. It is enforced bottom-up while
+/// parsing: a chain such as `a + b + c + ...` or `v.x.x.x...` is built in a
+/// loop, without parser recursion, yet every link makes the tree one level
+/// taller — and chains at different precedence levels stack on top of each
+/// other — so recursion depth alone does not bound it.
+///
+/// The value is derived from stack usage measured in unoptimised builds
+/// (`opt-level = 0`), where the frames are largest: the most expensive
+/// per-level consumer, the validator's type check, needs about 3.2 KiB of
+/// stack per tree level, so a tree of this height costs roughly 310 KiB —
+/// under a third of a 1 MiB stack (the smallest default among supported
+/// platforms). The interpreter, which can stack several function bodies on
+/// top of each other, is bounded separately by its evaluation-depth limit.
+pub const MAX_AST_HEIGHT: usize = 96;
+
+/// A prefix operator awaiting its operand in [`Parser::parse_unary`].
+enum PrefixOp {
+    /// `-`, `!` or `~`.
+    Unary(UnaryOp),
+    /// `++` (`true`) or `--`.
+    IncDec(bool),
+}
+
+/// The error for a tree taller than [`MAX_AST_HEIGHT`].
+fn too_deep() -> String {
+    format!(
+        "Nesting too deep: expression or statement tree exceeds the limit of \
+         {MAX_AST_HEIGHT} levels"
+    )
+}
+
+/// The binary operator a token denotes, with its precedence (a larger
+/// number binds tighter), or `None` if the token is not a binary operator.
+const fn binary_operator(token: &Token) -> Option<(BinaryOp, u8)> {
+    Some(match token {
+        Token::OrOr => (BinaryOp::Or, 1),
+        Token::AndAnd => (BinaryOp::And, 2),
+        Token::Or => (BinaryOp::BitOr, 3),
+        Token::Caret => (BinaryOp::BitXor, 4),
+        Token::And => (BinaryOp::BitAnd, 5),
+        Token::EqEq => (BinaryOp::Eq, 6),
+        Token::NotEq => (BinaryOp::NotEq, 6),
+        Token::Lt => (BinaryOp::Lt, 7),
+        Token::LtEq => (BinaryOp::LtEq, 7),
+        Token::Gt => (BinaryOp::Gt, 7),
+        Token::GtEq => (BinaryOp::GtEq, 7),
+        Token::LtLt => (BinaryOp::Shl, 8),
+        Token::GtGt => (BinaryOp::Shr, 8),
+        Token::Plus => (BinaryOp::Add, 9),
+        Token::Minus => (BinaryOp::Sub, 9),
+        Token::Star => (BinaryOp::Mul, 10),
+        Token::Slash => (BinaryOp::Div, 10),
+        Token::Percent => (BinaryOp::Mod, 10),
+        _ => return None,
+    })
+}
 
 impl<'a> Parser<'a> {
     /// Create a new parser.
@@ -1131,6 +1208,7 @@ impl<'a> Parser<'a> {
             current,
             peeked: None,
             depth: 0,
+            last_height: 0,
         }
     }
 
@@ -1142,6 +1220,19 @@ impl<'a> Parser<'a> {
             ));
         }
         self.depth += 1;
+        Ok(())
+    }
+
+    /// Record that a node was just built whose tallest child subtree has
+    /// height `tallest_child` (0 for a leaf), failing if the node would make
+    /// the tree taller than [`MAX_AST_HEIGHT`]. On success
+    /// `self.last_height` is the height of the new node.
+    fn node(&mut self, tallest_child: usize) -> Result<(), String> {
+        let height = tallest_child.saturating_add(1);
+        if height > MAX_AST_HEIGHT {
+            return Err(too_deep());
+        }
+        self.last_height = height;
         Ok(())
     }
 
@@ -1392,12 +1483,15 @@ impl<'a> Parser<'a> {
     fn parse_block(&mut self) -> Result<Stmt, String> {
         self.expect(&Token::LBrace)?;
         let mut stmts = Vec::new();
+        let mut tallest = 0;
 
         while !self.check(&Token::RBrace) {
             stmts.push(self.parse_statement()?);
+            tallest = tallest.max(self.last_height);
         }
 
         self.expect(&Token::RBrace)?;
+        self.node(tallest)?;
         Ok(Stmt::Block(stmts))
     }
 
@@ -1431,30 +1525,37 @@ impl<'a> Parser<'a> {
 
         if self.check(&Token::Return) {
             self.advance();
+            let mut tallest = 0;
             let expr = if self.check(&Token::Semi) {
                 None
             } else {
-                Some(self.parse_expression()?)
+                let expr = self.parse_expression()?;
+                tallest = self.last_height;
+                Some(expr)
             };
             self.expect(&Token::Semi)?;
+            self.node(tallest)?;
             return Ok(Stmt::Return(expr));
         }
 
         if self.check(&Token::Break) {
             self.advance();
             self.expect(&Token::Semi)?;
+            self.node(0)?;
             return Ok(Stmt::Break);
         }
 
         if self.check(&Token::Continue) {
             self.advance();
             self.expect(&Token::Semi)?;
+            self.node(0)?;
             return Ok(Stmt::Continue);
         }
 
         if self.check(&Token::Discard) {
             self.advance();
             self.expect(&Token::Semi)?;
+            self.node(0)?;
             return Ok(Stmt::Discard);
         }
 
@@ -1473,20 +1574,25 @@ impl<'a> Parser<'a> {
                 t => return Err(format!("Expected variable name, got {t:?}")),
             };
 
+            let mut tallest = 0;
             let init = if self.check(&Token::Eq) {
                 self.advance();
-                Some(self.parse_expression()?)
+                let init = self.parse_expression()?;
+                tallest = self.last_height;
+                Some(init)
             } else {
                 None
             };
 
             self.expect(&Token::Semi)?;
+            self.node(tallest)?;
             return Ok(Stmt::VarDecl { ty, name, init });
         }
 
         // Expression statement
         let expr = self.parse_expression()?;
         self.expect(&Token::Semi)?;
+        self.node(self.last_height)?;
         Ok(Stmt::Expr(expr))
     }
 
@@ -1494,16 +1600,21 @@ impl<'a> Parser<'a> {
         self.expect(&Token::If)?;
         self.expect(&Token::LParen)?;
         let cond = self.parse_expression()?;
+        let mut tallest = self.last_height;
         self.expect(&Token::RParen)?;
         let then_branch = Box::new(self.parse_statement()?);
+        tallest = tallest.max(self.last_height);
 
         let else_branch = if self.check(&Token::Else) {
             self.advance();
-            Some(Box::new(self.parse_statement()?))
+            let else_branch = Box::new(self.parse_statement()?);
+            tallest = tallest.max(self.last_height);
+            Some(else_branch)
         } else {
             None
         };
 
+        self.node(tallest)?;
         Ok(Stmt::If {
             cond,
             then_branch,
@@ -1515,29 +1626,38 @@ impl<'a> Parser<'a> {
         self.expect(&Token::For)?;
         self.expect(&Token::LParen)?;
 
+        let mut tallest = 0;
         let init = if self.check(&Token::Semi) {
             self.advance();
             None
         } else {
-            Some(Box::new(self.parse_statement()?))
+            let init = Box::new(self.parse_statement()?);
+            tallest = tallest.max(self.last_height);
+            Some(init)
         };
 
         let cond = if self.check(&Token::Semi) {
             None
         } else {
-            Some(self.parse_expression()?)
+            let cond = self.parse_expression()?;
+            tallest = tallest.max(self.last_height);
+            Some(cond)
         };
         self.expect(&Token::Semi)?;
 
         let update = if self.check(&Token::RParen) {
             None
         } else {
-            Some(self.parse_expression()?)
+            let update = self.parse_expression()?;
+            tallest = tallest.max(self.last_height);
+            Some(update)
         };
         self.expect(&Token::RParen)?;
 
         let body = Box::new(self.parse_statement()?);
+        tallest = tallest.max(self.last_height);
 
+        self.node(tallest)?;
         Ok(Stmt::For {
             init,
             cond,
@@ -1550,21 +1670,25 @@ impl<'a> Parser<'a> {
         self.expect(&Token::While)?;
         self.expect(&Token::LParen)?;
         let cond = self.parse_expression()?;
+        let cond_height = self.last_height;
         self.expect(&Token::RParen)?;
         let body = Box::new(self.parse_statement()?);
 
+        self.node(cond_height.max(self.last_height))?;
         Ok(Stmt::While { cond, body })
     }
 
     fn parse_do_while(&mut self) -> Result<Stmt, String> {
         self.expect(&Token::Do)?;
         let body = Box::new(self.parse_statement()?);
+        let body_height = self.last_height;
         self.expect(&Token::While)?;
         self.expect(&Token::LParen)?;
         let cond = self.parse_expression()?;
         self.expect(&Token::RParen)?;
         self.expect(&Token::Semi)?;
 
+        self.node(body_height.max(self.last_height))?;
         Ok(Stmt::DoWhile { body, cond })
     }
 
@@ -1581,10 +1705,12 @@ impl<'a> Parser<'a> {
 
     fn parse_assignment_inner(&mut self) -> Result<Expr, String> {
         let expr = self.parse_ternary()?;
+        let target_height = self.last_height;
 
         if self.check(&Token::Eq) {
             self.advance();
             let value = self.parse_assignment()?;
+            self.node(target_height.max(self.last_height))?;
             return Ok(Expr::Assign {
                 target: Box::new(expr),
                 value: Box::new(value),
@@ -1604,6 +1730,7 @@ impl<'a> Parser<'a> {
                 _ => unreachable!(),
             };
             let value = self.parse_assignment()?;
+            self.node(target_height.max(self.last_height))?;
             return Ok(Expr::CompoundAssign {
                 target: Box::new(expr),
                 op,
@@ -1615,15 +1742,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
-        let cond = self.parse_or()?;
+        let cond = self.parse_binary()?;
 
         if self.check(&Token::Question) {
+            let mut tallest = self.last_height;
             self.advance();
             let then_expr = self.parse_expression()?;
+            tallest = tallest.max(self.last_height);
             self.expect(&Token::Colon)?;
             self.enter()?;
             let else_expr = self.parse_ternary()?;
             self.depth -= 1;
+            self.node(tallest.max(self.last_height))?;
             return Ok(Expr::Ternary {
                 cond: Box::new(cond),
                 then_expr: Box::new(then_expr),
@@ -1634,204 +1764,143 @@ impl<'a> Parser<'a> {
         Ok(cond)
     }
 
-    /// Parse one left-associative binary precedence level. `next` parses the
-    /// operands (the next-tighter level) and `op_for` maps the current token
-    /// to this level's operator, if it is one.
+    /// Parse a chain of binary operators with precedence climbing.
     ///
-    /// Every operator in a chain deepens the resulting tree by one, so each
-    /// one is charged against the nesting budget.
-    fn parse_binary_level(
-        &mut self,
-        next: fn(&mut Self) -> Result<Expr, String>,
-        op_for: fn(&Token) -> Option<BinaryOp>,
-    ) -> Result<Expr, String> {
-        let base = self.depth;
-        let mut expr = next(self)?;
+    /// All binary operators are left-associative. GLSL precedence, loosest
+    /// first: `||`, `&&`, `|`, `^`, `&`, equality, relational, shifts,
+    /// additive, multiplicative (see [`binary_operator`]).
+    ///
+    /// This is a loop with explicit operand and operator stacks rather than
+    /// one recursive function per precedence level: a parenthesised operand
+    /// re-enters the parser only once per nesting level instead of once per
+    /// precedence level, which keeps the parser's stack use per nesting
+    /// level small. Every operator still makes the resulting tree one level
+    /// taller than its taller operand, so each new node is checked against
+    /// [`MAX_AST_HEIGHT`] (in [`Self::reduce_binary`]).
+    fn parse_binary(&mut self) -> Result<Expr, String> {
+        let first = self.parse_unary()?;
+        let mut operands: Vec<(Expr, usize)> = vec![(first, self.last_height)];
+        let mut operators: Vec<(BinaryOp, u8)> = Vec::new();
 
-        while let Some(op) = op_for(&self.current) {
-            self.enter()?;
+        while let Some((op, precedence)) = binary_operator(&self.current) {
+            // Left associativity: everything on the stack that binds at
+            // least as tightly is complete and becomes the left operand.
+            while operators.last().is_some_and(|&(_, top)| top >= precedence) {
+                self.reduce_binary(&mut operands, &mut operators)?;
+            }
             self.advance();
-            let right = next(self)?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
+            operators.push((op, precedence));
+            let operand = self.parse_unary()?;
+            operands.push((operand, self.last_height));
+        }
+        while !operators.is_empty() {
+            self.reduce_binary(&mut operands, &mut operators)?;
+        }
+
+        let (expr, height) = operands
+            .pop()
+            .ok_or_else(|| "Malformed expression".to_string())?;
+        self.last_height = height;
+        Ok(expr)
+    }
+
+    /// Combine the two topmost operands with the topmost operator.
+    fn reduce_binary(
+        &mut self,
+        operands: &mut Vec<(Expr, usize)>,
+        operators: &mut Vec<(BinaryOp, u8)>,
+    ) -> Result<(), String> {
+        let (Some((op, _)), Some((right, right_height)), Some((left, left_height))) =
+            (operators.pop(), operands.pop(), operands.pop())
+        else {
+            return Err("Malformed expression".to_string());
+        };
+        self.node(left_height.max(right_height))?;
+        operands.push((
+            Expr::Binary {
+                left: Box::new(left),
                 op,
                 right: Box::new(right),
+            },
+            self.last_height,
+        ));
+        Ok(())
+    }
+
+    /// Parse prefix operators and their operand.
+    ///
+    /// The prefix operators are collected in a loop and applied innermost
+    /// first, so a long run of them costs tree height (checked against
+    /// [`MAX_AST_HEIGHT`]) but no parser recursion.
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        let mut prefixes: Vec<PrefixOp> = Vec::new();
+        loop {
+            let prefix = match self.current {
+                Token::Minus => PrefixOp::Unary(UnaryOp::Neg),
+                Token::Bang => PrefixOp::Unary(UnaryOp::Not),
+                Token::Tilde => PrefixOp::Unary(UnaryOp::BitNot),
+                Token::PlusPlus => PrefixOp::IncDec(true),
+                Token::MinusMinus => PrefixOp::IncDec(false),
+                _ => break,
+            };
+            // Each prefix is one tree level above an operand of height at
+            // least 1; fail before buffering an unbounded run of them.
+            if prefixes.len() + 1 >= MAX_AST_HEIGHT {
+                return Err(too_deep());
+            }
+            self.advance();
+            prefixes.push(prefix);
+        }
+
+        let mut expr = self.parse_postfix()?;
+        while let Some(prefix) = prefixes.pop() {
+            self.node(self.last_height)?;
+            expr = match prefix {
+                PrefixOp::Unary(op) => Expr::Unary {
+                    op,
+                    expr: Box::new(expr),
+                },
+                PrefixOp::IncDec(inc) => Expr::PreIncDec {
+                    expr: Box::new(expr),
+                    inc,
+                },
             };
         }
-
-        self.depth = base;
         Ok(expr)
-    }
-
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_and, |t| match t {
-            Token::OrOr => Some(BinaryOp::Or),
-            _ => None,
-        })
-    }
-
-    fn parse_and(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_bit_or, |t| match t {
-            Token::AndAnd => Some(BinaryOp::And),
-            _ => None,
-        })
-    }
-
-    // GLSL precedence: | is below ^, which is below &, which is below
-    // equality; shifts sit between relational and additive.
-
-    fn parse_bit_or(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_bit_xor, |t| match t {
-            Token::Or => Some(BinaryOp::BitOr),
-            _ => None,
-        })
-    }
-
-    fn parse_bit_xor(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_bit_and, |t| match t {
-            Token::Caret => Some(BinaryOp::BitXor),
-            _ => None,
-        })
-    }
-
-    fn parse_bit_and(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_equality, |t| match t {
-            Token::And => Some(BinaryOp::BitAnd),
-            _ => None,
-        })
-    }
-
-    fn parse_equality(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_comparison, |t| match t {
-            Token::EqEq => Some(BinaryOp::Eq),
-            Token::NotEq => Some(BinaryOp::NotEq),
-            _ => None,
-        })
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_shift, |t| match t {
-            Token::Lt => Some(BinaryOp::Lt),
-            Token::LtEq => Some(BinaryOp::LtEq),
-            Token::Gt => Some(BinaryOp::Gt),
-            Token::GtEq => Some(BinaryOp::GtEq),
-            _ => None,
-        })
-    }
-
-    fn parse_shift(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_additive, |t| match t {
-            Token::LtLt => Some(BinaryOp::Shl),
-            Token::GtGt => Some(BinaryOp::Shr),
-            _ => None,
-        })
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_multiplicative, |t| match t {
-            Token::Plus => Some(BinaryOp::Add),
-            Token::Minus => Some(BinaryOp::Sub),
-            _ => None,
-        })
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr, String> {
-        self.parse_binary_level(Self::parse_unary, |t| match t {
-            Token::Star => Some(BinaryOp::Mul),
-            Token::Slash => Some(BinaryOp::Div),
-            Token::Percent => Some(BinaryOp::Mod),
-            _ => None,
-        })
-    }
-
-    fn parse_unary(&mut self) -> Result<Expr, String> {
-        self.enter()?;
-        let expr = self.parse_unary_inner()?;
-        self.depth -= 1;
-        Ok(expr)
-    }
-
-    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
-        if self.check(&Token::Minus) {
-            self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Neg,
-                expr: Box::new(expr),
-            });
-        }
-
-        if self.check(&Token::Bang) {
-            self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(expr),
-            });
-        }
-
-        if self.check(&Token::Tilde) {
-            self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::BitNot,
-                expr: Box::new(expr),
-            });
-        }
-
-        if self.check(&Token::PlusPlus) {
-            self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::PreIncDec {
-                expr: Box::new(expr),
-                inc: true,
-            });
-        }
-
-        if self.check(&Token::MinusMinus) {
-            self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::PreIncDec {
-                expr: Box::new(expr),
-                inc: false,
-            });
-        }
-
-        self.parse_postfix()
     }
 
     /// Parse a parenthesized, comma-separated argument list. The opening
-    /// `(` must already be consumed.
+    /// `(` must already be consumed. Leaves the height of the tallest
+    /// argument (0 if there are none) in `self.last_height`.
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
         let mut args = Vec::new();
+        let mut tallest = 0;
         while !self.check(&Token::RParen) {
             args.push(self.parse_expression()?);
+            tallest = tallest.max(self.last_height);
             if !self.check(&Token::RParen) {
                 self.expect(&Token::Comma)?;
             }
         }
         self.expect(&Token::RParen)?;
+        self.last_height = tallest;
         Ok(args)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let base = self.depth;
         let mut expr = self.parse_primary()?;
+        // Height of `expr`. Each postfix link is built in this loop, without
+        // recursion, and makes the tree one level taller.
+        let mut height = self.last_height;
 
         loop {
-            // Each postfix link deepens the tree by one.
-            if matches!(
-                self.current,
-                Token::Dot | Token::LBracket | Token::PlusPlus | Token::MinusMinus
-            ) {
-                self.enter()?;
-            }
             if self.check(&Token::Dot) {
                 self.advance();
                 let field = match self.advance() {
                     Token::Ident(name) => name,
                     t => return Err(format!("Expected field name, got {t:?}")),
                 };
+                self.node(height)?;
                 expr = Expr::Field {
                     expr: Box::new(expr),
                     field,
@@ -1840,6 +1909,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let index = self.parse_expression()?;
                 self.expect(&Token::RBracket)?;
+                self.node(height.max(self.last_height))?;
                 expr = Expr::Index {
                     expr: Box::new(expr),
                     index: Box::new(index),
@@ -1851,6 +1921,7 @@ impl<'a> Parser<'a> {
                     Expr::Var(name) => {
                         self.advance();
                         let args = self.parse_call_args()?;
+                        self.node(self.last_height)?;
                         expr = Expr::Call { name, args };
                     }
                     Expr::Field {
@@ -1859,6 +1930,10 @@ impl<'a> Parser<'a> {
                     } => {
                         self.advance();
                         let args = self.parse_call_args()?;
+                        // The `Field` node is replaced by the call, whose
+                        // children are the receiver and the arguments.
+                        let receiver_height = height.saturating_sub(1);
+                        self.node(receiver_height.max(self.last_height))?;
                         expr = Expr::MethodCall {
                             receiver,
                             method: field,
@@ -1872,12 +1947,14 @@ impl<'a> Parser<'a> {
                 }
             } else if self.check(&Token::PlusPlus) {
                 self.advance();
+                self.node(height)?;
                 expr = Expr::PostIncDec {
                     expr: Box::new(expr),
                     inc: true,
                 };
             } else if self.check(&Token::MinusMinus) {
                 self.advance();
+                self.node(height)?;
                 expr = Expr::PostIncDec {
                     expr: Box::new(expr),
                     inc: false,
@@ -1885,9 +1962,10 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+            height = self.last_height;
         }
 
-        self.depth = base;
+        self.last_height = height;
         Ok(expr)
     }
 
@@ -1896,21 +1974,25 @@ impl<'a> Parser<'a> {
             Token::IntLit(n) => {
                 let n = *n;
                 self.advance();
+                self.node(0)?;
                 Ok(Expr::IntLit(n))
             }
             Token::FloatLit(n) => {
                 let n = *n;
                 self.advance();
+                self.node(0)?;
                 Ok(Expr::FloatLit(n))
             }
             Token::BoolLit(b) => {
                 let b = *b;
                 self.advance();
+                self.node(0)?;
                 Ok(Expr::BoolLit(b))
             }
             Token::Ident(name) => {
                 let name = name.clone();
                 self.advance();
+                self.node(0)?;
                 Ok(Expr::Var(name))
             }
             Token::LParen => {
@@ -1935,14 +2017,8 @@ impl<'a> Parser<'a> {
             | Token::Bool => {
                 let ty = self.parse_type()?;
                 self.expect(&Token::LParen)?;
-                let mut args = Vec::new();
-                while !self.check(&Token::RParen) {
-                    args.push(self.parse_expression()?);
-                    if !self.check(&Token::RParen) {
-                        self.expect(&Token::Comma)?;
-                    }
-                }
-                self.expect(&Token::RParen)?;
+                let args = self.parse_call_args()?;
+                self.node(self.last_height)?;
                 Ok(Expr::Constructor { ty, args })
             }
             _ => Err(format!(
@@ -2237,5 +2313,152 @@ mod tests {
         assert!(preprocess_bounded(&src, 4 * 1024 * 1024).is_ok());
         // The unbounded form is unchanged.
         assert!(preprocess(&src).len() > 1024 * 1000);
+    }
+
+    // --- Tree-height regression tests ---
+
+    /// Run `f` on a thread with a 1 MiB stack (the smallest default stack
+    /// among supported platforms) and return its result.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(f)
+            .expect("spawn test thread")
+            .join()
+            .expect("the 1 MiB thread must not overflow or panic")
+    }
+
+    /// `operand.x.x... * 1 * 1 ... + 1 + 1 ... << ... || ...`: a postfix
+    /// chain and one chain per binary precedence level, `links` links each.
+    /// Every chain is the left operand of the next looser one, so the tree
+    /// is `11 * links` levels tall without any parser recursion.
+    fn precedence_ladder(operand: &str, links: usize) -> String {
+        let mut expr = String::from(operand);
+        expr.push_str(&".x".repeat(links));
+        for op in ["*", "+", "<<", "<", "==", "&", "^", "|", "&&", "||"] {
+            expr.push_str(&format!(" {op} 1").repeat(links));
+        }
+        expr
+    }
+
+    /// The mixed-precedence bomb: `parens` nested parenthesised ladders.
+    /// Before the height was tracked this parsed into a tree more than
+    /// 23,000 levels deep from about 55 KiB of source.
+    fn precedence_bomb(parens: usize, links: usize) -> String {
+        let mut expr = precedence_ladder("c", links);
+        for _ in 0..parens {
+            expr = precedence_ladder(&format!("({expr})"), links);
+        }
+        format!("return {expr};")
+    }
+
+    /// Height of an expression tree, computed without recursion.
+    fn expr_height<'a>(root: &'a Expr) -> usize {
+        let mut tallest = 0;
+        let mut work = vec![(root, 1usize)];
+        while let Some((expr, level)) = work.pop() {
+            tallest = tallest.max(level);
+            let mut push = |e: &'a Expr| work.push((e, level + 1));
+            match expr {
+                Expr::Binary { left, right, .. } => {
+                    push(left);
+                    push(right);
+                }
+                Expr::Field { expr, .. } | Expr::Unary { expr, .. } => push(expr),
+                Expr::Constructor { args, .. } => args.iter().for_each(push),
+                _ => {}
+            }
+        }
+        tallest
+    }
+
+    #[test]
+    fn parser_bounds_tree_height_across_precedence_levels() {
+        // Chains at different precedence levels stack on top of each other:
+        // each used to be charged against the nesting budget separately.
+        for (parens, links) in [(0, 90), (3, 80), (20, 50), (45, 90)] {
+            let body = precedence_bomb(parens, links);
+            let err = on_small_stack(move || parse_main(&body).unwrap_err());
+            assert!(
+                err.contains("Nesting too deep"),
+                "parens {parens} links {links}: {err}"
+            );
+        }
+
+        // The limit is exact. `return <ladder>;` in the body block puts two
+        // statement levels above the expression, and the ladder is
+        // `1 + 11 * links` tall.
+        let links = (MAX_AST_HEIGHT - 3) / 11;
+        let program = parse_main(&precedence_bomb(0, links)).unwrap();
+        let Stmt::Block(stmts) = &program.functions[0].body else {
+            panic!("function body is a block");
+        };
+        let Stmt::Return(Some(expr)) = &stmts[0] else {
+            panic!("first statement is the return");
+        };
+        assert_eq!(expr_height(expr), 1 + 11 * links);
+        assert!(expr_height(expr) + 2 <= MAX_AST_HEIGHT);
+
+        // A sum of `n` terms is `n` levels tall; with the constructor, the
+        // return and the block around it the tallest accepted has
+        // MAX_AST_HEIGHT - 3 terms.
+        let sum = |terms: usize| format!("return half4(0.0{});", " + 1.0".repeat(terms - 1));
+        assert!(parse_main(&sum(MAX_AST_HEIGHT - 3)).is_ok());
+        let err = parse_main(&sum(MAX_AST_HEIGHT - 2)).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        // Same for prefix and postfix chains.
+        let neg = |n: usize| format!("return half4({}1.0);", "- ".repeat(n));
+        assert!(parse_main(&neg(MAX_AST_HEIGHT - 4)).is_ok());
+        assert!(parse_main(&neg(MAX_AST_HEIGHT - 3)).is_err());
+        let swizzle = |n: usize| format!("return half4(c{});", ".xy".repeat(n));
+        assert!(parse_main(&swizzle(MAX_AST_HEIGHT - 4)).is_ok());
+        assert!(parse_main(&swizzle(MAX_AST_HEIGHT - 3)).is_err());
+    }
+
+    #[test]
+    fn parser_recursion_limit_is_exact_and_fits_a_small_stack() {
+        // `return half4((((...))));`: the statement, the return expression
+        // and the constructor argument are three levels, each `(` one more.
+        let parens = |n: usize| format!("return half4({}1.0{});", "(".repeat(n), ")".repeat(n));
+        let deepest = parens(MAX_NESTING_DEPTH - 3);
+        assert!(on_small_stack(move || parse_main(&deepest).is_ok()));
+        let err = parse_main(&parens(MAX_NESTING_DEPTH - 2)).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        // Nested calls, constructors and indices recurse the same way.
+        for (open, close) in [("f(", ")"), ("float(", ")"), ("c[", "]")] {
+            let body = format!("return half4({}1{});", open.repeat(200), close.repeat(200));
+            let err = on_small_stack(move || parse_main(&body).unwrap_err());
+            assert!(err.contains("Nesting too deep"), "{open}: {err}");
+        }
+    }
+
+    #[test]
+    fn precedence_climbing_builds_left_associative_trees() {
+        // 1 - 2 - 3 * 4 + 5  ==  ((1 - 2) - (3 * 4)) + 5
+        let program = parse_main("return 1 - 2 - 3 * 4 + 5;").unwrap();
+        let Stmt::Block(stmts) = &program.functions[0].body else {
+            panic!("function body is a block");
+        };
+        let Stmt::Return(Some(expr)) = &stmts[0] else {
+            panic!("first statement is the return");
+        };
+        assert_eq!(
+            format!("{expr:?}"),
+            "Binary { left: Binary { left: Binary { left: IntLit(1), op: Sub, right: IntLit(2) }, \
+             op: Sub, right: Binary { left: IntLit(3), op: Mul, right: IntLit(4) } }, op: Add, \
+             right: IntLit(5) }"
+        );
+        // Prefix operators apply innermost-last: -!x is Neg(Not(x)).
+        let program = parse_main("return -!x;").unwrap();
+        let Stmt::Block(stmts) = &program.functions[0].body else {
+            panic!("function body is a block");
+        };
+        let Stmt::Return(Some(expr)) = &stmts[0] else {
+            panic!("first statement is the return");
+        };
+        assert_eq!(
+            format!("{expr:?}"),
+            "Unary { op: Neg, expr: Unary { op: Not, expr: Var(\"x\") } }"
+        );
     }
 }

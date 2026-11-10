@@ -27,10 +27,20 @@
 //!
 //! Exhausting a limit halts the invocation, which then yields transparent
 //! black exactly like `discard`.
+//!
+//! The limits cover a whole top-level sample, not one program: when a
+//! program evaluates a child (`child.eval(coord)`) that is itself a runtime
+//! shader — directly or inside a composite shader — the child continues on
+//! the parent's remaining step budget and at the parent's evaluation depth
+//! (see [`AmbientBudget`]). A consequence is that a child sampled from deep
+//! inside its parent can run out of evaluation depth, and then samples as
+//! transparent black, even though each program on its own is within the
+//! limits.
 
-use crate::shader::Shader;
+use crate::shader::{Shader, sample_with_local_matrix};
 use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslType, Stmt, UnaryOp};
 use skia_rs_core::cast::{saturate_to_i32, scalar_from_i32};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -48,8 +58,83 @@ pub const STEP_BUDGET: usize = 1_000_000;
 pub const MAX_CALL_DEPTH: usize = 32;
 
 /// Maximum recursion depth of the tree walk itself (statements plus
-/// expressions, summed over the active call chain).
-pub const MAX_EVAL_DEPTH: usize = 256;
+/// expressions, summed over the active call chain and over nested runtime
+/// shaders sampled as children).
+///
+/// Twice [`crate::sksl::MAX_AST_HEIGHT`]: a function of the maximum height
+/// can still call another one. Measured in unoptimised builds
+/// (`opt-level = 0`) the walk needs about 2 KiB of stack per level, so the
+/// deepest evaluation costs roughly 380 KiB — well under half of a 1 MiB
+/// stack.
+pub const MAX_EVAL_DEPTH: usize = 192;
+
+/// The part of an interpreter's resource budget that is handed on to
+/// runtime shaders sampled from inside it.
+///
+/// `Shader::sample` has no parameter through which a budget could be passed,
+/// so the evaluating interpreter publishes it in a thread-local for the
+/// duration of the child sample (sampling is synchronous and stays on the
+/// calling thread). A nested [`Interp::run_function`] starts from the
+/// published values instead of a fresh budget and writes the steps it has
+/// left back when it finishes.
+#[derive(Clone, Copy)]
+struct AmbientBudget {
+    /// Steps the nested evaluation may still spend.
+    steps_left: usize,
+    /// Evaluation depth already in use on this thread's stack.
+    eval_depth: usize,
+}
+
+thread_local! {
+    /// Budget published by the interpreter currently sampling a child on
+    /// this thread, if any.
+    static AMBIENT_BUDGET: Cell<Option<AmbientBudget>> = const { Cell::new(None) };
+}
+
+/// Publishes an [`AmbientBudget`] and restores the previous one when
+/// dropped (also on unwind, so a panicking child cannot leave a stale
+/// budget behind for unrelated samples on the same thread).
+struct AmbientGuard {
+    previous: Option<AmbientBudget>,
+}
+
+impl AmbientGuard {
+    fn publish(budget: AmbientBudget) -> Self {
+        Self {
+            previous: AMBIENT_BUDGET.replace(Some(budget)),
+        }
+    }
+
+    /// Steps left after the child sample, as written back by any nested
+    /// interpreter.
+    fn steps_left() -> Option<usize> {
+        AMBIENT_BUDGET.get().map(|b| b.steps_left)
+    }
+}
+
+impl Drop for AmbientGuard {
+    fn drop(&mut self) {
+        AMBIENT_BUDGET.set(self.previous);
+    }
+}
+
+/// One step of the access path of an lvalue.
+enum PlaceStep {
+    /// A swizzle, as component indices in source order (`.zx` is `[2, 0]`).
+    Swizzle(Vec<usize>),
+    /// A vector component, matrix column or array element index.
+    Index(usize),
+}
+
+/// A fully resolved lvalue: a variable plus the path of swizzles and
+/// (already evaluated) indices leading to the part being accessed.
+///
+/// Resolving once and then reading and writing through the same `Place` is
+/// what makes `v[i++] += 1.0` evaluate `i++` exactly once.
+struct Place<'e> {
+    root: &'e str,
+    steps: Vec<PlaceStep>,
+}
 
 /// Runtime value during `SkSL` evaluation.
 #[derive(Debug, Clone)]
@@ -325,13 +410,18 @@ impl Interp<'_> {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Value> {
+    /// Find a variable or uniform without copying it.
+    fn lookup_ref(&self, name: &str) -> Option<&Value> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
-                return Some(v.clone());
+                return Some(v);
             }
         }
-        self.uniforms.get(name).cloned()
+        self.uniforms.get(name)
+    }
+
+    fn lookup(&self, name: &str) -> Option<Value> {
+        self.lookup_ref(name).cloned()
     }
 
     fn assign(&mut self, name: &str, value: Value) {
@@ -362,22 +452,38 @@ impl Interp<'_> {
 
     /// Run a named function with the given argument values.
     ///
-    /// A top-level call starts a fresh step budget. If the invocation is
-    /// halted (`discard`, or a resource limit), the top-level result is
+    /// A top-level call starts a fresh step budget — unless it runs inside
+    /// another interpreter's child sample, in which case it continues on
+    /// that interpreter's budget (see [`AmbientBudget`]). If the invocation
+    /// is halted (`discard`, or a resource limit), the top-level result is
     /// transparent black.
     pub fn run_function(&mut self, name: &str, args: Vec<Value>) -> Value {
         let Some(func) = self.functions.get(name).copied() else {
             return Value::Void;
         };
         let top_level = self.call_depth == 0;
+        let ambient = if top_level {
+            AMBIENT_BUDGET.get()
+        } else {
+            None
+        };
         if top_level {
-            self.steps_left = STEP_BUDGET;
-            self.eval_depth = 0;
+            self.steps_left = ambient.map_or(STEP_BUDGET, |b| b.steps_left);
+            self.eval_depth = ambient.map_or(0, |b| b.eval_depth);
             self.halted = false;
         }
         let (value, _) = self.call_function(func, args);
-        if top_level && self.halted {
-            return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
+        if top_level {
+            if let Some(budget) = ambient {
+                // Report what is left to the interpreter that sampled us.
+                AMBIENT_BUDGET.set(Some(AmbientBudget {
+                    steps_left: self.steps_left,
+                    eval_depth: budget.eval_depth,
+                }));
+            }
+            if self.halted {
+                return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
+            }
         }
         value
     }
@@ -427,6 +533,17 @@ impl Interp<'_> {
             _ => Value::Void,
         };
         (value, outs)
+    }
+
+    /// Run `stmt` in a scope of its own. Used for the bodies of `if`, `for`,
+    /// `while` and `do`, so that a body that is a bare declaration (no
+    /// braces) cannot overwrite a variable of the enclosing scope — the
+    /// validator scopes them the same way.
+    fn run_scoped(&mut self, stmt: &Stmt) -> ControlFlow {
+        self.push_scope();
+        let cf = self.run_stmt(stmt);
+        self.pop_scope();
+        cf
     }
 
     fn run_stmt(&mut self, stmt: &Stmt) -> ControlFlow {
@@ -490,9 +607,9 @@ impl Interp<'_> {
                 else_branch,
             } => {
                 if self.compute_expr(cond).as_bool() {
-                    self.run_stmt(then_branch)
+                    self.run_scoped(then_branch)
                 } else if let Some(eb) = else_branch {
-                    self.run_stmt(eb)
+                    self.run_scoped(eb)
                 } else {
                     ControlFlow::Normal
                 }
@@ -517,7 +634,7 @@ impl Interp<'_> {
                     if !cond_true {
                         break;
                     }
-                    match self.run_stmt(body) {
+                    match self.run_scoped(body) {
                         ControlFlow::Normal | ControlFlow::Continue => {}
                         ControlFlow::Break => break,
                         cf @ (ControlFlow::Return(_) | ControlFlow::Discard) => {
@@ -538,7 +655,7 @@ impl Interp<'_> {
                     if !self.compute_expr(cond).as_bool() {
                         break;
                     }
-                    match self.run_stmt(body) {
+                    match self.run_scoped(body) {
                         ControlFlow::Normal | ControlFlow::Continue => {}
                         ControlFlow::Break => break,
                         cf @ (ControlFlow::Return(_) | ControlFlow::Discard) => {
@@ -552,7 +669,7 @@ impl Interp<'_> {
             Stmt::DoWhile { body, cond } => {
                 let mut result = ControlFlow::Normal;
                 for _ in 0..LOOP_LIMIT {
-                    match self.run_stmt(body) {
+                    match self.run_scoped(body) {
                         ControlFlow::Normal | ControlFlow::Continue => {}
                         ControlFlow::Break => break,
                         cf @ (ControlFlow::Return(_) | ControlFlow::Discard) => {
@@ -612,48 +729,12 @@ impl Interp<'_> {
                 let v = self.compute_expr(expr);
                 apply_unary(*op, &v)
             }
-            Expr::Call { name, args } => {
-                let arg_vals: Vec<Value> = args.iter().map(|a| self.compute_expr(a)).collect();
-                // User functions first: they shadow built-ins, exactly as
-                // the validator resolves them.
-                if let Some(func) = self.functions.get(name.as_str()).copied() {
-                    let (value, outs) = self.call_function(func, arg_vals);
-                    // Copy `out`/`inout` parameters back into the caller's
-                    // argument lvalues.
-                    for (i, v) in outs {
-                        if let Some(target) = args.get(i) {
-                            self.assign_to(target, v);
-                        }
-                    }
-                    return value;
-                }
-                call_builtin(name, &arg_vals).unwrap_or(Value::Void)
-            }
+            Expr::Call { name, args } => self.eval_call(name, args),
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
-            } => {
-                // `child.eval(coord)` samples a bound child shader. The
-                // returned color follows the Shader::sample premul contract.
-                if method == "eval" {
-                    if let Expr::Var(name) = receiver.as_ref() {
-                        if let Some(&idx) = self.children_by_name.get(name.as_str()) {
-                            let coord = args
-                                .first()
-                                .map_or(Value::Vec2([0.0, 0.0]), |a| self.compute_expr(a));
-                            let xy = coord.as_vec2();
-                            if let Some(child) = self.children.get(idx) {
-                                let c = child.sample(xy[0], xy[1]);
-                                return Value::Vec4([c.r, c.g, c.b, c.a]);
-                            }
-                            // Unbound child: transparent black.
-                            return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
-                        }
-                    }
-                }
-                Value::Void
-            }
+            } => self.eval_method_call(receiver, method, args),
             Expr::Constructor { ty, args } => {
                 let vals: Vec<Value> = args.iter().map(|a| self.compute_expr(a)).collect();
                 construct(ty, &vals)
@@ -663,6 +744,16 @@ impl Interp<'_> {
                 swizzle(&base, field)
             }
             Expr::Index { expr, index } => {
+                // Index a (uniform) array in place: evaluating the base as a
+                // value would copy the whole array for every element read.
+                if let Expr::Var(name) = expr.as_ref() {
+                    if matches!(self.lookup_ref(name), Some(Value::Array(_))) {
+                        let idx = self.compute_expr(index).as_i32();
+                        return self
+                            .lookup_ref(name)
+                            .map_or(Value::Void, |array| index_value(array, idx));
+                    }
+                }
                 let base = self.compute_expr(expr);
                 let idx = self.compute_expr(index).as_i32();
                 index_value(&base, idx)
@@ -678,103 +769,260 @@ impl Interp<'_> {
                     self.compute_expr(else_expr)
                 }
             }
-            Expr::Assign { target, value } => {
-                let v = self.compute_expr(value);
-                self.assign_to(target, v.clone());
-                v
-            }
+            Expr::Assign { target, value } => self.eval_assign(target, value),
             Expr::CompoundAssign { target, op, value } => {
-                let old = self.compute_expr(target);
-                let rhs = self.compute_expr(value);
-                let new = apply_binary(*op, &old, &rhs);
-                self.assign_to(target, new.clone());
-                new
+                self.eval_compound_assign(target, *op, value)
             }
-            Expr::PostIncDec { expr, inc } => {
-                let old = self.compute_expr(expr);
-                let one = match &old {
-                    Value::Int(_) => Value::Int(1),
-                    _ => Value::Float(1.0),
-                };
-                let op = if *inc { BinaryOp::Add } else { BinaryOp::Sub };
-                let new = apply_binary(op, &old, &one);
-                self.assign_to(expr, new);
-                old
-            }
-            Expr::PreIncDec { expr, inc } => {
-                let old = self.compute_expr(expr);
-                let one = match &old {
-                    Value::Int(_) => Value::Int(1),
-                    _ => Value::Float(1.0),
-                };
-                let op = if *inc { BinaryOp::Add } else { BinaryOp::Sub };
-                let new = apply_binary(op, &old, &one);
-                self.assign_to(expr, new.clone());
-                new
-            }
+            Expr::PostIncDec { expr, inc } => self.eval_inc_dec(expr, *inc, true),
+            Expr::PreIncDec { expr, inc } => self.eval_inc_dec(expr, *inc, false),
         }
     }
 
-    /// Write `value` into an lvalue expression. Supports Var targets, swizzle
-    /// writes of any component count (e.g. `v.x = 0.5`, `c.rgb *= 0.5`,
-    /// `c.ba = vec2(...)`), and integer index writes.
-    fn assign_to(&mut self, target: &Expr, value: Value) {
+    // The helpers below are kept out of line on purpose: `compute_expr_inner`
+    // is the function that recurses once per level of the expression tree,
+    // so its stack frame should not carry the locals of the less common,
+    // more involved expression forms.
+
+    /// Call a user function or a built-in.
+    #[inline(never)]
+    fn eval_call(&mut self, name: &str, args: &[Expr]) -> Value {
+        // User functions first: they shadow built-ins, exactly as the
+        // validator resolves them.
+        let Some(func) = self.functions.get(name).copied() else {
+            let arg_vals: Vec<Value> = args.iter().map(|a| self.compute_expr(a)).collect();
+            return call_builtin(name, &arg_vals).unwrap_or(Value::Void);
+        };
+        let mut arg_vals = Vec::with_capacity(args.len());
+        // `out`/`inout` arguments are lvalues: resolve each one once, before
+        // the call, and write the parameter back through the same place.
+        let mut places: Vec<(usize, Place<'_>)> = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            let by_reference = func.params.get(i).is_some_and(|p| {
+                matches!(p.qualifier, ParamQualifier::Out | ParamQualifier::InOut)
+            });
+            let place = if by_reference {
+                self.resolve_place(arg)
+            } else {
+                None
+            };
+            if let Some(place) = place {
+                arg_vals.push(self.read_place(&place));
+                places.push((i, place));
+            } else {
+                arg_vals.push(self.compute_expr(arg));
+            }
+        }
+        let (value, outs) = self.call_function(func, arg_vals);
+        for (i, v) in outs {
+            if let Some((_, place)) = places.iter().find(|(param, _)| *param == i) {
+                self.write_place(place, v);
+            }
+        }
+        value
+    }
+
+    /// `child.eval(coord)`: sample a bound child shader. The returned color
+    /// follows the `Shader::sample` premul contract.
+    #[inline(never)]
+    fn eval_method_call(&mut self, receiver: &Expr, method: &str, args: &[Expr]) -> Value {
+        if method != "eval" {
+            return Value::Void;
+        }
+        let Expr::Var(name) = receiver else {
+            return Value::Void;
+        };
+        let Some(&idx) = self.children_by_name.get(name.as_str()) else {
+            return Value::Void;
+        };
+        let coord = args
+            .first()
+            .map_or(Value::Vec2([0.0, 0.0]), |a| self.compute_expr(a));
+        let xy = coord.as_vec2();
+        let Some(child) = self.children.get(idx) else {
+            // Unbound child: transparent black.
+            return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
+        };
+        // A child that is (or contains) a runtime shader continues on this
+        // invocation's budget instead of starting a fresh one.
+        let guard = AmbientGuard::publish(AmbientBudget {
+            steps_left: self.steps_left,
+            eval_depth: self.eval_depth,
+        });
+        // The child is sampled in the space outside its local matrix, like
+        // the children of the built-in composite shaders.
+        let c = sample_with_local_matrix(child.as_ref(), xy[0], xy[1]);
+        if let Some(steps_left) = AmbientGuard::steps_left() {
+            self.steps_left = steps_left;
+        }
+        drop(guard);
+        Value::Vec4([c.r, c.g, c.b, c.a])
+    }
+
+    #[inline(never)]
+    fn eval_assign(&mut self, target: &Expr, value: &Expr) -> Value {
+        let v = self.compute_expr(value);
+        if let Some(place) = self.resolve_place(target) {
+            self.write_place(&place, v.clone());
+        }
+        v
+    }
+
+    #[inline(never)]
+    fn eval_compound_assign(&mut self, target: &Expr, op: BinaryOp, value: &Expr) -> Value {
+        let place = self.resolve_place(target);
+        let old = match &place {
+            Some(place) => self.read_place(place),
+            None => self.compute_expr(target),
+        };
+        let rhs = self.compute_expr(value);
+        let new = apply_binary(op, &old, &rhs);
+        if let Some(place) = &place {
+            self.write_place(place, new.clone());
+        }
+        new
+    }
+
+    /// `x++`, `x--` (`post`) and `++x`, `--x`.
+    #[inline(never)]
+    fn eval_inc_dec(&mut self, target: &Expr, inc: bool, post: bool) -> Value {
+        let place = self.resolve_place(target);
+        let old = match &place {
+            Some(place) => self.read_place(place),
+            None => self.compute_expr(target),
+        };
+        let one = match &old {
+            Value::Int(_) => Value::Int(1),
+            _ => Value::Float(1.0),
+        };
+        let op = if inc { BinaryOp::Add } else { BinaryOp::Sub };
+        let new = apply_binary(op, &old, &one);
+        if let Some(place) = &place {
+            self.write_place(place, new.clone());
+        }
+        if post { old } else { new }
+    }
+
+    /// Resolve an lvalue expression to a [`Place`], evaluating every index
+    /// expression in it exactly once. Supports variables narrowed by any
+    /// chain of swizzles (`v.x`, `c.rgb`, `c.ba`) and integer indices
+    /// (`v[i]`, `m[i]`, `m[i][j]`). Returns `None` for anything else.
+    fn resolve_place<'e>(&mut self, target: &'e Expr) -> Option<Place<'e>> {
+        match target {
+            Expr::Var(name) => Some(Place {
+                root: name,
+                steps: Vec::new(),
+            }),
+            Expr::Field { expr, field } => {
+                let mut place = self.resolve_place(expr)?;
+                let components = field
+                    .chars()
+                    .map(swizzle_index)
+                    .collect::<Option<Vec<usize>>>()?;
+                place.steps.push(PlaceStep::Swizzle(components));
+                Some(place)
+            }
+            Expr::Index { expr, index } => {
+                let mut place = self.resolve_place(expr)?;
+                let idx = self.compute_expr(index).as_i32();
+                place
+                    .steps
+                    .push(PlaceStep::Index(usize::try_from(idx).unwrap_or(usize::MAX)));
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
+    /// Current value of a resolved lvalue.
+    fn read_place(&self, place: &Place<'_>) -> Value {
+        let mut value = self.lookup(place.root).unwrap_or(Value::Void);
+        for step in &place.steps {
+            value = read_step(&value, step);
+        }
+        value
+    }
+
+    /// Store `value` into a resolved lvalue.
+    fn write_place(&mut self, place: &Place<'_>, value: Value) {
         if self.halted {
             return;
         }
-        match target {
-            Expr::Var(name) => self.assign(name, value),
-            Expr::Field { expr, field } => {
-                let base = self.compute_expr(expr);
-                let mut comps: Vec<f32> = (0..base.component_count())
-                    .map(|i| base.component(i))
-                    .collect();
-                // Scatter each source component into the slot named by the
-                // corresponding swizzle character.
-                for (src_i, ch) in field.chars().enumerate() {
-                    if let Some(idx) = swizzle_index(ch) {
-                        if idx < comps.len() {
-                            comps[idx] = value.component(src_i);
-                        }
-                    } else {
-                        return; // not a swizzle lvalue
+        let new = if place.steps.is_empty() {
+            value
+        } else {
+            let root = self.lookup(place.root).unwrap_or(Value::Void);
+            store_path(&root, &place.steps, value)
+        };
+        self.assign(place.root, new);
+    }
+}
+
+/// Read the part of `base` selected by one path step.
+fn read_step(base: &Value, step: &PlaceStep) -> Value {
+    match step {
+        PlaceStep::Swizzle(components) => {
+            let out: Vec<f32> = components.iter().map(|&i| base.component(i)).collect();
+            Value::from_components(&out)
+        }
+        PlaceStep::Index(idx) => index_value_at(base, *idx),
+    }
+}
+
+/// `base` with the part selected by `steps` replaced by `value`.
+fn store_path(base: &Value, steps: &[PlaceStep], value: Value) -> Value {
+    let Some((step, rest)) = steps.split_first() else {
+        return value;
+    };
+    let inner = if rest.is_empty() {
+        value
+    } else {
+        store_path(&read_step(base, step), rest, value)
+    };
+    store_step(base, step, &inner)
+}
+
+/// `base` with the part selected by one path step replaced by `value`.
+fn store_step(base: &Value, step: &PlaceStep, value: &Value) -> Value {
+    let mut comps: Vec<f32> = (0..base.component_count())
+        .map(|i| base.component(i))
+        .collect();
+    match step {
+        PlaceStep::Swizzle(components) => {
+            // Scatter each source component into the slot named by the
+            // corresponding swizzle character.
+            for (src_i, &idx) in components.iter().enumerate() {
+                if let Some(slot) = comps.get_mut(idx) {
+                    *slot = value.component(src_i);
+                }
+            }
+            match base {
+                Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => Value::from_components(&comps),
+                _ => Value::Float(value.as_f32()),
+            }
+        }
+        PlaceStep::Index(idx) => {
+            let idx = *idx;
+            if let Some((_, dim)) = mat_slice(base) {
+                // `m[i] = column`: overwrite one column, keep the rest.
+                if idx < dim {
+                    for row in 0..dim {
+                        comps[idx * dim + row] = value.component(row);
                     }
                 }
-                let new = match &base {
-                    Value::Vec2(_) => Value::Vec2([comps[0], comps[1]]),
-                    Value::Vec3(_) => Value::Vec3([comps[0], comps[1], comps[2]]),
-                    Value::Vec4(_) => Value::Vec4([comps[0], comps[1], comps[2], comps[3]]),
-                    _ => Value::Float(value.as_f32()),
-                };
-                self.assign_to(expr, new);
-            }
-            Expr::Index { expr, index } => {
-                let idx_i32 = self.compute_expr(index).as_i32();
-                let idx = usize::try_from(idx_i32).unwrap_or(usize::MAX);
-                let base = self.compute_expr(expr);
-                let mut comps: Vec<f32> = (0..base.component_count())
-                    .map(|i| base.component(i))
-                    .collect();
-                let new = if let Some((_, dim)) = mat_slice(&base) {
-                    // `m[i] = column`: overwrite one column, keep the rest.
-                    if idx < dim {
-                        for row in 0..dim {
-                            comps[idx * dim + row] = value.component(row);
-                        }
-                    }
-                    mat_from_elems(dim, &comps)
-                } else if vec_width(&base) > 0 {
-                    if idx < comps.len() {
-                        comps[idx] = value.as_f32();
-                    }
-                    Value::from_components(&comps)
-                } else {
-                    value
-                };
-                self.assign_to(expr, new);
-            }
-            _ => {
-                // Unsupported lvalue form.
+                mat_from_elems(dim, &comps)
+            } else if vec_width(base) > 0 {
+                if let Some(slot) = comps.get_mut(idx) {
+                    *slot = value.as_f32();
+                }
+                Value::from_components(&comps)
+            } else if let Value::Array(items) = base {
+                let mut items = items.clone();
+                if let Some(slot) = items.get_mut(idx) {
+                    *slot = value.clone();
+                }
+                Value::Array(items)
+            } else {
+                value.clone()
             }
         }
     }
@@ -1169,7 +1417,10 @@ fn mat_mul(l: &Value, r: &Value) -> Option<Value> {
 }
 
 fn index_value(v: &Value, i: i32) -> Value {
-    let idx = usize::try_from(i).unwrap_or(usize::MAX);
+    index_value_at(v, usize::try_from(i).unwrap_or(usize::MAX))
+}
+
+fn index_value_at(v: &Value, idx: usize) -> Value {
     match v {
         Value::Vec2(a) => Value::Float(*a.get(idx).unwrap_or(&0.0)),
         Value::Vec3(a) => Value::Float(*a.get(idx).unwrap_or(&0.0)),
@@ -1435,12 +1686,10 @@ fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         }
         "mod" => {
             if args.len() == 2 {
+                // Same definition (and IEEE behaviour for a zero divisor:
+                // NaN) as the `%` operator on floats.
                 Some(map2(&args[0], &args[1], |a, b| {
-                    if b == 0.0 {
-                        0.0
-                    } else {
-                        (a / b).floor().mul_add(-b, a)
-                    }
+                    (a / b).floor().mul_add(-b, a)
                 }))
             } else {
                 None
@@ -1807,6 +2056,14 @@ mod tests {
         );
         let out = v.as_vec4();
         assert!(out[1].is_nan(), "1.0 % 0.0 must be NaN, got {}", out[1]);
+        // The builtin used to special-case a zero divisor to 0.
+        assert!(out[0].is_nan(), "mod(1.0, 0.0) must be NaN, got {}", out[0]);
+        // Both agree for ordinary operands, including negative ones.
+        let v = run_main(
+            "vec4 main(vec2 c) { return vec4(mod(7.5, 2.0), 7.5 % 2.0, mod(-1.0, 3.0), -1.0 % 3.0); }",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.5, 1.5, 2.0, 2.0]);
     }
 
     #[test]
@@ -2254,5 +2511,142 @@ mod tests {
         );
         let v = interp.run_function("main", vec![Value::Vec2([0.0, 0.0])]);
         assert_eq!(v.as_vec4(), [1.0, 3.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn lvalue_index_expressions_are_evaluated_once() {
+        // `v[i++] += 1.0` used to read v[0], then evaluate `i++` again and
+        // write v[1], leaving i == 2.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                vec4 v = vec4(0.0);
+                int i = 0;
+                v[i++] += 1.0;
+                return vec4(v.x, v.y, float(i), 1.0);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.0, 0.0, 1.0, 1.0]);
+
+        // Increment / decrement through an index with a side effect.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                vec4 v = vec4(10.0, 20.0, 30.0, 40.0);
+                int i = 1;
+                float before = v[i++]++;
+                float after = --v[i++];
+                return vec4(before, after, v.y + v.z, float(i));
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        // before = 20 (v.y becomes 21); after = 29 (v.z becomes 29); i == 3.
+        assert_eq!(v.as_vec4(), [20.0, 29.0, 50.0, 3.0]);
+
+        // `out` / `inout` arguments: read and written back through one place.
+        let v = run_main(
+            r"
+            void bump(inout float x, out float y) { x += 5.0; y = 7.0; }
+            vec4 main(vec2 c) {
+                vec4 v = vec4(1.0, 2.0, 3.0, 4.0);
+                int i = 0;
+                bump(v[i++], v[i++]);
+                return vec4(v.x, v.y, v.z, float(i));
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [6.0, 7.0, 3.0, 2.0]);
+
+        // Nested places: a matrix element through column and swizzle.
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                mat2 m = mat2(1.0, 2.0, 3.0, 4.0);
+                int i = 0;
+                m[i++].y *= 10.0;
+                m[i][0] -= 1.0;
+                return vec4(m[0].x, m[0].y, m[1].x, m[1].y + float(i));
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.0, 20.0, 2.0, 5.0]);
+    }
+
+    #[test]
+    fn unbraced_bodies_get_their_own_scope() {
+        // A bare declaration as an `if` / loop body used to overwrite the
+        // variable of the same name in the enclosing scope (the validator
+        // scopes the body, so it accepted the program).
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                float x = 1.0;
+                float y = 2.0;
+                float z = 3.0;
+                float w = 4.0;
+                int n = 0;
+                if (c.x >= 0.0) float x = 50.0;
+                if (c.x < 0.0) n = 1; else float y = 60.0;
+                while (n < 1) float z = 70.0 + float(n++);
+                do float w = 80.0; while (n++ < 2);
+                for (int k = 0; k < 2; k++) float x = 90.0;
+                return vec4(x, y, z, w);
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn prefix_chains_and_precedence_evaluate_like_glsl() {
+        let v = run_main(
+            r"
+            vec4 main(vec2 c) {
+                int i = 5;
+                int a = - ++i;            // i = 6, a = -6
+                float b = - - 2.0;
+                bool t = !!true && 10 - 4 - 3 == 3 || false;
+                int d = 2 + 3 * 4 - 20 / 5 % 3;   // 2 + 12 - (4 % 3) = 13
+                return vec4(float(a), b, t ? 1.0 : 0.0, float(d + i));
+            }
+            ",
+            Value::Vec2([0.0, 0.0]),
+        );
+        assert_eq!(v.as_vec4(), [-6.0, 2.0, 1.0, 19.0]);
+    }
+
+    #[test]
+    fn array_elements_can_be_read_without_copying_the_array() {
+        // Indexing a uniform array used to clone the whole array per read.
+        let source = r"
+            vec4 main(vec2 c) {
+                float s = 0.0;
+                for (int i = 0; i < 4; i++) { s += k[i] * k[3 - i]; }
+                return vec4(s, k[1], k[9], k[-2]);
+            }
+        ";
+        let program = Parser::new(source).parse_program().unwrap();
+        let mut interp = Interp::new();
+        for f in &program.functions {
+            interp.functions.insert(f.name.clone(), f);
+        }
+        interp.uniforms.insert(
+            "k".to_string(),
+            Value::Array(vec![
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+                Value::Float(4.0),
+            ]),
+        );
+        let v = interp.run_function("main", vec![Value::Vec2([0.0, 0.0])]);
+        // 1*4 + 2*3 + 3*2 + 4*1 = 20; out-of-range reads are zero.
+        assert_eq!(v.as_vec4(), [20.0, 2.0, 0.0, 0.0]);
     }
 }
