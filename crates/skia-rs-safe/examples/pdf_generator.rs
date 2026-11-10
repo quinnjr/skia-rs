@@ -40,7 +40,7 @@ fn pdf_generator_main() {
     doc.metadata_mut().title = Some("skia-rs Example Document".to_string());
     doc.metadata_mut().author = Some("skia-rs Library".to_string());
     doc.metadata_mut().subject = Some("Demonstration of PDF generation".to_string());
-    doc.metadata_mut().creator = Some("skia-rs v0.1.0".to_string());
+    doc.metadata_mut().creator = Some(concat!("skia-rs v", env!("CARGO_PKG_VERSION")).to_string());
     doc.metadata_mut().keywords = Some("rust, pdf, graphics, skia".to_string());
 
     println!("Created PDF document with metadata:");

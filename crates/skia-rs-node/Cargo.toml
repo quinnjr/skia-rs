@@ -11,6 +11,9 @@ rust-version.workspace = true
 keywords = ["skia", "graphics", "2d", "nodejs", "bindings"]
 categories = ["graphics", "api-bindings"]
 readme = "README.md"
+# A cdylib-only binding distributed through npm (napi-rs), never crates.io
+# (scripts/publish.sh does not list it and release.yml excludes it).
+publish = false
 
 [lib]
 crate-type = ["cdylib"]

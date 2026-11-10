@@ -16,7 +16,8 @@ readme = "../../README.md"
 [features]
 default = ["std", "codec", "svg"]
 
-# Standard library support
+# Standard library support. skia-rs is not `no_std`: this only forwards to
+# the sub-crates' default-on `std` features.
 std = [
     "skia-rs-core/std",
     "skia-rs-path/std",

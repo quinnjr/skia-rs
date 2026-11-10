@@ -687,7 +687,7 @@ void sk_surface_draw_circle(surface, cx, cy, radius, paint);
 
 ## Non-Goals (Out of Scope)
 
-- [x] ~~Skia's Android-specific APIs~~ (Implemented! See `skia-rs-safe::android`)
+- [ ] Skia's Android-specific APIs (not implemented: `skia-rs-safe::android` only provides API-shaped, simulation-only stand-ins; nothing binds the NDK)
 - [ ] ~~Skia's deprecated APIs~~
 - [x] ~~100% binary compatibility (source compatibility only)~~ (Implemented! See `skia-rs-ffi::abi` - C ABI-compatible structs)
 - [x] ~~GPU shader debugging tools~~ (Implemented! See `skia-rs-gpu::debug` - ShaderDebugger, ShaderProfiler)

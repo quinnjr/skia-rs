@@ -27,10 +27,12 @@
 //! surface.clear(0xFFFFFFFF)  # White
 //! surface.draw_circle(400, 300, 100, paint)
 //!
-//! # Save to file
+//! # Save to file (requires the default `png` feature)
 //! surface.save_png("output.png")
 //! ```
 
+#[cfg(feature = "png")]
+use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -38,6 +40,48 @@ use skia_rs_canvas::Surface as RsSurface;
 use skia_rs_core::{Color, Matrix as RsMatrix, Point as RsPoint, Rect as RsRect};
 use skia_rs_paint::{Paint as RsPaint, Style as RsStyle};
 use skia_rs_path::{Path as RsPath, PathBuilder as RsPathBuilder};
+
+/// Largest raster surface, in bytes, this binding will allocate.
+///
+/// Same bound as Skia's `SkSurfaceValidateRasterInfo` (`kMaxTotalSize =
+/// SK_MaxS32`). Requests above it raise `ValueError` up front instead of
+/// reaching the allocator, where a failed multi-gigabyte allocation aborts
+/// the whole interpreter.
+const MAX_SURFACE_BYTES: u64 = 0x7FFF_FFFF;
+
+/// Validate Python-supplied dimensions for an RGBA8888 raster surface.
+///
+/// Returns the dimensions unchanged, or `None` if either is not positive or
+/// `width * height * 4` (computed in `u64`, so it cannot wrap) exceeds
+/// [`MAX_SURFACE_BYTES`].
+fn checked_surface_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
+    let w = u64::try_from(width).ok().filter(|&w| w > 0)?;
+    let h = u64::try_from(height).ok().filter(|&h| h > 0)?;
+    let bytes = w.checked_mul(h)?.checked_mul(4)?;
+    (bytes <= MAX_SURFACE_BYTES).then_some((width, height))
+}
+
+/// Encode a surface's pixels as a PNG file in memory.
+///
+/// The surface holds premultiplied RGBA; the encoder writes straight-alpha
+/// RGBA as PNG requires.
+#[cfg(feature = "png")]
+fn encode_png(surface: &RsSurface) -> Result<Vec<u8>, String> {
+    use skia_rs_codec::{Image, ImageEncoder, ImageInfo, PngEncoder};
+    use skia_rs_core::{AlphaType, ColorType};
+
+    let info = ImageInfo::new(
+        surface.width(),
+        surface.height(),
+        ColorType::Rgba8888,
+        AlphaType::Premul,
+    );
+    let image = Image::from_raster_data(&info, surface.pixels(), surface.row_bytes())
+        .ok_or_else(|| "surface pixels do not form a valid image".to_string())?;
+    PngEncoder::new()
+        .encode_bytes(&image)
+        .map_err(|e| e.to_string())
+}
 
 // =============================================================================
 // Point
@@ -230,7 +274,7 @@ impl Rect {
     }
 
     /// Get the center of the rectangle.
-    fn center(&self) -> Point {
+    const fn center(&self) -> Point {
         let c = self.inner.center();
         Point { inner: c }
     }
@@ -621,8 +665,17 @@ pub struct Surface {
 #[pymethods]
 impl Surface {
     /// Create a new raster surface.
+    ///
+    /// Raises `ValueError` if either dimension is not positive or the
+    /// surface would need more than `i32::MAX` bytes of pixels
+    /// (`width * height * 4`).
     #[new]
     fn new(width: i32, height: i32) -> PyResult<Self> {
+        let (width, height) = checked_surface_dimensions(width, height).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Invalid surface dimensions {width}x{height}: width and height must be positive and width * height * 4 must not exceed {MAX_SURFACE_BYTES} bytes"
+            ))
+        })?;
         RsSurface::new_raster_n32_premul(width, height)
             .map(|s| Self { inner: s })
             .ok_or_else(|| PyValueError::new_err("Failed to create surface"))
@@ -689,11 +742,15 @@ impl Surface {
         pixels
     }
 
-    /// Save to PNG file.
+    /// Save the surface to a PNG file.
+    ///
+    /// Raises `ValueError` if the pixels cannot be encoded and `OSError` if
+    /// the file cannot be written.
     #[cfg(feature = "png")]
     fn save_png(&self, path: &str) -> PyResult<()> {
-        // Would need codec integration
-        Err(PyValueError::new_err("PNG saving not yet implemented"))
+        let data = encode_png(&self.inner).map_err(PyValueError::new_err)?;
+        std::fs::write(path, data)
+            .map_err(|e| PyOSError::new_err(format!("Failed to write {path}: {e}")))
     }
 
     fn __repr__(&self) -> String {
@@ -802,6 +859,55 @@ mod tests {
         assert_f32_eq(joined.inner.top, 0.0);
         assert_f32_eq(joined.inner.right, 10.0);
         assert_f32_eq(joined.inner.bottom, 10.0);
+    }
+
+    #[test]
+    fn surface_dimensions_accepts_ordinary_sizes() {
+        assert_eq!(checked_surface_dimensions(800, 600), Some((800, 600)));
+        assert_eq!(checked_surface_dimensions(1, 1), Some((1, 1)));
+        assert_eq!(
+            checked_surface_dimensions(16384, 16384),
+            Some((16384, 16384))
+        );
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_non_positive() {
+        assert_eq!(checked_surface_dimensions(0, 10), None);
+        assert_eq!(checked_surface_dimensions(10, 0), None);
+        assert_eq!(checked_surface_dimensions(-1, 10), None);
+        assert_eq!(checked_surface_dimensions(10, i32::MIN), None);
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_allocations_over_the_cap() {
+        // Previously reached `vec![0u8; n]`: a capacity-overflow panic
+        // (PanicException) or a 40 GB allocation attempt (abort).
+        assert_eq!(checked_surface_dimensions(i32::MAX, i32::MAX), None);
+        assert_eq!(checked_surface_dimensions(100_000, 100_000), None);
+        assert_eq!(checked_surface_dimensions(32768, 32768), None);
+        // 2^29 pixels * 4 = 2^31 bytes, one past the cap.
+        assert_eq!(checked_surface_dimensions(1 << 29, 1), None);
+        assert!(checked_surface_dimensions((1 << 29) - 1, 1).is_some());
+    }
+
+    #[cfg(feature = "png")]
+    #[test]
+    fn encode_png_produces_a_png_with_the_surface_dimensions() {
+        let mut surface = RsSurface::new_raster_n32_premul(3, 2).unwrap();
+        surface.raster_canvas().clear(Color(0xFF11_2233));
+
+        let png = encode_png(&surface).expect("encoding a valid surface succeeds");
+
+        // PNG signature, then the IHDR chunk: length, "IHDR", width, height.
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[16..20], &3u32.to_be_bytes());
+        assert_eq!(&png[20..24], &2u32.to_be_bytes());
+        // Bit depth 8, color type 6 (RGBA).
+        assert_eq!(png[24], 8);
+        assert_eq!(png[25], 6);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
     }
 
     // Alpha bridge: Paint::alpha()/set_alpha() convert between a 0-255 u8

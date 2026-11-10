@@ -37,9 +37,18 @@ pub struct WasmSurface {
 #[wasm_bindgen]
 impl WasmSurface {
     /// Create a new WASM surface.
+    ///
+    /// Fails if either dimension is zero or the surface would need more
+    /// than `i32::MAX` bytes of pixels (`width * height * 4`).
     #[wasm_bindgen(constructor)]
     pub fn new(width: u32, height: u32) -> Result<WasmSurface, JsValue> {
-        let surface = Surface::new_raster_n32_premul(width as i32, height as i32)
+        let (w, h) = crate::pixel_convert::checked_surface_dimensions(width, height)
+            .ok_or_else(|| {
+                JsValue::from_str(
+                    "Invalid surface dimensions: width and height must be non-zero and width * height * 4 must not exceed 2147483647 bytes",
+                )
+            })?;
+        let surface = Surface::new_raster_n32_premul(w, h)
             .ok_or_else(|| JsValue::from_str("Failed to create surface"))?;
         Ok(Self { inner: surface })
     }
@@ -88,7 +97,12 @@ impl WasmSurface {
         canvas.draw_line(Point::new(x0, y0), Point::new(x1, y1), &paint);
     }
 
-    /// Get pixel data as a Uint8ClampedArray for ImageData.
+    /// Get pixel data as a `Uint8Array` laid out for `ImageData`.
+    ///
+    /// wasm-bindgen returns `Vec<u8>` as a `Uint8Array`; wrap it in a
+    /// `Uint8ClampedArray` (`new Uint8ClampedArray(pixels.buffer)`) to pass
+    /// it to the `ImageData` constructor, or use
+    /// [`WasmSurface::get_image_data`] directly.
     ///
     /// The surface stores premultiplied RGBA8888 pixels internally; this
     /// converts to unpremultiplied (straight-alpha) RGBA8888 bytes, matching
@@ -218,11 +232,19 @@ impl WasmPathBuilder {
     }
 }
 
-/// Initialize panic hook for better error messages in browser console.
+/// Install a panic hook that reports Rust panics to the browser console.
+///
+/// Without a hook a panic surfaces in JavaScript only as
+/// `RuntimeError: unreachable`. This runs automatically when the module is
+/// instantiated and is idempotent, so calling it again is harmless.
 #[wasm_bindgen(start)]
 pub fn init_panic_hook() {
-    #[cfg(feature = "console_error_panic_hook")]
-    console_error_panic_hook::set_once();
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            web_sys::console::error_1(&JsValue::from_str(&info.to_string()));
+        }));
+    });
 }
 
 /// Color utilities for WASM.

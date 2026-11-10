@@ -5,9 +5,9 @@
 //! # Installation
 //!
 //! ```bash
-//! npm install @skia-rs/node
+//! pnpm add @skia-rs/node
 //! # or build from source:
-//! npm run build
+//! pnpm build
 //! ```
 //!
 //! # Example
@@ -77,6 +77,37 @@ const fn to_f64(x: f32) -> f64 {
     )]
     {
         x as f64
+    }
+}
+
+/// Largest raster surface, in bytes, this binding will allocate.
+///
+/// Same bound as Skia's `SkSurfaceValidateRasterInfo` (`kMaxTotalSize =
+/// SK_MaxS32`). Requests above it are rejected with a JS error up front
+/// instead of reaching the allocator, where a failed multi-gigabyte
+/// allocation aborts the whole Node process.
+const MAX_SURFACE_BYTES: u64 = 0x7FFF_FFFF;
+
+/// Validate JS-supplied dimensions for an RGBA8888 raster surface.
+///
+/// Returns the dimensions unchanged, or `None` if either is not positive or
+/// `width * height * 4` (computed in `u64`, so it cannot wrap) exceeds
+/// [`MAX_SURFACE_BYTES`].
+fn checked_surface_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
+    let w = u64::try_from(width).ok().filter(|&w| w > 0)?;
+    let h = u64::try_from(height).ok().filter(|&h| h > 0)?;
+    let bytes = w.checked_mul(h)?.checked_mul(4)?;
+    (bytes <= MAX_SURFACE_BYTES).then_some((width, height))
+}
+
+/// Map the JS style code (0=fill, 1=stroke, 2=stroke-and-fill) to a
+/// [`RsStyle`], or `None` for any other value.
+const fn style_from_code(style: u32) -> Option<RsStyle> {
+    match style {
+        0 => Some(RsStyle::Fill),
+        1 => Some(RsStyle::Stroke),
+        2 => Some(RsStyle::StrokeAndFill),
+        _ => None,
     }
 }
 
@@ -449,14 +480,23 @@ impl Paint {
     }
 
     /// Set style: 0=fill, 1=stroke, `2=stroke_and_fill`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidArg` error (thrown in JS) for any other value;
+    /// the paint is left unchanged.
     #[napi]
-    pub const fn set_style(&mut self, style: u32) {
-        let s = match style {
-            0 => RsStyle::Fill,
-            1 => RsStyle::Stroke,
-            _ => RsStyle::StrokeAndFill,
-        };
+    pub fn set_style(&mut self, style: u32) -> Result<()> {
+        let s = style_from_code(style).ok_or_else(|| {
+            Error::new(
+                Status::InvalidArg,
+                format!(
+                    "Invalid style {style}: expected 0 (fill), 1 (stroke) or 2 (stroke and fill)"
+                ),
+            )
+        })?;
         self.inner.set_style(s);
+        Ok(())
     }
 
     /// Get stroke width.
@@ -500,41 +540,6 @@ impl Paint {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::f32_to_u8_sat;
-
-    /// Mirrors the arithmetic in `Paint::set_alpha` / `Paint::get_alpha`
-    /// without requiring a napi runtime.
-    fn set_alpha_arith(alpha: u32) -> f32 {
-        let clamped = u8::try_from(alpha.min(255)).unwrap_or(u8::MAX);
-        f32::from(clamped) / 255.0
-    }
-
-    fn get_alpha_arith(a: f32) -> u32 {
-        u32::from(f32_to_u8_sat(a * 255.0))
-    }
-
-    #[test]
-    fn set_alpha_round_trip() {
-        assert_eq!(get_alpha_arith(set_alpha_arith(128)), 128);
-        assert_eq!(get_alpha_arith(set_alpha_arith(0)), 0);
-        assert_eq!(get_alpha_arith(set_alpha_arith(255)), 255);
-    }
-
-    #[test]
-    #[allow(
-        clippy::float_cmp,
-        reason = "exact round-trip through a saturating u8 byte is guaranteed to reproduce exactly 1.0; this is the behavior under test, not a tolerance-worthy comparison"
-    )]
-    fn set_alpha_clamps_above_255() {
-        // Without the clamp, 300 / 255.0 ~= 1.176, which is > 1.0.
-        let clamped = set_alpha_arith(300);
-        assert_eq!(clamped, 1.0);
-        assert_eq!(get_alpha_arith(clamped), 255);
-    }
-}
-
 // =============================================================================
 // PathBuilder
 // =============================================================================
@@ -563,21 +568,21 @@ impl PathBuilder {
     }
 
     /// Move to a point.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn move_to(&mut self, x: f64, y: f64) -> &Self {
         self.inner.move_to(to_f32(x), to_f32(y));
         self
     }
 
     /// Line to a point.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn line_to(&mut self, x: f64, y: f64) -> &Self {
         self.inner.line_to(to_f32(x), to_f32(y));
         self
     }
 
     /// Quadratic bezier curve.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) -> &Self {
         self.inner
             .quad_to(to_f32(cx), to_f32(cy), to_f32(x), to_f32(y));
@@ -585,7 +590,7 @@ impl PathBuilder {
     }
 
     /// Cubic bezier curve.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) -> &Self {
         self.inner.cubic_to(
             to_f32(c1x),
@@ -599,14 +604,14 @@ impl PathBuilder {
     }
 
     /// Close the current contour.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn close(&mut self) -> &Self {
         self.inner.close();
         self
     }
 
     /// Add a rectangle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> &Self {
         self.inner.add_rect(&RsRect::new(
             to_f32(left),
@@ -618,7 +623,7 @@ impl PathBuilder {
     }
 
     /// Add an oval inscribed in a rectangle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> &Self {
         self.inner.add_oval(&RsRect::new(
             to_f32(left),
@@ -630,7 +635,7 @@ impl PathBuilder {
     }
 
     /// Add a circle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_circle(&mut self, cx: f64, cy: f64, radius: f64) -> &Self {
         self.inner
             .add_circle(to_f32(cx), to_f32(cy), to_f32(radius));
@@ -638,7 +643,7 @@ impl PathBuilder {
     }
 
     /// Add a rounded rectangle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_round_rect(
         &mut self,
         left: f64,
@@ -657,7 +662,7 @@ impl PathBuilder {
     }
 
     /// Build the path.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn build(&self) -> Path {
         Path {
@@ -666,7 +671,7 @@ impl PathBuilder {
     }
 
     /// Reset the builder.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn reset(&mut self) {
         self.inner = RsPathBuilder::new();
     }
@@ -700,14 +705,14 @@ impl Path {
     }
 
     /// Check if the path is empty.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
     /// Get the bounding box.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn get_bounds(&self) -> Rect {
         let b = self.inner.bounds();
@@ -720,7 +725,7 @@ impl Path {
     }
 
     /// Check if a point is inside the path.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn contains(&self, x: f64, y: f64) -> bool {
         self.inner.contains(RsPoint::new(to_f32(x), to_f32(y)))
@@ -732,6 +737,11 @@ impl Path {
 // =============================================================================
 
 /// A drawing surface backed by pixels.
+///
+/// Every method that reaches the rasterizer is declared
+/// `#[napi(catch_unwind)]`: a Rust panic cannot unwind out of the
+/// `extern "C"` napi callback (it would abort the Node process), so it is
+/// caught and rethrown as a JavaScript `Error` instead.
 #[napi]
 pub struct Surface {
     inner: RsSurface,
@@ -743,10 +753,20 @@ impl Surface {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying raster surface could not be
-    /// allocated (e.g. invalid or excessive dimensions).
-    #[napi(constructor)]
+    /// Returns an error if either dimension is not positive, if the surface
+    /// would need more than `i32::MAX` bytes of pixels
+    /// (`width * height * 4`), or if the underlying raster surface could
+    /// not be created.
+    #[napi(constructor, catch_unwind)]
     pub fn new(width: i32, height: i32) -> Result<Self> {
+        let (width, height) = checked_surface_dimensions(width, height).ok_or_else(|| {
+            Error::new(
+                Status::InvalidArg,
+                format!(
+                    "Invalid surface dimensions {width}x{height}: width and height must be positive and width * height * 4 must not exceed {MAX_SURFACE_BYTES} bytes"
+                ),
+            )
+        })?;
         RsSurface::new_raster_n32_premul(width, height)
             .map(|s| Self { inner: s })
             .ok_or_else(|| Error::from_reason("Failed to create surface"))
@@ -767,14 +787,14 @@ impl Surface {
     }
 
     /// Clear the surface with a color.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn clear(&mut self, color: u32) {
         let mut canvas = self.inner.raster_canvas();
         canvas.clear(Color(color));
     }
 
     /// Draw a rectangle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_rect(
@@ -784,7 +804,7 @@ impl Surface {
     }
 
     /// Draw a circle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_circle(&mut self, cx: f64, cy: f64, radius: f64, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_circle(
@@ -795,7 +815,7 @@ impl Surface {
     }
 
     /// Draw an oval inscribed in a rectangle.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_oval(
@@ -805,7 +825,7 @@ impl Surface {
     }
 
     /// Draw a line.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_line(
@@ -816,14 +836,14 @@ impl Surface {
     }
 
     /// Draw a path.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_path(&path.inner, &paint.inner);
     }
 
     /// Draw a point.
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn draw_point(&mut self, x: f64, y: f64, paint: &Paint) {
         let mut canvas = self.inner.raster_canvas();
         canvas.draw_point(RsPoint::new(to_f32(x), to_f32(y)), &paint.inner);
@@ -834,7 +854,7 @@ impl Surface {
     /// The surface stores premultiplied RGBA8888 pixels internally; this
     /// unpremultiplies before returning so callers see straight-alpha RGBA,
     /// as documented.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn get_pixels(&self) -> Buffer {
         let mut pixels = self.inner.pixels().to_vec();
@@ -843,7 +863,7 @@ impl Surface {
     }
 
     /// Get row bytes.
-    #[napi]
+    #[napi(catch_unwind)]
     #[must_use]
     pub fn get_row_bytes(&self) -> u32 {
         u32::try_from(self.inner.row_bytes()).unwrap_or(u32::MAX)
@@ -890,4 +910,79 @@ pub mod colors {
     pub const MAGENTA: u32 = 0xFFFF_00FF;
     #[napi]
     pub const TRANSPARENT: u32 = 0x0000_0000;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RsStyle, checked_surface_dimensions, f32_to_u8_sat, style_from_code};
+
+    /// Mirrors the arithmetic in `Paint::set_alpha` / `Paint::get_alpha`
+    /// without requiring a napi runtime.
+    fn set_alpha_arith(alpha: u32) -> f32 {
+        let clamped = u8::try_from(alpha.min(255)).unwrap_or(u8::MAX);
+        f32::from(clamped) / 255.0
+    }
+
+    fn get_alpha_arith(a: f32) -> u32 {
+        u32::from(f32_to_u8_sat(a * 255.0))
+    }
+
+    #[test]
+    fn set_alpha_round_trip() {
+        assert_eq!(get_alpha_arith(set_alpha_arith(128)), 128);
+        assert_eq!(get_alpha_arith(set_alpha_arith(0)), 0);
+        assert_eq!(get_alpha_arith(set_alpha_arith(255)), 255);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact round-trip through a saturating u8 byte is guaranteed to reproduce exactly 1.0; this is the behavior under test, not a tolerance-worthy comparison"
+    )]
+    fn set_alpha_clamps_above_255() {
+        // Without the clamp, 300 / 255.0 ~= 1.176, which is > 1.0.
+        let clamped = set_alpha_arith(300);
+        assert_eq!(clamped, 1.0);
+        assert_eq!(get_alpha_arith(clamped), 255);
+    }
+
+    #[test]
+    fn surface_dimensions_accepts_ordinary_sizes() {
+        assert_eq!(checked_surface_dimensions(800, 600), Some((800, 600)));
+        assert_eq!(checked_surface_dimensions(1, 1), Some((1, 1)));
+        assert_eq!(
+            checked_surface_dimensions(16384, 16384),
+            Some((16384, 16384))
+        );
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_non_positive() {
+        assert_eq!(checked_surface_dimensions(0, 10), None);
+        assert_eq!(checked_surface_dimensions(10, 0), None);
+        assert_eq!(checked_surface_dimensions(-1, 10), None);
+        assert_eq!(checked_surface_dimensions(10, i32::MIN), None);
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_allocations_over_the_cap() {
+        // Previously reached `vec![0u8; n]`: a capacity-overflow panic
+        // (process abort under napi) or a 40 GB allocation attempt.
+        assert_eq!(checked_surface_dimensions(i32::MAX, i32::MAX), None);
+        assert_eq!(checked_surface_dimensions(100_000, 100_000), None);
+        assert_eq!(checked_surface_dimensions(32768, 32768), None);
+        // 2^29 pixels * 4 = 2^31 bytes, one past the cap.
+        assert_eq!(checked_surface_dimensions(1 << 29, 1), None);
+        assert!(checked_surface_dimensions((1 << 29) - 1, 1).is_some());
+    }
+
+    #[test]
+    fn style_code_mapping_rejects_out_of_range() {
+        assert!(matches!(style_from_code(0), Some(RsStyle::Fill)));
+        assert!(matches!(style_from_code(1), Some(RsStyle::Stroke)));
+        assert!(matches!(style_from_code(2), Some(RsStyle::StrokeAndFill)));
+        // Previously every value >= 2 silently meant stroke-and-fill.
+        assert!(style_from_code(3).is_none());
+        assert!(style_from_code(u32::MAX).is_none());
+    }
 }

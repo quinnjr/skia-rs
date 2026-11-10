@@ -11,6 +11,9 @@ rust-version.workspace = true
 keywords = ["skia", "graphics", "2d", "python", "bindings"]
 categories = ["graphics", "api-bindings"]
 readme = "README.md"
+# A cdylib-only binding distributed through PyPI (maturin), never crates.io
+# (scripts/publish.sh does not list it and release.yml excludes it).
+publish = false
 
 [lib]
 name = "skia_rs"
@@ -22,13 +25,16 @@ crate-type = ["cdylib"]
 doc = false
 
 [features]
-png = []
+default = ["png"]
+# `Surface.save_png`, encoded with skia-rs-codec's PNG encoder.
+png = ["dep:skia-rs-codec"]
 
 [dependencies]
 skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true }
+skia-rs-codec = { workspace = true, optional = true }
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
 
 [build-dependencies]

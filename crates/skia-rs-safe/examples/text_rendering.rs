@@ -199,7 +199,11 @@ fn text_rendering_main() {
         paint.set_style(Style::Fill);
 
         let blob = TextBlob::from_text(
-            "skia-rs v0.1.0 - Pure Rust 2D Graphics",
+            concat!(
+                "skia-rs v",
+                env!("CARGO_PKG_VERSION"),
+                " - Pure Rust 2D Graphics"
+            ),
             &small_font,
             Point::zero(),
         );

@@ -65,9 +65,9 @@ mod wasm;
 #[cfg(target_arch = "wasm32")]
 pub use wasm::*;
 
-// Android support
-#[cfg(target_os = "android")]
-#[cfg_attr(docsrs, doc(cfg(target_os = "android")))]
+// Android-shaped APIs. Compiled on every target: nothing in here binds the
+// NDK yet, and building it on the host is what lets its simulated backend and
+// tests run in CI (see the module docs).
 pub mod android;
 
 /// Convenience prelude for common types.
