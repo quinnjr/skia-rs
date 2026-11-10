@@ -38,15 +38,78 @@ pub struct ClipMask {
 
 impl ClipMask {
     /// Create a new clip mask filled with the given coverage value.
+    ///
+    /// Non-positive dimensions give an empty mask. If `width * height`
+    /// overflows `usize` or the allocation fails, the result is an empty
+    /// `0 x 0` mask (which clips everything) instead of a panic.
     #[must_use]
     pub fn new(width: i32, height: i32, initial_coverage: u8) -> Self {
-        let size = usize::try_from(width * height).unwrap_or(0);
-        Self {
-            width,
-            height,
-            coverage: vec![initial_coverage; size],
-            bounds: IRect::new(0, 0, width, height),
+        let width = width.max(0);
+        let height = height.max(0);
+        let coverage = usize::try_from(width)
+            .ok()
+            .zip(usize::try_from(height).ok())
+            .and_then(|(w, h)| w.checked_mul(h))
+            .and_then(|len| {
+                let mut data = Vec::new();
+                data.try_reserve_exact(len).ok()?;
+                data.resize(len, initial_coverage);
+                Some(data)
+            });
+        coverage.map_or_else(
+            || Self {
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+                bounds: IRect::new(0, 0, 0, 0),
+            },
+            |coverage| Self {
+                width,
+                height,
+                coverage,
+                bounds: IRect::new(0, 0, width, height),
+            },
+        )
+    }
+
+    /// Create a zero-coverage mask spanning `device_bounds`, or an empty
+    /// mask anchored at its top-left corner when the bounds are empty or the
+    /// mask cannot be allocated.
+    fn zeroed_over(device_bounds: &IRect) -> Self {
+        let empty = || {
+            let mut mask = Self::new(0, 0, 0);
+            mask.bounds = IRect::new(
+                device_bounds.left,
+                device_bounds.top,
+                device_bounds.left,
+                device_bounds.top,
+            );
+            mask
+        };
+        if device_bounds.is_empty() {
+            return empty();
         }
+        let (width, height) = (device_bounds.width(), device_bounds.height());
+        let mut mask = Self::new(width, height, 0);
+        if mask.width != width || mask.height != height {
+            return empty();
+        }
+        mask.bounds = *device_bounds;
+        mask
+    }
+
+    /// Row-major index of local pixel (x, y), or `None` when out of range.
+    #[inline]
+    fn index(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return None;
+        }
+        let x = usize::try_from(x).ok()?;
+        let y = usize::try_from(y).ok()?;
+        let width = usize::try_from(self.width).ok()?;
+        // y * width + x < width * height, which was allocated, so this
+        // cannot overflow.
+        Some(y * width + x)
     }
 
     /// Create a clip mask from a rectangle with anti-aliased edges.
@@ -54,81 +117,34 @@ impl ClipMask {
     pub fn from_rect_aa(rect: &Rect, device_bounds: &IRect) -> Self {
         use skia_rs_core::cast::scalar_from_i32;
 
-        let width = device_bounds.width();
-        let height = device_bounds.height();
-        let mut mask = Self::new(width, height, 0);
+        let mut mask = Self::zeroed_over(device_bounds);
 
         // Rasterize the rectangle with sub-pixel coverage
-        let left = rect.left - scalar_from_i32(device_bounds.left);
-        let top = rect.top - scalar_from_i32(device_bounds.top);
-        let right = rect.right - scalar_from_i32(device_bounds.left);
-        let bottom = rect.bottom - scalar_from_i32(device_bounds.top);
-
-        for y in 0..height {
-            for x in 0..width {
-                let px = scalar_from_i32(x);
-                let py = scalar_from_i32(y);
+        for y in 0..mask.height {
+            for x in 0..mask.width {
+                let px = scalar_from_i32(x + mask.bounds.left);
+                let py = scalar_from_i32(y + mask.bounds.top);
 
                 // Calculate coverage for this pixel
-                let coverage = compute_rect_coverage(px, py, left, top, right, bottom);
+                let coverage =
+                    compute_rect_coverage(px, py, rect.left, rect.top, rect.right, rect.bottom);
                 mask.set_coverage(x, y, coverage);
             }
         }
 
-        mask.bounds = *device_bounds;
         mask
     }
 
     /// Create a clip mask from a path with anti-aliased edges.
+    ///
+    /// The path is scan-converted with the same supersampled coverage as an
+    /// anti-aliased fill, so the cost is proportional to the mask size (not
+    /// to a per-sample point-in-path query).
     #[must_use]
     pub fn from_path_aa(path: &Path, device_bounds: &IRect) -> Self {
-        use skia_rs_core::cast::scalar_from_i32;
-
-        let width = device_bounds.width();
-        let height = device_bounds.height();
-        let mut mask = Self::new(width, height, 0);
-
-        // Use supersampling for path coverage (4x4 = 16 samples per pixel).
-        let sample_offsets: [(f32, f32); 16] = [
-            (0.125, 0.125),
-            (0.375, 0.125),
-            (0.625, 0.125),
-            (0.875, 0.125),
-            (0.125, 0.375),
-            (0.375, 0.375),
-            (0.625, 0.375),
-            (0.875, 0.375),
-            (0.125, 0.625),
-            (0.375, 0.625),
-            (0.625, 0.625),
-            (0.875, 0.625),
-            (0.125, 0.875),
-            (0.375, 0.875),
-            (0.625, 0.875),
-            (0.875, 0.875),
-        ];
-
-        for y in 0..height {
-            for x in 0..width {
-                let px = scalar_from_i32(x + device_bounds.left);
-                let py = scalar_from_i32(y + device_bounds.top);
-
-                // Count samples inside the path
-                let mut inside_count: u32 = 0;
-                for (ox, oy) in &sample_offsets {
-                    let sample_x = px + ox;
-                    let sample_y = py + oy;
-                    if path.contains(Point::new(sample_x, sample_y)) {
-                        inside_count += 1;
-                    }
-                }
-
-                let coverage = u8::try_from((inside_count * 255) / 16).unwrap_or(255);
-                mask.set_coverage(x, y, coverage);
-            }
-        }
-
-        mask.bounds = *device_bounds;
+        let mut mask = Self::zeroed_over(device_bounds);
+        let bounds = mask.bounds;
+        crate::raster::rasterize_path_coverage(path, &bounds, &mut mask.coverage);
         mask
     }
 
@@ -136,26 +152,29 @@ impl ClipMask {
     #[inline]
     #[must_use]
     pub fn get_coverage(&self, x: i32, y: i32) -> u8 {
-        if x < 0 || x >= self.width || y < 0 || y >= self.height {
-            return 0;
-        }
-        self.coverage[usize::try_from(y * self.width + x).unwrap_or(0)]
+        self.index(x, y)
+            .and_then(|i| self.coverage.get(i).copied())
+            .unwrap_or(0)
     }
 
     /// Get the coverage value at device coordinates.
     #[inline]
     #[must_use]
     pub fn get_coverage_device(&self, x: i32, y: i32) -> u8 {
-        let lx = x - self.bounds.left;
-        let ly = y - self.bounds.top;
-        self.get_coverage(lx, ly)
+        // Subtract in i64: the device coordinate may be saturated.
+        let lx = i32::try_from(i64::from(x) - i64::from(self.bounds.left));
+        let ly = i32::try_from(i64::from(y) - i64::from(self.bounds.top));
+        match (lx, ly) {
+            (Ok(lx), Ok(ly)) => self.get_coverage(lx, ly),
+            _ => 0,
+        }
     }
 
     /// Set the coverage value at (x, y).
     #[inline]
     pub fn set_coverage(&mut self, x: i32, y: i32, coverage: u8) {
-        if x >= 0 && x < self.width && y >= 0 && y < self.height {
-            self.coverage[usize::try_from(y * self.width + x).unwrap_or(0)] = coverage;
+        if let Some(cell) = self.index(x, y).and_then(|i| self.coverage.get_mut(i)) {
+            *cell = coverage;
         }
     }
 
@@ -212,7 +231,7 @@ impl ClipMask {
                     || dy < intersection.top
                     || dy >= intersection.bottom
                 {
-                    self.coverage[usize::try_from(y * self.width + x).unwrap_or(0)] = 0;
+                    self.set_coverage(x, y, 0);
                 }
             }
         }
@@ -225,7 +244,7 @@ impl ClipMask {
                 let dx = x + self.bounds.left;
                 let dy = y + self.bounds.top;
                 if !rect.contains(dx, dy) {
-                    self.coverage[usize::try_from(y * self.width + x).unwrap_or(0)] = 0;
+                    self.set_coverage(x, y, 0);
                 }
             }
         }
@@ -571,18 +590,56 @@ impl ClipStack {
     pub fn clip_rect_op(&mut self, rect: &Rect, op: super::ClipOp) {
         use super::ClipOp;
         match op {
-            ClipOp::Intersect => self.current.intersect_rect(rect),
+            // Round like `clip_rect` (Skia `rect.round()` for BW clips) so
+            // the stored clip bounds are pixel-aligned and never disagree
+            // with the pixel-center containment test.
+            ClipOp::Intersect => self.clip_rect(rect),
             ClipOp::Difference => self.current.difference_rect(rect),
         }
     }
 
+    /// Bounds an anti-aliased mask needs to cover: the device, restricted to
+    /// the current clip and (if given) the shape being clipped to. Empty
+    /// (anchored at the device origin) when nothing is left.
+    fn mask_bounds(&self, device_bounds: &IRect, shape: Option<&Rect>) -> IRect {
+        let empty = IRect::new(
+            device_bounds.left,
+            device_bounds.top,
+            device_bounds.left,
+            device_bounds.top,
+        );
+        if device_bounds.is_empty() {
+            return empty;
+        }
+        let Some(bounds) = device_bounds.intersect(&self.current.bounds().round_out()) else {
+            return empty;
+        };
+        shape.map_or(bounds, |shape| {
+            bounds.intersect(&shape.round_out()).unwrap_or(empty)
+        })
+    }
+
+    /// Replace the current clip with a plain rectangle, keeping the save
+    /// stack. Used by `Canvas::save_layer`: inside a layer the clip restarts
+    /// at the layer bounds, and the enclosing clip is applied once, when the
+    /// layer is composited on restore.
+    pub(crate) fn replace_current_with_rect(&mut self, rect: &Rect) {
+        self.current = ClipState::Rect(*rect);
+    }
+
     /// Intersect the current clip with a rectangle (anti-aliased).
     pub fn clip_rect_aa(&mut self, rect: &Rect, device_bounds: &IRect) {
-        let mask = ClipMask::from_rect_aa(rect, device_bounds);
+        // Only the part of the device both the current clip and the rect
+        // can reach needs a mask.
+        let bounds = self.mask_bounds(device_bounds, Some(rect));
+        let mask = ClipMask::from_rect_aa(rect, &bounds);
         match &mut self.current {
             ClipState::Rect(r) => {
                 let mut new_mask = mask;
-                new_mask.clip_rect(&r.round_out());
+                // A BW rect clip contains the pixels whose centers it
+                // covers, i.e. its rounded rect. Rounding *out* here would
+                // re-admit a pixel row/column the clip had excluded.
+                new_mask.clip_rect(&r.round());
                 self.current = ClipState::Mask(new_mask);
             }
             ClipState::Region(r) => {
@@ -638,7 +695,8 @@ impl ClipStack {
                     // Subtract ONLY the rect: the existing clip is retained
                     // and coverage inside the rect is zeroed (anti-aliased at
                     // its edges). No pre-intersection with the rect.
-                    let sub = ClipMask::from_rect_aa(rect, device_bounds);
+                    let bounds = self.mask_bounds(device_bounds, Some(rect));
+                    let sub = ClipMask::from_rect_aa(rect, &bounds);
                     self.subtract_coverage(&sub, device_bounds);
                 }
             }
@@ -654,14 +712,13 @@ impl ClipStack {
     fn subtract_coverage(&mut self, sub: &ClipMask, device_bounds: &IRect) {
         use crate::simd::mul_div_255_round;
 
-        let width = device_bounds.width();
-        let height = device_bounds.height();
-        let mut new_mask = ClipMask::new(width, height, 0);
-        new_mask.bounds = *device_bounds;
-        for y in 0..height {
-            for x in 0..width {
-                let dx = x + device_bounds.left;
-                let dy = y + device_bounds.top;
+        // The result can only be non-zero inside the current clip.
+        let bounds = self.mask_bounds(device_bounds, None);
+        let mut new_mask = ClipMask::zeroed_over(&bounds);
+        for y in 0..new_mask.height {
+            for x in 0..new_mask.width {
+                let dx = x + new_mask.bounds.left;
+                let dy = y + new_mask.bounds.top;
                 let cur = self.current.get_coverage(dx, dy);
                 if cur == 0 {
                     continue;
@@ -712,14 +769,27 @@ impl ClipStack {
         }
     }
 
+    /// Mask bounds for an anti-aliased path clip: the path's bounds within
+    /// the current clip, or the whole current clip for inverse fills (whose
+    /// coverage extends beyond the path).
+    fn path_mask_bounds(&self, path: &Path, device_bounds: &IRect) -> IRect {
+        if path.fill_type().is_inverse() {
+            self.mask_bounds(device_bounds, None)
+        } else {
+            self.mask_bounds(device_bounds, Some(&path.bounds()))
+        }
+    }
+
     /// Intersect the current clip with a path.
     pub fn clip_path(&mut self, path: &Path, device_bounds: &IRect, anti_alias: bool) {
         if anti_alias {
-            let mask = ClipMask::from_path_aa(path, device_bounds);
+            let bounds = self.path_mask_bounds(path, device_bounds);
+            let mask = ClipMask::from_path_aa(path, &bounds);
             match &mut self.current {
                 ClipState::Rect(r) => {
                     let mut new_mask = mask;
-                    new_mask.clip_rect(&r.round_out());
+                    // See `clip_rect_aa`: round, never round out.
+                    new_mask.clip_rect(&r.round());
                     self.current = ClipState::Mask(new_mask);
                 }
                 ClipState::Region(r) => {
@@ -752,7 +822,8 @@ impl ClipStack {
                 // Rasterize the ACTUAL path coverage and subtract it from the
                 // existing clip; works in every state combination.
                 if anti_alias {
-                    let sub = ClipMask::from_path_aa(path, device_bounds);
+                    let bounds = self.path_mask_bounds(path, device_bounds);
+                    let sub = ClipMask::from_path_aa(path, &bounds);
                     self.subtract_coverage(&sub, device_bounds);
                 } else {
                     let sub = crate::raster::path_to_region(path, device_bounds);
@@ -1069,5 +1140,137 @@ mod tests {
             !stack.contains(55, 55),
             "Point outside AA rect should be clipped"
         );
+    }
+
+    // ============ Full-code-review regression tests ============
+
+    #[test]
+    fn test_clip_mask_huge_dimensions_fail_cleanly() {
+        // width * height used to be multiplied in i32 (overflow panic, or a
+        // wrapped size followed by an out-of-bounds index).
+        let mask = ClipMask::new(i32::MAX, i32::MAX, 255);
+        assert_eq!((mask.width(), mask.height()), (0, 0));
+        assert_eq!(mask.get_coverage(0, 0), 0);
+        assert_eq!(mask.get_coverage_device(i32::MIN, i32::MAX), 0);
+
+        let huge = IRect::new(0, 0, i32::MAX, i32::MAX);
+        let mask = ClipMask::from_rect_aa(&Rect::new(0.0, 0.0, 10.0, 10.0), &huge);
+        assert_eq!(mask.get_coverage_device(5, 5), 0);
+        assert!(mask.bounds().is_empty());
+
+        // Negative dimensions are empty, not a positive product.
+        let mask = ClipMask::new(-5, -5, 255);
+        assert_eq!((mask.width(), mask.height()), (0, 0));
+    }
+
+    #[test]
+    fn test_aa_clip_on_huge_device_only_masks_the_clipped_area() {
+        // An AA clip on a huge logical device (Null/Recording canvases) must
+        // only build a mask for the area the clip can reach.
+        let huge = IRect::new(0, 0, i32::MAX, i32::MAX);
+        let mut stack = ClipStack::new(&Rect::from(huge));
+        stack.clip_rect_with_op(
+            &Rect::new(10.5, 10.5, 50.0, 50.0),
+            crate::ClipOp::Intersect,
+            &huge,
+            true,
+        );
+        assert!(stack.is_anti_aliased());
+        assert_eq!(stack.bounds(), Rect::new(10.0, 10.0, 50.0, 50.0));
+        assert_eq!(stack.get_coverage(30, 30), 255);
+        let edge = stack.get_coverage(10, 30);
+        assert!(edge > 100 && edge < 155, "edge coverage {edge}");
+        assert_eq!(stack.get_coverage(5, 5), 0);
+        assert_eq!(stack.get_coverage(1_000_000, 1_000_000), 0);
+
+        // AA path clip and AA difference on the same huge device.
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_circle(30.0, 30.0, 10.0);
+        let circle = builder.build();
+        stack.clip_path(&circle, &huge, true);
+        assert_eq!(stack.get_coverage(30, 30), 255);
+        assert_eq!(stack.get_coverage(12, 12), 0);
+        stack.clip_path_with_op(&circle, &huge, crate::ClipOp::Difference, true);
+        assert_eq!(stack.get_coverage(30, 30), 0);
+    }
+
+    #[test]
+    fn test_aa_path_mask_coverage() {
+        // The scan-converted AA mask: full inside, zero outside, partial on
+        // the edge, and the true circle (not a quad-bulged one).
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_circle(50.0, 50.0, 40.0);
+        let path = builder.build();
+        let mask = ClipMask::from_path_aa(&path, &IRect::new(0, 0, 100, 100));
+        assert_eq!(mask.get_coverage(50, 50), 255);
+        assert_eq!(mask.get_coverage(2, 2), 0);
+        // 45-degree direction: pixel (76, 76) lies wholly within radius
+        // 38.2, pixel (79, 79) wholly beyond radius 41.
+        assert_eq!(mask.get_coverage(76, 76), 255);
+        assert_eq!(mask.get_coverage(79, 79), 0);
+        // Left of the circle's leftmost point (x = 10).
+        assert_eq!(mask.get_coverage(9, 50), 0);
+        // Pixel (21, 21) spans radii 39.6..41.0: partially covered.
+        let rim = mask.get_coverage(21, 21);
+        assert!(rim > 0 && rim < 255, "rim coverage {rim}");
+
+        // Inverse fill: complement within the mask bounds.
+        let mut inverse = path;
+        inverse.set_fill_type(skia_rs_path::FillType::InverseWinding);
+        let mask = ClipMask::from_path_aa(&inverse, &IRect::new(0, 0, 100, 100));
+        assert_eq!(mask.get_coverage(50, 50), 0);
+        assert_eq!(mask.get_coverage(2, 2), 255);
+        assert_eq!(mask.get_coverage(99, 99), 255);
+    }
+
+    #[test]
+    fn test_aa_clip_does_not_enlarge_bw_clip() {
+        // A BW clip to (0, 0, 20.4, 20.4) excludes pixel column/row 20
+        // (center 20.5). Intersecting with a larger AA clip afterwards must
+        // not re-admit it.
+        let device_bounds = IRect::new(0, 0, 100, 100);
+        for use_path in [false, true] {
+            let mut stack = ClipStack::new(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+            stack.clip_rect_with_op(
+                &Rect::new(0.0, 0.0, 20.4, 20.4),
+                crate::ClipOp::Intersect,
+                &device_bounds,
+                false,
+            );
+            assert_eq!(stack.get_coverage(19, 5), 255);
+            assert_eq!(stack.get_coverage(20, 5), 0);
+            // BW clip bounds are pixel aligned.
+            assert_eq!(stack.bounds(), Rect::new(0.0, 0.0, 20.0, 20.0));
+
+            let big = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+            if use_path {
+                let mut builder = skia_rs_path::PathBuilder::new();
+                builder.add_rect(&big);
+                stack.clip_path(&builder.build(), &device_bounds, true);
+            } else {
+                stack.clip_rect_aa(&big, &device_bounds);
+            }
+            assert_eq!(stack.get_coverage(19, 5), 255, "path={use_path}");
+            assert_eq!(stack.get_coverage(20, 5), 0, "path={use_path}");
+            assert_eq!(stack.get_coverage(5, 20), 0, "path={use_path}");
+        }
+    }
+
+    #[test]
+    fn test_bw_clip_rect_op_rounds_to_pixel_centers() {
+        // clip_rect_with_op(non-AA) must behave like clip_rect: 20.6 rounds
+        // to 21 (pixel 20 in), 20.4 rounds to 20 (pixel 20 out).
+        let device_bounds = IRect::new(0, 0, 100, 100);
+        let mut stack = ClipStack::new(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+        stack.clip_rect_with_op(
+            &Rect::new(0.0, 0.0, 20.6, 20.4),
+            crate::ClipOp::Intersect,
+            &device_bounds,
+            false,
+        );
+        assert_eq!(stack.bounds(), Rect::new(0.0, 0.0, 21.0, 20.0));
+        assert!(stack.contains(20, 19));
+        assert!(!stack.contains(21, 19));
+        assert!(!stack.contains(20, 20));
     }
 }

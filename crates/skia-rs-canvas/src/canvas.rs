@@ -333,6 +333,13 @@ impl<'a> Canvas<'a> {
 
             let (w, h) = (device_rect.width().max(0), device_rect.height().max(0));
             let buffer = PixelBuffer::new(w, h);
+            // Inside the layer the clip restarts at the layer bounds (the
+            // new device's clip in SkCanvas::internalSaveLayer). The
+            // enclosing clip — already saved above — is applied exactly
+            // once, when the layer is composited on restore; applying it to
+            // the draws into the layer as well would square its AA coverage.
+            self.clip_stack
+                .replace_current_with_rect(&Rect::from(device_rect));
             // INIT_WITH_PREVIOUS is left unimplemented here — the buffer is
             // left fully transparent. Pre-seeding from the parent is left
             // as a follow-up because it requires reading back and mapping
@@ -354,32 +361,36 @@ impl<'a> Canvas<'a> {
     ///
     /// If the top entry of the layer stack was pushed at the current save
     /// count, the layer is popped and composited onto its parent target
-    /// (the next layer below, or the base backing) before the matrix/clip
-    /// stacks are popped.
+    /// (the next layer below, or the base backing) through the clip that
+    /// was current before the matching [`save_layer`](Self::save_layer).
     ///
-    /// # Panics
-    ///
-    /// Never panics in practice: `should_pop_layer` is only true when
-    /// `layer_stack` is non-empty.
     pub fn restore(&mut self) {
         if self.save_count <= 1 {
             return;
         }
 
-        // If the top layer was pushed at this save count, composite it
-        // back onto its parent before popping save state.
-        let should_pop_layer = self
+        // If the top layer was pushed at this save count, pop it now and
+        // composite it once the save state has been restored.
+        let layer = if self
             .layer_stack
             .last()
-            .is_some_and(|l| l.save_count_when_pushed == self.save_count);
-        if should_pop_layer {
-            let layer = self.layer_stack.pop().unwrap();
-            self.composite_layer(layer);
-        }
+            .is_some_and(|l| l.save_count_when_pushed == self.save_count)
+        {
+            self.layer_stack.pop()
+        } else {
+            None
+        };
 
         self.matrix_stack.pop();
         self.clip_stack.restore();
         self.save_count -= 1;
+
+        // SkCanvas::internalRestore: the layer is drawn back through the
+        // clip that was in effect *before* the saveLayer — never through
+        // clips made inside the layer, which only shaped the layer contents.
+        if let Some(layer) = layer {
+            self.composite_layer(layer);
+        }
 
         if let Backing::Recording(commands) = &mut self.backing {
             commands.push(DrawCommand::Restore);
@@ -389,7 +400,8 @@ impl<'a> Canvas<'a> {
     /// Composite a popped [`Layer`] back onto the enclosing target (the
     /// next layer below, or the base [`Backing::Raster`] buffer).
     ///
-    /// The composite goes **through the current clip** (per-pixel coverage)
+    /// The composite goes **through the current clip** (per-pixel coverage;
+    /// [`restore`](Self::restore) has already popped back to the enclosing clip)
     /// and applies the layer paint's alpha, blend mode, and color filter.
     /// (An image filter, if present, is not yet applied here.)
     fn composite_layer(&mut self, layer: Layer) {
@@ -467,13 +479,13 @@ impl<'a> Canvas<'a> {
                     src = skia_rs_core::premultiply_color(clamped.to_color());
                 }
 
-                // Scale all four premultiplied channels by paint alpha and
-                // the clip coverage.
-                let scale = layer_alpha * (f32::from(clip_cov) / 255.0);
-                let s = |v: u8| skia_rs_core::cast::f32_to_u8_sat(f32::from(v) * scale);
+                // Paint alpha scales all four premultiplied channels; the
+                // clip coverage is applied by the blend (a lerp toward the
+                // destination for modes where coverage is not alpha).
+                let s = |v: u8| skia_rs_core::cast::f32_to_u8_sat(f32::from(v) * layer_alpha);
                 let src =
                     Color::from_argb(s(src.alpha()), s(src.red()), s(src.green()), s(src.blue()));
-                target.blend_pixel(dx - tox, dy - toy, src, blend_mode);
+                target.blend_pixel_cov(dx - tox, dy - toy, src, clip_cov, blend_mode);
             }
         }
     }
@@ -1828,21 +1840,25 @@ impl Canvas<'_> {
                     } else {
                         src_color.premul()
                     };
-                    // Apply paint alpha once and the clip coverage, both on
-                    // the premultiplied color.
-                    let scale = alpha * (f32::from(clip_cov) / 255.0);
-                    let to_byte = |v: f32| skia_rs_core::cast::f32_to_u8_sat(v * scale * 255.0);
+                    // Apply paint alpha once on the premultiplied color. A
+                    // premul-tagged image may still carry channels above
+                    // its alpha; clamp so the pipeline invariant holds.
+                    let to_byte = |v: f32| skia_rs_core::cast::f32_to_u8_sat(v * alpha * 255.0);
+                    let a = to_byte(premul4.a);
                     let color = Color::from_argb(
-                        to_byte(premul4.a),
-                        to_byte(premul4.r),
-                        to_byte(premul4.g),
-                        to_byte(premul4.b),
+                        a,
+                        to_byte(premul4.r).min(a),
+                        to_byte(premul4.g).min(a),
+                        to_byte(premul4.b).min(a),
                     );
 
-                    buffer.blend_pixel(
+                    // The clip coverage goes through the blend (lerp for
+                    // modes where coverage is not alpha).
+                    buffer.blend_pixel_cov(
                         dst_x - buf_offset_x,
                         dst_y - buf_offset_y,
                         color,
+                        clip_cov,
                         blend_mode,
                     );
                 }
@@ -2092,7 +2108,6 @@ impl Canvas<'_> {
         paint: &Paint,
     ) {
         use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
-        use skia_rs_core::mul_div_255_round;
 
         // The clip stack lives in a disjoint field; query it while holding
         // the mutable buffer borrow below.
@@ -2112,39 +2127,76 @@ impl Canvas<'_> {
         let blend_mode = paint.blend_mode();
         let paint_alpha = paint.alpha().clamp(0.0, 1.0);
 
-        // Vertex colors (or the paint color), modulated by paint alpha.
+        // Vertex colors are modulated by the paint alpha. Without vertex
+        // colors the paint color is used as is: it already carries the paint
+        // alpha, so modulating it again would square the alpha.
         let default_color = paint.color32().to_color4f();
         let modulate =
             |c: skia_rs_core::Color4f| skia_rs_core::Color4f::new(c.r, c.g, c.b, c.a * paint_alpha);
-        let col0 = modulate(c0.map_or(default_color, |c| c.to_color4f()));
-        let col1 = modulate(c1.map_or(default_color, |c| c.to_color4f()));
-        let col2 = modulate(c2.map_or(default_color, |c| c.to_color4f()));
+        let col0 = c0.map_or(default_color, |c| modulate(c.to_color4f()));
+        let col1 = c1.map_or(default_color, |c| modulate(c.to_color4f()));
+        let col2 = c2.map_or(default_color, |c| modulate(c.to_color4f()));
         let uniform = c0 == c1 && c1 == c2;
         let uniform_color = skia_rs_core::premultiply_color(col0.to_color());
 
-        // Bounding box.
-        let min_x = floor_to_i32(p0.x.min(p1.x).min(p2.x));
-        let max_x = ceil_to_i32(p0.x.max(p1.x).max(p2.x));
-        let min_y = floor_to_i32(p0.y.min(p1.y).min(p2.y));
-        let max_y = ceil_to_i32(p0.y.max(p1.y).max(p2.y));
+        // Non-finite vertices cannot be rasterized (and NaN would pass every
+        // "outside" comparison below).
+        if ![p0, p1, p2]
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+        {
+            return;
+        }
 
-        let denom = (p1.y - p2.y).mul_add(p0.x - p2.x, (p2.x - p1.x) * (p0.y - p2.y));
-        if denom.abs() < 1e-7 {
+        // Signed doubled area; its sign orients the edge functions so that
+        // "inside" is always positive.
+        let area = edge_function(p0, p1, p2);
+        if area.abs() < 1e-7 {
             return; // degenerate triangle
         }
+        let sign = if area < 0.0 { -1.0 } else { 1.0 };
+        let area = area * sign;
+
+        // Bounding box, clamped to the clip and the target buffer: the loop
+        // is bounded by the surface, never by the triangle.
+        let buffer_rect = IRect::new(
+            buf_offset_x,
+            buf_offset_y,
+            buf_offset_x.saturating_add(buffer.width.max(0)),
+            buf_offset_y.saturating_add(buffer.height.max(0)),
+        );
+        let Some(visible) = clip_stack.bounds().round_out().intersect(&buffer_rect) else {
+            return;
+        };
+        let min_x = floor_to_i32(p0.x.min(p1.x).min(p2.x)).max(visible.left);
+        let max_x = ceil_to_i32(p0.x.max(p1.x).max(p2.x)).min(visible.right);
+        let min_y = floor_to_i32(p0.y.min(p1.y).min(p2.y)).max(visible.top);
+        let max_y = ceil_to_i32(p0.y.max(p1.y).max(p2.y)).min(visible.bottom);
+
+        // Each edge with the vertex it is opposite to (its barycentric
+        // weight), and whether it owns pixel centers lying exactly on it
+        // (top-left fill rule), so triangles sharing an edge never both
+        // draw — or both skip — a pixel.
+        let edges = [(p1, p2), (p2, p0), (p0, p1)].map(|(a, b)| (a, b, owns_edge(a, b, sign)));
 
         for y in min_y..max_y {
             for x in min_x..max_x {
-                let px = scalar_from_i32(x) + 0.5;
-                let py = scalar_from_i32(y) + 0.5;
+                let center = Point::new(scalar_from_i32(x) + 0.5, scalar_from_i32(y) + 0.5);
 
-                // Barycentric coordinates at the pixel center.
-                let w0 = (p1.y - p2.y).mul_add(px - p2.x, (p2.x - p1.x) * (py - p2.y)) / denom;
-                let w1 = (p2.y - p0.y).mul_add(px - p2.x, (p0.x - p2.x) * (py - p2.y)) / denom;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                let mut weights = [0.0f32; 3];
+                let mut inside = true;
+                for (w, &(a, b, owns)) in weights.iter_mut().zip(&edges) {
+                    let e = edge_function(a, b, center) * sign;
+                    if e < 0.0 || (e == 0.0 && !owns) {
+                        inside = false;
+                        break;
+                    }
+                    *w = e / area;
+                }
+                if !inside {
                     continue;
                 }
+                let [w0, w1, w2] = weights;
 
                 // Per-pixel clip.
                 let clip_cov = clip_stack.get_coverage(x, y);
@@ -2152,7 +2204,7 @@ impl Canvas<'_> {
                     continue;
                 }
 
-                let mut color = if uniform {
+                let color = if uniform {
                     uniform_color
                 } else {
                     let r = col0.r.mul_add(w0, col1.r.mul_add(w1, col2.r * w2));
@@ -2170,17 +2222,13 @@ impl Canvas<'_> {
                     )
                 };
 
-                if clip_cov < 255 {
-                    let s = |v: u8| mul_div_255_round(u32::from(v), u32::from(clip_cov));
-                    color = Color::from_argb(
-                        s(color.alpha()),
-                        s(color.red()),
-                        s(color.green()),
-                        s(color.blue()),
-                    );
-                }
-
-                buffer.blend_pixel(x - buf_offset_x, y - buf_offset_y, color, blend_mode);
+                buffer.blend_pixel_cov(
+                    x - buf_offset_x,
+                    y - buf_offset_y,
+                    color,
+                    clip_cov,
+                    blend_mode,
+                );
             }
         }
     }
@@ -2227,6 +2275,31 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+/// Signed doubled area of triangle (`a`, `b`, `p`): the edge function of the
+/// directed edge `a -> b` evaluated at `p`.
+///
+/// The endpoints are put in a canonical order before evaluating, so the two
+/// triangles sharing an edge compute bit-identical magnitudes (with opposite
+/// signs) and agree exactly on which pixel centers lie on the edge.
+fn edge_function(a: Point, b: Point, p: Point) -> Scalar {
+    let raw = |a: Point, b: Point| (b.x - a.x).mul_add(p.y - a.y, -((b.y - a.y) * (p.x - a.x)));
+    if (a.x, a.y) <= (b.x, b.y) {
+        raw(a, b)
+    } else {
+        -raw(b, a)
+    }
+}
+
+/// Top-left fill rule: whether the directed edge `a -> b` of a triangle
+/// whose inside is on the positive side of `sign * edge_function` owns the
+/// pixel centers lying exactly on it. Left edges (interior toward +x) and
+/// top edges (horizontal, interior toward +y) do.
+fn owns_edge(a: Point, b: Point, sign: Scalar) -> bool {
+    let toward_x = -(b.y - a.y) * sign;
+    let toward_y = (b.x - a.x) * sign;
+    toward_x > 0.0 || (toward_x == 0.0 && toward_y > 0.0)
 }
 
 /// Vertex drawing mode.
@@ -2682,11 +2755,24 @@ mod tests {
         let clip_rect = Rect::from_xywh(10.5, 10.5, 50.0, 50.0);
         c.clip_rect(&clip_rect, ClipOp::Intersect, true);
 
-        // The clip stack should now be AA (though we can't easily verify the
-        // exact coverage values without reaching into internals, we can at
-        // least verify the canvas doesn't crash and maintains state correctly).
         let clip_bounds = c.clip_bounds();
         assert!(clip_bounds.contains(Point::new(30.0, 30.0)));
+        assert!(c.clip_stack.is_anti_aliased());
+
+        // Fill everything: the interior is opaque, the half-covered edge
+        // column/row is ~50%, and outside the clip nothing is drawn.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        c.draw_rect(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0), &paint);
+        drop(c);
+        assert_eq!(buffer.get_pixel(30, 30).unwrap().alpha(), 255);
+        let left = buffer.get_pixel(10, 30).unwrap().alpha();
+        assert!((110..=145).contains(&left), "left edge alpha {left}");
+        let bottom = buffer.get_pixel(30, 60).unwrap().alpha();
+        assert!((110..=145).contains(&bottom), "bottom edge alpha {bottom}");
+        assert_eq!(buffer.get_pixel(9, 30).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(61, 30).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().alpha(), 0);
     }
 
     #[test]
@@ -3292,12 +3378,17 @@ mod tests {
             "Expected red contribution in first triangle"
         );
 
-        // Second triangle (1,2,3): green, blue, yellow
+        // Second triangle (1,2,3): green, blue, yellow. (45, 45) sits next
+        // to the yellow vertex (weight ~0.78), so it must be yellow: strong
+        // red AND green, little blue.
         let c1 = buffer.get_pixel(45, 45).unwrap();
         assert!(
-            c1.green() > 100 || c1.red() > 100,
-            "Expected yellow-ish in second triangle"
+            c1.red() > 150 && c1.green() > 150 && c1.blue() < 80,
+            "Expected yellow in second triangle, got {c1:?}"
         );
+        // Outside the strip's square: untouched black background.
+        let outside = buffer.get_pixel(60, 60).unwrap();
+        assert_eq!((outside.red(), outside.green(), outside.blue()), (0, 0, 0));
     }
 
     #[test]
@@ -3446,14 +3537,35 @@ mod tests {
         assert_eq!(pixel.blue(), 100);
     }
 
+    /// A `w x h` premultiplied RGBA image whose pixel (x, y) is
+    /// `(x * 20, y * 20, 100, 255)`, so every sampled position is
+    /// identifiable.
+    #[cfg(feature = "codec")]
+    fn coordinate_image(w: u8, h: u8) -> skia_rs_codec::Image {
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[x * 20, y * 20, 100, 255]);
+            }
+        }
+        let info = skia_rs_codec::ImageInfo::new(
+            i32::from(w),
+            i32::from(h),
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        skia_rs_codec::Image::from_raster_data_owned(info, pixels, usize::from(w) * 4).unwrap()
+    }
+
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_image_lattice_single_cell() {
-        // Lattice with one division in each axis creates a 2x2 grid of cells
-        let mut buffer = PixelBuffer::new(40, 40);
+        // One division per axis: a 2x2 grid of cells, scaled 10x10 -> 40x40
+        // (4x). Every destination pixel must sample source pixel (x/4, y/4).
+        let mut buffer = PixelBuffer::new(50, 50);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(10, 10, 0xFF_FF0000).unwrap();
+        let image = coordinate_image(10, 10);
         let lattice = ImageLattice::new(vec![5], vec![5]);
         canvas.draw_image_lattice(
             &image,
@@ -3462,19 +3574,36 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        drop(canvas);
 
-        // Should draw something without panicking
+        for &(x, y) in &[(1, 1), (18, 6), (22, 6), (6, 22), (38, 38), (21, 19)] {
+            let p = buffer.get_pixel(x, y).unwrap();
+            let (sx, sy) = (u8::try_from(x / 4).unwrap(), u8::try_from(y / 4).unwrap());
+            assert_eq!(
+                (p.red(), p.green(), p.blue(), p.alpha()),
+                (sx * 20, sy * 20, 100, 255),
+                "dst ({x}, {y})"
+            );
+        }
+        // Nothing outside the destination rect.
+        assert_eq!(buffer.get_pixel(41, 20).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(20, 41).unwrap().alpha(), 0);
     }
 
     #[test]
     #[cfg(feature = "codec")]
-    fn test_draw_image_lattice_empty_divs() {
-        // Lattice with no divs = single cell = full image
+    fn test_draw_image_lattice_transparent_cell_is_skipped() {
         let mut buffer = PixelBuffer::new(40, 40);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(10, 10, 0xFF_00FF00).unwrap();
-        let lattice = ImageLattice::new(vec![], vec![]);
+        let image = coordinate_image(10, 10);
+        let mut lattice = ImageLattice::new(vec![5], vec![5]);
+        lattice.rect_types = Some(vec![
+            LatticeRectType::Transparent,
+            LatticeRectType::Default,
+            LatticeRectType::Default,
+            LatticeRectType::Default,
+        ]);
         canvas.draw_image_lattice(
             &image,
             &lattice,
@@ -3482,18 +3611,50 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        drop(canvas);
 
-        // Should behave like draw_image_rect
+        // Top-left cell skipped, the other three drawn.
+        assert_eq!(buffer.get_pixel(10, 10).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(30, 10).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(10, 30).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(30, 30).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_lattice_empty_divs() {
+        // Lattice with no divs = single cell = full image, i.e. exactly
+        // what draw_image_rect produces.
+        let image = coordinate_image(10, 10);
+        let dst = Rect::from_xywh(4.0, 4.0, 30.0, 20.0);
+
+        let mut via_lattice = PixelBuffer::new(40, 40);
+        Canvas::new_raster(&mut via_lattice).draw_image_lattice(
+            &image,
+            &ImageLattice::new(vec![], vec![]),
+            &dst,
+            FilterMode::Nearest,
+            None,
+        );
+        let mut via_rect = PixelBuffer::new(40, 40);
+        Canvas::new_raster(&mut via_rect).draw_image_rect(&image, None, &dst, None);
+
+        assert_eq!(via_lattice.pixels, via_rect.pixels);
+        // And it actually drew: dst (19, 14) samples source (5, 5).
+        let p = via_lattice.get_pixel(19, 14).unwrap();
+        assert_eq!((p.red(), p.green(), p.alpha()), (100, 100, 255));
+        assert_eq!(via_lattice.get_pixel(2, 2).unwrap().alpha(), 0);
     }
 
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_atlas_empty() {
-        // Empty xforms/sprites should be a no-op
+        // Empty xforms/sprites is a no-op: no pixel is touched and the
+        // save count is balanced.
         let mut buffer = PixelBuffer::new(10, 10);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(100, 100, 0xFF_0000FF).unwrap();
+        let image = coordinate_image(10, 10);
         canvas.draw_atlas(
             &image,
             &[],
@@ -3503,20 +3664,22 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
-
-        // Should not panic
+        assert_eq!(canvas.save_count(), 1);
+        drop(canvas);
+        assert!(buffer.pixels.iter().all(|&b| b == 0));
     }
 
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_atlas_single_sprite() {
-        // Single sprite with translation
-        let mut buffer = PixelBuffer::new(100, 100);
+        // Sprite = atlas sub-rect (2..6, 4..8), placed with its origin at
+        // (10, 10) by the RSXform's translation.
+        let mut buffer = PixelBuffer::new(40, 40);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(100, 100, 0xFF_FFFF00).unwrap();
+        let image = coordinate_image(10, 10);
         let xforms = [RSXform::from_scale_translate(1.0, 10.0, 10.0)];
-        let sprites = [Rect::from_xywh(0.0, 0.0, 10.0, 10.0)];
+        let sprites = [Rect::new(2.0, 4.0, 6.0, 8.0)];
 
         canvas.draw_atlas(
             &image,
@@ -3527,8 +3690,331 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        assert_eq!(canvas.save_count(), 1);
+        assert!(canvas.total_matrix().is_identity());
+        drop(canvas);
 
-        // Should draw sprite at (10, 10) without panicking
+        // Device (10 + i, 10 + j) shows atlas pixel (2 + i, 4 + j).
+        for &(i, j) in &[(0u8, 0u8), (3, 0), (0, 3), (3, 3), (1, 2)] {
+            let p = buffer
+                .get_pixel(10 + i32::from(i), 10 + i32::from(j))
+                .unwrap();
+            assert_eq!(
+                (p.red(), p.green(), p.blue(), p.alpha()),
+                ((2 + i) * 20, (4 + j) * 20, 100, 255),
+                "sprite texel ({i}, {j})"
+            );
+        }
+        // Exactly the 4x4 sprite was drawn.
+        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        assert_eq!(drawn, 16);
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_with_channels_above_alpha_does_not_overflow() {
+        // A premul-tagged image whose color channels exceed alpha used to
+        // overflow the SrcOver byte add. It must clamp to the invariant.
+        let info = skia_rs_codec::ImageInfo::new(
+            2,
+            2,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let pixels = [255u8, 255, 255, 10].repeat(4);
+        let image = skia_rs_codec::Image::from_raster_data_owned(info, pixels, 8).unwrap();
+
+        let mut buffer = PixelBuffer::new(4, 4);
+        buffer.clear(Color::WHITE);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.draw_image(&image, 1.0, 1.0, None);
+        drop(canvas);
+
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!(
+            (p.red(), p.green(), p.blue(), p.alpha()),
+            (255, 255, 255, 255)
+        );
+        // Over transparent, the stored pixel obeys r,g,b <= a.
+        let mut buffer = PixelBuffer::new(4, 4);
+        Canvas::new_raster(&mut buffer).draw_image(&image, 1.0, 1.0, None);
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue(), p.alpha()), (10, 10, 10, 10));
+    }
+
+    // =========================================================================
+    // Full-code-review regression tests
+    // =========================================================================
+
+    #[test]
+    fn test_fractional_bw_clip_keeps_last_pixel_row_and_column() {
+        // Non-AA clip rects round to nearest: 20.6 -> 21 keeps pixel 20
+        // (center 20.5), 20.4 -> 20 drops it. Solid fills used to truncate
+        // the clip and lose row/column 20; shader fills did not.
+        let mut solid = Paint::new();
+        solid.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut shaded = Paint::new();
+        shaded.set_shader(Some(skia_rs_paint::shader::shaders::linear_gradient(
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            vec![
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+            ],
+            None,
+            skia_rs_paint::shader::TileMode::Clamp,
+        )));
+
+        for paint in [&solid, &shaded] {
+            let mut buffer = PixelBuffer::new(40, 40);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(&Rect::new(0.0, 0.0, 20.6, 20.4), ClipOp::Intersect, false);
+            assert_eq!(canvas.clip_bounds(), Rect::new(0.0, 0.0, 21.0, 20.0));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 40.0, 40.0), paint);
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(20, 19).unwrap().red(), 255, "column 20");
+            assert_eq!(buffer.get_pixel(21, 19).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(20, 20).unwrap().alpha(), 0, "row 20");
+            assert_eq!(buffer.get_pixel(5, 19).unwrap().red(), 255);
+        }
+    }
+
+    #[test]
+    fn test_clear_through_aa_clip_keeps_destination_under_partial_coverage() {
+        // clear() is drawColor(kSrc): through a half-covered AA clip edge
+        // it must mix with the destination, not punch a translucent hole.
+        let mut buffer = PixelBuffer::new(20, 20);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(&Rect::new(4.5, 0.0, 20.0, 20.0), ClipOp::Intersect, true);
+        canvas.clear(Color::from_argb(255, 255, 0, 0));
+        drop(canvas);
+
+        let edge = buffer.get_pixel(4, 10).unwrap();
+        assert_eq!(edge.alpha(), 255, "{edge:?}");
+        assert!((120..=135).contains(&edge.red()), "{edge:?}");
+        assert!((120..=135).contains(&edge.blue()), "{edge:?}");
+        let inside = buffer.get_pixel(10, 10).unwrap();
+        assert_eq!((inside.red(), inside.blue()), (255, 0));
+        let outside = buffer.get_pixel(2, 10).unwrap();
+        assert_eq!((outside.red(), outside.blue()), (0, 255));
+    }
+
+    #[test]
+    fn test_layer_applies_enclosing_aa_clip_exactly_once() {
+        // The clip in effect at save_layer is applied when the layer is
+        // composited — not also to the draws into the layer, which would
+        // square the coverage (50% -> 25%).
+        let mut buffer = PixelBuffer::new(20, 20);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(&Rect::new(4.5, 0.0, 20.0, 20.0), ClipOp::Intersect, true);
+        canvas.save_layer(&SaveLayerRec::default());
+        canvas.draw_color(
+            Color::from_argb(255, 255, 0, 0),
+            skia_rs_paint::BlendMode::SrcOver,
+        );
+        canvas.restore();
+        drop(canvas);
+
+        let edge = buffer.get_pixel(4, 10).unwrap().alpha();
+        assert!((120..=135).contains(&edge), "edge alpha {edge}");
+        assert_eq!(buffer.get_pixel(10, 10).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(3, 10).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_layer_composites_through_outer_clip_not_inner_clip() {
+        // A clip made *inside* a layer shapes the layer contents only. The
+        // composite covers the whole layer through the enclosing clip, so a
+        // Src layer replaces everything under the layer — also outside the
+        // inner clip, where the layer is transparent.
+        let mut buffer = PixelBuffer::new(20, 20);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 12.0, 20.0),
+            ClipOp::Intersect,
+            false,
+        );
+
+        let mut layer_paint = Paint::new();
+        layer_paint.set_blend_mode(skia_rs_paint::BlendMode::Src);
+        let rec = SaveLayerRec {
+            bounds: None,
+            paint: Some(&layer_paint),
+            flags: SaveLayerFlags::NONE,
+        };
+        canvas.save_layer(&rec);
+        // Inside the layer the clip restarts at the layer bounds.
+        assert_eq!(canvas.clip_bounds(), Rect::from_xywh(0.0, 0.0, 12.0, 20.0));
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 5.0, 5.0),
+            ClipOp::Intersect,
+            false,
+        );
+        let mut red = Paint::new();
+        red.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 20.0, 20.0), &red);
+        canvas.restore();
+        // The outer clip is back after restore.
+        assert_eq!(canvas.clip_bounds(), Rect::from_xywh(0.0, 0.0, 12.0, 20.0));
+        drop(canvas);
+
+        // Inner clip area: red.
+        let p = buffer.get_pixel(2, 2).unwrap();
+        assert_eq!((p.red(), p.blue(), p.alpha()), (255, 0, 255));
+        // Inside the layer, outside the inner clip: replaced by transparent.
+        assert_eq!(buffer.get_pixel(8, 10).unwrap().alpha(), 0);
+        // Outside the enclosing clip: untouched blue.
+        let p = buffer.get_pixel(15, 10).unwrap();
+        assert_eq!((p.blue(), p.alpha()), (255, 255));
+    }
+
+    #[test]
+    fn test_draw_vertices_shared_edges_are_drawn_exactly_once() {
+        // Two translucent triangles forming a quad (the draw_patch cell
+        // layout). Every pixel of the quad must be blended exactly once:
+        // no double-blended diagonal seam, no gap.
+        let mut buffer = PixelBuffer::new(14, 14);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 255, 255));
+        let (tl, tr, br, bl) = (
+            Point::new(2.0, 2.0),
+            Point::new(12.0, 2.0),
+            Point::new(12.0, 12.0),
+            Point::new(2.0, 12.0),
+        );
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[tl, tr, br, tl, br, bl],
+            None,
+            &paint,
+        );
+        drop(canvas);
+
+        for y in 0..14 {
+            for x in 0..14 {
+                let expected = if (2..12).contains(&x) && (2..12).contains(&y) {
+                    128
+                } else {
+                    0
+                };
+                assert_eq!(
+                    buffer.get_pixel(x, y).unwrap().alpha(),
+                    expected,
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_draw_vertices_huge_and_non_finite_triangles_are_bounded() {
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(16, 16);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+
+        // A triangle 1e9 pixels across: only the 16x16 surface is scanned.
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[
+                Point::new(-10.0, -10.0),
+                Point::new(1e9, -10.0),
+                Point::new(-10.0, 1e9),
+            ],
+            None,
+            &paint,
+        );
+        // A NaN vertex draws nothing (it used to fill the bounding box of
+        // the other two vertices).
+        let mut green = Paint::new();
+        green.set_color32(Color::from_argb(255, 0, 255, 0));
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[
+                Point::new(0.0, 0.0),
+                Point::new(16.0, 16.0),
+                Point::new(f32::NAN, 3.0),
+            ],
+            None,
+            &green,
+        );
+        drop(canvas);
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        for &(x, y) in &[(0, 0), (15, 15), (8, 3)] {
+            let p = buffer.get_pixel(x, y).unwrap();
+            assert_eq!((p.red(), p.green(), p.alpha()), (255, 0, 255), "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn test_huge_draws_through_canvas_are_bounded() {
+        // Canvas-level versions of the unbounded-loop scenarios: "infinite"
+        // rects, a zoomed AA circle and a huge clip under rotation.
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(32, 32);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_rect(&Rect::new(f32::MIN, f32::MIN, f32::MAX, f32::MAX), &paint);
+
+        canvas.save();
+        canvas.rotate(30.0);
+        canvas.clip_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), ClipOp::Intersect, false);
+        canvas.restore();
+
+        canvas.save();
+        canvas.scale(1000.0, 1000.0);
+        let mut green = Paint::new();
+        green.set_color32(Color::from_argb(255, 0, 255, 0));
+        green.set_anti_alias(true);
+        canvas.draw_circle(Point::new(0.0, 0.0), 1000.0, &green);
+        canvas.restore();
+        drop(canvas);
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let p = buffer.get_pixel(16, 16).unwrap();
+        assert_eq!((p.red(), p.green(), p.alpha()), (0, 255, 255));
+    }
+
+    #[test]
+    fn test_aa_clip_on_huge_null_canvas_does_not_panic() {
+        // AA clips used to allocate (and index) a full-device mask with
+        // i32 `width * height`: a panic on large Null/Recording canvases.
+        let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+        canvas.clip_rect(&Rect::new(10.5, 10.5, 50.0, 50.0), ClipOp::Intersect, true);
+        assert_eq!(canvas.clip_bounds(), Rect::new(10.0, 10.0, 50.0, 50.0));
+        assert!(!canvas.quick_reject(&Rect::from_xywh(20.0, 20.0, 5.0, 5.0)));
+        assert!(canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+
+        let mut cmds = Vec::new();
+        let mut rec = Canvas::new_recording(&mut cmds, 60_000, 60_000);
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_circle(30_000.0, 30_000.0, 20.0);
+        rec.clip_path(&builder.build(), ClipOp::Intersect, true);
+        assert!(!rec.quick_reject(&Rect::from_xywh(29_990.0, 29_990.0, 20.0, 20.0)));
+        assert!(rec.quick_reject(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn test_round_rect_corner_is_circular() {
+        // Corner radius 40 centered (50, 50): the corner arc is a true
+        // quarter circle, not the quad bulge (which reaches 1.06 r).
+        let mut buffer = PixelBuffer::new(120, 120);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_round_rect(&Rect::new(10.0, 10.0, 110.0, 110.0), 40.0, 40.0, &paint);
+        drop(canvas);
+        // Along the corner diagonal: distance 38.9 from the corner center
+        // is inside, 41.7 is outside (the quad bulge would fill out to 42.4).
+        assert_eq!(buffer.get_pixel(22, 22).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(20, 20).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(60, 60).unwrap().alpha(), 255);
     }
 
     // =========================================================================

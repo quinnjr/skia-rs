@@ -48,16 +48,39 @@ pub struct PixelBuffer {
 
 impl PixelBuffer {
     /// Create a new pixel buffer.
+    ///
+    /// Never panics or aborts: if the byte size overflows `usize` or the
+    /// allocation fails (see [`try_new`](Self::try_new)), an empty `0 x 0`
+    /// buffer is returned instead, on which every draw is a no-op.
     #[must_use]
     pub fn new(width: i32, height: i32) -> Self {
-        let stride = usize::try_from(width).unwrap_or(0) * 4;
-        let pixels = vec![0u8; usize::try_from(height).unwrap_or(0) * stride];
-        Self {
+        Self::try_new(width, height).unwrap_or_else(|| Self {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            stride: 0,
+        })
+    }
+
+    /// Create a new pixel buffer, reporting failure instead of aborting.
+    ///
+    /// Returns `None` when `width * height * 4` overflows `usize` or the
+    /// allocation cannot be satisfied (`SkSurface::MakeRaster` returns null
+    /// in the same situations). Non-positive dimensions yield an empty
+    /// buffer.
+    #[must_use]
+    pub fn try_new(width: i32, height: i32) -> Option<Self> {
+        let stride = usize::try_from(width).unwrap_or(0).checked_mul(4)?;
+        let len = stride.checked_mul(usize::try_from(height).unwrap_or(0))?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, 0u8);
+        Some(Self {
             width,
             height,
             pixels,
             stride,
-        }
+        })
     }
 
     /// Clear the buffer with a color.
@@ -164,14 +187,79 @@ impl PixelBuffer {
             return;
         }
 
-        // `src` is premultiplied: coverage attenuates all four channels.
         let cov = skia_rs_core::cast::f32_to_u8_sat(coverage.min(1.0) * 255.0);
-        let src_with_coverage = apply_coverage(src, cov);
-
-        let dst = self.get_pixel(x, y).unwrap_or(Color::from_argb(0, 0, 0, 0));
-        let blended = blend_colors(src_with_coverage, dst, blend_mode);
-        self.set_pixel(x, y, blended);
+        self.blend_pixel_cov(x, y, src, cov, blend_mode);
     }
+
+    /// Blend a **premultiplied** pixel at (x, y) with an 8-bit coverage.
+    ///
+    /// Coverage is only folded into the source for blend modes where that is
+    /// equivalent (`SkBlendMode_SupportsCoverageAsAlpha`). Every other mode
+    /// computes the full-coverage blend and stores
+    /// `lerp(dst, blend(src, dst), coverage)`, so e.g. `Src` or `Clear`
+    /// through an anti-aliased edge keeps the uncovered part of the
+    /// destination.
+    #[inline]
+    pub fn blend_pixel_cov(
+        &mut self,
+        x: i32,
+        y: i32,
+        src: Color,
+        coverage: u8,
+        blend_mode: BlendMode,
+    ) {
+        if coverage == 0 {
+            return;
+        }
+        if coverage == 255 {
+            self.blend_pixel(x, y, src, blend_mode);
+            return;
+        }
+        let Some(dst) = self.get_pixel(x, y) else {
+            return;
+        };
+        self.set_pixel(x, y, blend_with_coverage(src, dst, coverage, blend_mode));
+    }
+}
+
+/// True when scaling the source by coverage before blending equals
+/// `lerp(dst, blend(src, dst), coverage)`
+/// (`SkBlendMode_SupportsCoverageAsAlpha`).
+const fn coverage_as_alpha(mode: BlendMode) -> bool {
+    matches!(
+        mode,
+        BlendMode::Dst
+            | BlendMode::SrcOver
+            | BlendMode::DstOver
+            | BlendMode::DstOut
+            | BlendMode::SrcATop
+            | BlendMode::Xor
+            | BlendMode::Plus
+    )
+}
+
+/// Blend premultiplied `src` onto premultiplied `dst` through a partial
+/// `coverage` (0-255): `lerp(dst, blend(src, dst), coverage)`.
+fn blend_with_coverage(src: Color, dst: Color, coverage: u8, mode: BlendMode) -> Color {
+    if coverage == 255 {
+        return blend_colors(src, dst, mode);
+    }
+    if coverage_as_alpha(mode) {
+        return blend_colors(apply_coverage(src, coverage), dst, mode);
+    }
+    let full = blend_colors(src, dst, mode);
+    let cov = u32::from(coverage);
+    let inv = 255 - cov;
+    let mix = |blended: u8, under: u8| {
+        mul_div_255_round(u32::from(blended), cov)
+            .saturating_add(mul_div_255_round(u32::from(under), inv))
+    };
+    Color::from_argb(
+        mix(full.alpha(), dst.alpha()),
+        mix(full.red(), dst.red()),
+        mix(full.green(), dst.green()),
+        mix(full.blue(), dst.blue()),
+    )
 }
 
 /// Blend two **premultiplied** colors using a blend mode, returning a
@@ -254,6 +342,10 @@ fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
                 skia_rs_core::cast::scalar_from_i32(y) + 0.5,
             ));
             let c = shader.sample(local.x, local.y).to_color();
+            // Defend the premultiplied invariant (r, g, b <= a) against
+            // shaders that hand back unpremultiplied colors.
+            let a = c.alpha();
+            let c = Color::from_argb(a, c.red().min(a), c.green().min(a), c.blue().min(a));
             apply_coverage(c, *alpha)
         }
     }
@@ -320,6 +412,10 @@ pub struct Rasterizer<'a> {
     origin: (i32, i32),
 }
 
+#[allow(
+    clippy::similar_names,
+    reason = "clip_x0/clip_y0/clip_x1/clip_y1 (and the major-axis clip_u0/clip_u1) are the natural names for a 2D clip-rect bound tuple used by nearly every rasterization method"
+)]
 impl<'a> Rasterizer<'a> {
     /// Create a new rasterizer.
     #[must_use]
@@ -423,13 +519,22 @@ impl<'a> Rasterizer<'a> {
     #[inline]
     fn get_clip_coverage(&self, x: i32, y: i32) -> u8 {
         use skia_rs_core::cast::scalar_from_i32;
-        let (dx, dy) = (x + self.origin.0, y + self.origin.1);
+        // Off-buffer pixels can never be written; rejecting them first also
+        // keeps the origin offset below from overflowing on saturated
+        // coordinates.
+        if x < 0 || x >= self.buffer.width || y < 0 || y >= self.buffer.height {
+            return 0;
+        }
+        let (dx, dy) = (
+            x.saturating_add(self.origin.0),
+            y.saturating_add(self.origin.1),
+        );
         if self.use_advanced_clip {
             self.clip_stack.get_coverage(dx, dy)
-        } else if self
-            .clip
-            .contains(Point::new(scalar_from_i32(dx), scalar_from_i32(dy)))
-        {
+        } else if self.clip.contains(Point::new(
+            scalar_from_i32(dx) + 0.5,
+            scalar_from_i32(dy) + 0.5,
+        )) {
             255
         } else {
             0
@@ -499,6 +604,26 @@ impl<'a> Rasterizer<'a> {
         )
     }
 
+    /// Pixel bounds a full-coverage span may touch, clamped to the buffer.
+    ///
+    /// Advanced clips are tested per pixel afterwards, so the conservative
+    /// [`clip_pixel_bounds`](Self::clip_pixel_bounds) is used. The simple
+    /// rect clip has no per-pixel test: its edges round to nearest, which is
+    /// exactly the pixel-center containment rule.
+    fn span_clip_bounds(&self) -> (i32, i32, i32, i32) {
+        use skia_rs_core::cast::round_to_i32;
+        if self.use_advanced_clip {
+            return self.clip_pixel_bounds();
+        }
+        let clip = self.clip_bounds();
+        (
+            round_to_i32(clip.left).max(0),
+            round_to_i32(clip.top).max(0),
+            round_to_i32(clip.right).min(self.buffer.width),
+            round_to_i32(clip.bottom).min(self.buffer.height),
+        )
+    }
+
     /// Blend one pixel with geometry `coverage` (0-255), combining it with
     /// the clip coverage. The source is sampled per pixel (shader) or solid.
     fn blit_pixel_cov(
@@ -521,8 +646,8 @@ impl<'a> Rasterizer<'a> {
         } else {
             mul_div_255_round(u32::from(coverage), u32::from(clip_cov))
         };
-        let c = apply_coverage(source_color_at(source, x, y), combined);
-        self.buffer.blend_pixel(x, y, c, blend_mode);
+        let c = source_color_at(source, x, y);
+        self.buffer.blend_pixel_cov(x, y, c, combined, blend_mode);
     }
 
     /// Blend a full-coverage horizontal span `[x0, x1)` at row `y` through
@@ -575,92 +700,130 @@ impl<'a> Rasterizer<'a> {
     pub fn draw_point(&mut self, point: Point, paint: &Paint) {
         use skia_rs_core::cast::round_to_i32;
         let transformed = self.matrix.map_point(point);
+        if !point_is_finite(transformed) {
+            return;
+        }
         let x = round_to_i32(transformed.x);
         let y = round_to_i32(transformed.y);
-
-        let coverage = self.get_clip_coverage(x, y);
-        if coverage > 0 {
-            let color = premultiply_color(paint.color32());
-            if coverage == 255 {
-                self.buffer.blend_pixel(x, y, color, paint.blend_mode());
-            } else {
-                // Apply clip coverage to the premultiplied color (all channels).
-                let adjusted_color = apply_coverage(color, coverage);
-                self.buffer
-                    .blend_pixel(x, y, adjusted_color, paint.blend_mode());
-            }
-        }
+        let source = self.make_source(paint);
+        self.blit_pixel_cov(x, y, 255, &source, paint.blend_mode());
     }
 
     /// Draw a line using Bresenham's algorithm (aliased) or Wu's algorithm (anti-aliased).
     pub fn draw_line(&mut self, p0: Point, p1: Point, paint: &Paint) {
-        if paint.is_anti_alias() {
-            self.draw_line_aa(p0, p1, paint);
+        let t0 = self.matrix.map_point(p0);
+        let t1 = self.matrix.map_point(p1);
+        let source = self.make_source(paint);
+        self.draw_device_line(t0, t1, &source, paint.blend_mode(), paint.is_anti_alias());
+    }
+
+    /// Draw a hairline between two **device-space** points.
+    fn draw_device_line(
+        &mut self,
+        t0: Point,
+        t1: Point,
+        source: &PixelSource<'_>,
+        blend_mode: BlendMode,
+        anti_alias: bool,
+    ) {
+        // SkDraw rejects non-finite geometry outright.
+        if !point_is_finite(t0) || !point_is_finite(t1) {
+            return;
+        }
+        if anti_alias {
+            self.draw_line_aa(t0, t1, source, blend_mode);
         } else {
-            self.draw_line_aliased(p0, p1, paint);
+            self.draw_line_aliased(t0, t1, source, blend_mode);
         }
     }
 
-    /// Draw line without anti-aliasing (Bresenham).
-    fn draw_line_aliased(&mut self, p0: Point, p1: Point, paint: &Paint) {
+    /// Draw a device-space line without anti-aliasing.
+    ///
+    /// Pixel-exact midpoint line (the Bresenham pixel set), evaluated in
+    /// closed form along the major axis so that only the part of the line
+    /// inside the clip is walked: the cost is bounded by the clip size, not
+    /// by the line length, and the wide arithmetic cannot overflow on
+    /// saturated endpoints.
+    fn draw_line_aliased(
+        &mut self,
+        t0: Point,
+        t1: Point,
+        source: &PixelSource<'_>,
+        blend_mode: BlendMode,
+    ) {
         use skia_rs_core::cast::round_to_i32;
-        let t0 = self.matrix.map_point(p0);
-        let t1 = self.matrix.map_point(p1);
 
-        let mut x0 = round_to_i32(t0.x);
-        let mut y0 = round_to_i32(t0.y);
-        let x1 = round_to_i32(t1.x);
-        let y1 = round_to_i32(t1.y);
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return;
+        }
 
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
+        let x0 = i64::from(round_to_i32(t0.x));
+        let y0 = i64::from(round_to_i32(t0.y));
+        let x1 = i64::from(round_to_i32(t1.x));
+        let y1 = i64::from(round_to_i32(t1.y));
 
-        let color = premultiply_color(paint.color32());
-        let blend_mode = paint.blend_mode();
+        // `steep` swaps the roles of x and y so the major axis is always
+        // called `u` and the minor axis `v`.
+        let steep = (y1 - y0).abs() > (x1 - x0).abs();
+        let (mut ua, mut va, mut ub, mut vb) = if steep {
+            (y0, x0, y1, x1)
+        } else {
+            (x0, y0, x1, y1)
+        };
+        if ua > ub {
+            std::mem::swap(&mut ua, &mut ub);
+            std::mem::swap(&mut va, &mut vb);
+        }
+        let (clip_u0, clip_u1) = if steep {
+            (clip_y0, clip_y1)
+        } else {
+            (clip_x0, clip_x1)
+        };
 
-        loop {
-            let coverage = self.get_clip_coverage(x0, y0);
-            if coverage > 0 {
-                if coverage == 255 {
-                    self.buffer.blend_pixel(x0, y0, color, blend_mode);
-                } else {
-                    let adjusted = apply_coverage(color, coverage);
-                    self.buffer.blend_pixel(x0, y0, adjusted, blend_mode);
-                }
-            }
-
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
+        let du = i128::from(ub - ua);
+        let dv = i128::from(vb - va);
+        let start = ua.max(i64::from(clip_u0));
+        let end = ub.min(i64::from(clip_u1) - 1);
+        for u in start..=end {
+            let v = if du == 0 {
+                i128::from(va)
+            } else {
+                // round(va + (u - ua) * dv / du), ties toward +infinity.
+                i128::from(va) + (2 * i128::from(u - ua) * dv + du).div_euclid(2 * du)
+            };
+            let (Ok(u), Ok(v)) = (i32::try_from(u), i32::try_from(v)) else {
+                continue;
+            };
+            if steep {
+                self.blit_pixel_cov(v, u, 255, source, blend_mode);
+            } else {
+                self.blit_pixel_cov(u, v, 255, source, blend_mode);
             }
         }
     }
 
-    /// Draw line with anti-aliasing using Wu's algorithm.
-    fn draw_line_aa(&mut self, p0: Point, p1: Point, paint: &Paint) {
-        use skia_rs_core::cast::floor_to_i32;
-        let t0 = self.matrix.map_point(p0);
-        let t1 = self.matrix.map_point(p1);
+    /// Draw a device-space line with anti-aliasing using Wu's algorithm.
+    ///
+    /// The main loop only visits the major-axis range inside the clip.
+    fn draw_line_aa(
+        &mut self,
+        t0: Point,
+        t1: Point,
+        source: &PixelSource<'_>,
+        blend_mode: BlendMode,
+    ) {
+        use skia_rs_core::cast::{floor_to_i32, scalar_from_i32};
+
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return;
+        }
 
         let mut x0 = t0.x;
         let mut y0 = t0.y;
         let mut x1 = t1.x;
         let mut y1 = t1.y;
-
-        let color = premultiply_color(paint.color32());
-        let blend_mode = paint.blend_mode();
 
         let steep = (y1 - y0).abs() > (x1 - x0).abs();
 
@@ -680,63 +843,100 @@ impl<'a> Rasterizer<'a> {
 
         // Handle first endpoint
         let xend = x0.round();
-        let yend = y0 + gradient * (xend - x0);
+        let yend = gradient.mul_add(xend - x0, y0);
         let xgap = 1.0 - (x0 + 0.5).fract();
         let xpxl1 = floor_to_i32(xend);
         let ypxl1 = floor_to_i32(yend);
+        let first_y = yend;
 
         if steep {
-            self.plot_aa(ypxl1, xpxl1, (1.0 - yend.fract()) * xgap, color, blend_mode);
-            self.plot_aa(ypxl1 + 1, xpxl1, yend.fract() * xgap, color, blend_mode);
+            self.plot_aa(
+                ypxl1,
+                xpxl1,
+                (1.0 - yend.fract()) * xgap,
+                source,
+                blend_mode,
+            );
+            self.plot_aa(ypxl1 + 1, xpxl1, yend.fract() * xgap, source, blend_mode);
         } else {
-            self.plot_aa(xpxl1, ypxl1, (1.0 - yend.fract()) * xgap, color, blend_mode);
-            self.plot_aa(xpxl1, ypxl1 + 1, yend.fract() * xgap, color, blend_mode);
+            self.plot_aa(
+                xpxl1,
+                ypxl1,
+                (1.0 - yend.fract()) * xgap,
+                source,
+                blend_mode,
+            );
+            self.plot_aa(xpxl1, ypxl1 + 1, yend.fract() * xgap, source, blend_mode);
         }
-
-        let mut intery = yend + gradient;
 
         // Handle second endpoint
         let xend = x1.round();
-        let yend = y1 + gradient * (xend - x1);
+        let yend = gradient.mul_add(xend - x1, y1);
         let xgap = (x1 + 0.5).fract();
         let xpxl2 = floor_to_i32(xend);
         let ypxl2 = floor_to_i32(yend);
 
         if steep {
-            self.plot_aa(ypxl2, xpxl2, (1.0 - yend.fract()) * xgap, color, blend_mode);
-            self.plot_aa(ypxl2 + 1, xpxl2, yend.fract() * xgap, color, blend_mode);
+            self.plot_aa(
+                ypxl2,
+                xpxl2,
+                (1.0 - yend.fract()) * xgap,
+                source,
+                blend_mode,
+            );
+            self.plot_aa(ypxl2 + 1, xpxl2, yend.fract() * xgap, source, blend_mode);
         } else {
-            self.plot_aa(xpxl2, ypxl2, (1.0 - yend.fract()) * xgap, color, blend_mode);
-            self.plot_aa(xpxl2, ypxl2 + 1, yend.fract() * xgap, color, blend_mode);
+            self.plot_aa(
+                xpxl2,
+                ypxl2,
+                (1.0 - yend.fract()) * xgap,
+                source,
+                blend_mode,
+            );
+            self.plot_aa(xpxl2, ypxl2 + 1, yend.fract() * xgap, source, blend_mode);
         }
 
-        // Main loop
-        if steep {
-            for x in (xpxl1 + 1)..xpxl2 {
-                let y = floor_to_i32(intery);
-                self.plot_aa(y, x, 1.0 - intery.fract(), color, blend_mode);
-                self.plot_aa(y + 1, x, intery.fract(), color, blend_mode);
-                intery += gradient;
-            }
+        // Main loop, restricted to the part of the major axis inside the
+        // clip. The minor coordinate is evaluated in closed form per column
+        // (no accumulated error, and no dependence on skipped columns).
+        let (clip_lo, clip_hi) = if steep {
+            (clip_y0, clip_y1)
         } else {
-            for x in (xpxl1 + 1)..xpxl2 {
-                let y = floor_to_i32(intery);
-                self.plot_aa(x, y, 1.0 - intery.fract(), color, blend_mode);
-                self.plot_aa(x, y + 1, intery.fract(), color, blend_mode);
-                intery += gradient;
+            (clip_x0, clip_x1)
+        };
+        let lo = xpxl1.saturating_add(1).max(clip_lo);
+        let hi = xpxl2.min(clip_hi);
+        for x in lo..hi {
+            let intery = gradient.mul_add(scalar_from_i32(x) - scalar_from_i32(xpxl1), first_y);
+            if !intery.is_finite() {
+                continue;
+            }
+            let y = floor_to_i32(intery);
+            let frac = intery - intery.floor();
+            if steep {
+                self.plot_aa(y, x, 1.0 - frac, source, blend_mode);
+                self.plot_aa(y + 1, x, frac, source, blend_mode);
+            } else {
+                self.plot_aa(x, y, 1.0 - frac, source, blend_mode);
+                self.plot_aa(x, y + 1, frac, source, blend_mode);
             }
         }
     }
 
-    /// Plot a pixel with coverage for anti-aliasing.
+    /// Plot a pixel with fractional coverage for anti-aliasing.
     #[inline]
-    fn plot_aa(&mut self, x: i32, y: i32, coverage: f32, color: Color, blend_mode: BlendMode) {
-        let clip_coverage = self.get_clip_coverage(x, y);
-        if clip_coverage > 0 {
-            // Combine line AA coverage with clip coverage
-            let combined_coverage = coverage * (f32::from(clip_coverage) / 255.0);
-            self.buffer
-                .blend_pixel_aa(x, y, color, combined_coverage, blend_mode);
+    fn plot_aa(
+        &mut self,
+        x: i32,
+        y: i32,
+        coverage: f32,
+        source: &PixelSource<'_>,
+        blend_mode: BlendMode,
+    ) {
+        // NaN coverage compares false and is dropped here too.
+        if coverage > 0.0 {
+            let cov = skia_rs_core::cast::f32_to_u8_sat(coverage.min(1.0) * 255.0);
+            self.blit_pixel_cov(x, y, cov, source, blend_mode);
         }
     }
 
@@ -747,18 +947,13 @@ impl<'a> Rasterizer<'a> {
     /// - AVX2 on `x86/x86_64` (8 pixels at a time)
     /// - NEON on ARM/AArch64 (4 pixels at a time)
     fn draw_hline(&mut self, x0: i32, x1: i32, y: i32, color: Color, blend_mode: BlendMode) {
-        use skia_rs_core::cast::saturate_to_i32;
-        let clip_bounds = self.clip_bounds();
-        let (start, end) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
-        let start = start.max(saturate_to_i32(clip_bounds.left.trunc()));
-        let end = end.min(saturate_to_i32(clip_bounds.right.trunc()) - 1);
-
-        if y < saturate_to_i32(clip_bounds.top.trunc())
-            || y >= saturate_to_i32(clip_bounds.bottom.trunc())
-        {
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.span_clip_bounds();
+        if y < clip_y0 || y >= clip_y1 || clip_x0 >= clip_x1 {
             return;
         }
-
+        let (start, end) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
+        let start = start.max(clip_x0);
+        let end = end.min(clip_x1 - 1);
         if start > end {
             return;
         }
@@ -767,35 +962,23 @@ impl<'a> Rasterizer<'a> {
         if self.use_advanced_clip {
             for x in start..=end {
                 let coverage = self.get_clip_coverage(x, y);
-                if coverage > 0 {
-                    if coverage == 255 {
-                        self.buffer.blend_pixel(x, y, color, blend_mode);
-                    } else {
-                        let adjusted = apply_coverage(color, coverage);
-                        self.buffer.blend_pixel(x, y, adjusted, blend_mode);
-                    }
-                }
+                self.buffer
+                    .blend_pixel_cov(x, y, color, coverage, blend_mode);
             }
             return;
         }
 
-        // Validate bounds
-        if start < 0 || end >= self.buffer.width || y < 0 || y >= self.buffer.height {
-            // Fall back to per-pixel with bounds checking
-            for x in start..=end {
-                self.buffer.blend_pixel(x, y, color, blend_mode);
-            }
-            return;
-        }
-
-        let row_offset = usize::try_from(y).unwrap_or(0) * self.buffer.stride;
-        let start_offset = row_offset + usize::try_from(start).unwrap_or(0) * 4;
-        let end_offset = row_offset + usize::try_from(end + 1).unwrap_or(0) * 4;
-
-        // SIMD-optimized path for SrcOver blend mode (most common case)
+        // `span_clip_bounds` clamps to the buffer, so the span is in range;
+        // `get_mut` keeps this panic-free even if the buffer's public fields
+        // were made inconsistent.
         if blend_mode == BlendMode::SrcOver {
-            crate::simd::fill_span_solid(&mut self.buffer.pixels[start_offset..end_offset], color);
-            return;
+            let row_offset = usize::try_from(y).unwrap_or(0) * self.buffer.stride;
+            let start_offset = row_offset + usize::try_from(start).unwrap_or(0) * 4;
+            let end_offset = row_offset + (usize::try_from(end).unwrap_or(0) + 1) * 4;
+            if let Some(span) = self.buffer.pixels.get_mut(start_offset..end_offset) {
+                crate::simd::fill_span_solid(span, color);
+                return;
+            }
         }
 
         // For other blend modes, use per-pixel blending
@@ -833,7 +1016,11 @@ impl<'a> Rasterizer<'a> {
 
         let blend_mode = paint.blend_mode();
         let source = self.make_source(paint);
-        for y in y0..y1 {
+        // Only the rows/columns inside the clip are visited, however large
+        // the rectangle is.
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        let (x0, x1) = (x0.max(clip_x0), x1.min(clip_x1));
+        for y in y0.max(clip_y0)..y1.min(clip_y1) {
             self.blit_span(x0, x1, y, &source, blend_mode);
         }
     }
@@ -844,14 +1031,18 @@ impl<'a> Rasterizer<'a> {
     /// clip regardless of the matrix (`SkDraw::drawPaint`).
     pub fn fill_device_rect(&mut self, rect: &Rect, paint: &Paint) {
         use skia_rs_core::cast::round_to_i32;
-        let x0 = round_to_i32(rect.left) - self.origin.0;
-        let y0 = round_to_i32(rect.top) - self.origin.1;
-        let x1 = round_to_i32(rect.right) - self.origin.0;
-        let y1 = round_to_i32(rect.bottom) - self.origin.1;
+        let x0 = round_to_i32(rect.left).saturating_sub(self.origin.0);
+        let y0 = round_to_i32(rect.top).saturating_sub(self.origin.1);
+        let x1 = round_to_i32(rect.right).saturating_sub(self.origin.0);
+        let y1 = round_to_i32(rect.bottom).saturating_sub(self.origin.1);
 
         let blend_mode = paint.blend_mode();
         let source = self.make_source(paint);
-        for y in y0..y1 {
+        // Only the rows/columns inside the clip are visited, however large
+        // the rectangle is.
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        let (x0, x1) = (x0.max(clip_x0), x1.min(clip_x1));
+        for y in y0.max(clip_y0)..y1.min(clip_y1) {
             self.blit_span(x0, x1, y, &source, blend_mode);
         }
     }
@@ -904,15 +1095,16 @@ impl<'a> Rasterizer<'a> {
         use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, round_to_i32, scalar_from_i32};
         let tc = self.matrix.map_point(center);
         let r = radius * self.matrix.scale_x().abs();
-        if r <= 0.0 {
+        if !point_is_finite(tc) || !r.is_finite() || r <= 0.0 {
             return;
         }
 
         let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
 
-        let y0 = floor_to_i32(tc.y - r);
-        let y1 = ceil_to_i32(tc.y + r);
+        let (_, clip_y0, _, clip_y1) = self.clip_pixel_bounds();
+        let y0 = floor_to_i32(tc.y - r).max(clip_y0);
+        let y1 = ceil_to_i32(tc.y + r).min(clip_y1);
         for y in y0..y1 {
             let dy = scalar_from_i32(y) + 0.5 - tc.y;
             if dy.abs() > r {
@@ -925,15 +1117,50 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
-    /// Draw a stroked circle.
+    /// Draw a hairline (width 0) stroked circle.
+    ///
+    /// Every plotted pixel goes through the clip. Circles that miss the clip
+    /// are rejected up front and very large ones are routed through the
+    /// (clip-bounded) hairline path pipeline, so the cost never scales with
+    /// an off-surface radius.
     pub fn stroke_circle(&mut self, center: Point, radius: Scalar, paint: &Paint) {
-        use skia_rs_core::cast::round_to_i32;
+        use skia_rs_core::cast::{round_to_i32, scalar_from_i32};
+
+        // Largest device radius walked with the midpoint algorithm; anything
+        // bigger is flattened and clipped segment by segment instead.
+        const MAX_MIDPOINT_RADIUS: Scalar = 16384.0;
+
         let tc = self.matrix.map_point(center);
+        let device_radius = radius * self.matrix.scale_x().abs();
+        if !point_is_finite(tc) || !device_radius.is_finite() || device_radius < 0.0 {
+            return;
+        }
+
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        if clip_x0 >= clip_x1
+            || clip_y0 >= clip_y1
+            || tc.x + device_radius + 1.0 < scalar_from_i32(clip_x0)
+            || tc.x - device_radius - 1.0 > scalar_from_i32(clip_x1)
+            || tc.y + device_radius + 1.0 < scalar_from_i32(clip_y0)
+            || tc.y - device_radius - 1.0 > scalar_from_i32(clip_y1)
+        {
+            return;
+        }
+
+        if device_radius > MAX_MIDPOINT_RADIUS {
+            let mut b = PathBuilder::new();
+            b.add_circle(center.x, center.y, radius);
+            self.stroke_path_hairline(&b.build(), paint);
+            return;
+        }
+
+        // The circle touches the clip and its radius is bounded, so the
+        // center and every plotted coordinate fit comfortably in i32.
         let cx = round_to_i32(tc.x);
         let cy = round_to_i32(tc.y);
-        let r = round_to_i32(radius * self.matrix.scale_x().abs());
+        let r = round_to_i32(device_radius);
 
-        let color = premultiply_color(paint.color32());
+        let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
 
         let mut x = 0;
@@ -942,14 +1169,14 @@ impl<'a> Rasterizer<'a> {
 
         while x <= y {
             // Plot pixels in all 8 octants
-            self.buffer.blend_pixel(cx + x, cy + y, color, blend_mode);
-            self.buffer.blend_pixel(cx - x, cy + y, color, blend_mode);
-            self.buffer.blend_pixel(cx + x, cy - y, color, blend_mode);
-            self.buffer.blend_pixel(cx - x, cy - y, color, blend_mode);
-            self.buffer.blend_pixel(cx + y, cy + x, color, blend_mode);
-            self.buffer.blend_pixel(cx - y, cy + x, color, blend_mode);
-            self.buffer.blend_pixel(cx + y, cy - x, color, blend_mode);
-            self.buffer.blend_pixel(cx - y, cy - x, color, blend_mode);
+            self.blit_pixel_cov(cx + x, cy + y, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx - x, cy + y, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx + x, cy - y, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx - x, cy - y, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx + y, cy + x, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx - y, cy + x, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx + y, cy - x, 255, &source, blend_mode);
+            self.blit_pixel_cov(cx - y, cy - x, 255, &source, blend_mode);
 
             x += 1;
             if d < 0 {
@@ -996,45 +1223,55 @@ impl<'a> Rasterizer<'a> {
     }
 
     /// Draw an anti-aliased circle.
+    ///
+    /// Only pixels inside the clip are visited, and the paint's shader (if
+    /// any) is sampled per pixel like every other fill.
     fn draw_circle_aa(&mut self, center: Point, radius: Scalar, paint: &Paint) {
-        use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
+        use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32, scalar_from_i32};
         let tc = self.matrix.map_point(center);
         let cx = tc.x;
         let cy = tc.y;
         let r = radius * self.matrix.scale_x().abs();
+        if !point_is_finite(tc) || !r.is_finite() {
+            return;
+        }
 
-        let color = premultiply_color(paint.color32());
+        let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
 
-        // Calculate bounding box
-        let min_x = floor_to_i32(cx - r - 1.0);
-        let max_x = ceil_to_i32(cx + r + 1.0);
-        let min_y = floor_to_i32(cy - r - 1.0);
-        let max_y = ceil_to_i32(cy + r + 1.0);
+        // Bounding box of the (stroked) circle, clamped to the clip.
+        let reach = match paint.style() {
+            Style::Fill => r + 1.0,
+            Style::Stroke | Style::StrokeAndFill => r + paint.stroke_width().max(1.0) / 2.0 + 1.0,
+        };
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        let min_x = floor_to_i32(cx - reach).max(clip_x0);
+        let max_x = ceil_to_i32(cx + reach).saturating_add(1).min(clip_x1);
+        let min_y = floor_to_i32(cy - reach).max(clip_y0);
+        let max_y = ceil_to_i32(cy + reach).saturating_add(1).min(clip_y1);
+
+        // Coverage of a disc of radius `disc_r` at distance `dist` from its
+        // center (1px linear ramp across the edge).
+        let disc_coverage = |dist: f32, disc_r: f32| -> f32 {
+            if dist <= disc_r - 0.5 {
+                1.0
+            } else if dist >= disc_r + 0.5 {
+                0.0
+            } else {
+                1.0 - (dist - (disc_r - 0.5))
+            }
+        };
 
         match paint.style() {
             Style::Fill => {
-                // For each pixel in bounding box
-                for py in min_y..=max_y {
-                    for px in min_x..=max_x {
-                        // Calculate distance from pixel center to circle center
+                for py in min_y..max_y {
+                    for px in min_x..max_x {
                         let dx = scalar_from_i32(px) + 0.5 - cx;
                         let dy = scalar_from_i32(py) + 0.5 - cy;
-                        let dist_sq = dx.mul_add(dx, dy * dy);
-
-                        // Calculate coverage using smoothstep
-                        let dist = dist_sq.sqrt();
-                        let coverage = if dist <= r - 0.5 {
-                            1.0
-                        } else if dist >= r + 0.5 {
-                            0.0
-                        } else {
-                            // Smooth edge
-                            1.0 - (dist - (r - 0.5))
-                        };
-
+                        let coverage = disc_coverage(dx.hypot(dy), r);
                         if coverage > 0.0 {
-                            self.plot_aa(px, py, coverage, color, blend_mode);
+                            let cov = f32_to_u8_sat(coverage * 255.0);
+                            self.blit_pixel_cov(px, py, cov, &source, blend_mode);
                         }
                     }
                 }
@@ -1044,32 +1281,15 @@ impl<'a> Rasterizer<'a> {
                 let outer_r = r + stroke_width / 2.0;
                 let inner_r = (r - stroke_width / 2.0).max(0.0);
 
-                for py in min_y..=max_y {
-                    for px in min_x..=max_x {
+                for py in min_y..max_y {
+                    for px in min_x..max_x {
                         let dx = scalar_from_i32(px) + 0.5 - cx;
                         let dy = scalar_from_i32(py) + 0.5 - cy;
-                        let dist = dx.mul_add(dx, dy * dy).sqrt();
-
-                        let outer_coverage = if dist <= outer_r - 0.5 {
-                            1.0
-                        } else if dist >= outer_r + 0.5 {
-                            0.0
-                        } else {
-                            1.0 - (dist - (outer_r - 0.5))
-                        };
-
-                        let inner_coverage = if dist <= inner_r - 0.5 {
-                            1.0
-                        } else if dist >= inner_r + 0.5 {
-                            0.0
-                        } else {
-                            1.0 - (dist - (inner_r - 0.5))
-                        };
-
-                        let coverage = outer_coverage - inner_coverage;
-
+                        let dist = dx.hypot(dy);
+                        let coverage = disc_coverage(dist, outer_r) - disc_coverage(dist, inner_r);
                         if coverage > 0.0 {
-                            self.plot_aa(px, py, coverage, color, blend_mode);
+                            let cov = f32_to_u8_sat(coverage * 255.0);
+                            self.blit_pixel_cov(px, py, cov, &source, blend_mode);
                         }
                     }
                 }
@@ -1154,84 +1374,16 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
-    /// Stroke a path as a hairline (width 0) by walking its flattened
-    /// segments with the line rasterizer.
-    #[allow(
-        clippy::similar_names,
-        reason = "t/mt (parameter and its complement) and per-segment prev_t/prev_mt are the standard Bezier-flattening parameter names"
-    )]
+    /// Stroke a path as a hairline (width 0) by walking its adaptively
+    /// flattened device-space segments with the line rasterizer.
     fn stroke_path_hairline(&mut self, path: &Path, paint: &Paint) {
-        use skia_rs_core::cast::scalar_from_i32;
-
-        let mut current = Point::zero();
-        let mut contour_start = Point::zero();
-
-        for element in path {
-            match element {
-                PathElement::Move(p) => {
-                    current = p;
-                    contour_start = p;
-                }
-                PathElement::Line(p) => {
-                    self.draw_line(current, p, paint);
-                    current = p;
-                }
-                PathElement::Quad(ctrl, end) => {
-                    // Approximate with lines
-                    let steps = 16;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let mt = 1.0 - t;
-                        let p = quad_point(t, mt, current, ctrl, end);
-                        self.draw_line(
-                            if i == 1 {
-                                current
-                            } else {
-                                let pt = scalar_from_i32(i - 1) / scalar_from_i32(steps);
-                                let pmt = 1.0 - pt;
-                                quad_point(pt, pmt, current, ctrl, end)
-                            },
-                            p,
-                            paint,
-                        );
-                    }
-                    current = end;
-                }
-                PathElement::Conic(ctrl, end, _w) => {
-                    // Approximate as quad for simplicity
-                    let steps = 16;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let mt = 1.0 - t;
-                        let p = quad_point(t, mt, current, ctrl, end);
-                        let prev_t = scalar_from_i32(i - 1) / scalar_from_i32(steps);
-                        let prev_mt = 1.0 - prev_t;
-                        let prev = quad_point(prev_t, prev_mt, current, ctrl, end);
-                        self.draw_line(prev, p, paint);
-                    }
-                    current = end;
-                }
-                PathElement::Cubic(c1, c2, end) => {
-                    // Approximate with lines
-                    let steps = 24;
-                    let mut prev = current;
-                    for i in 1..=steps {
-                        let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let mt = 1.0 - t;
-                        let p = cubic_point(t, mt, current, c1, c2, end);
-                        self.draw_line(prev, p, paint);
-                        prev = p;
-                    }
-                    current = end;
-                }
-                PathElement::Close => {
-                    if current != contour_start {
-                        self.draw_line(current, contour_start, paint);
-                    }
-                    current = contour_start;
-                }
-            }
-        }
+        let matrix = self.matrix;
+        let source = self.make_source(paint);
+        let blend_mode = paint.blend_mode();
+        let anti_alias = paint.is_anti_alias();
+        for_each_device_segment(path, &matrix, false, |a, b| {
+            self.draw_device_line(a, b, &source, blend_mode, anti_alias);
+        });
     }
 
     /// Fill a path, routing anti-aliased paints through [`fill_path_aa`]
@@ -1331,8 +1483,7 @@ impl<'a> Rasterizer<'a> {
         reason = "clip_x0/clip_y0/clip_x1/clip_y1 are the natural names for a 2D clip-rect bound tuple"
     )]
     pub fn fill_path_aa(&mut self, path: &Path, paint: &Paint) {
-        use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32, scalar_from_i32};
-        const SAMPLE_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+        use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32};
 
         let fill_type = path.fill_type();
         let inverse = matches!(
@@ -1370,27 +1521,7 @@ impl<'a> Rasterizer<'a> {
         let mut coverage = vec![0.0f32; row_width];
 
         for y in y_min..y_max {
-            coverage.fill(0.0);
-
-            for &offset in &SAMPLE_OFFSETS {
-                let scanline = scalar_from_i32(y) + offset;
-                for (x0, x1) in spans_at_scanline(&edges, scanline, fill_type) {
-                    let x0 = x0.max(scalar_from_i32(clip_x0));
-                    let x1 = x1.min(scalar_from_i32(clip_x1));
-                    if x0 >= x1 {
-                        continue;
-                    }
-                    let px_start = floor_to_i32(x0).max(clip_x0);
-                    let px_end = ceil_to_i32(x1).min(clip_x1);
-                    for x in px_start..px_end {
-                        let l = scalar_from_i32(x).max(x0);
-                        let r = scalar_from_i32(x + 1).min(x1);
-                        coverage[usize::try_from(x - clip_x0).unwrap_or(0)] = (r - l)
-                            .max(0.0)
-                            .mul_add(0.25, coverage[usize::try_from(x - clip_x0).unwrap_or(0)]);
-                    }
-                }
-            }
+            accumulate_row_coverage(&edges, fill_type, y, clip_x0, &mut coverage);
 
             for (i, &cov) in coverage.iter().enumerate() {
                 let mut cov = cov.min(1.0);
@@ -1430,6 +1561,103 @@ fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
     skia_rs_path::stroke_to_fill(path, &params)
 }
 
+/// Accumulate the anti-aliased coverage (0.0-1.0) of pixel row `y` into
+/// `coverage`, whose first element is pixel column `x_origin`.
+///
+/// 4x vertical supersampling with analytic horizontal coverage; `coverage`
+/// is overwritten. Shared by the AA fill and the AA clip mask so both agree
+/// on edge pixels.
+fn accumulate_row_coverage(
+    edges: &[Edge],
+    fill_type: FillType,
+    y: i32,
+    x_origin: i32,
+    coverage: &mut [f32],
+) {
+    use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
+    const SAMPLE_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+
+    coverage.fill(0.0);
+    let x_end = x_origin.saturating_add(i32::try_from(coverage.len()).unwrap_or(i32::MAX));
+    let (left_edge, right_edge) = (scalar_from_i32(x_origin), scalar_from_i32(x_end));
+
+    for &offset in &SAMPLE_OFFSETS {
+        let scanline = scalar_from_i32(y) + offset;
+        for (x0, x1) in spans_at_scanline(edges, scanline, fill_type) {
+            // `max`/`min` also discard NaN intersections.
+            let x0 = x0.max(left_edge);
+            let x1 = x1.min(right_edge);
+            if x0 >= x1 {
+                continue;
+            }
+            let px_start = floor_to_i32(x0).max(x_origin);
+            let px_end = ceil_to_i32(x1).min(x_end);
+            for x in px_start..px_end {
+                let l = scalar_from_i32(x).max(x0);
+                let r = scalar_from_i32(x + 1).min(x1);
+                if let Some(cell) = usize::try_from(x - x_origin)
+                    .ok()
+                    .and_then(|i| coverage.get_mut(i))
+                {
+                    *cell = (r - l).max(0.0).mul_add(0.25, *cell);
+                }
+            }
+        }
+    }
+}
+
+/// Rasterize the anti-aliased coverage of a device-space `path` into `out`,
+/// a row-major `bounds.width() x bounds.height()` byte mask (0-255).
+///
+/// Inverse fill types produce the complement within `bounds`. Rows the path
+/// does not reach are never scanned, so the cost is bounded by the mask
+/// size. Does nothing if `out` is not exactly the size of `bounds`.
+pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8]) {
+    use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32};
+
+    if bounds.is_empty() {
+        return;
+    }
+    let width = usize::try_from(bounds.width()).unwrap_or(0);
+    let height = usize::try_from(bounds.height()).unwrap_or(0);
+    if width == 0 || width.checked_mul(height) != Some(out.len()) {
+        return;
+    }
+
+    let fill_type = path.fill_type();
+    let inverse = matches!(
+        fill_type,
+        FillType::InverseWinding | FillType::InverseEvenOdd
+    );
+    out.fill(if inverse { 255 } else { 0 });
+
+    let edges = collect_edges(path, &Matrix::IDENTITY);
+    if edges.is_empty() {
+        return;
+    }
+    let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
+    let ymax = edges
+        .iter()
+        .map(|e| e.y_max)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let y_start = floor_to_i32(ymin).max(bounds.top);
+    let y_end = ceil_to_i32(ymax).min(bounds.bottom);
+
+    let mut coverage = vec![0.0f32; width];
+    for y in y_start..y_end {
+        accumulate_row_coverage(&edges, fill_type, y, bounds.left, &mut coverage);
+        let row = usize::try_from(y - bounds.top).unwrap_or(0) * width;
+        let Some(dst) = out.get_mut(row..row + width) else {
+            continue;
+        };
+        for (byte, &cov) in dst.iter_mut().zip(&coverage) {
+            let cov = cov.min(1.0);
+            let cov = if inverse { 1.0 - cov } else { cov };
+            *byte = f32_to_u8_sat(cov * 255.0);
+        }
+    }
+}
+
 /// Scan-convert a device-space `path` into a [`Region`], clipped to
 /// `clip_bounds`.
 ///
@@ -1437,6 +1665,7 @@ fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
 /// span x-intersections round to nearest, and inverse fill types produce the
 /// complement of the path within `clip_bounds`. Used by the clip stack so
 /// non-AA path clips scan-convert the actual path rather than its bounds.
+/// Only the scanlines inside `clip_bounds` are visited.
 pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Region {
     use skia_rs_core::RegionOp;
     use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, round_to_i32, scalar_from_i32};
@@ -1449,12 +1678,14 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Region {
 
     let mut region = Region::new();
     let edges = collect_edges(path, &Matrix::IDENTITY);
-    if !edges.is_empty() {
+    if !edges.is_empty() && !clip_bounds.is_empty() {
         let mut get = GlobalEdgeTable::new(edges);
         if let Some(y_start) = get.y_min() {
             let y_end = get.y_max();
-            let y_min = floor_to_i32(y_start);
-            let y_max = ceil_to_i32(y_end);
+            // Clamp to the clip: the first visited scanline activates every
+            // edge that started above it at its exact x for that scanline.
+            let y_min = floor_to_i32(y_start).max(clip_bounds.top);
+            let y_max = ceil_to_i32(y_end).min(clip_bounds.bottom);
 
             let mut aet = ActiveEdgeTable::new();
             for y in y_min..y_max {
@@ -1462,7 +1693,7 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Region {
                 aet.add_edges(get.get_new_edges_at(scanline), scanline);
                 aet.remove_inactive(scanline);
 
-                if !aet.is_empty() && y >= clip_bounds.top && y < clip_bounds.bottom {
+                if !aet.is_empty() {
                     aet.sort_by_x();
                     for (x0, x1) in aet.get_spans(fill_type) {
                         let xs = round_to_i32(x0).max(clip_bounds.left);
@@ -1510,6 +1741,11 @@ impl Edge {
     ///
     /// Returns `None` for horizontal edges (no contribution to fill).
     fn new(p0: Point, p1: Point) -> Option<Self> {
+        // Non-finite geometry contributes nothing (and would otherwise
+        // poison the span sort with NaN intersections).
+        if !point_is_finite(p0) || !point_is_finite(p1) {
+            return None;
+        }
         let dy = p1.y - p0.y;
         if dy.abs() < 0.001 {
             return None; // Horizontal edge
@@ -1738,113 +1974,122 @@ impl ActiveEdgeTable {
     }
 }
 
-/// Quadratic Bezier point at parameter `t` (`mt` = 1 - t), as separable
-/// `mul_add` chains: `p0*mt^2 + 2*p1*mt*t + p2*t^2`.
-fn quad_point(t: Scalar, mt: Scalar, p0: Point, p1: Point, p2: Point) -> Point {
-    Point::new(
-        (t * t).mul_add(p2.x, (2.0 * mt * t).mul_add(p1.x, mt * mt * p0.x)),
-        (t * t).mul_add(p2.y, (2.0 * mt * t).mul_add(p1.y, mt * mt * p0.y)),
-    )
+/// True when both coordinates are finite.
+#[inline]
+const fn point_is_finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
 }
 
-/// Cubic Bezier point at parameter `t` (`mt` = 1 - t), as separable `mul_add`
-/// chains: `p0*mt^3 + 3*p1*mt^2*t + 3*p2*mt*t^2 + p3*t^3`.
-fn cubic_point(t: Scalar, mt: Scalar, p0: Point, p1: Point, p2: Point, p3: Point) -> Point {
-    let mt2 = mt * mt;
-    let t2 = t * t;
-    Point::new(
-        (t2 * t).mul_add(
-            p3.x,
-            (3.0 * mt * t2).mul_add(p2.x, (mt2 * mt).mul_add(p0.x, 3.0 * mt2 * t * p1.x)),
-        ),
-        (t2 * t).mul_add(
-            p3.y,
-            (3.0 * mt * t2).mul_add(p2.y, (mt2 * mt).mul_add(p0.y, 3.0 * mt2 * t * p1.y)),
-        ),
-    )
-}
+/// Walk `path` as **device-space** line segments.
+///
+/// Points are mapped through `matrix` and curves are flattened with the
+/// adaptive flatteners from `skia-rs-path` to a quarter-pixel tolerance, so
+/// segment density follows the on-screen curve size. Conics are evaluated
+/// in their rational form with their weight (a conic is *not* a quadratic:
+/// treating the quarter-circle conics of an oval as quads bulges the shape
+/// by ~6% of its radius).
+///
+/// With `close_contours` every contour is implicitly closed back to its
+/// start, as fills require (`SkPath` fills treat open contours as closed);
+/// hairline strokes pass `false` and only close on an explicit `Close`.
+fn for_each_device_segment(
+    path: &Path,
+    matrix: &Matrix,
+    close_contours: bool,
+    mut emit: impl FnMut(Point, Point),
+) {
+    use skia_rs_path::flatten::{
+        flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive,
+    };
+    /// Maximum chord deviation of the flattened polyline, in device pixels.
+    const TOLERANCE: Scalar = 0.25;
 
-/// Collect edges from a path.
-#[allow(
-    clippy::similar_names,
-    reason = "t/mt (Bezier parameter and its complement) is the standard flattening naming"
-)]
-fn collect_edges(path: &Path, matrix: &Matrix) -> Vec<Edge> {
-    use skia_rs_core::cast::scalar_from_i32;
-
-    let mut edges = Vec::new();
     let mut current = Point::zero();
     let mut contour_start = Point::zero();
+    let mut pts: Vec<Point> = Vec::new();
 
     for element in path {
+        pts.clear();
         match element {
             PathElement::Move(p) => {
+                if close_contours && current != contour_start {
+                    emit(current, contour_start);
+                }
                 current = matrix.map_point(p);
                 contour_start = current;
             }
             PathElement::Line(p) => {
-                let end = matrix.map_point(p);
-                if let Some(edge) = Edge::new(current, end) {
-                    edges.push(edge);
-                }
-                current = end;
+                pts.push(matrix.map_point(p));
             }
             PathElement::Quad(ctrl, end) => {
                 let ctrl = matrix.map_point(ctrl);
                 let end = matrix.map_point(end);
-                // Flatten to lines
-                let steps = 8;
-                let start = current;
-                for i in 1..=steps {
-                    let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                    let mt = 1.0 - t;
-                    let p = quad_point(t, mt, start, ctrl, end);
-                    if let Some(edge) = Edge::new(current, p) {
-                        edges.push(edge);
-                    }
-                    current = p;
+                if point_is_finite(current) && point_is_finite(ctrl) && point_is_finite(end) {
+                    flatten_quad_adaptive(&mut pts, current, ctrl, end, TOLERANCE);
+                } else {
+                    pts.push(end);
                 }
             }
-            PathElement::Conic(ctrl, end, _w) => {
+            PathElement::Conic(ctrl, end, weight) => {
                 let ctrl = matrix.map_point(ctrl);
                 let end = matrix.map_point(end);
-                let steps = 8;
-                let start = current;
-                for i in 1..=steps {
-                    let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                    let mt = 1.0 - t;
-                    let p = quad_point(t, mt, start, ctrl, end);
-                    if let Some(edge) = Edge::new(current, p) {
-                        edges.push(edge);
+                if point_is_finite(current)
+                    && point_is_finite(ctrl)
+                    && point_is_finite(end)
+                    && weight.is_finite()
+                    && weight > 0.0
+                {
+                    flatten_conic_adaptive(&mut pts, current, ctrl, end, weight, TOLERANCE);
+                    // Land exactly on the end point (the rational evaluation
+                    // at t = 1 can be off by an ulp, which would leave a
+                    // hairline gap in the contour).
+                    if let Some(last) = pts.last_mut() {
+                        *last = end;
                     }
-                    current = p;
+                } else {
+                    pts.push(end);
                 }
             }
             PathElement::Cubic(c1, c2, end) => {
                 let c1 = matrix.map_point(c1);
                 let c2 = matrix.map_point(c2);
                 let end = matrix.map_point(end);
-                let steps = 12;
-                let start = current;
-                for i in 1..=steps {
-                    let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                    let mt = 1.0 - t;
-                    let p = cubic_point(t, mt, start, c1, c2, end);
-                    if let Some(edge) = Edge::new(current, p) {
-                        edges.push(edge);
-                    }
-                    current = p;
+                if point_is_finite(current)
+                    && point_is_finite(c1)
+                    && point_is_finite(c2)
+                    && point_is_finite(end)
+                {
+                    flatten_cubic_adaptive(&mut pts, current, c1, c2, end, TOLERANCE);
+                } else {
+                    pts.push(end);
                 }
             }
             PathElement::Close => {
-                if let Some(edge) = Edge::new(current, contour_start) {
-                    edges.push(edge);
+                if current != contour_start {
+                    emit(current, contour_start);
                 }
                 current = contour_start;
             }
         }
+        for &p in &pts {
+            emit(current, p);
+            current = p;
+        }
     }
 
+    if close_contours && current != contour_start {
+        emit(current, contour_start);
+    }
+}
+
+/// Collect the fill edges of a path in device space.
+fn collect_edges(path: &Path, matrix: &Matrix) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    for_each_device_segment(path, matrix, true, |a, b| {
+        if let Some(edge) = Edge::new(a, b) {
+            edges.push(edge);
+        }
+    });
     edges
 }
 
@@ -2448,5 +2693,403 @@ mod tests {
         // With non-zero winding, the overlap region should be filled
         let overlap_pixel = buffer.get_pixel(50, 50).unwrap();
         assert_eq!(overlap_pixel.red(), 255, "Overlap should be filled");
+    }
+
+    // ============ Full-code-review regression tests ============
+
+    fn horizontal_gradient(width: f32) -> skia_rs_paint::ShaderRef {
+        use skia_rs_paint::shader::{TileMode, shaders};
+        shaders::linear_gradient(
+            Point::new(0.0, 0.0),
+            Point::new(width, 0.0),
+            vec![
+                skia_rs_core::Color4f::new(0.0, 0.0, 0.0, 1.0),
+                skia_rs_core::Color4f::new(1.0, 1.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        )
+    }
+
+    #[test]
+    fn test_oval_fill_uses_conic_weight() {
+        // Ellipse centered (120, 70), semi-axes 100 x 50. Treating its
+        // w = sqrt(2)/2 conics as plain quads bulges the 45-degree boundary
+        // from 0.707 to 0.75 of the semi-axes.
+        let mut buffer = PixelBuffer::new(240, 140);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        r.draw_oval(&Rect::new(20.0, 20.0, 220.0, 120.0), &paint);
+
+        // Normalized radius ~0.98: inside the true ellipse.
+        assert_eq!(buffer.get_pixel(189, 104).unwrap().red(), 255);
+        // Normalized radius ~1.04: outside the ellipse, but inside the
+        // quad-approximated bulge.
+        assert_eq!(
+            buffer.get_pixel(193, 106).unwrap().alpha(),
+            0,
+            "conic weight ignored: oval bulges at 45 degrees"
+        );
+        // Mirror quadrant too.
+        assert_eq!(buffer.get_pixel(46, 33).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(50, 35).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn test_hairline_oval_follows_conic() {
+        let mut buffer = PixelBuffer::new(240, 140);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 255, 255));
+        paint.set_style(Style::Stroke);
+        r.draw_oval(&Rect::new(20.0, 20.0, 220.0, 120.0), &paint);
+
+        let any_set = |cx: i32, cy: i32| {
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| buffer.get_pixel(cx + dx, cy + dy).unwrap().alpha() != 0)
+            })
+        };
+        // The true ellipse passes through ~(190.7, 105.4).
+        assert!(any_set(190, 105), "outline missing on the true ellipse");
+        // The quad approximation would pass through (195, 107.5) instead.
+        assert!(!any_set(195, 107), "outline drawn on the quad bulge");
+    }
+
+    #[test]
+    fn test_large_conic_circle_matches_true_circle() {
+        // A radius-2000 circle viewed through a 100x100 window around its
+        // 45-degree point. Adaptive flattening must keep the polyline within
+        // a fraction of a pixel of the true circle (fixed 8-step flattening
+        // would be off by pixels; quad evaluation by ~120px).
+        let mut buffer = PixelBuffer::new(100, 100);
+        let mut r = Rasterizer::new(&mut buffer);
+        r.set_matrix(&Matrix::translate(-1380.0, -1380.0));
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 255, 0));
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 2000.0);
+        r.draw_path(&b.build(), &paint);
+
+        let (mut inside, mut outside) = (0, 0);
+        for y in 0..100 {
+            for x in 0..100 {
+                let px = skia_rs_core::cast::scalar_from_i32(x) + 1380.5;
+                let py = skia_rs_core::cast::scalar_from_i32(y) + 1380.5;
+                let d = px.hypot(py);
+                let alpha = buffer.get_pixel(x, y).unwrap().alpha();
+                if d < 1998.5 {
+                    assert_eq!(alpha, 255, "({x}, {y}) at distance {d} must be filled");
+                    inside += 1;
+                } else if d > 2001.5 {
+                    assert_eq!(alpha, 0, "({x}, {y}) at distance {d} must be empty");
+                    outside += 1;
+                }
+            }
+        }
+        assert!(
+            inside > 1000 && outside > 1000,
+            "window must straddle the arc"
+        );
+    }
+
+    #[test]
+    fn test_open_contour_fill_is_implicitly_closed() {
+        // Fills treat open contours as closed (SkPath fill semantics).
+        let mut buffer = PixelBuffer::new(60, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut b = PathBuilder::new();
+        b.move_to(10.0, 10.0)
+            .line_to(50.0, 10.0)
+            .line_to(50.0, 50.0);
+        r.draw_path(&b.build(), &paint);
+
+        assert_eq!(buffer.get_pixel(40, 20).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(20, 40).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_huge_and_non_finite_geometry_is_bounded_by_surface() {
+        // Every draw below used to loop over the saturated i32 extent of
+        // the geometry (seconds to forever) or overflow; all must now cost
+        // O(surface) and clip correctly.
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(64, 64);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+
+        // Huge rects (non-AA row loop).
+        r.fill_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), &paint);
+        r.fill_rect(&Rect::new(f32::MIN, f32::MIN, f32::MAX, f32::MAX), &paint);
+        r.fill_rect(&Rect::new(f32::NAN, 0.0, 10.0, f32::INFINITY), &paint);
+
+        // Huge circles: fill, AA fill, hairline, AA hairline.
+        let mut green = Paint::new();
+        green.set_color32(Color::from_argb(255, 0, 255, 0));
+        // (f32 resolves whole pixels at 1e7: the left edge is at x = 16.)
+        r.fill_circle(Point::new(10_000_016.0, 32.0), 1e7, &green);
+        green.set_anti_alias(true);
+        r.draw_circle(Point::new(10_000_016.0, 32.0), 1e7, &green);
+        green.set_style(Style::Stroke);
+        r.draw_circle(Point::new(32.0, 32.0), 3e9, &green);
+        green.set_anti_alias(false);
+        r.draw_circle(Point::new(32.0, 32.0), 3e9, &green);
+        r.draw_circle(Point::new(f32::NAN, 32.0), 200.0, &green);
+        r.draw_circle(Point::new(3e9, 3e9), 1e6, &green);
+
+        // Huge / non-finite lines, both rasterizers.
+        let mut blue = Paint::new();
+        blue.set_color32(Color::from_argb(255, 0, 0, 255));
+        r.draw_line(Point::new(-3e9, 0.0), Point::new(3e9, 10.0), &blue);
+        r.draw_line(Point::new(40.0, -3e9), Point::new(40.0, 3e9), &blue);
+        r.draw_line(Point::new(f32::NAN, 0.0), Point::new(10.0, 10.0), &blue);
+        r.draw_point(Point::new(f32::INFINITY, 1.0), &blue);
+        blue.set_anti_alias(true);
+        r.draw_line(Point::new(-3e9, 49.5), Point::new(3e9, 49.5), &blue);
+        r.draw_line(
+            Point::new(f32::NEG_INFINITY, 0.0),
+            Point::new(10.0, 10.0),
+            &blue,
+        );
+
+        // Huge paths: fill, hairline and non-AA clip.
+        let mut b = PathBuilder::new();
+        b.move_to(-2e9, -2e9)
+            .quad_to(0.0, 4e9, 2e9, -2e9)
+            .cubic_to(3e9, 3e9, -3e9, 3e9, -2e9, 2e9)
+            .line_to(f32::NAN, 5.0)
+            .close();
+        let wild = b.build();
+        let mut hair = Paint::new();
+        hair.set_style(Style::Stroke);
+        r.draw_path(&wild, &hair);
+        hair.set_anti_alias(true);
+        r.draw_path(&wild, &hair);
+        let _ = path_to_region(&wild, &IRect::new(0, 0, 64, 64));
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "huge geometry must be clipped before rasterizing"
+        );
+
+        // The huge rect covered the whole surface...
+        assert_eq!(buffer.get_pixel(0, 0).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(63, 63).unwrap().alpha(), 255);
+        // ...the huge filled circle (left edge at x = 16) covers x >= 17...
+        assert_eq!(buffer.get_pixel(20, 2).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(12, 2).unwrap().green(), 0);
+        // ...and the huge lines cross the surface where they should: the
+        // shallow one passes through y = 5 at x = 0, the vertical through
+        // x = 40, the AA horizontal straddles rows 49/50.
+        assert_eq!(buffer.get_pixel(0, 5).unwrap().blue(), 255);
+        assert_eq!(buffer.get_pixel(40, 30).unwrap().blue(), 255);
+        assert!(buffer.get_pixel(5, 49).unwrap().blue() > 100);
+        assert!(buffer.get_pixel(5, 50).unwrap().blue() > 100);
+    }
+
+    #[test]
+    fn test_aliased_line_pixels_match_bresenham_set() {
+        // The closed-form line must produce one pixel per major-axis step
+        // and hit both endpoints, in every octant.
+        for &(x1, y1) in &[(20, 7), (7, 20), (-20, 7), (-7, -20), (20, 0), (0, -20)] {
+            let mut buffer = PixelBuffer::new(64, 64);
+            let mut r = Rasterizer::new(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 255, 255));
+            let f = skia_rs_core::cast::scalar_from_i32;
+            r.draw_line(
+                Point::new(32.0, 32.0),
+                Point::new(f(32 + x1), f(32 + y1)),
+                &paint,
+            );
+            assert_eq!(buffer.get_pixel(32, 32).unwrap().alpha(), 255);
+            assert_eq!(buffer.get_pixel(32 + x1, 32 + y1).unwrap().alpha(), 255);
+            let count = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+            assert_eq!(
+                count,
+                usize::try_from(x1.abs().max(y1.abs()) + 1).unwrap(),
+                "line to ({x1}, {y1})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_stroke_circle_hairline_respects_clip() {
+        let mut buffer = PixelBuffer::new(60, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        r.clip_rect_aa(&Rect::from_xywh(0.0, 0.0, 30.0, 60.0), false);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_style(Style::Stroke);
+        r.draw_circle(Point::new(30.0, 30.0), 20.0, &paint);
+
+        // Left extreme: inside the clip, drawn.
+        assert_eq!(buffer.get_pixel(10, 30).unwrap().red(), 255);
+        // Right extreme and the whole right half: clipped.
+        assert_eq!(buffer.get_pixel(50, 30).unwrap().alpha(), 0);
+        for y in 0..60 {
+            for x in 30..60 {
+                assert_eq!(
+                    buffer.get_pixel(x, y).unwrap().alpha(),
+                    0,
+                    "hairline circle escaped the clip at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_aa_circle_lines_and_points_use_shader() {
+        let mut buffer = PixelBuffer::new(60, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_shader(Some(horizontal_gradient(60.0)));
+        paint.set_anti_alias(true);
+        r.draw_circle(Point::new(30.0, 30.0), 25.0, &paint);
+
+        let dark = buffer.get_pixel(10, 30).unwrap();
+        let bright = buffer.get_pixel(50, 30).unwrap();
+        assert_eq!(dark.alpha(), 255);
+        assert!(
+            dark.red() < 80,
+            "left of AA circle should be dark: {dark:?}"
+        );
+        assert!(
+            bright.red() > 180,
+            "AA circle must sample the shader, got {bright:?}"
+        );
+
+        // Hairlines (both rasterizers), hairline circles and points too.
+        let mut buffer = PixelBuffer::new(60, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        paint.set_style(Style::Stroke);
+        r.draw_line(Point::new(0.0, 5.0), Point::new(60.0, 5.0), &paint);
+        paint.set_anti_alias(false);
+        r.draw_line(Point::new(0.0, 10.0), Point::new(60.0, 10.0), &paint);
+        r.draw_point(Point::new(55.0, 15.0), &paint);
+        r.draw_circle(Point::new(30.0, 40.0), 15.0, &paint);
+        assert!(buffer.get_pixel(50, 5).unwrap().red() > 180);
+        assert!(buffer.get_pixel(50, 10).unwrap().red() > 180);
+        assert!(buffer.get_pixel(5, 10).unwrap().red() < 60);
+        assert_eq!(buffer.get_pixel(5, 10).unwrap().alpha(), 255);
+        assert!(buffer.get_pixel(55, 15).unwrap().red() > 200);
+        assert!(buffer.get_pixel(45, 40).unwrap().red() > 170);
+        assert!(buffer.get_pixel(15, 40).unwrap().red() < 90);
+    }
+
+    #[test]
+    fn test_coverage_lerps_for_non_coverage_as_alpha_modes() {
+        // Src through a half-covered AA clip edge over opaque blue must mix
+        // red and blue at full alpha, not store half-transparent red.
+        let mut buffer = PixelBuffer::new(10, 10);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut r = Rasterizer::new(&mut buffer);
+        r.clip_rect_aa(&Rect::new(0.5, 0.0, 10.0, 10.0), true);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_blend_mode(BlendMode::Src);
+        r.fill_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &paint);
+
+        let edge = buffer.get_pixel(0, 5).unwrap();
+        assert_eq!(edge.alpha(), 255, "Src must keep uncovered dst: {edge:?}");
+        assert!((120..=135).contains(&edge.red()), "{edge:?}");
+        assert!((120..=135).contains(&edge.blue()), "{edge:?}");
+        let inner = buffer.get_pixel(5, 5).unwrap();
+        assert_eq!((inner.red(), inner.blue(), inner.alpha()), (255, 0, 255));
+
+        // Clear through the same edge erases only the covered half.
+        let mut buffer = PixelBuffer::new(10, 10);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut r = Rasterizer::new(&mut buffer);
+        r.clip_rect_aa(&Rect::new(0.5, 0.0, 10.0, 10.0), true);
+        paint.set_blend_mode(BlendMode::Clear);
+        r.fill_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &paint);
+        let edge = buffer.get_pixel(0, 5).unwrap();
+        assert!((120..=135).contains(&edge.alpha()), "{edge:?}");
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().alpha(), 0);
+
+        // An AA shape edge with Src over an opaque background stays opaque.
+        let mut buffer = PixelBuffer::new(60, 60);
+        buffer.clear(Color::from_argb(255, 255, 255, 255));
+        let mut r = Rasterizer::new(&mut buffer);
+        paint.set_blend_mode(BlendMode::Src);
+        paint.set_anti_alias(true);
+        let mut b = PathBuilder::new();
+        b.move_to(10.0, 10.0)
+            .line_to(50.0, 10.0)
+            .line_to(10.0, 50.0)
+            .close();
+        r.draw_path(&b.build(), &paint);
+        for y in 0..60 {
+            for x in 0..60 {
+                assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 255, "({x}, {y})");
+            }
+        }
+        let edge = buffer.get_pixel(30, 29).unwrap();
+        assert!(edge.green() > 0 && edge.green() < 255, "{edge:?}");
+    }
+
+    #[test]
+    fn test_blend_pixel_cov_matches_scaled_source_for_src_over() {
+        let src = premultiply_color(Color::from_argb(200, 100, 150, 50));
+        let dst = premultiply_color(Color::from_argb(180, 60, 90, 200));
+        for cov in [1u8, 64, 128, 200, 254] {
+            assert_eq!(
+                blend_with_coverage(src, dst, cov, BlendMode::SrcOver),
+                blend_colors(apply_coverage(src, cov), dst, BlendMode::SrcOver)
+            );
+        }
+        // Dst must be a no-op at any coverage; Src at 0-ish coverage ~ dst.
+        assert_eq!(blend_with_coverage(src, dst, 77, BlendMode::Dst), dst);
+        let nearly = blend_with_coverage(src, dst, 1, BlendMode::Src);
+        assert!((i32::from(nearly.alpha()) - i32::from(dst.alpha())).abs() <= 1);
+    }
+
+    #[test]
+    fn test_simple_fractional_clip_uses_pixel_centers() {
+        // Simple (non-stack) rect clip: a pixel is inside iff its center is.
+        // right/bottom = 20.6 includes pixel 20 (center 20.5); 20.4 does not.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        for &(edge, expect_20) in &[(20.6_f32, true), (20.4_f32, false)] {
+            let mut buffer = PixelBuffer::new(40, 40);
+            let mut r = Rasterizer::new(&mut buffer);
+            r.set_clip(Rect::new(0.0, 0.0, edge, edge));
+            r.fill_rect(&Rect::from_xywh(0.0, 0.0, 40.0, 40.0), &paint);
+            assert_eq!(buffer.get_pixel(19, 19).unwrap().alpha(), 255);
+            assert_eq!(
+                buffer.get_pixel(20, 5).unwrap().alpha() == 255,
+                expect_20,
+                "column 20 with clip edge {edge}"
+            );
+            assert_eq!(
+                buffer.get_pixel(5, 20).unwrap().alpha() == 255,
+                expect_20,
+                "row 20 with clip edge {edge}"
+            );
+            assert_eq!(buffer.get_pixel(21, 21).unwrap().alpha(), 0);
+        }
+    }
+
+    #[test]
+    fn test_non_premultiplied_source_does_not_overflow() {
+        // A channel above alpha violates the premul contract; blending it
+        // over white must saturate instead of overflowing.
+        let mut buffer = PixelBuffer::new(2, 1);
+        buffer.clear(Color::from_argb(255, 255, 255, 255));
+        buffer.blend_pixel(
+            0,
+            0,
+            Color::from_argb(10, 255, 255, 255),
+            BlendMode::SrcOver,
+        );
+        let p = buffer.get_pixel(0, 0).unwrap();
+        assert_eq!(
+            (p.alpha(), p.red(), p.green(), p.blue()),
+            (255, 255, 255, 255)
+        );
     }
 }
