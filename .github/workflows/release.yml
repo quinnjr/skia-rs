@@ -6,6 +6,10 @@ on:
       - 'v[0-9]+.*'
   workflow_dispatch:
 
+# Least privilege by default; only the `release` job is granted write access.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -34,36 +38,41 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm cmake
 
+      # Every crate must be released at the version the tag names. Versions
+      # are read from `cargo metadata`, i.e. after `version.workspace = true`
+      # has been resolved, so workspace inheritance cannot hide a mismatch.
+      # (Ref names are attacker-influenced text: they reach the script through
+      # the environment, never by interpolation into it.)
       - name: Check version consistency
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          # Extract version from tag or Cargo.toml
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG_VERSION="${{ github.ref_name }}"
-            TAG_VERSION="${TAG_VERSION#v}"
-          else
-            TAG_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          set -euo pipefail
+
+          metadata=$(cargo metadata --format-version 1 --no-deps --locked)
+          mapfile -t versions < <(jq -r '.packages[].version' <<< "$metadata" | sort -u)
+
+          if [[ ${#versions[@]} -ne 1 ]]; then
+            echo "::error::workspace crates do not share a single version"
+            jq -r '.packages[] | "  \(.name) \(.version)"' <<< "$metadata"
+            exit 1
           fi
+          WORKSPACE_VERSION="${versions[0]}"
+          echo "Workspace version: $WORKSPACE_VERSION"
 
-          echo "Tag version: $TAG_VERSION"
-
-          # Check each crate's version matches. Crates inherit the version
-          # from the workspace via `version.workspace = true`, so treat that
-          # line as "workspace" (already validated above) rather than trying
-          # to parse a literal out of it.
-          for cargo in crates/*/Cargo.toml; do
-            VERSION_LINE=$(grep '^version' "$cargo" | head -1)
-            if [ -z "$VERSION_LINE" ] || echo "$VERSION_LINE" | grep -q 'workspace'; then
-              CRATE_VERSION="workspace"
-            else
-              CRATE_VERSION=$(echo "$VERSION_LINE" | sed 's/.*"\(.*\)".*/\1/')
-            fi
-            if [ "$CRATE_VERSION" != "workspace" ] && [ "$CRATE_VERSION" != "$TAG_VERSION" ]; then
-              echo "Version mismatch in $cargo: $CRATE_VERSION != $TAG_VERSION"
+          if [[ "$REF" == refs/tags/* ]]; then
+            TAG_VERSION="${REF_NAME#v}"
+            echo "Tag version: $TAG_VERSION"
+            if [[ "$TAG_VERSION" != "$WORKSPACE_VERSION" ]]; then
+              echo "::error::tag $REF_NAME does not match the workspace version $WORKSPACE_VERSION"
               exit 1
             fi
-          done
-
-          echo "All versions match: $TAG_VERSION"
+            echo "Tag and all crate versions match: $WORKSPACE_VERSION"
+          else
+            echo "Not a tag build (manual run): all crates are at $WORKSPACE_VERSION; no release will be created."
+          fi
 
       - name: Run full test suite
         run: cargo test --workspace --all-features
@@ -115,29 +124,47 @@ jobs:
       # resolve their host symbols at runtime) and when cross-compiling, so
       # exclude them from the release artifact build.
       - name: Build
-        run: cargo build --release --workspace --exclude skia-rs-python --exclude skia-rs-node --target ${{ matrix.target }}
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --workspace --exclude skia-rs-python --exclude skia-rs-node --target "$TARGET"
 
+      # The tarball carries the C library built by skia-rs-ffi. An archive
+      # without it is not a release artifact, so a missing library fails the
+      # job instead of shipping an empty tarball.
       - name: Package
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          release_dir="target/${TARGET}/release"
           mkdir -p dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            cp target/${{ matrix.target }}/release/*.dll dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.lib dist/ 2>/dev/null || true
-          else
-            cp target/${{ matrix.target }}/release/*.so dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.dylib dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.a dist/ 2>/dev/null || true
+
+          libraries=()
+          for pattern in '*.so' '*.dylib' '*.a' '*.dll' '*.lib'; do
+            for file in "$release_dir"/$pattern; do
+              libraries+=("$file")
+            done
+          done
+
+          if [[ ${#libraries[@]} -eq 0 ]]; then
+            echo "::error::no libraries were produced in $release_dir"
+            exit 1
           fi
-          tar -czvf skia-rs-${{ matrix.target }}.tar.gz dist/
+
+          cp "${libraries[@]}" dist/
+          tar -czvf "skia-rs-${TARGET}.tar.gz" dist/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: skia-rs-${{ matrix.target }}
           path: skia-rs-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
   # Publishing to crates.io is intentionally NOT automated here: it is always
   # done manually from a maintainer-controlled host box. Do not add a
@@ -154,7 +181,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Full history and tags: the release notes list the commits since the
+      # previous tag, which a shallow clone cannot see.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -162,20 +193,45 @@ jobs:
           path: artifacts/
 
       - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          echo "# skia-rs ${{ github.ref_name }}" > RELEASE_NOTES.md
-          echo "" >> RELEASE_NOTES.md
-          echo "## What's Changed" >> RELEASE_NOTES.md
-          echo "" >> RELEASE_NOTES.md
-          git log --oneline $(git describe --tags --abbrev=0 HEAD^)..HEAD >> RELEASE_NOTES.md 2>/dev/null || echo "Initial release" >> RELEASE_NOTES.md
+          set -euo pipefail
 
+          # The closest tag reachable from the commit before this one. There
+          # is none for the very first release (or a root commit); that case
+          # is handled explicitly rather than by a failing command.
+          previous_tag=""
+          if git rev-parse --verify --quiet "${TAG}^{commit}^" > /dev/null; then
+            previous_tag=$(git describe --tags --abbrev=0 "${TAG}^{commit}^" 2> /dev/null || true)
+          fi
+
+          {
+            echo "# skia-rs ${TAG}"
+            echo ""
+            echo "## What's Changed"
+            echo ""
+            if [[ -n "$previous_tag" ]]; then
+              echo "Changes since ${previous_tag}:"
+              echo ""
+              git log --no-merges --pretty='format:- %s (%h)' "${previous_tag}..${TAG}^{commit}"
+              echo ""
+            else
+              echo "Initial release."
+            fi
+          } > RELEASE_NOTES.md
+
+          cat RELEASE_NOTES.md
+
+      # Third-party action in a job with `contents: write`: pinned to a full
+      # commit SHA so a moved tag cannot change what runs here.
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           body_path: RELEASE_NOTES.md
           files: |
             artifacts/**/*.tar.gz
+          fail_on_unmatched_files: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

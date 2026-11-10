@@ -2,76 +2,149 @@ name: Benchmarks
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - develop
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - develop
   workflow_dispatch:
+
+# Least privilege by default; only the `comment` job, which runs no code
+# from the repository, is granted write access to pull requests.
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-
-permissions:
-  contents: write
-  pull-requests: write
 
 jobs:
   benchmark:
     name: Performance Benchmarks
     runs-on: ubuntu-latest
+    env:
+      # Branch whose stored results this run is compared against: the target
+      # branch for a pull request, the branch itself for a push.
+      BASELINE_BRANCH: ${{ github.base_ref || github.ref_name }}
     steps:
+      # LFS: the text benchmarks embed the demo.ttf font fixture.
       - uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run benchmarks
-        run: |
-          cargo bench -p skia-rs-bench -- --noplot --save-baseline current 2>&1 | tee benchmark-output.txt
+      # Start from a clean Criterion directory so that the only baseline
+      # present is the one restored below.
+      - name: Clear stale Criterion data
+        shell: bash
+        run: rm -rf target/criterion
 
-      - name: Download previous benchmark
-        uses: actions/cache@v4
+      # Restore the most recent results stored for the baseline branch
+      # *before* benchmarking. Cache entries are immutable, so each push
+      # stores a new entry (key ends in the commit SHA) and the prefix in
+      # `restore-keys` selects the newest one.
+      - name: Restore baseline results
+        id: baseline
+        uses: actions/cache/restore@v4
         with:
           path: target/criterion
-          key: benchmark-${{ runner.os }}-${{ github.base_ref || 'main' }}
+          key: benchmark-${{ runner.os }}-${{ env.BASELINE_BRANCH }}-${{ github.sha }}
           restore-keys: |
-            benchmark-${{ runner.os }}-
+            benchmark-${{ runner.os }}-${{ env.BASELINE_BRANCH }}-
 
-      - name: Compare with baseline
+      # With no baseline flags Criterion compares each benchmark against the
+      # results already in target/criterion (the restored ones) and then
+      # replaces them with this run's. `pipefail` makes a failing benchmark
+      # fail the step despite the `tee`.
+      - name: Run benchmarks
+        shell: bash
         run: |
-          if [ -d "target/criterion" ]; then
-            cargo bench -p skia-rs-bench -- --noplot --baseline main 2>&1 | tee benchmark-comparison.txt || true
-          fi
-        continue-on-error: true
+          set -euo pipefail
+          cargo bench -p skia-rs-bench -- --noplot 2>&1 | tee benchmark-output.txt
 
-      - name: Save benchmark baseline
+      - name: Save results as the new baseline
+        if: github.event_name == 'push'
         uses: actions/cache/save@v4
         with:
           path: target/criterion
-          key: benchmark-${{ runner.os }}-${{ github.ref_name }}
-        if: github.event_name == 'push'
+          key: benchmark-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
 
       - name: Generate benchmark report
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+          BASELINE_KEY: ${{ steps.baseline.outputs.cache-matched-key }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          echo "# Benchmark Report" > benchmark-report.md
-          echo "" >> benchmark-report.md
-          echo "## Environment" >> benchmark-report.md
-          echo "- OS: ${{ runner.os }}" >> benchmark-report.md
-          echo "- Rust: $(rustc --version)" >> benchmark-report.md
-          echo "- Commit: ${{ github.sha }}" >> benchmark-report.md
-          echo "" >> benchmark-report.md
+          set -euo pipefail
 
-          echo "## Results Summary" >> benchmark-report.md
-          echo '```' >> benchmark-report.md
-          grep -E "^(Benchmarking|time:)" benchmark-output.txt | head -100 >> benchmark-report.md || true
-          echo '```' >> benchmark-report.md
+          # Criterion prints, per benchmark:
+          #   <name>   time:   [low est high]
+          #            change: [low est high] (p = ...)
+          #            Performance has regressed. / No change in performance detected. / ...
+          # Long names are printed on their own line above an indented `time:`.
+          awk '
+            /^Benchmarking/ { next }
+            /time:/ {
+              if ($0 ~ /^[[:space:]]/ && prev != "") { print prev }
+              print
+              next
+            }
+            /change:|Performance has (regressed|improved)|No change in performance|Change within noise/ { print; next }
+            { if ($0 !~ /^[[:space:]]*$/) { prev = $0 } }
+          ' benchmark-output.txt > benchmark-results.txt
 
-          if [ -f "benchmark-comparison.txt" ]; then
-            echo "" >> benchmark-report.md
-            echo "## Comparison with Baseline" >> benchmark-report.md
-            echo '```' >> benchmark-report.md
-            grep -E "(improved|regressed|change)" benchmark-comparison.txt | head -50 >> benchmark-report.md || true
-            echo '```' >> benchmark-report.md
+          measured=$(grep -c 'time:' benchmark-results.txt || true)
+          regressed=$(grep -c 'Performance has regressed' benchmark-results.txt || true)
+          improved=$(grep -c 'Performance has improved' benchmark-results.txt || true)
+
+          if [[ "$measured" -eq 0 ]]; then
+            echo "::error::no benchmark results were found in the output"
+            exit 1
           fi
+
+          {
+            echo "<!-- skia-rs-benchmark-report -->"
+            echo "# Benchmark Report"
+            echo ""
+            echo "## Environment"
+            echo "- OS: ${RUNNER_OS_NAME}"
+            echo "- Rust: $(rustc --version)"
+            echo "- Commit: ${COMMIT_SHA}"
+            if [[ -n "$BASELINE_KEY" ]]; then
+              echo "- Baseline: \`${BASELINE_KEY}\` (branch \`${BASELINE_BRANCH}\`)"
+            else
+              echo "- Baseline: none stored for \`${BASELINE_BRANCH}\` yet, so there is nothing to compare against"
+            fi
+            echo ""
+            echo "Shared CI runners are noisy: treat small changes as indicative only."
+            echo ""
+            echo "## Summary"
+            echo "- Benchmarks measured: ${measured}"
+            if [[ -n "$BASELINE_KEY" ]]; then
+              echo "- Regressed: ${regressed}"
+              echo "- Improved: ${improved}"
+            fi
+            echo ""
+            echo "<details><summary>Results (first 400 lines; the full output is in the benchmark-results artifact)</summary>"
+            echo ""
+            echo '```'
+            head -n 400 benchmark-results.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+          } > benchmark-report.md
+
+          cat benchmark-report.md >> "$GITHUB_STEP_SUMMARY"
+          printf '%s' "$PR_NUMBER" > pr-number.txt
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
@@ -79,45 +152,70 @@ jobs:
           name: benchmark-results
           path: |
             benchmark-report.md
+            benchmark-results.txt
             benchmark-output.txt
-            benchmark-comparison.txt
+            pr-number.txt
           retention-days: 30
+
+  # Posts the report on the pull request. This job holds the only write
+  # permission in the workflow, so it checks out nothing, builds nothing and
+  # uses only GitHub-owned actions; the report is read as data from the
+  # artifact. Fork pull requests get a read-only token, so they are skipped
+  # (their report is still in the job summary and the artifact).
+  comment:
+    name: Comment on PR
+    runs-on: ubuntu-latest
+    needs: benchmark
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download benchmark results
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-results
 
       - name: Comment on PR
         uses: actions/github-script@v7
-        if: github.event_name == 'pull_request'
         with:
           script: |
             const fs = require('fs');
-            const report = fs.readFileSync('benchmark-report.md', 'utf8');
+            const marker = '<!-- skia-rs-benchmark-report -->';
+            let body = fs.readFileSync('benchmark-report.md', 'utf8');
+            if (!body.includes(marker)) {
+              core.setFailed('benchmark-report.md is missing its marker');
+              return;
+            }
+            // GitHub rejects comment bodies over 65536 characters.
+            const limit = 60000;
+            if (body.length > limit) {
+              body = body.slice(0, limit) + '\n```\n\n</details>\n\n_Report truncated; see the benchmark-results artifact._';
+            }
 
-            // Find existing comment
-            const { data: comments } = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
             });
 
-            const botComment = comments.find(c =>
-              c.user.type === 'Bot' &&
-              c.body.includes('# Benchmark Report')
+            const existing = comments.find(c =>
+              c.user.type === 'Bot' && c.body.includes(marker)
             );
 
-            const body = `## 📊 Benchmark Results\n\n${report}`;
-
-            if (botComment) {
+            if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                comment_id: botComment.id,
-                body: body
+                comment_id: existing.id,
+                body,
               });
             } else {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: context.issue.number,
-                body: body
+                body,
               });
             }
-        continue-on-error: true

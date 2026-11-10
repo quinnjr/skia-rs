@@ -1,0 +1,54 @@
+name: Security Audit
+
+# RustSec advisories are published independently of commits, so the audit
+# runs on a schedule and whenever the dependency set changes. A finding makes
+# this workflow fail (and notifies the maintainers) instead of being
+# swallowed, without turning unrelated pull requests red.
+on:
+  schedule:
+    # Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/audit.yml'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit (${{ matrix.lockfile }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fuzz crate is outside the workspace and has its own lockfile.
+        lockfile:
+          - Cargo.lock
+          - fuzz/Cargo.lock
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run security audit
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: cargo audit --file "$LOCKFILE"

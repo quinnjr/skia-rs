@@ -6,6 +6,22 @@
 
 set -e
 
+# This repository stores fixtures in Git LFS. Git allows only one pre-push
+# hook, so the LFS upload that `git lfs install` would normally put in
+# .git/hooks/pre-push has to be chained from here. Git passes the pushed refs
+# on stdin; capture them so they can be handed to git-lfs after the checks.
+PUSH_REFS=$(cat)
+
+run_lfs_pre_push() {
+    if ! command -v git-lfs >/dev/null 2>&1; then
+        echo ""
+        echo "❌ This repository uses Git LFS but 'git-lfs' was not found on your PATH."
+        echo "   Install git-lfs so LFS objects are uploaded with the push."
+        exit 2
+    fi
+    printf '%s\n' "$PUSH_REFS" | git lfs pre-push "$@"
+}
+
 echo "🚀 Running pre-push checks..."
 
 echo ""
@@ -45,6 +61,10 @@ if ! cargo doc --workspace --no-deps 2>&1 | grep -q "warning:"; then
 else
     echo "⚠️  Documentation has warnings (non-blocking)"
 fi
+
+echo ""
+echo "📦 Uploading Git LFS objects..."
+run_lfs_pre_push "$@"
 
 echo ""
 echo "✨ All pre-push checks passed! Pushing..."

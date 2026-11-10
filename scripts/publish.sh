@@ -112,49 +112,66 @@ get_local_version() {
         # Check if version is workspace-inherited
         if grep -q 'version.workspace = true' "$crate_dir/Cargo.toml"; then
             # Get version from workspace Cargo.toml
-            grep '^version = ' "$WORKSPACE_ROOT/Cargo.toml" | head -1 | sed 's/version = "\(.*\)"/\1/'
+            # `|| true`: a missing version line must yield an empty string (reported
+            # by the caller), not a silent `set -e`/pipefail exit.
+            { grep '^version = ' "$WORKSPACE_ROOT/Cargo.toml" || true; } | head -1 | sed 's/version = "\(.*\)"/\1/'
         else
             # Get version directly from crate Cargo.toml
-            grep '^version = ' "$crate_dir/Cargo.toml" | head -1 | sed 's/version = "\(.*\)"/\1/'
+            { grep '^version = ' "$crate_dir/Cargo.toml" || true; } | head -1 | sed 's/version = "\(.*\)"/\1/'
         fi
     else
         echo ""
     fi
 }
 
-# Get published version from crates.io with retry
+# Get published version from crates.io with retry.
+#
+# Prints the newest published version on stdout (empty if the crate has never
+# been published) and returns 0. Returns 1 - after printing a diagnostic on
+# stderr - when crates.io could not be queried (network failure, rate limit,
+# unexpected HTTP status), so callers can tell "not published" apart from
+# "don't know". Callers MUST handle the failure explicitly: under `set -e` an
+# unguarded `var=$(get_published_version ...)` would silently kill the script.
 get_published_version() {
     local crate_name="$1"
     local retries=3
     local backoff=2
+    local body_file
+    local http_code
+    local i
 
-    for ((i=1; i<=retries; i++)); do
-        local response
-        response=$(curl -s --max-time 10 -H "User-Agent: skia-rs-publish-script/1.0" \
-            "https://crates.io/api/v1/crates/$crate_name" 2>/dev/null || echo '{"errors":[]}')
+    body_file="$(mktemp)"
 
-        # Check for rate limiting
-        if echo "$response" | grep -q '"Too Many Requests"'; then
-            if [[ $i -lt $retries ]]; then
-                sleep $backoff
-                backoff=$((backoff * 2))
-                continue
-            fi
-            echo ""
-            return 1
-        fi
+    for ((i = 1; i <= retries; i++)); do
+        http_code=$(curl -s --max-time 10 -o "$body_file" -w '%{http_code}' \
+            -H "User-Agent: skia-rs-publish-script/1.0" \
+            "https://crates.io/api/v1/crates/$crate_name" 2>/dev/null) || http_code="000"
 
-        if echo "$response" | grep -q '"errors"'; then
-            echo ""  # Not published or error
-            return 0
-        else
-            # Extract the newest version
-            echo "$response" | grep -oP '"newest_version"\s*:\s*"\K[^"]+' | head -1 || echo ""
-            return 0
-        fi
+        case "$http_code" in
+            200)
+                grep -oP '"newest_version"\s*:\s*"\K[^"]+' "$body_file" | head -1 || true
+                rm -f "$body_file"
+                return 0
+                ;;
+            404)
+                # Crate has never been published.
+                rm -f "$body_file"
+                echo ""
+                return 0
+                ;;
+            *)
+                # 429 (rate limited), 5xx, or no response at all: retry.
+                if [[ $i -lt $retries ]]; then
+                    sleep "$backoff"
+                    backoff=$((backoff * 2))
+                fi
+                ;;
+        esac
     done
 
-    echo ""
+    rm -f "$body_file"
+    echo "crates.io lookup for $crate_name failed (last HTTP status: $http_code)" >&2
+    return 1
 }
 
 # Check if version exists on crates.io
@@ -214,7 +231,9 @@ publish_crate() {
         fi
 
         # Check for specific errors
-        if echo "$output" | grep -q "already uploaded"; then
+        # crates.io says "already uploaded"; cargo's own pre-flight check says
+        # "already exists on crates.io index".
+        if echo "$output" | grep -qE "already uploaded|already exists"; then
             log_warning "$crate_name@$local_ver is already published (race condition)"
             return 0
         fi
@@ -284,7 +303,12 @@ wait_for_index() {
         waited=$((waited + check_interval))
 
         local published_ver
-        published_ver=$(get_published_version "$crate_name")
+        if ! published_ver=$(get_published_version "$crate_name"); then
+            # Transient lookup failure: keep waiting rather than aborting a
+            # half-finished publish run.
+            log_warning "Could not query crates.io for $crate_name; will retry"
+            continue
+        fi
 
         if [[ "$published_ver" == "$expected_version" ]]; then
             log_success "$crate_name@$expected_version is now indexed"
@@ -332,11 +356,27 @@ case "$MODE" in
 esac
 echo ""
 
-# Check for cargo login
+# Pre-flight checks before anything is published
 if [[ "$MODE" == "execute" ]]; then
-    if ! cargo login --help &>/dev/null; then
+    if ! command -v cargo &>/dev/null; then
         log_error "cargo is not available"
         exit 1
+    fi
+
+    # Publish only what was released: HEAD must carry the tag for the
+    # workspace version (see VERSIONING.md, "Release Process"). Set
+    # SKIA_RS_PUBLISH_ALLOW_UNTAGGED=1 to override deliberately.
+    WORKSPACE_VERSION=$({ grep '^version = ' "$WORKSPACE_ROOT/Cargo.toml" || true; } | head -1 | sed 's/version = "\(.*\)"/\1/')
+    if [[ -z "$WORKSPACE_VERSION" ]]; then
+        log_error "Could not read [workspace.package] version from Cargo.toml"
+        exit 1
+    fi
+    if [[ "${SKIA_RS_PUBLISH_ALLOW_UNTAGGED:-0}" != "1" ]]; then
+        if ! git -C "$WORKSPACE_ROOT" tag --points-at HEAD | grep -qx "v$WORKSPACE_VERSION"; then
+            log_error "HEAD is not tagged v$WORKSPACE_VERSION; check out the release tag before publishing"
+            log_info "(set SKIA_RS_PUBLISH_ALLOW_UNTAGGED=1 to publish anyway)"
+            exit 1
+        fi
     fi
 fi
 
@@ -360,15 +400,22 @@ for crate in "${CRATES[@]}"; do
     # Small delay to avoid rate limiting during version checks
     sleep 0.5
 
-    published_ver=$(get_published_version "$crate")
-    CRATE_PUBLISHED_VER[$crate]="$published_ver"
-
     if [[ -z "$local_ver" ]]; then
         log_error "$crate - Could not read local version"
         CRATE_STATUS[$crate]="error"
         ((ERRORS++)) || true
         continue
     fi
+
+    # A failed lookup is an error, not "never published": guessing would make
+    # the script try to re-publish crates that are already on crates.io.
+    if ! published_ver=$(get_published_version "$crate"); then
+        log_error "$crate - Could not determine the published version"
+        CRATE_STATUS[$crate]="error"
+        ((ERRORS++)) || true
+        continue
+    fi
+    CRATE_PUBLISHED_VER[$crate]="$published_ver"
 
     if version_exists "$local_ver" "$published_ver"; then
         echo -e "  ${GREEN}✓${NC} $crate@$local_ver - ${GREEN}Already published${NC}"
@@ -396,7 +443,7 @@ echo -e "${BLUE}└────────────────────�
 echo ""
 
 if [[ $ERRORS -gt 0 ]]; then
-    log_error "There were errors reading some crate versions"
+    log_error "Could not determine local or published versions for $ERRORS crate(s); nothing was published"
     exit 1
 fi
 

@@ -2,11 +2,18 @@ name: CodeQL Analysis
 
 on:
   push:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
   pull_request:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
   schedule:
     - cron: '0 0 * * 0'
+
+permissions:
+  contents: read
 
 jobs:
   analyze:
@@ -17,6 +24,9 @@ jobs:
       contents: read
       security-events: write
 
+    # Only GitHub-owned actions run in this job (it holds
+    # `security-events: write`). CodeQL analyses Rust from source
+    # (`build-mode: none`), so no toolchain setup or cargo build is needed.
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,13 +35,8 @@ jobs:
         uses: github/codeql-action/init@v3
         with:
           languages: rust
+          build-mode: none
           queries: security-and-quality
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build
-        run: cargo build --release
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3

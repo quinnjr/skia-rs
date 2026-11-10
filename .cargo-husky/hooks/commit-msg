@@ -11,7 +11,8 @@ COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
 # type(scope): description
 # or
 # type: description
-PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_-]+\))?: .{1,72}'
+# A `!` before the colon marks a breaking change: feat!: ... / feat(scope)!: ...
+PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_-]+\))?!?: .{1,72}'
 
 # Allow merge commits
 if echo "$COMMIT_MSG" | grep -qE '^Merge '; then
@@ -39,6 +40,7 @@ if ! echo "$COMMIT_MSG" | head -1 | grep -qE "$PATTERN"; then
     echo "  docs: update API documentation"
     echo "  refactor(canvas): simplify save/restore stack"
     echo "  test(paint): add property tests for color conversion"
+    echo "  feat(core)!: change Matrix::rotate to take degrees"
     echo ""
     echo "Your message: $COMMIT_MSG"
     echo ""
