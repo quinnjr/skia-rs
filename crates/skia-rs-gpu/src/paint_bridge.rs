@@ -427,10 +427,16 @@ fn classify_paint_shader(paint: &Paint) -> (BuiltinShader, PaintUniforms) {
 fn classify_shader_ref(shader_ref: &ShaderRef, paint: &Paint) -> (BuiltinShader, PaintUniforms) {
     match shader_ref.shader_kind() {
         ShaderKind::Color => {
-            let c = paint.color();
+            // The *shader's* color is drawn, modulated by the paint's alpha
+            // (as in Skia, where a shader replaces the paint's rgb). The
+            // paint's own rgb is irrelevant here. `ColorShader` has no
+            // `as_any` hook, but a color shader is constant, so one sample
+            // recovers it; `sample` returns premultiplied color and the
+            // uniform is straight, hence the unpremultiply.
+            let c = shader_ref.sample(0.0, 0.0).unpremul();
             (
                 BuiltinShader::SolidColor,
-                pack_solid_color(c.r, c.g, c.b, c.a),
+                pack_solid_color(c.r, c.g, c.b, c.a * paint.alpha()),
             )
         }
         ShaderKind::LinearGradient => {
@@ -462,9 +468,14 @@ fn classify_shader_ref(shader_ref: &ShaderRef, paint: &Paint) -> (BuiltinShader,
         ),
         ShaderKind::Image => {
             // Image shaders are uniform-driven by texture binding, not data;
-            // the uniform block is the 4-float tint color (paint color).
-            let c = paint.color();
-            (BuiltinShader::Image, pack_solid_color(c.r, c.g, c.b, c.a))
+            // the uniform block is a 4-float tint multiplied into the
+            // sampled texel. An image shader replaces the paint's rgb and is
+            // only modulated by the paint's *alpha* -- tinting with the full
+            // paint color turned every image drawn with a default (opaque
+            // black) paint solid black. Textures are premultiplied, so fading
+            // by alpha scales all four channels.
+            let a = paint.alpha();
+            (BuiltinShader::Image, pack_solid_color(a, a, a, a))
         }
         _ => {
             // Fall back to solid color for shader kinds we don't yet map.
@@ -971,5 +982,75 @@ mod tests {
         paint.set_style(Style::Stroke);
         let plan = paint_to_pipeline(&paint);
         assert_eq!(plan.selection.style, Style::Stroke);
+    }
+
+    fn uniform_f32(plan: &PaintPlan, offset: usize) -> f32 {
+        f32::from_le_bytes(plan.uniforms.bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn test_color_shader_color_wins_over_paint_color() {
+        // Regression: the uniform was packed from `paint.color()`, so a red
+        // ColorShader on a default (black) paint drew black.
+        let mut paint = Paint::new(); // opaque black
+        paint.set_shader(Some(Arc::new(ColorShader::new(Color4f::new(
+            1.0, 0.25, 0.5, 0.5,
+        )))));
+
+        let plan = paint_to_pipeline(&paint);
+        assert_eq!(plan.selection.shader, BuiltinShader::SolidColor);
+        assert!((uniform_f32(&plan, 0) - 1.0).abs() < 1e-5, "r from shader");
+        assert!((uniform_f32(&plan, 4) - 0.25).abs() < 1e-5, "g from shader");
+        assert!((uniform_f32(&plan, 8) - 0.5).abs() < 1e-5, "b from shader");
+        assert!((uniform_f32(&plan, 12) - 0.5).abs() < 1e-5, "a from shader");
+
+        // Paint alpha modulates the shader's alpha.
+        paint.set_alpha(0.5);
+        let plan = paint_to_pipeline(&paint);
+        assert!((uniform_f32(&plan, 0) - 1.0).abs() < 1e-5);
+        assert!((uniform_f32(&plan, 12) - 0.25).abs() < 1e-5);
+    }
+
+    /// Minimal shader that only reports itself as an image shader.
+    #[derive(Debug)]
+    struct FakeImageShader;
+
+    impl Shader for FakeImageShader {
+        fn local_matrix(&self) -> Option<&skia_rs_core::Matrix> {
+            None
+        }
+        fn is_opaque(&self) -> bool {
+            true
+        }
+        fn shader_kind(&self) -> ShaderKind {
+            ShaderKind::Image
+        }
+        fn sample(&self, _x: f32, _y: f32) -> Color4f {
+            Color4f::new(1.0, 1.0, 1.0, 1.0)
+        }
+        fn serialize(&self) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_image_shader_tint_is_paint_alpha_not_paint_color() {
+        // Regression: the tint was the paint color; the default paint is
+        // opaque black, so `texel * tint` rendered every image black.
+        let mut paint = Paint::new();
+        paint.set_shader(Some(Arc::new(FakeImageShader)));
+        let plan = paint_to_pipeline(&paint);
+        assert_eq!(plan.selection.shader, BuiltinShader::Image);
+        assert_eq!(plan.uniforms.len(), 16);
+        for offset in [0, 4, 8, 12] {
+            assert!((uniform_f32(&plan, offset) - 1.0).abs() < 1e-6);
+        }
+
+        // Premultiplied fade: all four channels scale with paint alpha.
+        paint.set_alpha(0.25);
+        let plan = paint_to_pipeline(&paint);
+        for offset in [0, 4, 8, 12] {
+            assert!((uniform_f32(&plan, offset) - 0.25).abs() < 1e-6);
+        }
     }
 }

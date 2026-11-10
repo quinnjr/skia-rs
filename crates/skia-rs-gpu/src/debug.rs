@@ -467,12 +467,15 @@ impl ShaderDebugger {
                 }
             }
             ShaderLanguage::Wgsl => {
-                // Extract WGSL bindings
-                for line in source.lines() {
-                    if line.contains("@group") && line.contains("@binding") {
-                        if let Some(binding) = Self::parse_wgsl_binding(line) {
-                            bindings.push(binding);
-                        }
+                // Extract WGSL bindings. A declaration is a *statement*, not
+                // a line: the attributes are routinely written on the line
+                // above the `var` (as every built-in shader in this crate
+                // does), so scan from each `@group(` to the terminating `;`.
+                for (start, _) in source.match_indices("@group(") {
+                    let rest = &source[start..];
+                    let statement = rest.find(';').map_or(rest, |end| &rest[..end]);
+                    if let Some(binding) = Self::parse_wgsl_binding(statement) {
+                        bindings.push(binding);
                     }
                 }
             }
@@ -492,27 +495,52 @@ impl ShaderDebugger {
         None
     }
 
-    fn parse_wgsl_binding(line: &str) -> Option<ShaderBinding> {
-        // Parse @group(N) @binding(M) var<...> name: type;
-        let group = Self::extract_number_from_attr(line, "@group(")?;
-        let binding = Self::extract_number_from_attr(line, "@binding(")?;
+    /// Parse one `@group(N) @binding(M) var<...> name: type` declaration
+    /// (without the trailing `;`). The declaration may span several lines.
+    fn parse_wgsl_binding(statement: &str) -> Option<ShaderBinding> {
+        let group = Self::extract_number_from_attr(statement, "@group(")?;
+        let binding = Self::extract_number_from_attr(statement, "@binding(")?;
 
-        // Find var name
-        let var_idx = line.find("var")?;
-        let after_var = &line[var_idx..];
-        let name_start = after_var.find(' ')? + 1;
-        let name_end = after_var[name_start..].find(':')?;
-        let name = after_var[name_start..name_start + name_end]
-            .trim()
-            .to_string();
+        // Find the `var` keyword as a whole word (not e.g. inside an
+        // identifier such as `variance`).
+        let var_idx = statement.match_indices("var").find_map(|(idx, _)| {
+            let before_ok = statement[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || c == ')');
+            let after_ok = statement[idx + 3..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '<');
+            (before_ok && after_ok).then_some(idx)
+        })?;
+        let after_var = &statement[var_idx + 3..];
 
-        let binding_type = if line.contains("sampler") {
+        // Optional address-space template: `var<uniform>`, `var<storage, read>`.
+        let (address_space, decl) = match after_var.strip_prefix('<') {
+            Some(templated) => {
+                let close = templated.find('>')?;
+                (&templated[..close], &templated[close + 1..])
+            }
+            None => ("", after_var),
+        };
+        let colon = decl.find(':')?;
+        let name = decl[..colon].trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let type_name = decl[colon + 1..].trim();
+
+        // Classify by the declared type / address space, not by substring
+        // matches over the whole line (a variable *named* `my_sampler_data`
+        // is not a sampler).
+        let binding_type = if type_name.starts_with("sampler") {
             BindingType::Sampler
-        } else if line.contains("texture") {
+        } else if type_name.starts_with("texture_storage") {
+            BindingType::StorageImage
+        } else if type_name.starts_with("texture") {
             BindingType::Texture
-        } else if line.contains("<uniform>") {
-            BindingType::UniformBuffer
-        } else if line.contains("<storage") {
+        } else if address_space.trim_start().starts_with("storage") {
             BindingType::StorageBuffer
         } else {
             BindingType::UniformBuffer
@@ -529,7 +557,7 @@ impl ShaderDebugger {
     fn extract_number_from_attr(line: &str, prefix: &str) -> Option<u32> {
         let start = line.find(prefix)? + prefix.len();
         let end = line[start..].find(')')?;
-        line[start..start + end].parse().ok()
+        line[start..start + end].trim().parse().ok()
     }
 
     // Validation implementations
@@ -953,5 +981,47 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         let avg = profiler.avg_compile_time(1).unwrap();
         assert_eq!(avg, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_wgsl_bindings_parsed_across_lines() {
+        // Regression: the attributes and the `var` had to be on one line, so
+        // none of this crate's own built-in shaders (which put `@group(..)
+        // @binding(..)` on the line above) reported any binding.
+        let mut debugger = ShaderDebugger::new();
+        let id = debugger.register_shader(
+            crate::shader::builtin::TEXTURED_FS,
+            ShaderType::Fragment,
+            ShaderLanguage::Wgsl,
+        );
+        let bindings = &debugger.get_shader_info(id).unwrap().bindings;
+        let summary: Vec<(&str, u32, u32, BindingType)> = bindings
+            .iter()
+            .map(|b| (b.name.as_str(), b.group, b.location, b.binding_type))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("t_texture", 0, 1, BindingType::Texture),
+                ("s_sampler", 0, 2, BindingType::Sampler),
+                ("uniforms", 0, 3, BindingType::UniformBuffer),
+            ]
+        );
+
+        // Single-line and storage declarations still parse.
+        let id = debugger.register_shader(
+            "@group(1) @binding(4) var<storage, read> my_sampler_data: array<f32>;\n\
+             @group( 2 ) @binding( 0 ) var out_tex: texture_storage_2d<rgba8unorm, write>;",
+            ShaderType::Compute,
+            ShaderLanguage::Wgsl,
+        );
+        let bindings = &debugger.get_shader_info(id).unwrap().bindings;
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].name, "my_sampler_data");
+        assert_eq!((bindings[0].group, bindings[0].location), (1, 4));
+        assert_eq!(bindings[0].binding_type, BindingType::StorageBuffer);
+        assert_eq!(bindings[1].name, "out_tex");
+        assert_eq!((bindings[1].group, bindings[1].location), (2, 0));
+        assert_eq!(bindings[1].binding_type, BindingType::StorageImage);
     }
 }

@@ -159,6 +159,16 @@ impl TessQuality {
 /// inputs (huge magnification) rather than being the normal limiter.
 pub const MAX_POINTS_PER_CURVE: u32 = 1 << 10;
 
+/// Number of line segments needed to flatten a curve whose control polygon
+/// deviates `deviation` from its chord, to within `tolerance` (both in the
+/// same space). Shared by fill/stroke tessellation and stencil-then-cover so
+/// both flatten curves identically; bounded by [`MAX_POINTS_PER_CURVE`].
+pub(crate) fn curve_segment_count(deviation: Scalar, tolerance: Scalar, min_steps: u32) -> u32 {
+    let tolerance = tolerance.max(1e-4);
+    crate::cast_util::u32_from_scalar_sat((deviation / tolerance).sqrt().ceil())
+        .clamp(min_steps.max(1), MAX_POINTS_PER_CURVE)
+}
+
 /// Compute the maximum scale factor (largest singular value of the 2x2
 /// linear part) of a view matrix — the Skia `SkMatrix::getMaxScale`
 /// equivalent used by `GrPathUtils::scaleToleranceToSrc`.
@@ -176,7 +186,7 @@ pub fn matrix_max_scale(m: &Matrix) -> Scalar {
     let aa = d.mul_add(d, c.mul_add(c, a.mul_add(a, b * b)));
     let det = a.mul_add(d, -(b * c));
     let disc = aa.mul_add(aa, -(4.0 * det * det)).max(0.0).sqrt();
-    (0.5 * (aa + disc)).max(0.0).sqrt()
+    f32::midpoint(aa, disc).max(0.0).sqrt()
 }
 
 /// Stroke join style (how consecutive segments meet at a vertex).
@@ -595,8 +605,8 @@ impl PathTessellator {
         let wt = 2.0 * w * mt * t;
         let denom = mt2 + wt + t2;
         Point::new(
-            t2.mul_add(p2.x, mt2 * p0.x + wt * p1.x) / denom,
-            t2.mul_add(p2.y, mt2 * p0.y + wt * p1.y) / denom,
+            t2.mul_add(p2.x, wt.mul_add(p1.x, mt2 * p0.x)) / denom,
+            t2.mul_add(p2.y, wt.mul_add(p1.y, mt2 * p0.y)) / denom,
         )
     }
 
@@ -620,7 +630,7 @@ impl PathTessellator {
     }
 
     /// Calculate distance from point to line.
-    fn point_to_line_distance(p: Point, line_start: Point, line_end: Point) -> Scalar {
+    pub(crate) fn point_to_line_distance(p: Point, line_start: Point, line_end: Point) -> Scalar {
         let dx = line_end.x - line_start.x;
         let dy = line_end.y - line_start.y;
         let len_sq = dx.mul_add(dx, dy * dy);
@@ -698,10 +708,19 @@ fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut T
         return;
     }
 
-    // Drop consecutive duplicate points so segment directions are well-defined.
+    // Drop non-finite points and consecutive duplicates so segment directions
+    // are well-defined. A NaN/infinite coordinate (or two finite points whose
+    // difference overflows to infinity) would otherwise yield a NaN direction,
+    // which poisons every join/cap computed from it.
     let mut pts: Vec<Point> = Vec::with_capacity(raw.len());
     for &p in raw {
-        if pts.last().is_none_or(|q| dist2(*q, p) > 1e-12) {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            continue;
+        }
+        if pts.last().is_none_or(|q| {
+            let d = dist2(*q, p);
+            d.is_finite() && d > 1e-12
+        }) {
             pts.push(p);
         }
     }
@@ -794,7 +813,7 @@ fn offset(p: Point, dir: Point, amt: Scalar) -> Point {
 #[inline]
 fn wrap_to_pi(angle: Scalar) -> Scalar {
     let two_pi = 2.0 * std::f32::consts::PI;
-    angle - two_pi * (angle / two_pi).round()
+    two_pi.mul_add(-(angle / two_pi).round(), angle)
 }
 
 /// Emit two triangles for quad a-b-c-d (in order).
@@ -826,6 +845,9 @@ fn emit_join(
     let n0 = left_normal(d_in);
     let n1 = left_normal(d_out);
     let turn = d_in.x.mul_add(d_out.y, -(d_in.y * d_out.x)); // z of cross(d_in, d_out)
+    if !turn.is_finite() {
+        return; // degenerate (non-finite) direction — nothing sensible to join
+    }
     if turn.abs() < 1e-9 {
         return; // straight — segment quads already meet flush
     }
@@ -862,6 +884,10 @@ fn emit_join(
     }
 }
 
+/// Upper bound on the number of wedges in one round-join fan. The sweep is at
+/// most half a turn at `PI / 8` per wedge, i.e. 8; anything larger is a bug.
+const MAX_ROUND_FAN_STEPS: u32 = 16;
+
 /// Fill a round join/cap as a triangle fan from `v` sweeping between the two
 /// offset normals at radius `hw`.
 fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scalar) {
@@ -869,9 +895,14 @@ fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scala
     let a1 = n1.y.atan2(n1.x);
     // Sweep the shorter way around.
     let delta = wrap_to_pi(a1 - a0);
+    if !(delta.is_finite() && hw.is_finite()) {
+        return;
+    }
+    // |delta| <= PI, so at PI/8 per step this never legitimately exceeds 8;
+    // the clamp keeps the loop bounded whatever the inputs.
     let steps =
         crate::cast_util::u32_from_scalar_sat((delta.abs() / (std::f32::consts::PI / 8.0)).ceil())
-            .max(1);
+            .clamp(1, MAX_ROUND_FAN_STEPS);
     for i in 0..steps {
         let t0 = delta.mul_add(scalar_from_u32(i) / scalar_from_u32(steps), a0);
         let t1 = delta.mul_add(scalar_from_u32(i + 1) / scalar_from_u32(steps), a0);
@@ -941,26 +972,52 @@ pub enum FillStrategy {
 
 /// Test whether a polygon (given as a closed point ring) is convex.
 ///
-/// A polygon is convex iff every consecutive turn has the same sign.
-/// Collinear (zero-cross) triples are ignored. Fewer than 3 points is not a
-/// fillable polygon and returns false.
+/// A polygon is convex iff every consecutive turn has the same sign **and**
+/// the boundary winds around exactly once. The second condition matters: a
+/// self-intersecting star such as a pentagram turns the same way at every
+/// vertex but winds twice (total turning `4*PI`), and direct triangulation of
+/// it is wrong. Collinear (zero-cross) triples are ignored. Fewer than 3
+/// points is not a fillable polygon and returns false.
 #[allow(
     clippy::many_single_char_names,
     reason = "a/b/c are triangle vertices in the standard geometry naming convention"
 )]
-fn polygon_is_convex(points: &[Point]) -> bool {
+fn polygon_is_convex(raw: &[Point]) -> bool {
+    // Work on a ring without repeated consecutive points (a curve that ends
+    // on the contour start leaves a duplicate of the first point at the end),
+    // so every edge has a direction.
+    let mut points: Vec<Point> = Vec::with_capacity(raw.len());
+    for &p in raw {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return false;
+        }
+        if points.last().is_none_or(|q| dist2(*q, p) > 1e-12) {
+            points.push(p);
+        }
+    }
+    if points.len() > 1 && dist2(points[0], points[points.len() - 1]) <= 1e-12 {
+        points.pop();
+    }
+
     let n = points.len();
     if n < 3 {
         return false;
     }
     let mut sign = 0i32;
+    // Sum of signed exterior angles. For a simple closed polygon this is
+    // exactly +/-2*PI; a ring that winds k times gives +/-2*PI*k.
+    let mut total_turn: Scalar = 0.0;
     for i in 0..n {
         let a = points[i];
         let b = points[(i + 1) % n];
         let c = points[(i + 2) % n];
         let cross = triangle_cross(a, b, c);
+        let e0 = sub(b, a);
+        let e1 = sub(c, b);
+        let dot = e0.x.mul_add(e1.x, e0.y * e1.y);
+        total_turn += cross.atan2(dot);
         if cross.abs() < 1e-9 {
-            continue; // collinear — does not affect convexity
+            continue; // collinear — does not affect the turn-sign test
         }
         let s = if cross > 0.0 { 1 } else { -1 };
         if sign == 0 {
@@ -969,7 +1026,12 @@ fn polygon_is_convex(points: &[Point]) -> bool {
             return false;
         }
     }
-    true
+    if sign == 0 {
+        return false; // every vertex collinear: zero-area, nothing to fill
+    }
+    // Winds exactly once. The sum is a multiple of 2*PI up to rounding, so a
+    // generous tolerance still cleanly separates 2*PI from 0 and 4*PI.
+    (total_turn.abs() - std::f32::consts::TAU).abs() < 1.0
 }
 
 /// Compute signed area of a polygon (positive = counter-clockwise).
@@ -1088,21 +1150,16 @@ fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMe
                 let ia = remaining[(i + m - 1) % m];
                 let ib = remaining[i];
                 let ic = remaining[(i + 1) % m];
-                // Emit triangle in the polygon's winding order so the
-                // front-face rule stays consistent with the source path.
-                if ccw {
-                    mesh.add_triangle(
-                        base_idx + u32_from_usize(ia),
-                        base_idx + u32_from_usize(ib),
-                        base_idx + u32_from_usize(ic),
-                    );
-                } else {
-                    mesh.add_triangle(
-                        base_idx + u32_from_usize(ia),
-                        base_idx + u32_from_usize(ic),
-                        base_idx + u32_from_usize(ib),
-                    );
-                }
+                // Emit the triangle in the polygon's own winding order so
+                // the front-face rule stays consistent with the source path.
+                // An ear is by construction three *consecutive* vertices
+                // turning the same way as the polygon, so (a, b, c) already
+                // has the polygon's orientation for both CW and CCW input.
+                mesh.add_triangle(
+                    base_idx + u32_from_usize(ia),
+                    base_idx + u32_from_usize(ib),
+                    base_idx + u32_from_usize(ic),
+                );
                 remaining.remove(i);
             }
             None => {
@@ -1124,6 +1181,10 @@ fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMe
         let c = points[ic];
         let cross = triangle_cross(a, b, c);
         if cross.abs() > 1e-12 {
+            // Same rule as the ears above: keep the polygon's orientation.
+            // (a, b, c) is used as-is when it already turns the polygon's
+            // way and flipped otherwise, so every emitted triangle shares
+            // the sign of the polygon's signed area.
             if ccw == (cross > 0.0) {
                 mesh.add_triangle(
                     base_idx + u32_from_usize(ia),
@@ -1199,8 +1260,8 @@ pub fn tessellate_rounded_rect(rect: Rect, radius: Scalar, quality: TessQuality)
     for i in 0..=segments {
         let angle = (scalar_from_usize(i) / scalar_from_usize(segments))
             .mul_add(std::f32::consts::FRAC_PI_2, std::f32::consts::PI);
-        let x = rect.left + r + r * angle.cos();
-        let y = rect.top + r + r * angle.sin();
+        let x = r.mul_add(angle.cos(), rect.left + r);
+        let y = r.mul_add(angle.sin(), rect.top + r);
         let u = (x - rect.left) / rect.width();
         let v = (y - rect.top) / rect.height();
         edge_vertices.push(mesh.add_vertex(TessVertex::new(x, y, u, v)));
@@ -1212,8 +1273,8 @@ pub fn tessellate_rounded_rect(rect: Rect, radius: Scalar, quality: TessQuality)
             1.5,
             (scalar_from_usize(i) / scalar_from_usize(segments)) * std::f32::consts::FRAC_PI_2,
         );
-        let x = rect.right - r + r * angle.cos();
-        let y = rect.top + r + r * angle.sin();
+        let x = r.mul_add(angle.cos(), rect.right - r);
+        let y = r.mul_add(angle.sin(), rect.top + r);
         let u = (x - rect.left) / rect.width();
         let v = (y - rect.top) / rect.height();
         edge_vertices.push(mesh.add_vertex(TessVertex::new(x, y, u, v)));
@@ -1223,8 +1284,8 @@ pub fn tessellate_rounded_rect(rect: Rect, radius: Scalar, quality: TessQuality)
     for i in 0..=segments {
         let angle =
             (scalar_from_usize(i) / scalar_from_usize(segments)) * std::f32::consts::FRAC_PI_2;
-        let x = rect.right - r + r * angle.cos();
-        let y = rect.bottom - r + r * angle.sin();
+        let x = r.mul_add(angle.cos(), rect.right - r);
+        let y = r.mul_add(angle.sin(), rect.bottom - r);
         let u = (x - rect.left) / rect.width();
         let v = (y - rect.top) / rect.height();
         edge_vertices.push(mesh.add_vertex(TessVertex::new(x, y, u, v)));
@@ -1234,8 +1295,8 @@ pub fn tessellate_rounded_rect(rect: Rect, radius: Scalar, quality: TessQuality)
     for i in 0..=segments {
         let angle = (scalar_from_usize(i) / scalar_from_usize(segments))
             .mul_add(std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
-        let x = rect.left + r + r * angle.cos();
-        let y = rect.bottom - r + r * angle.sin();
+        let x = r.mul_add(angle.cos(), rect.left + r);
+        let y = r.mul_add(angle.sin(), rect.bottom - r);
         let u = (x - rect.left) / rect.width();
         let v = (y - rect.top) / rect.height();
         edge_vertices.push(mesh.add_vertex(TessVertex::new(x, y, u, v)));
@@ -1703,5 +1764,223 @@ mod tests {
             heavy > gentle,
             "sharp conic ({heavy} steps) should emit more segments than a gentle one ({gentle} steps)"
         );
+    }
+
+    /// Signed area sum and per-triangle orientation of an emitted mesh.
+    fn triangle_signs(pts: &[Point], mesh: &TessMesh) -> (usize, usize, f32) {
+        let mut pos = 0;
+        let mut neg = 0;
+        let mut area = 0.0;
+        for tri in mesh.indices.chunks(3) {
+            let cross = triangle_cross(
+                pts[tri[0] as usize],
+                pts[tri[1] as usize],
+                pts[tri[2] as usize],
+            );
+            if cross > 0.0 {
+                pos += 1;
+            } else if cross < 0.0 {
+                neg += 1;
+            }
+            area = cross.mul_add(0.5, area);
+        }
+        (pos, neg, area)
+    }
+
+    #[test]
+    fn test_ear_clip_preserves_polygon_winding() {
+        // Regression: for clockwise input the ears used to be flipped to CCW
+        // while the final triangle stayed CW, giving mixed winding. Every
+        // triangle must share the sign of the polygon's signed area, and the
+        // triangle areas must add up to the polygon area exactly.
+        let ccw = [
+            Point::new(0.0, 0.0),
+            Point::new(20.0, 0.0),
+            Point::new(20.0, 10.0),
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 20.0),
+            Point::new(0.0, 20.0),
+        ];
+        let mut cw = ccw;
+        cw.reverse();
+
+        for (pts, expect_positive) in [(ccw, true), (cw, false)] {
+            let poly_area = polygon_signed_area(&pts);
+            assert_eq!(poly_area > 0.0, expect_positive);
+
+            let mut mesh = TessMesh::new();
+            for p in &pts {
+                mesh.add_vertex(TessVertex::from_point(*p));
+            }
+            ear_clip_triangulate(&pts, 0, &mut mesh);
+            assert_eq!(mesh.triangle_count(), 4);
+
+            let (pos, neg, area) = triangle_signs(&pts, &mesh);
+            if expect_positive {
+                assert_eq!((pos, neg), (4, 0), "CCW polygon -> all CCW triangles");
+            } else {
+                assert_eq!((pos, neg), (0, 4), "CW polygon -> all CW triangles");
+            }
+            assert!(
+                (area - poly_area).abs() < 1e-3,
+                "triangle areas {area} must sum to polygon area {poly_area}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ear_clip_clockwise_quad_winding() {
+        // The smallest case that showed the bug: one ear + the final triangle.
+        let pts = [
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 10.0),
+            Point::new(10.0, 10.0),
+            Point::new(10.0, 0.0),
+        ];
+        assert!(polygon_signed_area(&pts) < 0.0);
+        let mut mesh = TessMesh::new();
+        for p in &pts {
+            mesh.add_vertex(TessVertex::from_point(*p));
+        }
+        ear_clip_triangulate(&pts, 0, &mut mesh);
+        let (pos, neg, area) = triangle_signs(&pts, &mesh);
+        assert_eq!((pos, neg), (0, 2));
+        assert!((area + 100.0).abs() < 1e-3);
+    }
+
+    fn pentagram_path() -> Path {
+        // Visit every second vertex of a regular pentagon: a {5/2} star.
+        let mut b = PathBuilder::new();
+        for k in 0..5u32 {
+            let angle = scalar_from_u32(k * 2) * 2.0 * std::f32::consts::PI / 5.0;
+            let (x, y) = (50.0 * angle.cos(), 50.0 * angle.sin());
+            if k == 0 {
+                b.move_to(x, y);
+            } else {
+                b.line_to(x, y);
+            }
+        }
+        b.close();
+        b.build()
+    }
+
+    #[test]
+    fn test_classify_fill_pentagram_is_not_convex() {
+        // Regression: every turn of a pentagram has the same sign, so the
+        // turn-sign-only test called it convex and ear-clipped it. It winds
+        // twice and must go through stencil-then-cover.
+        let mut t = PathTessellator::new();
+        assert_eq!(
+            t.classify_fill(&pentagram_path()),
+            FillStrategy::StencilCover
+        );
+        assert!(t.tessellate_fill_convex(&pentagram_path()).is_none());
+    }
+
+    #[test]
+    fn test_polygon_is_convex_basic_shapes() {
+        let square = [
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+        ];
+        assert!(polygon_is_convex(&square));
+        let mut reversed = square;
+        reversed.reverse();
+        assert!(polygon_is_convex(&reversed), "orientation must not matter");
+        // A trailing duplicate of the first point is tolerated.
+        let mut closed = square.to_vec();
+        closed.push(square[0]);
+        assert!(polygon_is_convex(&closed));
+        // Collinear points have no area.
+        let line = [
+            Point::new(0.0, 0.0),
+            Point::new(5.0, 0.0),
+            Point::new(10.0, 0.0),
+        ];
+        assert!(!polygon_is_convex(&line));
+        // Non-finite input is never "convex".
+        let bad = [
+            Point::new(0.0, 0.0),
+            Point::new(f32::NAN, 0.0),
+            Point::new(10.0, 10.0),
+        ];
+        assert!(!polygon_is_convex(&bad));
+    }
+
+    #[test]
+    fn test_round_join_geometry_right_angle() {
+        // A 90-degree corner sweeps PI/2 = 4 wedges of PI/8, mirrored: the
+        // round join adds exactly 8 fan triangles over the bevel join, and
+        // every fan vertex sits on the circle of radius half-width.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 10.0).line_to(10.0, 10.0).line_to(10.0, 0.0);
+        let path = b.build();
+
+        let mut t = PathTessellator::new();
+        let bevel =
+            t.tessellate_stroke_styled(&path, &StrokeStyle::new(4.0).with_join(StrokeJoin::Bevel));
+        let round =
+            t.tessellate_stroke_styled(&path, &StrokeStyle::new(4.0).with_join(StrokeJoin::Round));
+        assert_eq!(round.triangle_count(), bevel.triangle_count() + 8);
+
+        let corner = Point::new(10.0, 10.0);
+        for v in &round.vertices[bevel.vertices.len()..] {
+            let d = (v.position[0] - corner.x).hypot(v.position[1] - corner.y);
+            assert!(
+                d < 1e-4 || (d - 2.0).abs() < 1e-4,
+                "fan vertex must be the corner or on the radius-2 circle, got {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_join_non_finite_input_is_bounded() {
+        // Regression: two finite points whose difference overflows to
+        // infinity produced a NaN direction; the round-join sweep angle was
+        // then NaN and became ~2^31 fan wedges (hang / OOM). The output must
+        // be small and entirely finite.
+        for coords in [
+            [(-3e38, 0.0), (3e38, 0.0), (0.0, 10.0)],
+            [(0.0, 0.0), (f32::INFINITY, 0.0), (0.0, 10.0)],
+            [(0.0, 0.0), (f32::NAN, 5.0), (0.0, 10.0)],
+        ] {
+            let mut b = PathBuilder::new();
+            b.move_to(coords[0].0, coords[0].1)
+                .line_to(coords[1].0, coords[1].1)
+                .line_to(coords[2].0, coords[2].1);
+            let path = b.build();
+            let mut t = PathTessellator::new();
+            let style = StrokeStyle::new(4.0)
+                .with_join(StrokeJoin::Round)
+                .with_cap(StrokeCap::Round);
+            let mesh = t.tessellate_stroke_styled(&path, &style);
+            assert!(
+                mesh.triangle_count() <= 64,
+                "stroke of 3 points must stay small, got {}",
+                mesh.triangle_count()
+            );
+            for v in &mesh.vertices {
+                assert!(
+                    v.position[0].is_finite() && v.position[1].is_finite(),
+                    "non-finite vertex {:?}",
+                    v.position
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_emit_round_fan_nan_normals_emit_nothing() {
+        let mut mesh = TessMesh::new();
+        emit_round_fan(
+            &mut mesh,
+            Point::new(0.0, 0.0),
+            Point::new(f32::NAN, 0.0),
+            Point::new(0.0, 1.0),
+            2.0,
+        );
+        assert_eq!(mesh.triangle_count(), 0);
     }
 }

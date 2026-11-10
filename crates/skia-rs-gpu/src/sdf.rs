@@ -125,11 +125,18 @@ impl SdfRenderParams {
 /// For a 256×256 mask with spread 16 the old implementation touched ~17M
 /// pixels per direction (quadratic in spread). The new implementation
 /// touches 64k pixels per pass regardless of spread.
+///
+/// A `mask` shorter than `width * height` is treated as if the missing
+/// texels were outside (0). `spread` is used by magnitude; NaN is treated
+/// as 0.
 #[must_use]
 pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32) -> Vec<f32> {
     let w = width as usize;
     let h = height as usize;
     let inf = f32::MAX / 4.0;
+    // `clamp(-spread, spread)` below panics for NaN or negative spread.
+    let spread = if spread.is_nan() { 0.0 } else { spread.abs() };
+    let is_on = |idx: usize| mask.get(idx).is_some_and(|&m| m > 127);
 
     // Distance from each pixel to the nearest "off" pixel (outside region).
     let mut d_out = vec![inf; w * h];
@@ -139,7 +146,7 @@ pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32)
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
-            let is_inside = mask[idx] > 127;
+            let is_inside = is_on(idx);
             if is_inside {
                 d_out[idx] = inf;
                 d_in[idx] = 0.0;
@@ -172,11 +179,7 @@ pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32)
         // between texels, `distance = 0.5 - alpha`). This places the two
         // texels straddling an edge at -0.5 (inside) and +0.5 (outside),
         // with the true edge at 0 exactly between them.
-        let signed = if mask[i] > 127 {
-            -(out_d - 0.5)
-        } else {
-            in_d - 0.5
-        };
+        let signed = if is_on(i) { -(out_d - 0.5) } else { in_d - 0.5 };
         // Clamp to +/- spread so the mapping to texture texels is stable.
         sdf[i] = signed.clamp(-spread, spread);
     }
@@ -334,35 +337,67 @@ pub fn sdf_to_texture(sdf: &[f32], spread: f32) -> Vec<u8> {
 }
 
 /// Sample SDF at a point with bilinear filtering.
+///
+/// Integer coordinates address texel centers and the sample position is
+/// clamped to the field, so sampling outside it returns the nearest edge
+/// texel. Returns 0.0 for an empty field (`width == 0` or `height == 0`);
+/// texels missing from a too-short `sdf` slice read as 0.0.
 #[must_use]
 pub fn sample_sdf_bilinear(sdf: &[f32], width: u32, height: u32, x: f32, y: f32) -> f32 {
-    let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
-    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-    let x0 =
-        u32::try_from(skia_rs_core::cast::floor_to_i32(x).clamp(0, width_i32 - 1)).unwrap_or(0);
-    let y0 =
-        u32::try_from(skia_rs_core::cast::floor_to_i32(y).clamp(0, height_i32 - 1)).unwrap_or(0);
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+    // Clamp the *coordinate* first and derive both the texel index and the
+    // fractional weight from the clamped value. Previously only the index
+    // was clamped, so e.g. x = -0.5 blended texels 0 and 1 half-and-half
+    // instead of returning texel 0.
+    let max_x = scalar_from_u32(width - 1);
+    let max_y = scalar_from_u32(height - 1);
+    let cx = if x.is_nan() { 0.0 } else { x.clamp(0.0, max_x) };
+    let cy = if y.is_nan() { 0.0 } else { y.clamp(0.0, max_y) };
 
-    let fx = x - x.floor();
-    let fy = y - y.floor();
+    let x0 = crate::cast_util::usize_from_scalar_sat(cx.floor()).min(width as usize - 1);
+    let y0 = crate::cast_util::usize_from_scalar_sat(cy.floor()).min(height as usize - 1);
+    let x1 = (x0 + 1).min(width as usize - 1);
+    let y1 = (y0 + 1).min(height as usize - 1);
 
-    let d00 = sdf[(y0 * width + x0) as usize];
-    let d10 = sdf[(y0 * width + x1) as usize];
-    let d01 = sdf[(y1 * width + x0) as usize];
-    let d11 = sdf[(y1 * width + x1) as usize];
+    let fx = cx - cx.floor();
+    let fy = cy - cy.floor();
+
+    // Index in `usize`: `y * width + x` overflows `u32` for large fields.
+    let stride = width as usize;
+    let texel = |tx: usize, ty: usize| {
+        ty.checked_mul(stride)
+            .and_then(|row| row.checked_add(tx))
+            .and_then(|idx| sdf.get(idx))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let d00 = texel(x0, y0);
+    let d10 = texel(x1, y0);
+    let d01 = texel(x0, y1);
+    let d11 = texel(x1, y1);
 
     let d0 = d00.mul_add(1.0 - fx, d10 * fx);
     let d1 = d01.mul_add(1.0 - fx, d11 * fx);
 
-    d0 * (1.0 - fy) + d1 * fy
+    d1.mul_add(fy, d0 * (1.0 - fy))
 }
+
+/// Number of texels in a `width` x `height` field, computed in `usize` so it
+/// cannot overflow `u32`.
+const fn texel_count(width: u32, height: u32) -> usize {
+    (width as usize).saturating_mul(height as usize)
+}
+
+/// Cap on the capacity reserved up front for a generated field; larger
+/// fields still work, the buffer simply grows.
+const MAX_PREALLOC_TEXELS: usize = 16 * 1024 * 1024;
 
 /// Generate SDF for a circle.
 #[must_use]
 pub fn generate_circle_sdf(size: u32, radius: f32) -> Vec<f32> {
-    let mut sdf = Vec::with_capacity((size * size) as usize);
+    let mut sdf = Vec::with_capacity(texel_count(size, size).min(MAX_PREALLOC_TEXELS));
     let center = scalar_from_u32(size) * 0.5;
 
     for y in 0..size {
@@ -380,7 +415,7 @@ pub fn generate_circle_sdf(size: u32, radius: f32) -> Vec<f32> {
 /// Generate SDF for a rounded rectangle.
 #[must_use]
 pub fn generate_rounded_rect_sdf(size: u32, rect: Rect, radius: f32) -> Vec<f32> {
-    let mut sdf = Vec::with_capacity((size * size) as usize);
+    let mut sdf = Vec::with_capacity(texel_count(size, size).min(MAX_PREALLOC_TEXELS));
 
     for y in 0..size {
         for x in 0..size {
@@ -432,7 +467,7 @@ impl MsdfData {
     /// Create empty MSDF data.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Self {
-        let size = (width * height) as usize;
+        let size = texel_count(width, height);
         Self {
             r: vec![0.0; size],
             g: vec![0.0; size],
@@ -445,13 +480,18 @@ impl MsdfData {
     /// Convert to RGB texture data.
     #[must_use]
     pub fn to_texture(&self, spread: f32) -> Vec<u8> {
-        let size = (self.width * self.height) as usize;
-        let mut data = Vec::with_capacity(size * 3);
+        // The channel vectors are public and may have been resized; never
+        // index past the shortest of them.
+        let size = texel_count(self.width, self.height)
+            .min(self.r.len())
+            .min(self.g.len())
+            .min(self.b.len());
+        let mut data = Vec::with_capacity(size.saturating_mul(3));
 
         for i in 0..size {
-            let r = ((self.r[i] / spread + 1.0) * 0.5).clamp(0.0, 1.0);
-            let g = ((self.g[i] / spread + 1.0) * 0.5).clamp(0.0, 1.0);
-            let b = ((self.b[i] / spread + 1.0) * 0.5).clamp(0.0, 1.0);
+            let r = f32::midpoint(self.r[i] / spread, 1.0).clamp(0.0, 1.0);
+            let g = f32::midpoint(self.g[i] / spread, 1.0).clamp(0.0, 1.0);
+            let b = f32::midpoint(self.b[i] / spread, 1.0).clamp(0.0, 1.0);
 
             data.push(f32_to_u8_sat(r * 255.0));
             data.push(f32_to_u8_sat(g * 255.0));
@@ -820,5 +860,66 @@ mod tests {
 
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.instances[0].size, [32.0, 40.0]); // Scaled by 2
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact literal values, no accumulated error"
+    )]
+    fn test_sample_sdf_bilinear_zero_size_and_short_buffer() {
+        // Regression: width/height 0 panicked (`clamp(0, -1)` and `width - 1`).
+        assert_eq!(sample_sdf_bilinear(&[], 0, 0, 0.5, 0.5), 0.0);
+        assert_eq!(sample_sdf_bilinear(&[1.0], 0, 4, 0.5, 0.5), 0.0);
+        assert_eq!(MsdfData::new(0, 0).sample_median(1.0, 1.0), 0.0);
+        // A buffer shorter than width*height reads missing texels as 0.
+        assert_eq!(sample_sdf_bilinear(&[4.0], 2, 2, 0.0, 0.0), 4.0);
+        assert_eq!(sample_sdf_bilinear(&[4.0], 2, 2, 1.0, 1.0), 0.0);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact literal values, no accumulated error"
+    )]
+    fn test_sample_sdf_bilinear_clamps_at_edges() {
+        // Regression: outside the field the index was clamped but the
+        // fractional weight was not, so x = -0.5 returned the average of
+        // texels 0 and 1 instead of texel 0.
+        let sdf = vec![0.0, 10.0, 20.0, 30.0]; // 2x2
+        assert_eq!(sample_sdf_bilinear(&sdf, 2, 2, -0.5, 0.0), 0.0);
+        assert_eq!(sample_sdf_bilinear(&sdf, 2, 2, -100.0, -100.0), 0.0);
+        assert_eq!(sample_sdf_bilinear(&sdf, 2, 2, 1.5, 0.0), 10.0);
+        assert_eq!(sample_sdf_bilinear(&sdf, 2, 2, 100.0, 100.0), 30.0);
+        assert_eq!(sample_sdf_bilinear(&sdf, 2, 2, f32::NAN, 1.0), 20.0);
+        // Interior interpolation is unchanged.
+        assert!((sample_sdf_bilinear(&sdf, 2, 2, 0.25, 0.0) - 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_generate_sdf_from_mask_short_mask_and_bad_spread() {
+        // Regression: a mask shorter than width*height indexed out of bounds,
+        // and a NaN/negative spread panicked in `clamp`.
+        let mask = vec![255u8; 6]; // only the first 6 of 16 texels supplied
+        let sdf = generate_sdf_from_mask(&mask, 4, 4, 8.0);
+        assert_eq!(sdf.len(), 16);
+        assert!(sdf[0] < 0.0, "supplied 'on' texel is inside");
+        assert!(sdf[15] > 0.0, "missing texel is treated as outside");
+
+        let negative = generate_sdf_from_mask(&mask, 4, 4, -8.0);
+        assert_eq!(negative, sdf, "spread is used by magnitude");
+
+        let nan = generate_sdf_from_mask(&mask, 4, 4, f32::NAN);
+        assert!(nan.iter().all(|d| d.abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn test_msdf_sizes_do_not_overflow_u32() {
+        // 65536 * 65536 overflows u32; the texel count must not wrap to 0.
+        assert_eq!(texel_count(65_536, 65_536), 1usize << 32);
+        // to_texture never indexes past truncated channel data.
+        let mut msdf = MsdfData::new(2, 2);
+        msdf.g.truncate(1);
+        assert_eq!(msdf.to_texture(8.0).len(), 3);
     }
 }

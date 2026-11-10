@@ -200,7 +200,13 @@ var<uniform> gradient: GradientUniforms;
 @fragment
 fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
     let dist = length(local_position - gradient.center);
-    let t = clamp(dist / gradient.radius, 0.0, 1.0);
+    // A zero (or negative) radius is a degenerate gradient: everything away
+    // from the centre is past the last stop. Guard the division so the
+    // result is never NaN.
+    var t = 1.0;
+    if gradient.radius > 0.0001 {
+        t = clamp(dist / gradient.radius, 0.0, 1.0);
+    }
     let c = mix(gradient.color0, gradient.color1, t);
     // Emit premultiplied color for the premultiplied blend pipeline.
     return vec4<f32>(c.rgb * c.a, c.a);
@@ -214,9 +220,14 @@ var input_texture: texture_2d<f32>;
 @group(0) @binding(1)
 var output_texture: texture_storage_2d<rgba8unorm, write>;
 
+// Layout (std140-style, 16 bytes total): `direction` first so the vec2
+// lands at offset 0, then `radius` at offset 8 and `_padding` at offset 12.
+// Declaring `radius` first put `direction` at offset 8 (vec2 alignment) and
+// `_padding` at 16, a 24-byte block that did not match the intended
+// 16-byte CPU-side packing.
 struct BlurParams {
-    radius: i32,
     direction: vec2<f32>,
+    radius: i32,
     _padding: f32,
 };
 
@@ -235,10 +246,12 @@ fn cs_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var color = vec4<f32>(0.0);
     var weight_sum = 0.0;
 
-    for (var i = -params.radius; i <= params.radius; i++) {
+    // A negative radius would skip the loop and divide by a zero weight sum.
+    let radius = max(params.radius, 0);
+    for (var i = -radius; i <= radius; i++) {
         let offset = vec2<i32>(params.direction * f32(i));
         let sample_coord = clamp(coord + offset, vec2<i32>(0), vec2<i32>(dims) - 1);
-        let weight = 1.0 - abs(f32(i)) / f32(params.radius + 1);
+        let weight = 1.0 - abs(f32(i)) / f32(radius + 1);
         color += textureLoad(input_texture, sample_coord, 0) * weight;
         weight_sum += weight;
     }
@@ -709,5 +722,38 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert!(compiler.validate(builtin::BLUR_CS));
         assert!(compiler.validate(builtin::BLIT_VS));
         assert!(compiler.validate(builtin::BLIT_FS));
+    }
+
+    #[test]
+    fn test_blur_params_uniform_layout_is_16_bytes() {
+        // Regression: with `radius: i32` declared first, WGSL placed
+        // `direction` at offset 8 and `_padding` at 16 (24-byte block), not
+        // the 16 bytes the explicit padding field was meant to produce.
+        let module = naga::front::wgsl::parse_str(builtin::BLUR_CS).expect("BLUR_CS parses");
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("BlurParams"))
+            .expect("BlurParams struct");
+        let naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("BlurParams is not a struct");
+        };
+        assert_eq!(*span, 16);
+        let offset_of = |name: &str| {
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .map(|m| m.offset)
+        };
+        assert_eq!(offset_of("direction"), Some(0));
+        assert_eq!(offset_of("radius"), Some(8));
+        assert_eq!(offset_of("_padding"), Some(12));
+    }
+
+    #[test]
+    fn test_radial_gradient_guards_zero_radius() {
+        assert!(builtin::RADIAL_GRADIENT_FS.contains("gradient.radius > 0.0001"));
+        assert!(ShaderCompiler::new().validate(builtin::RADIAL_GRADIENT_FS));
+        assert!(ShaderCompiler::new().validate(builtin::BLUR_CS));
     }
 }

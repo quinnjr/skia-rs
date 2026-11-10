@@ -140,13 +140,27 @@ struct AxisSlot {
     flip: bool,
 }
 
+/// Upper bound on the number of discrete tiles generated along one axis.
+///
+/// Beyond this an axis is emitted as a single slot whose UV range extends
+/// past the source span (see [`axis_slots`]), so the instance count stays
+/// bounded however small the image is relative to the destination.
+pub const MAX_TILES_PER_AXIS: u32 = 256;
+
 /// Compute the per-axis slots for a tile mode.
 ///
 /// * `Clamp` / `Decal`: a single slot covering the whole destination extent,
 ///   with the full source UV range — the axis does not tile.
 /// * `Repeat` / `Mirror`: native-sized slots stepped across the destination
-///   (with a one-slot overscan on each side so partial edge tiles are drawn);
-///   `Mirror` flips alternate slots.
+///   starting at its origin. Slots never extend outside the destination: the
+///   final slot is clipped to the destination edge and its UV span shrunk to
+///   match. `Mirror` flips alternate slots.
+///
+/// If the destination needs more than [`MAX_TILES_PER_AXIS`] slots, a single
+/// slot spanning the whole destination is returned instead, with a UV span
+/// of `uv_size * dest_extent / src_extent`. Sampling it with a
+/// repeat (or mirror-repeat) sampler address mode reproduces the tiling
+/// without materialising one instance per repetition.
 fn axis_slots(
     mode: TileMode,
     dest_start: f32,
@@ -165,16 +179,47 @@ fn axis_slots(
             flip: false,
         }],
         TileMode::Repeat | TileMode::Mirror => {
-            let count = saturate_to_i32((dest_extent / src_extent).ceil()) + 2;
-            let mut slots = Vec::with_capacity(usize::try_from(count + 1).unwrap_or(0));
-            for i in -1..count {
-                let flip = mode == TileMode::Mirror && i.rem_euclid(2) != 0;
+            let ratio = dest_extent / src_extent;
+            if !(ratio.is_finite() && ratio > 0.0 && dest_start.is_finite()) {
+                return Vec::new();
+            }
+            if ratio > scalar_from_u32(MAX_TILES_PER_AXIS) {
+                return vec![AxisSlot {
+                    index: 0,
+                    pos: dest_start,
+                    size: dest_extent,
+                    uv0: uv_min,
+                    uv1: uv_size.mul_add(ratio, uv_min),
+                    flip: false,
+                }];
+            }
+            // `ratio` is in (0, MAX_TILES_PER_AXIS], so this is 1..=256.
+            let count = saturate_to_i32(ratio.ceil()).clamp(1, 256);
+            let mut slots = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for i in 0..count {
+                let flip = mode == TileMode::Mirror && i % 2 != 0;
+                let offset = scalar_from_i32(i) * src_extent;
+                // Clip the slot to the destination edge; `visible` is the
+                // fraction of the tile that remains.
+                let size = src_extent.min(dest_extent - offset);
+                if size <= 0.0 {
+                    break;
+                }
+                let visible = size / src_extent;
+                // A flipped tile shows the source reversed, so its visible
+                // leading part is the *end* of the source span. `uv0`/`uv1`
+                // are swapped by the caller when `flip` is set.
+                let (uv0, uv1) = if flip {
+                    (uv_size.mul_add(1.0 - visible, uv_min), uv_min + uv_size)
+                } else {
+                    (uv_min, uv_size.mul_add(visible, uv_min))
+                };
                 slots.push(AxisSlot {
                     index: i,
-                    pos: scalar_from_i32(i).mul_add(src_extent, dest_start),
-                    size: src_extent,
-                    uv0: uv_min,
-                    uv1: uv_min + uv_size,
+                    pos: dest_start + offset,
+                    size,
+                    uv0,
+                    uv1,
                     flip,
                 });
             }
@@ -242,6 +287,12 @@ pub fn generate_nine_patch(
     dest_rect: &Rect,
 ) -> Vec<TileInstance> {
     let mut tiles = Vec::with_capacity(9);
+
+    // A zero-sized image has no texels to address: the UV conversion below
+    // would divide by zero and emit NaN coordinates.
+    if image_width == 0 || image_height == 0 {
+        return tiles;
+    }
 
     let img_w = scalar_from_u32(image_width);
     let img_h = scalar_from_u32(image_height);
@@ -479,5 +530,109 @@ mod tests {
 
         assert_eq!(tile.position.x, 10.0);
         assert_eq!(tile.size[0], 64.0);
+    }
+
+    fn repeat_config(dest: Rect, mode: TileMode) -> TileConfig {
+        TileConfig {
+            tile_x: mode,
+            tile_y: mode,
+            dest_rect: dest,
+            source_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_repeat_tiles_stay_inside_dest_and_cover_it() {
+        // Regression: a one-slot overscan on each side emitted tiles wholly
+        // outside the destination (-64..0 and 256..384 for a 200-wide dest)
+        // and never clipped the partial edge tile.
+        let dest = Rect::from_xywh(10.0, 20.0, 200.0, 100.0);
+        let tiles = generate_tiles(64, 64, &repeat_config(dest, TileMode::Repeat));
+        // ceil(200/64) = 4 columns, ceil(100/64) = 2 rows.
+        assert_eq!(tiles.len(), 8);
+
+        let mut area = 0.0;
+        for t in &tiles {
+            assert!(t.position.x >= dest.left - 1e-3 && t.position.y >= dest.top - 1e-3);
+            assert!(t.position.x + t.size[0] <= dest.right + 1e-3);
+            assert!(t.position.y + t.size[1] <= dest.bottom + 1e-3);
+            area = t.size[0].mul_add(t.size[1], area);
+        }
+        assert!(
+            (area - 20_000.0).abs() < 1e-2,
+            "tiles must cover dest exactly"
+        );
+
+        // The clipped last column is 200 - 3*64 = 8 wide and shows 8/64 of
+        // the image; the clipped last row is 36 tall showing 36/64.
+        let last = tiles
+            .iter()
+            .find(|t| t.tile_index == [3, 1])
+            .expect("bottom-right tile");
+        assert!((last.size[0] - 8.0).abs() < 1e-3);
+        assert!((last.size[1] - 36.0).abs() < 1e-3);
+        assert!((last.uv[0] - 0.0).abs() < 1e-6 && (last.uv[2] - 0.125).abs() < 1e-6);
+        assert!((last.uv[1] - 0.0).abs() < 1e-6 && (last.uv[3] - 0.5625).abs() < 1e-6);
+        // A full interior tile keeps the whole UV range.
+        let first = tiles.iter().find(|t| t.tile_index == [0, 0]).unwrap();
+        assert!((first.uv[2] - 1.0).abs() < 1e-6 && (first.uv[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_mirror_flips_odd_tiles_and_clips_from_the_far_end() {
+        let dest = Rect::from_xywh(0.0, 0.0, 80.0, 64.0);
+        let tiles = generate_tiles(64, 64, &repeat_config(dest, TileMode::Mirror));
+        assert_eq!(tiles.len(), 2);
+        let even = tiles.iter().find(|t| t.tile_index == [0, 0]).unwrap();
+        assert!((even.uv[0] - 0.0).abs() < 1e-6 && (even.uv[2] - 1.0).abs() < 1e-6);
+        // Tile 1 is mirrored: it starts at u = 1 and runs backwards. Only
+        // 16/64 of it is visible, so it ends at u = 0.75.
+        let odd = tiles.iter().find(|t| t.tile_index == [1, 0]).unwrap();
+        assert!((odd.size[0] - 16.0).abs() < 1e-3);
+        assert!(
+            (odd.uv[0] - 1.0).abs() < 1e-6,
+            "mirrored tile starts at u=1"
+        );
+        assert!(
+            (odd.uv[2] - 0.75).abs() < 1e-6,
+            "and shows the last quarter"
+        );
+    }
+
+    #[test]
+    fn test_repeat_tile_count_is_bounded() {
+        // Regression: a 1x1 image over a large destination allocated one
+        // instance per repetition (millions), and a huge ratio overflowed
+        // the i32 slot count.
+        let dest = Rect::from_xywh(0.0, 0.0, 4096.0, 4096.0);
+        let tiles = generate_tiles(1, 1, &repeat_config(dest, TileMode::Repeat));
+        assert_eq!(tiles.len(), 1, "falls back to one repeat-sampled quad");
+        let t = &tiles[0];
+        assert!((t.size[0] - 4096.0).abs() < 1e-3 && (t.size[1] - 4096.0).abs() < 1e-3);
+        assert!(
+            (t.uv[2] - 4096.0).abs() < 1e-2,
+            "UV span encodes the repeat count"
+        );
+
+        let huge = Rect::new(0.0, 0.0, f32::MAX, f32::MAX);
+        let tiles = generate_tiles(1, 1, &repeat_config(huge, TileMode::Repeat));
+        assert!(tiles.len() <= 1);
+
+        let at_cap = Rect::from_xywh(0.0, 0.0, 256.0, 1.0);
+        let tiles = generate_tiles(1, 1, &repeat_config(at_cap, TileMode::Repeat));
+        assert_eq!(tiles.len(), MAX_TILES_PER_AXIS as usize);
+    }
+
+    #[test]
+    fn test_nine_patch_zero_sized_image_emits_nothing() {
+        // Regression: UVs were NaN (0/0) for a zero-sized image.
+        let patch = NinePatch::uniform(10.0);
+        let dest = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        assert!(generate_nine_patch(0, 64, &patch, &dest).is_empty());
+        assert!(generate_nine_patch(64, 0, &patch, &dest).is_empty());
+        for t in generate_nine_patch(64, 64, &patch, &dest) {
+            assert!(t.uv.iter().all(|u| u.is_finite()));
+        }
     }
 }

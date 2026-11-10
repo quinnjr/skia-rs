@@ -4,7 +4,7 @@ GPU backends for [skia-rs](https://github.com/quinnjr/skia-rs), a pure Rust impl
 
 ## Features
 
-- **wgpu backend**: Cross-platform GPU rendering (default)
+- **wgpu backend**: Cross-platform GPU rendering (opt-in via the `wgpu-backend` feature; no backend is enabled by default)
 - **Vulkan backend**: Native Vulkan support (planned)
 - **OpenGL backend**: OpenGL ES 2.0+ / OpenGL 3.0+ (planned)
 
@@ -12,7 +12,7 @@ GPU backends for [skia-rs](https://github.com/quinnjr/skia-rs), a pure Rust impl
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `wgpu-backend` | ✅ | wgpu cross-platform backend |
+| `wgpu-backend` | ❌ | wgpu cross-platform backend |
 | `vulkan` | ❌ | Native Vulkan backend |
 | `opengl` | ❌ | OpenGL/OpenGL ES backend |
 

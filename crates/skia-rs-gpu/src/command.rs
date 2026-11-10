@@ -50,6 +50,22 @@ pub enum DrawCommand {
         /// Workgroups in Z.
         z: u32,
     },
+    /// Set the pipeline of a *compute* pass. Distinct from `SetPipeline`
+    /// (which binds a render pipeline) so a render-pass executor never
+    /// replays compute-pass state into a render pass.
+    SetComputePipeline {
+        /// Compute pipeline ID.
+        pipeline_id: u64,
+    },
+    /// Set a bind group of a *compute* pass (see `SetComputePipeline`).
+    SetComputeBindGroup {
+        /// Group index.
+        index: u32,
+        /// Bind group ID.
+        bind_group_id: u64,
+        /// Dynamic offsets.
+        dynamic_offsets: Vec<u32>,
+    },
     /// Set scissor rect.
     SetScissor {
         /// Scissor rectangle.
@@ -797,16 +813,28 @@ pub struct ComputePassEncoder<'a> {
 }
 
 impl ComputePassEncoder<'_> {
-    /// Set the current pipeline.
+    /// Set the current (compute) pipeline.
+    ///
+    /// Recorded as [`DrawCommand::SetComputePipeline`], not
+    /// [`DrawCommand::SetPipeline`]: the two id spaces are unrelated, and a
+    /// render-pass executor replaying the stream must not bind a render
+    /// pipeline (or open a render pass) because of compute-pass state.
     pub fn set_pipeline(&mut self, pipeline_id: u64) {
-        self.encoder.buffer.set_pipeline(pipeline_id);
+        self.encoder
+            .buffer
+            .record(DrawCommand::SetComputePipeline { pipeline_id });
     }
 
-    /// Set a bind group.
+    /// Set a (compute) bind group. Recorded as
+    /// [`DrawCommand::SetComputeBindGroup`]; see [`Self::set_pipeline`].
     pub fn set_bind_group(&mut self, index: u32, bind_group_id: u64, dynamic_offsets: &[u32]) {
         self.encoder
             .buffer
-            .set_bind_group(index, bind_group_id, dynamic_offsets);
+            .record(DrawCommand::SetComputeBindGroup {
+                index,
+                bind_group_id,
+                dynamic_offsets: dynamic_offsets.to_vec(),
+            });
     }
 
     /// Dispatch compute work.
@@ -911,6 +939,65 @@ mod tests {
             }
             other => panic!("expected DispatchCompute, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_compute_pass_state_is_not_recorded_as_render_state() {
+        // Regression: a compute pass recorded `SetPipeline` / `SetBindGroup`,
+        // which a render-pass executor then replayed into a render pass.
+        let mut encoder = CommandEncoder::new();
+        {
+            let mut pass = encoder.begin_compute_pass();
+            pass.set_pipeline(7);
+            pass.set_bind_group(1, 9, &[4, 8]);
+            pass.dispatch_workgroups(2, 2, 1);
+        }
+        let buffer = encoder.finish();
+        let commands = buffer.commands();
+        assert_eq!(commands.len(), 3);
+        assert!(matches!(
+            commands[0],
+            DrawCommand::SetComputePipeline { pipeline_id: 7 }
+        ));
+        match &commands[1] {
+            DrawCommand::SetComputeBindGroup {
+                index,
+                bind_group_id,
+                dynamic_offsets,
+            } => {
+                assert_eq!((*index, *bind_group_id), (1, 9));
+                assert_eq!(dynamic_offsets, &[4, 8]);
+            }
+            other => panic!("expected SetComputeBindGroup, got {other:?}"),
+        }
+        assert!(
+            !commands.iter().any(|c| matches!(
+                c,
+                DrawCommand::SetPipeline { .. } | DrawCommand::SetBindGroup { .. }
+            )),
+            "no render-pass state may come from a compute pass"
+        );
+
+        // A render pass still records the render variants.
+        let mut encoder = CommandEncoder::new();
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor::no_clear());
+            pass.set_pipeline(3);
+            pass.set_bind_group(0, 5, &[]);
+        }
+        let buffer = encoder.finish();
+        assert!(matches!(
+            buffer.commands()[0],
+            DrawCommand::SetPipeline { pipeline_id: 3 }
+        ));
+        assert!(matches!(
+            buffer.commands()[1],
+            DrawCommand::SetBindGroup {
+                index: 0,
+                bind_group_id: 5,
+                ..
+            }
+        ));
     }
 
     #[test]

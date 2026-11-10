@@ -76,28 +76,61 @@ pub(crate) mod cast_util {
     /// Saturating `f32` -> `u32` conversion (truncates toward zero, then
     /// saturates via [`skia_rs_core::cast::saturate_to_i32`]; negative inputs
     /// map to 0).
+    ///
+    /// NaN maps to 0. `saturate_to_i32` follows Skia and sends NaN to
+    /// `i32::MAX`, which is the wrong answer for every use in this crate:
+    /// the result is a loop bound or an element count, so a NaN coordinate
+    /// would otherwise become ~2^31 iterations.
     #[inline]
     #[must_use]
     pub fn u32_from_scalar_sat(x: f32) -> u32 {
+        if x.is_nan() {
+            return 0;
+        }
         u32::try_from(skia_rs_core::cast::saturate_to_i32(x)).unwrap_or(0)
     }
 
-    /// Saturating `f32` -> `usize` conversion (see [`u32_from_scalar_sat`]).
+    /// Saturating `f32` -> `usize` conversion (see [`u32_from_scalar_sat`]);
+    /// NaN maps to 0.
     #[inline]
     #[must_use]
     pub fn usize_from_scalar_sat(x: f32) -> usize {
+        if x.is_nan() {
+            return 0;
+        }
         usize::try_from(skia_rs_core::cast::saturate_to_i32(x)).unwrap_or(0)
     }
 
-    /// Saturating `f32` -> `u8` conversion (see [`u32_from_scalar_sat`]).
+    /// Saturating `f32` -> `u8` conversion (see [`u32_from_scalar_sat`]);
+    /// NaN maps to 0.
     #[inline]
     #[must_use]
     pub fn u8_from_scalar_sat(x: f32) -> u8 {
+        if x.is_nan() {
+            return 0;
+        }
         u8::try_from(skia_rs_core::cast::saturate_to_i32(x)).unwrap_or(if x < 0.0 {
             0
         } else {
             u8::MAX
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn nan_maps_to_zero_not_i32_max() {
+            assert_eq!(u32_from_scalar_sat(f32::NAN), 0);
+            assert_eq!(usize_from_scalar_sat(f32::NAN), 0);
+            assert_eq!(u8_from_scalar_sat(f32::NAN), 0);
+            // Ordinary values are unchanged.
+            assert_eq!(u32_from_scalar_sat(7.9), 7);
+            assert_eq!(u32_from_scalar_sat(-3.0), 0);
+            assert_eq!(usize_from_scalar_sat(f32::INFINITY), 2_147_483_520);
+            assert_eq!(u8_from_scalar_sat(300.0), u8::MAX);
+        }
     }
 }
 

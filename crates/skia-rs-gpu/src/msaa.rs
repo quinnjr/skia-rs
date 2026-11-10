@@ -283,9 +283,12 @@ impl CoverageMask {
     }
 
     /// Check if a specific sample is covered.
+    ///
+    /// Sample indices beyond the 32-bit mask are never covered.
     #[must_use]
     pub const fn is_covered(&self, sample: u32) -> bool {
-        (self.0 & (1 << sample)) != 0
+        // `1 << sample` overflows (panics in debug builds) for sample >= 32.
+        sample < u32::BITS && (self.0 & (1 << sample)) != 0
     }
 
     /// Count covered samples.
@@ -375,6 +378,16 @@ mod tests {
         assert!(mask.is_covered(0));
         assert!(mask.is_covered(3));
         assert!(!mask.is_covered(4));
+    }
+
+    #[test]
+    fn test_coverage_mask_out_of_range_sample() {
+        // Regression: `1 << 32` overflowed.
+        let mask = CoverageMask(u32::MAX);
+        assert!(mask.is_covered(31));
+        assert!(!mask.is_covered(32));
+        assert!(!mask.is_covered(u32::MAX));
+        assert_eq!(CoverageMask::all(SampleCount::S16).0, 0xFFFF);
     }
 
     #[test]

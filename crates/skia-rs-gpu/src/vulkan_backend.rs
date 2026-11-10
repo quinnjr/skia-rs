@@ -39,13 +39,63 @@ use std::ffi::CString;
 /// `CStr::from_bytes_until_nul`, then copy out an owned `String`.
 fn parse_device_name(name: &[std::os::raw::c_char]) -> String {
     let bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts(name.as_ptr() as *const u8, name.len()) };
+        unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len()) };
     std::ffi::CStr::from_bytes_until_nul(bytes)
         .map(|c| c.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-/// Vulkan instance extensions required by skia-rs.
+/// Convert a caller-supplied name into a `CString`, reporting an interior NUL
+/// as a [`GpuError::DeviceCreation`] instead of panicking.
+fn to_cstring(what: &str, value: &str) -> GpuResult<CString> {
+    CString::new(value).map_err(|_| {
+        GpuError::DeviceCreation(format!("{what} {value:?} contains an interior NUL byte"))
+    })
+}
+
+/// Decide which of a set of names to enable.
+///
+/// `optional` names are enabled only when present in `available`; `required`
+/// names must all be present, otherwise the first missing one is reported as
+/// an error. The result preserves order and contains no duplicates.
+fn select_available<S: AsRef<str>>(
+    kind: &str,
+    optional: &[&str],
+    required: &[S],
+    available: &[String],
+) -> GpuResult<Vec<String>> {
+    let has = |name: &str| available.iter().any(|a| a == name);
+    let mut enabled: Vec<String> = Vec::new();
+    for name in optional {
+        if has(name) && !enabled.iter().any(|e| e == name) {
+            enabled.push((*name).to_string());
+        }
+    }
+    for name in required {
+        let name = name.as_ref();
+        if !has(name) {
+            return Err(GpuError::DeviceCreation(format!(
+                "required Vulkan {kind} {name:?} is not available"
+            )));
+        }
+        if !enabled.iter().any(|e| e == name) {
+            enabled.push(name.to_string());
+        }
+    }
+    Ok(enabled)
+}
+
+/// Name of the Khronos validation layer.
+const VALIDATION_LAYER: &str = "VK_LAYER_KHRONOS_validation";
+/// Name of the debug-utils instance extension.
+const DEBUG_UTILS_EXTENSION: &str = "VK_EXT_debug_utils";
+
+/// Vulkan instance extensions skia-rs uses for presentation.
+///
+/// These are *requested when the loader reports them* rather than demanded:
+/// a headless driver, or one built with only one of the Linux window-system
+/// integrations, still yields a working context (see
+/// [`VulkanContext::enabled_instance_extensions`] for what was enabled).
 pub const REQUIRED_INSTANCE_EXTENSIONS: &[&str] = &[
     "VK_KHR_surface",
     #[cfg(target_os = "windows")]
@@ -60,7 +110,11 @@ pub const REQUIRED_INSTANCE_EXTENSIONS: &[&str] = &[
     "VK_KHR_android_surface",
 ];
 
-/// Vulkan device extensions required by skia-rs.
+/// Vulkan device extensions skia-rs uses for presentation.
+///
+/// Enabled when the selected device supports them; a device without
+/// swapchain support can still be used for offscreen work (see
+/// [`VulkanContext::enabled_device_extensions`]).
 pub const REQUIRED_DEVICE_EXTENSIONS: &[&str] = &["VK_KHR_swapchain"];
 
 /// Optional Vulkan device extensions for advanced features.
@@ -116,6 +170,7 @@ impl VulkanVersion {
     };
 
     /// Create a new version.
+    #[must_use]
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
         Self {
             major,
@@ -126,13 +181,15 @@ impl VulkanVersion {
 
     /// Convert to Vulkan API version.
     #[cfg(feature = "vulkan")]
-    pub fn to_vk_version(&self) -> u32 {
+    #[must_use]
+    pub const fn to_vk_version(&self) -> u32 {
         vk::make_api_version(0, self.major, self.minor, self.patch)
     }
 
     /// Create from Vulkan API version.
     #[cfg(feature = "vulkan")]
-    pub fn from_vk_version(version: u32) -> Self {
+    #[must_use]
+    pub const fn from_vk_version(version: u32) -> Self {
         Self {
             major: vk::api_version_major(version),
             minor: vk::api_version_minor(version),
@@ -157,10 +214,16 @@ pub struct VulkanContextConfig {
     /// Minimum required Vulkan version.
     pub min_vulkan_version: VulkanVersion,
     /// Enable validation layers.
+    ///
+    /// Best-effort: the Khronos validation layer and `VK_EXT_debug_utils`
+    /// are enabled only when installed, so a debug build still creates a
+    /// context on machines without the Vulkan SDK.
     pub enable_validation: bool,
-    /// Additional instance extensions.
+    /// Additional instance extensions. These are mandatory: context creation
+    /// fails if the loader does not offer one of them.
     pub instance_extensions: Vec<String>,
-    /// Additional device extensions.
+    /// Additional device extensions. These are mandatory: only devices
+    /// supporting all of them are considered.
     pub device_extensions: Vec<String>,
     /// Prefer discrete GPU.
     pub prefer_discrete: bool,
@@ -199,6 +262,10 @@ pub struct VulkanPhysicalDeviceInfo {
 
 /// Vulkan queue family information.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "capability flags mirror the driver's independent feature bits; public fields"
+)]
 pub struct VulkanQueueFamilyInfo {
     /// Queue family index.
     pub index: u32,
@@ -216,6 +283,10 @@ pub struct VulkanQueueFamilyInfo {
 
 /// Vulkan memory type information.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "capability flags mirror the driver's independent feature bits; public fields"
+)]
 pub struct VulkanMemoryTypeInfo {
     /// Memory type index.
     pub index: u32,
@@ -246,6 +317,10 @@ pub struct VulkanMemoryHeapInfo {
 
 /// Vulkan capabilities and limits.
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "capability flags mirror the driver's independent feature bits; public fields"
+)]
 pub struct VulkanCaps {
     /// Base GPU capabilities.
     pub base: GpuCaps,
@@ -315,6 +390,10 @@ pub struct VulkanCaps {
 
 /// Vulkan format support flags.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "capability flags mirror the driver's independent feature bits; public fields"
+)]
 pub struct VulkanFormatFeatures {
     /// Can be sampled.
     pub sampled: bool,
@@ -338,9 +417,10 @@ pub struct VulkanFormatFeatures {
     pub transfer_dst: bool,
 }
 
-/// Convert TextureFormat to Vulkan format.
+/// Convert `TextureFormat` to Vulkan format.
 #[cfg(feature = "vulkan")]
-pub fn texture_format_to_vk(format: TextureFormat) -> vk::Format {
+#[must_use]
+pub const fn texture_format_to_vk(format: TextureFormat) -> vk::Format {
     match format {
         TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
@@ -355,9 +435,10 @@ pub fn texture_format_to_vk(format: TextureFormat) -> vk::Format {
     }
 }
 
-/// Convert Vulkan format to TextureFormat.
+/// Convert Vulkan format to `TextureFormat`.
 #[cfg(feature = "vulkan")]
-pub fn vk_format_to_texture(format: vk::Format) -> Option<TextureFormat> {
+#[must_use]
+pub const fn vk_format_to_texture(format: vk::Format) -> Option<TextureFormat> {
     match format {
         vk::Format::R8G8B8A8_UNORM => Some(TextureFormat::Rgba8Unorm),
         vk::Format::R8G8B8A8_SRGB => Some(TextureFormat::Rgba8UnormSrgb),
@@ -411,55 +492,180 @@ pub struct VulkanContext {
     debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
     /// Debug utils extension loader.
     debug_utils: Option<ash::ext::debug_utils::Instance>,
+    /// Instance extensions that were actually enabled.
+    enabled_instance_extensions: Vec<String>,
+    /// Instance layers that were actually enabled.
+    enabled_layers: Vec<String>,
+    /// Device extensions that were actually enabled.
+    enabled_device_extensions: Vec<String>,
+}
+
+/// Owns a `VkInstance` (and its debug messenger) until context construction
+/// succeeds, so every early return destroys them instead of leaking.
+#[cfg(feature = "vulkan")]
+struct InstanceGuard {
+    instance: ash::Instance,
+    debug_utils: Option<ash::ext::debug_utils::Instance>,
+    debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
+    armed: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: the handles were created by us, are not shared, and any
+        // device created from the instance has already been destroyed (the
+        // device guard is declared later and therefore dropped first).
+        unsafe {
+            if let (Some(debug_utils), Some(messenger)) = (&self.debug_utils, self.debug_messenger)
+            {
+                debug_utils.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Owns a `VkDevice` and its command pools until context construction
+/// succeeds.
+#[cfg(feature = "vulkan")]
+struct DeviceGuard {
+    device: ash::Device,
+    command_pools: Vec<vk::CommandPool>,
+    armed: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: the device and pools were created by us and nothing else
+        // references them yet.
+        unsafe {
+            for pool in self.command_pools.drain(..) {
+                self.device.destroy_command_pool(pool, None);
+            }
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+/// Collect the names from a list of Vulkan extension properties.
+#[cfg(feature = "vulkan")]
+fn extension_names(props: &[vk::ExtensionProperties]) -> Vec<String> {
+    props
+        .iter()
+        .map(|p| parse_device_name(&p.extension_name))
+        .collect()
 }
 
 #[cfg(feature = "vulkan")]
 impl VulkanContext {
     /// Create a new Vulkan context with default configuration.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if the Vulkan loader, a mandatory
+    /// extension, a suitable physical device or the logical device is
+    /// unavailable, and [`GpuError::ResourceCreation`] if a command pool cannot
+    /// be created.
     pub fn new() -> GpuResult<Self> {
         Self::with_config(VulkanContextConfig::default())
     }
 
     /// Create a new Vulkan context with custom configuration.
+    ///
+    /// Layers and window-system extensions are enabled only when the loader
+    /// (and the selected device) report them; extensions listed explicitly
+    /// in `config` are mandatory. On any failure every Vulkan object created
+    /// so far is destroyed before the error is returned.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "linear Vulkan bring-up sequence; each step depends on the handles created before it"
+    )]
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if the Vulkan loader, a mandatory
+    /// extension, a suitable physical device or the logical device is
+    /// unavailable, and [`GpuError::ResourceCreation`] if a command pool cannot
+    /// be created.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public signature; the config is conceptually consumed"
+    )]
     pub fn with_config(config: VulkanContextConfig) -> GpuResult<Self> {
         unsafe {
             // Load Vulkan
             let entry = ash::Entry::load()
-                .map_err(|e| GpuError::DeviceCreation(format!("Failed to load Vulkan: {:?}", e)))?;
+                .map_err(|e| GpuError::DeviceCreation(format!("Failed to load Vulkan: {e:?}")))?;
 
             // Create instance
-            let app_name = CString::new(config.app_name.as_str()).unwrap();
-            let engine_name = CString::new("skia-rs").unwrap();
+            let app_name = to_cstring("application name", &config.app_name)?;
+            let engine_name = c"skia-rs";
 
             let app_info = vk::ApplicationInfo::default()
                 .application_name(&app_name)
                 .application_version(config.app_version.to_vk_version())
-                .engine_name(&engine_name)
+                .engine_name(engine_name)
                 .engine_version(vk::make_api_version(0, 0, 1, 0))
                 .api_version(config.min_vulkan_version.to_vk_version());
 
-            // Collect extensions
-            let mut extensions: Vec<CString> = REQUIRED_INSTANCE_EXTENSIONS
+            // What does this loader actually offer? Requesting an absent
+            // layer or extension fails instance creation outright
+            // (ERROR_LAYER_NOT_PRESENT / ERROR_EXTENSION_NOT_PRESENT).
+            let available_layers: Vec<String> = entry
+                .enumerate_instance_layer_properties()
+                .unwrap_or_default()
                 .iter()
-                .map(|s| CString::new(*s).unwrap())
+                .map(|p| parse_device_name(&p.layer_name))
                 .collect();
+            let available_instance_extensions = extension_names(
+                &entry
+                    .enumerate_instance_extension_properties(None)
+                    .map_err(|e| {
+                        GpuError::DeviceCreation(format!(
+                            "Failed to enumerate instance extensions: {e:?}"
+                        ))
+                    })?,
+            );
 
+            let mut optional_instance_extensions: Vec<&str> = REQUIRED_INSTANCE_EXTENSIONS.to_vec();
+            let mut optional_layers: Vec<&str> = Vec::new();
             if config.enable_validation {
-                extensions.push(CString::new("VK_EXT_debug_utils").unwrap());
+                optional_instance_extensions.push(DEBUG_UTILS_EXTENSION);
+                optional_layers.push(VALIDATION_LAYER);
             }
 
-            for ext in &config.instance_extensions {
-                extensions.push(CString::new(ext.as_str()).unwrap());
-            }
+            let enabled_instance_extensions = select_available(
+                "instance extension",
+                &optional_instance_extensions,
+                &config.instance_extensions,
+                &available_instance_extensions,
+            )?;
+            let enabled_layers = select_available::<&str>(
+                "instance layer",
+                &optional_layers,
+                &[],
+                &available_layers,
+            )?;
 
-            let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
+            let extensions: Vec<CString> = enabled_instance_extensions
+                .iter()
+                .map(|s| to_cstring("instance extension", s))
+                .collect::<GpuResult<_>>()?;
+            let extension_ptrs: Vec<*const std::ffi::c_char> =
+                extensions.iter().map(|s| s.as_ptr()).collect();
 
-            // Validation layers
-            let mut layers: Vec<CString> = Vec::new();
-            if config.enable_validation {
-                layers.push(CString::new("VK_LAYER_KHRONOS_validation").unwrap());
-            }
-            let layer_ptrs: Vec<*const i8> = layers.iter().map(|s| s.as_ptr()).collect();
+            let layers: Vec<CString> = enabled_layers
+                .iter()
+                .map(|s| to_cstring("instance layer", s))
+                .collect::<GpuResult<_>>()?;
+            let layer_ptrs: Vec<*const std::ffi::c_char> =
+                layers.iter().map(|s| s.as_ptr()).collect();
 
             let create_info = vk::InstanceCreateInfo::default()
                 .application_info(&app_info)
@@ -467,11 +673,22 @@ impl VulkanContext {
                 .enabled_layer_names(&layer_ptrs);
 
             let instance = entry.create_instance(&create_info, None).map_err(|e| {
-                GpuError::DeviceCreation(format!("Failed to create Vulkan instance: {:?}", e))
+                GpuError::DeviceCreation(format!("Failed to create Vulkan instance: {e:?}"))
             })?;
 
-            // Set up debug messenger
-            let (debug_utils, debug_messenger) = if config.enable_validation {
+            // From here on every early return must destroy the instance.
+            let mut instance_guard = InstanceGuard {
+                instance: instance.clone(),
+                debug_utils: None,
+                debug_messenger: None,
+                armed: true,
+            };
+
+            // Set up debug messenger (only if the extension was enabled).
+            if enabled_instance_extensions
+                .iter()
+                .any(|e| e == DEBUG_UTILS_EXTENSION)
+            {
                 let debug_utils = ash::ext::debug_utils::Instance::new(&entry, &instance);
 
                 let debug_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
@@ -486,39 +703,50 @@ impl VulkanContext {
                     )
                     .pfn_user_callback(Some(vulkan_debug_callback));
 
-                let messenger = debug_utils
+                instance_guard.debug_messenger = debug_utils
                     .create_debug_utils_messenger(&debug_info, None)
                     .ok();
-
-                (Some(debug_utils), messenger)
-            } else {
-                (None, None)
-            };
+                instance_guard.debug_utils = Some(debug_utils);
+            }
 
             // Select physical device
             let physical_devices = instance.enumerate_physical_devices().map_err(|e| {
-                GpuError::DeviceCreation(format!("Failed to enumerate devices: {:?}", e))
+                GpuError::DeviceCreation(format!("Failed to enumerate devices: {e:?}"))
             })?;
 
             if physical_devices.is_empty() {
                 return Err(GpuError::DeviceCreation("No Vulkan devices found".into()));
             }
 
-            // Score and select best device
-            let mut best_device = None;
+            // Score and select best device. A device that lacks one of the
+            // caller's mandatory device extensions is not a candidate.
+            let mut best: Option<(vk::PhysicalDevice, Vec<String>)> = None;
             let mut best_score = 0i32;
 
             for pdevice in physical_devices {
                 let props = instance.get_physical_device_properties(pdevice);
                 let score = Self::score_device(&instance, pdevice, &props, config.prefer_discrete);
-
-                if score > best_score {
-                    best_score = score;
-                    best_device = Some(pdevice);
+                if score <= best_score {
+                    continue;
                 }
+                let available = extension_names(
+                    &instance
+                        .enumerate_device_extension_properties(pdevice)
+                        .unwrap_or_default(),
+                );
+                let Ok(enabled) = select_available(
+                    "device extension",
+                    REQUIRED_DEVICE_EXTENSIONS,
+                    &config.device_extensions,
+                    &available,
+                ) else {
+                    continue;
+                };
+                best_score = score;
+                best = Some((pdevice, enabled));
             }
 
-            let physical_device = best_device.ok_or_else(|| {
+            let (physical_device, enabled_device_extensions) = best.ok_or_else(|| {
                 GpuError::DeviceCreation("No suitable Vulkan device found".into())
             })?;
 
@@ -534,18 +762,21 @@ impl VulkanContext {
             let mut compute_family = None;
 
             for (i, family) in queue_families.iter().enumerate() {
+                let Ok(index) = u32::try_from(i) else {
+                    break;
+                };
                 if family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-                    graphics_family = Some(i as u32);
+                    graphics_family = Some(index);
                 }
                 if family.queue_flags.contains(vk::QueueFlags::TRANSFER)
                     && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
                 {
-                    transfer_family = Some(i as u32);
+                    transfer_family = Some(index);
                 }
                 if family.queue_flags.contains(vk::QueueFlags::COMPUTE)
                     && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
                 {
-                    compute_family = Some(i as u32);
+                    compute_family = Some(index);
                 }
             }
 
@@ -577,17 +808,12 @@ impl VulkanContext {
                 })
                 .collect();
 
-            // Collect device extensions
-            let mut device_extensions: Vec<CString> = REQUIRED_DEVICE_EXTENSIONS
+            let device_extensions: Vec<CString> = enabled_device_extensions
                 .iter()
-                .map(|s| CString::new(*s).unwrap())
-                .collect();
+                .map(|s| to_cstring("device extension", s))
+                .collect::<GpuResult<_>>()?;
 
-            for ext in &config.device_extensions {
-                device_extensions.push(CString::new(ext.as_str()).unwrap());
-            }
-
-            let device_extension_ptrs: Vec<*const i8> =
+            let device_extension_ptrs: Vec<*const std::ffi::c_char> =
                 device_extensions.iter().map(|s| s.as_ptr()).collect();
 
             let device_create_info = vk::DeviceCreateInfo::default()
@@ -597,9 +823,15 @@ impl VulkanContext {
 
             let device = instance
                 .create_device(physical_device, &device_create_info, None)
-                .map_err(|e| {
-                    GpuError::DeviceCreation(format!("Failed to create device: {:?}", e))
-                })?;
+                .map_err(|e| GpuError::DeviceCreation(format!("Failed to create device: {e:?}")))?;
+
+            // From here on every early return must destroy the device (and
+            // any command pool created on it) before the instance.
+            let mut device_guard = DeviceGuard {
+                device: device.clone(),
+                command_pools: Vec::new(),
+                armed: true,
+            };
 
             // Get queues
             let graphics_queue = device.get_device_queue(graphics_queue_family, 0);
@@ -614,8 +846,9 @@ impl VulkanContext {
             let graphics_command_pool = device
                 .create_command_pool(&graphics_pool_info, None)
                 .map_err(|e| {
-                    GpuError::ResourceCreation(format!("Failed to create command pool: {:?}", e))
+                    GpuError::ResourceCreation(format!("Failed to create command pool: {e:?}"))
                 })?;
+            device_guard.command_pools.push(graphics_command_pool);
 
             let transfer_pool_info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(transfer_queue_family)
@@ -624,8 +857,9 @@ impl VulkanContext {
             let transfer_command_pool = device
                 .create_command_pool(&transfer_pool_info, None)
                 .map_err(|e| {
-                    GpuError::ResourceCreation(format!("Failed to create command pool: {:?}", e))
+                    GpuError::ResourceCreation(format!("Failed to create command pool: {e:?}"))
                 })?;
+            device_guard.command_pools.push(transfer_command_pool);
 
             // Build adapter info.
             //
@@ -702,6 +936,13 @@ impl VulkanContext {
                 texture_compression_bc: device_features.texture_compression_bc != 0,
             };
 
+            // Success: ownership of every handle passes to `Self` (whose
+            // `Drop` destroys them), so defuse the guards.
+            device_guard.armed = false;
+            instance_guard.armed = false;
+            let debug_messenger = instance_guard.debug_messenger;
+            let debug_utils = instance_guard.debug_utils.take();
+
             Ok(Self {
                 entry,
                 instance,
@@ -719,6 +960,9 @@ impl VulkanContext {
                 caps,
                 debug_messenger,
                 debug_utils,
+                enabled_instance_extensions,
+                enabled_layers,
+                enabled_device_extensions,
             })
         }
     }
@@ -762,13 +1006,15 @@ impl VulkanContext {
         }
 
         // Bonus for higher max texture size
-        score += (props.limits.max_image_dimension2_d / 1024) as i32;
+        score = score.saturating_add(
+            i32::try_from(props.limits.max_image_dimension2_d / 1024).unwrap_or(i32::MAX),
+        );
 
         score
     }
 
     /// Get maximum sample count from sample count flags.
-    fn get_max_sample_count(flags: vk::SampleCountFlags) -> u32 {
+    const fn get_max_sample_count(flags: vk::SampleCountFlags) -> u32 {
         if flags.contains(vk::SampleCountFlags::TYPE_64) {
             64
         } else if flags.contains(vk::SampleCountFlags::TYPE_32) {
@@ -787,51 +1033,90 @@ impl VulkanContext {
     }
 
     /// Get the Vulkan device.
-    pub fn device(&self) -> &ash::Device {
+    #[must_use]
+    pub const fn device(&self) -> &ash::Device {
         &self.device
     }
 
     /// Get the physical device.
-    pub fn physical_device(&self) -> vk::PhysicalDevice {
+    #[must_use]
+    pub const fn physical_device(&self) -> vk::PhysicalDevice {
         self.physical_device
     }
 
     /// Get the Vulkan instance.
-    pub fn instance(&self) -> &ash::Instance {
+    #[must_use]
+    pub const fn instance(&self) -> &ash::Instance {
         &self.instance
     }
 
     /// Get the graphics queue.
-    pub fn graphics_queue(&self) -> vk::Queue {
+    #[must_use]
+    pub const fn graphics_queue(&self) -> vk::Queue {
         self.graphics_queue
     }
 
     /// Get the graphics queue family index.
-    pub fn graphics_queue_family(&self) -> u32 {
+    #[must_use]
+    pub const fn graphics_queue_family(&self) -> u32 {
         self.graphics_queue_family
     }
 
     /// Get the transfer queue.
-    pub fn transfer_queue(&self) -> vk::Queue {
+    #[must_use]
+    pub const fn transfer_queue(&self) -> vk::Queue {
         self.transfer_queue
     }
 
     /// Get the compute queue.
-    pub fn compute_queue(&self) -> vk::Queue {
+    #[must_use]
+    pub const fn compute_queue(&self) -> vk::Queue {
         self.compute_queue
     }
 
     /// Get the graphics command pool.
-    pub fn graphics_command_pool(&self) -> vk::CommandPool {
+    #[must_use]
+    pub const fn graphics_command_pool(&self) -> vk::CommandPool {
         self.graphics_command_pool
     }
 
     /// Get Vulkan-specific capabilities.
-    pub fn vulkan_caps(&self) -> &VulkanCaps {
+    #[must_use]
+    pub const fn vulkan_caps(&self) -> &VulkanCaps {
         &self.caps
     }
 
+    /// Instance extensions that were actually enabled (a subset of
+    /// [`REQUIRED_INSTANCE_EXTENSIONS`] plus the configured extras).
+    #[must_use]
+    pub fn enabled_instance_extensions(&self) -> &[String] {
+        &self.enabled_instance_extensions
+    }
+
+    /// Instance layers that were actually enabled (the validation layer, if
+    /// requested and installed).
+    #[must_use]
+    pub fn enabled_layers(&self) -> &[String] {
+        &self.enabled_layers
+    }
+
+    /// Device extensions that were actually enabled.
+    #[must_use]
+    pub fn enabled_device_extensions(&self) -> &[String] {
+        &self.enabled_device_extensions
+    }
+
+    /// True if `VK_KHR_swapchain` was enabled on the device, i.e. the
+    /// context can present to a surface.
+    #[must_use]
+    pub fn supports_swapchain(&self) -> bool {
+        self.enabled_device_extensions
+            .iter()
+            .any(|e| e == "VK_KHR_swapchain")
+    }
+
     /// Query format features.
+    #[must_use]
     pub fn query_format_features(&self, format: TextureFormat) -> VulkanFormatFeatures {
         unsafe {
             let vk_format = texture_format_to_vk(format);
@@ -860,11 +1145,15 @@ impl VulkanContext {
     }
 
     /// Wait for device idle.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::OperationFailed`] if `vkDeviceWaitIdle` fails (for
+    /// example because the device was lost).
     pub fn wait_idle(&self) -> GpuResult<()> {
         unsafe {
             self.device
                 .device_wait_idle()
-                .map_err(|e| GpuError::OperationFailed(format!("Wait idle failed: {:?}", e)))
+                .map_err(|e| GpuError::OperationFailed(format!("Wait idle failed: {e:?}")))
         }
     }
 }
@@ -904,6 +1193,10 @@ impl GpuContext for VulkanContext {
 /// Returns `Err(GpuError::DeviceCreation)` on systems without a usable
 /// Vulkan loader (missing ICD, no physical device, etc.).
 #[cfg(all(feature = "vulkan", feature = "wgpu-backend"))]
+///
+/// # Errors
+/// Returns [`GpuError::DeviceCreation`] if wgpu finds no Vulkan adapter or
+/// cannot create a device on it.
 pub fn new_vulkan_wgpu_context() -> GpuResult<crate::wgpu_backend::WgpuContext> {
     crate::wgpu_backend::WgpuContext::new_with_backends_blocking(wgpu::Backends::VULKAN)
 }
@@ -918,6 +1211,10 @@ impl VulkanContext {
     /// device that can consume `CommandBuffer` and `RenderPipelineDescriptor`.
     /// The existing ash handles on `self` remain valid for any caller-driven
     /// native work.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if wgpu finds no Vulkan adapter or
+    /// cannot create a device on it.
     pub fn new_wgpu_executor(
         &self,
     ) -> GpuResult<(
@@ -984,7 +1281,7 @@ unsafe extern "system" fn vulkan_debug_callback(
         _ => "UNKNOWN",
     };
 
-    eprintln!("[Vulkan {} {}] {}", severity, msg_type, message);
+    eprintln!("[Vulkan {severity} {msg_type}] {message}");
 
     vk::FALSE
 }
@@ -1000,10 +1297,10 @@ mod tests {
         // fixed-size array like Vulkan's device_name field.
         let mut arr = [0 as std::os::raw::c_char; 256];
         for (i, b) in b"NVIDIA RTX".iter().enumerate() {
-            arr[i] = *b as std::os::raw::c_char;
+            arr[i] = std::os::raw::c_char::from_ne_bytes([*b]);
         }
         // Trailing bytes after the NUL are garbage and must be ignored.
-        arr[64] = b'X' as std::os::raw::c_char;
+        arr[64] = std::os::raw::c_char::from_ne_bytes(*b"X");
         assert_eq!(parse_device_name(&arr), "NVIDIA RTX");
 
         // An all-zero array parses to an empty string, not a panic.
@@ -1011,8 +1308,114 @@ mod tests {
         assert_eq!(parse_device_name(&zeros), "");
 
         // An array with no NUL at all does not panic (returns default).
-        let no_nul = [b'A' as std::os::raw::c_char; 4];
+        let no_nul = [std::os::raw::c_char::from_ne_bytes(*b"A"); 4];
         assert_eq!(parse_device_name(&no_nul), "");
+    }
+
+    #[test]
+    fn test_to_cstring_rejects_interior_nul() {
+        // Regression: `CString::new(..).unwrap()` panicked on an interior NUL
+        // in a caller-supplied application / extension name.
+        assert_eq!(
+            to_cstring("application name", "skia-rs")
+                .unwrap()
+                .as_bytes(),
+            b"skia-rs"
+        );
+        match to_cstring("application name", "bad\0name") {
+            Err(GpuError::DeviceCreation(msg)) => assert!(msg.contains("interior NUL")),
+            other => panic!("expected DeviceCreation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_select_available_optional_vs_required() {
+        let available = vec![
+            "VK_KHR_surface".to_string(),
+            "VK_KHR_wayland_surface".to_string(),
+            "VK_EXT_custom".to_string(),
+        ];
+        // Optional names that are absent (xcb, the validation layer) are
+        // skipped instead of failing instance creation.
+        let enabled = select_available(
+            "instance extension",
+            &[
+                "VK_KHR_surface",
+                "VK_KHR_xcb_surface",
+                "VK_KHR_wayland_surface",
+            ],
+            &["VK_EXT_custom".to_string(), "VK_KHR_surface".to_string()],
+            &available,
+        )
+        .unwrap();
+        assert_eq!(
+            enabled,
+            vec!["VK_KHR_surface", "VK_KHR_wayland_surface", "VK_EXT_custom"],
+            "present names only, in order, without duplicates"
+        );
+
+        let none = select_available::<&str>("instance layer", &[VALIDATION_LAYER], &[], &[]);
+        assert_eq!(none.unwrap(), Vec::<String>::new());
+
+        // A caller-required name that is missing is a clean error.
+        match select_available("device extension", &[], &["VK_KHR_missing"], &available) {
+            Err(GpuError::DeviceCreation(msg)) => assert!(msg.contains("VK_KHR_missing")),
+            other => panic!("expected DeviceCreation error, got {other:?}"),
+        }
+    }
+
+    /// Creating a real context must either succeed -- with only extensions
+    /// and layers the loader actually offers -- or fail cleanly; and it must
+    /// be repeatable (the error paths destroy what they created).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_context_creation_is_clean_and_repeatable() {
+        for _ in 0..3 {
+            let config = VulkanContextConfig {
+                enable_validation: true,
+                ..Default::default()
+            };
+            match VulkanContext::with_config(config) {
+                Ok(ctx) => {
+                    assert_eq!(ctx.backend_type(), GpuBackendType::Vulkan);
+                    assert!(ctx.vulkan_caps().base.max_texture_size > 0);
+                    for ext in ctx.enabled_device_extensions() {
+                        assert!(REQUIRED_DEVICE_EXTENSIONS.contains(&ext.as_str()));
+                    }
+                    assert_eq!(
+                        ctx.supports_swapchain(),
+                        !ctx.enabled_device_extensions().is_empty()
+                    );
+                    for layer in ctx.enabled_layers() {
+                        assert_eq!(layer, VALIDATION_LAYER);
+                    }
+                    assert!(ctx.wait_idle().is_ok());
+                }
+                Err(GpuError::DeviceCreation(_) | GpuError::ResourceCreation(_)) => {
+                    // No loader / no device on this host.
+                }
+                Err(other) => panic!("unexpected error kind: {other:?}"),
+            }
+
+            // A mandatory extension that cannot exist must fail without
+            // panicking or leaking the instance.
+            let config = VulkanContextConfig {
+                instance_extensions: vec!["VK_SKIA_RS_does_not_exist".to_string()],
+                ..Default::default()
+            };
+            assert!(matches!(
+                VulkanContext::with_config(config),
+                Err(GpuError::DeviceCreation(_))
+            ));
+            let config = VulkanContextConfig {
+                app_name: "nul\0inside".to_string(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                VulkanContext::with_config(config),
+                Err(GpuError::DeviceCreation(_))
+            ));
+        }
     }
 
     #[test]
@@ -1021,7 +1424,7 @@ mod tests {
         assert_eq!(v.major, 1);
         assert_eq!(v.minor, 2);
         assert_eq!(v.patch, 3);
-        assert_eq!(format!("{}", v), "1.2.3");
+        assert_eq!(format!("{v}"), "1.2.3");
     }
 
     #[test]
@@ -1044,22 +1447,44 @@ mod tests {
         assert!(!features.storage);
     }
 
-    /// Smoke test for the wgpu-routed Vulkan executor. Returns Err rather
-    /// than panicking on systems without a Vulkan ICD; the test verifies
-    /// that the adapter path reaches a Vulkan wgpu backend when a driver
-    /// is present and fails cleanly when it isn't.
+    /// The wgpu-routed Vulkan executor, end to end.
+    ///
+    /// If wgpu cannot enumerate a Vulkan adapter on this host the test skips
+    /// (constructor must then fail cleanly with `DeviceCreation`). If an
+    /// adapter *is* present, device creation must succeed -- it used to fail
+    /// on adapters that cannot satisfy the full WebGPU default limits, and
+    /// the old test accepted that failure -- report the right backend, and
+    /// actually render: clear a surface through the executor and read the
+    /// pixels back.
     #[cfg(feature = "wgpu-backend")]
     #[test]
-    fn test_vulkan_wgpu_executor_construction_does_not_panic() {
-        match new_vulkan_wgpu_context() {
-            Ok(ctx) => {
-                assert_eq!(ctx.backend_type(), GpuBackendType::Vulkan);
-                let _executor = crate::wgpu_backend::WgpuExecutor::new(&ctx);
-            }
-            Err(GpuError::DeviceCreation(_)) => {
-                // Expected on headless CI or non-Vulkan hosts.
-            }
-            Err(other) => panic!("unexpected error kind: {:?}", other),
+    fn test_vulkan_wgpu_executor_renders_when_adapter_present() {
+        use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
+        use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+
+        if !WgpuContext::adapter_available(wgpu::Backends::VULKAN) {
+            eprintln!("no Vulkan adapter for wgpu on this host; skipping");
+            assert!(matches!(
+                new_vulkan_wgpu_context(),
+                Err(GpuError::DeviceCreation(_))
+            ));
+            return;
         }
+        let ctx = new_vulkan_wgpu_context()
+            .expect("Vulkan adapter present, device creation must succeed");
+        assert_eq!(ctx.backend_type(), GpuBackendType::Vulkan);
+
+        let surface = ctx
+            .create_surface(&GpuSurfaceProps::new(4, 4))
+            .expect("offscreen surface");
+        let executor = WgpuExecutor::new(&ctx);
+        let mut commands = CommandBuffer::new();
+        commands.clear(skia_rs_core::Color::from_argb(255, 0, 0, 255));
+        let stats = executor.execute(&surface, &commands).expect("execute");
+        assert_eq!(stats.clears, 1);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        assert!(surface.read_pixels(&mut pixels, 16));
+        assert!(pixels.chunks(4).all(|px| px == [0, 0, 255, 255]));
     }
 }

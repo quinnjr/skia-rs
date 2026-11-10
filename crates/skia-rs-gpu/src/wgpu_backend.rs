@@ -16,6 +16,83 @@ use skia_rs_core::Color;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Run `f` inside wgpu error scopes and turn any captured validation or
+/// out-of-memory error into an `Err(message)`.
+///
+/// Without a scope, wgpu routes such errors to the device's *uncaptured
+/// error* handler, which panics by default -- so an API returning
+/// `GpuResult` would abort instead of reporting. On wasm32 the scope result
+/// is only available asynchronously, so there `f` runs unscoped (errors go
+/// to the browser's uncaptured-error event rather than a panic).
+fn with_error_scope<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = f();
+        let validation = pollster::block_on(device.pop_error_scope());
+        let out_of_memory = pollster::block_on(device.pop_error_scope());
+        validation
+            .or(out_of_memory)
+            .map_or_else(|| Ok(value), |error| Err(error.to_string()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        Ok(f())
+    }
+}
+
+/// Sample counts every WebGPU implementation supports for render targets.
+/// Other counts need `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, which this
+/// crate does not request.
+const SUPPORTED_SAMPLE_COUNTS: [u32; 2] = [1, 4];
+
+/// Check surface properties before they reach wgpu (where an invalid value
+/// is a validation error, i.e. a panic by default).
+fn validate_surface_props(props: &GpuSurfaceProps, max_dimension: u32) -> GpuResult<()> {
+    if props.width == 0 || props.height == 0 {
+        return Err(GpuError::SurfaceCreation(format!(
+            "surface size {}x{} must be non-zero",
+            props.width, props.height
+        )));
+    }
+    if props.width > max_dimension || props.height > max_dimension {
+        return Err(GpuError::SurfaceCreation(format!(
+            "surface size {}x{} exceeds the device limit of {max_dimension}",
+            props.width, props.height
+        )));
+    }
+    if !SUPPORTED_SAMPLE_COUNTS.contains(&props.sample_count) {
+        return Err(GpuError::SurfaceCreation(format!(
+            "unsupported sample count {} (supported: 1, 4)",
+            props.sample_count
+        )));
+    }
+    Ok(())
+}
+
+/// Number of bytes a caller-provided pixel buffer must hold for `height`
+/// rows of `row_len` bytes laid out `stride` bytes apart, or `None` if the
+/// layout is invalid (`stride < row_len`, or the size overflows).
+fn required_pixel_bytes(row_len: usize, height: usize, stride: usize) -> Option<usize> {
+    if stride < row_len {
+        return None;
+    }
+    if height == 0 || row_len == 0 {
+        return Some(0);
+    }
+    (height - 1).checked_mul(stride)?.checked_add(row_len)
+}
+
+/// Round a row length up to wgpu's buffer-copy row alignment.
+// Only the (non-wasm) synchronous read-back paths need this.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const fn padded_row_bytes(unpadded: u32) -> Option<u32> {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    unpadded.div_ceil(align).checked_mul(align)
+}
+
 /// wgpu-based GPU context.
 // Some fields (e.g. `instance`, `adapter`) are retained to keep the
 // underlying wgpu handles alive for the lifetime of the context even though
@@ -32,6 +109,10 @@ pub struct WgpuContext {
 
 impl WgpuContext {
     /// Create a new wgpu context.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
     pub async fn new() -> GpuResult<Self> {
         Self::new_with_backends(wgpu::Backends::all()).await
     }
@@ -47,6 +128,10 @@ impl WgpuContext {
     /// callers should treat `DeviceCreation` as "this backend is not
     /// available in this environment" rather than a hard failure, and fall
     /// back to `Self::new` or report the absence to the user.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
     pub async fn new_with_backends(backends: wgpu::Backends) -> GpuResult<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
@@ -61,23 +146,44 @@ impl WgpuContext {
             })
             .await
             .ok_or_else(|| {
-                GpuError::DeviceCreation(format!("No adapter found for backends {:?}", backends))
+                GpuError::DeviceCreation(format!("No adapter found for backends {backends:?}"))
             })?;
 
         let adapter_info = adapter.get_info();
 
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("skia-rs device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                },
-                None,
-            )
-            .await
-            .map_err(|e| GpuError::DeviceCreation(e.to_string()))?;
+        // Full WebGPU limits first; then the downlevel sets, each clamped to
+        // what the adapter can do. GL / GLES / WebGL2 adapters cannot satisfy
+        // `Limits::default()` (no compute, fewer bindings), so asking only
+        // for the defaults made every such adapter fail device creation.
+        let adapter_limits = adapter.limits();
+        let limit_candidates = [
+            wgpu::Limits::default(),
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone()),
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits),
+        ];
+        let mut created = None;
+        let mut last_error = String::from("no device limits attempted");
+        for required_limits in limit_candidates {
+            match adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("skia-rs device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits,
+                        memory_hints: wgpu::MemoryHints::default(),
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok(pair) => {
+                    created = Some(pair);
+                    break;
+                }
+                Err(e) => last_error = e.to_string(),
+            }
+        }
+        let (device, queue) = created.ok_or(GpuError::DeviceCreation(last_error))?;
 
         let info = GpuAdapterInfo {
             name: adapter_info.name.clone(),
@@ -87,8 +193,7 @@ impl WgpuContext {
                 wgpu::Backend::Metal => GpuBackendType::Metal,
                 wgpu::Backend::Dx12 => GpuBackendType::Direct3D12,
                 wgpu::Backend::Gl => GpuBackendType::OpenGL,
-                wgpu::Backend::BrowserWebGpu => GpuBackendType::WebGPU,
-                _ => GpuBackendType::WebGPU,
+                wgpu::Backend::BrowserWebGpu | wgpu::Backend::Empty => GpuBackendType::WebGPU,
             },
             device_type: match adapter_info.device_type {
                 wgpu::DeviceType::IntegratedGpu => GpuDeviceType::Integrated,
@@ -120,31 +225,71 @@ impl WgpuContext {
     }
 
     /// Create a blocking context (for non-async usage).
+    ///
+    /// Not available on wasm32: the browser resolves adapter/device requests
+    /// on the event loop, which a blocking wait would never yield to. Use
+    /// the async [`Self::new`] there.
+    #[cfg(not(target_arch = "wasm32"))]
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
     pub fn new_blocking() -> GpuResult<Self> {
         pollster::block_on(Self::new())
     }
 
     /// Blocking counterpart to [`Self::new_with_backends`].
+    ///
+    /// Not available on wasm32 (see [`Self::new_blocking`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
     pub fn new_with_backends_blocking(backends: wgpu::Backends) -> GpuResult<Self> {
         pollster::block_on(Self::new_with_backends(backends))
     }
 
+    /// True if wgpu can enumerate at least one adapter for `backends`.
+    /// Lets tests tell "no driver on this host" apart from "driver present
+    /// but device creation failed".
+    #[cfg(all(
+        test,
+        not(target_arch = "wasm32"),
+        any(feature = "vulkan", feature = "opengl", feature = "metal")
+    ))]
+    pub(crate) fn adapter_available(backends: wgpu::Backends) -> bool {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        !instance.enumerate_adapters(backends).is_empty()
+    }
+
     /// Get the device.
-    pub fn device(&self) -> &Arc<wgpu::Device> {
+    #[must_use]
+    pub const fn device(&self) -> &Arc<wgpu::Device> {
         &self.device
     }
 
     /// Get the queue.
-    pub fn queue(&self) -> &Arc<wgpu::Queue> {
+    #[must_use]
+    pub const fn queue(&self) -> &Arc<wgpu::Queue> {
         &self.queue
     }
 
     /// Get capabilities.
-    pub fn capabilities(&self) -> &GpuCaps {
+    #[must_use]
+    pub const fn capabilities(&self) -> &GpuCaps {
         &self.caps
     }
 
     /// Create an offscreen surface.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::SurfaceCreation`] for an unsupported format, a zero
+    /// or oversized dimension, an unsupported sample count, or if wgpu rejects
+    /// the texture.
     pub fn create_surface(&self, props: &GpuSurfaceProps) -> GpuResult<WgpuSurface> {
         WgpuSurface::new(self.device.clone(), self.queue.clone(), props)
     }
@@ -189,6 +334,11 @@ pub struct WgpuSurface {
 
 impl WgpuSurface {
     /// Create a new wgpu surface.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::SurfaceCreation`] for an unsupported format, a zero
+    /// or oversized dimension, an unsupported sample count, or if wgpu rejects
+    /// the texture.
     pub fn new(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
@@ -202,22 +352,31 @@ impl WgpuSurface {
             _ => return Err(GpuError::SurfaceCreation("Unsupported format".into())),
         };
 
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("skia-rs surface texture"),
-            size: wgpu::Extent3d {
-                width: props.width,
-                height: props.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: props.sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        // Reject what wgpu would treat as a validation error (zero size --
+        // which is what `GpuSurfaceProps::default()` describes --, oversized
+        // targets, unsupported sample counts) and capture anything else in
+        // an error scope, so creation fails with `Err` instead of a panic.
+        validate_surface_props(props, device.limits().max_texture_dimension_2d)?;
+
+        let texture = with_error_scope(&device, || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("skia-rs surface texture"),
+                size: wgpu::Extent3d {
+                    width: props.width,
+                    height: props.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: props.sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        })
+        .map_err(GpuError::SurfaceCreation)?;
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -235,8 +394,185 @@ impl WgpuSurface {
     }
 
     /// Get the texture view.
-    pub fn view(&self) -> &wgpu::TextureView {
+    pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// Read the surface into `dst`, reporting *why* a read-back failed
+    /// ([`GpuSurface::read_pixels`] can only say `false`).
+    ///
+    /// `dst` receives `height` rows of `width * bytes_per_pixel` bytes,
+    /// `dst_row_bytes` apart. Fails -- without touching `dst` -- if
+    /// `dst_row_bytes` is smaller than a row or `dst` cannot hold every row;
+    /// a partial copy is never reported as success.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::OperationFailed`] if `dst` / `dst_row_bytes` cannot hold
+    /// the surface, if wgpu rejects the copy, or if the staging buffer cannot be
+    /// mapped.
+    pub fn try_read_pixels(&self, dst: &mut [u8], dst_row_bytes: usize) -> GpuResult<()> {
+        self.read_pixels_impl(dst, dst_row_bytes)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read_pixels_impl(&self, _dst: &mut [u8], _dst_row_bytes: usize) -> GpuResult<()> {
+        // Mapping a buffer only completes on the browser event loop; a
+        // synchronous read-back would block it forever.
+        Err(GpuError::OperationFailed(
+            "synchronous read-back is not available on wasm32".into(),
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear validate / copy / map / unpack sequence sharing local state"
+    )]
+    fn read_pixels_impl(&self, dst: &mut [u8], dst_row_bytes: usize) -> GpuResult<()> {
+        let fail = |msg: &str| GpuError::OperationFailed(format!("read_pixels: {msg}"));
+
+        let bytes_per_pixel = self.format.bytes_per_pixel();
+        let row_bytes_u32 = self
+            .width
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| fail("row size overflows"))?;
+        let row_bytes = row_bytes_u32 as usize;
+        let height = self.height as usize;
+
+        // Validate the destination *before* any GPU work. Previously rows
+        // that did not fit were silently skipped (and a too-small stride made
+        // rows overwrite each other) while the call still returned `true`.
+        let needed = required_pixel_bytes(row_bytes, height, dst_row_bytes)
+            .ok_or_else(|| fail("dst_row_bytes is smaller than one row of pixels"))?;
+        if dst.len() < needed {
+            return Err(fail("dst buffer is too small for the surface"));
+        }
+
+        let aligned_bytes_per_row =
+            padded_row_bytes(row_bytes_u32).ok_or_else(|| fail("row size overflows"))?;
+        let buffer_size = u64::from(aligned_bytes_per_row)
+            .checked_mul(u64::from(self.height))
+            .ok_or_else(|| fail("buffer size overflows"))?;
+
+        let staging_buffer = with_error_scope(&self.device, || {
+            let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback buffer"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("readback encoder"),
+                });
+
+            // For MSAA surfaces, copy_texture_to_buffer against a multisampled
+            // texture is invalid. We must resolve to a single-sample texture
+            // first, then copy. (Gap N-2.)
+            //
+            // The resolve texture is one-shot: we only need it for the
+            // duration of this read.
+            let resolve_texture_holder;
+            let copy_texture_ref: &wgpu::Texture = if self.sample_count > 1 {
+                let resolve_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("skia-rs msaa resolve"),
+                    size: wgpu::Extent3d {
+                        width: self.width,
+                        height: self.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.texture.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let resolve_view =
+                    resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+                // A Load-op render pass with resolve_target copies the MSAA
+                // contents down to the single-sample texture.
+                {
+                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("skia-rs msaa resolve pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.view,
+                            resolve_target: Some(&resolve_view),
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+
+                resolve_texture_holder = resolve_texture;
+                &resolve_texture_holder
+            } else {
+                &self.texture
+            };
+
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: copy_texture_ref,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &staging_buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(aligned_bytes_per_row),
+                        rows_per_image: Some(self.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            self.queue.submit(std::iter::once(encoder.finish()));
+            staging_buffer
+        })
+        .map_err(|e| fail(&e))?;
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(fail(&e.to_string())),
+            Err(e) => return Err(fail(&e.to_string())),
+        }
+
+        {
+            let data = slice.get_mapped_range();
+            let aligned = aligned_bytes_per_row as usize;
+            // Copy row by row (dropping the alignment padding).
+            for y in 0..height {
+                let src_offset = y * aligned;
+                let dst_offset = y * dst_row_bytes;
+                let src_row = data
+                    .get(src_offset..src_offset + row_bytes)
+                    .ok_or_else(|| fail("mapped buffer is shorter than expected"))?;
+                dst[dst_offset..dst_offset + row_bytes].copy_from_slice(src_row);
+            }
+        }
+        staging_buffer.unmap();
+        Ok(())
     }
 
     /// Begin a render pass.
@@ -250,12 +586,18 @@ impl WgpuSurface {
             resolve_target: None,
             ops: wgpu::Operations {
                 load: match desc.clear_color {
-                    Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color {
-                        r: r as f64,
-                        g: g as f64,
-                        b: b as f64,
-                        a: a as f64,
-                    }),
+                    // Same convention as `clear()` and the command-buffer
+                    // executor: the clear color is sRGB-encoded and is
+                    // linearized for `*UnormSrgb` targets. Passing it
+                    // through raw made this path clear sRGB surfaces to a
+                    // different (too bright) color than the other two.
+                    Some([r, g, b, a]) => wgpu::LoadOp::Clear(clear_color_for_format(
+                        f64::from(r),
+                        f64::from(g),
+                        f64::from(b),
+                        f64::from(a),
+                        self.format,
+                    )),
                     None => wgpu::LoadOp::Load,
                 },
                 store: wgpu::StoreOp::Store,
@@ -291,10 +633,10 @@ impl GpuSurface for WgpuSurface {
 
     fn clear(&mut self, color: Color) {
         let clear = clear_color_for_format(
-            color.red() as f64 / 255.0,
-            color.green() as f64 / 255.0,
-            color.blue() as f64 / 255.0,
-            color.alpha() as f64 / 255.0,
+            f64::from(color.red()) / 255.0,
+            f64::from(color.green()) / 255.0,
+            f64::from(color.blue()) / 255.0,
+            f64::from(color.alpha()) / 255.0,
             self.format,
         );
 
@@ -329,127 +671,7 @@ impl GpuSurface for WgpuSurface {
     }
 
     fn read_pixels(&self, dst: &mut [u8], dst_row_bytes: usize) -> bool {
-        let bytes_per_pixel = self.format.bytes_per_pixel() as usize;
-        let aligned_bytes_per_row = (self.width as usize * bytes_per_pixel + 255) & !255;
-        let buffer_size = aligned_bytes_per_row * self.height as usize;
-
-        let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback buffer"),
-            size: buffer_size as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback encoder"),
-            });
-
-        // For MSAA surfaces, copy_texture_to_buffer against a multisampled
-        // texture is invalid. We must resolve to a single-sample texture
-        // first, then copy. Previously this code ignored `sample_count` and
-        // panicked at the wgpu layer for any MSAA surface. (Gap N-2.)
-        //
-        // The resolve texture is one-shot: we only need it for the duration
-        // of this read. The alternative (keeping a persistent resolve target
-        // on the surface) trades memory for slightly faster repeated reads
-        // and is not warranted here.
-        let resolve_texture_holder;
-        let copy_texture_ref: &wgpu::Texture = if self.sample_count > 1 {
-            let resolve_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("skia-rs msaa resolve"),
-                size: wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.texture.format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-            // A Load-op render pass with resolve_target copies the MSAA
-            // contents down to the single-sample texture.
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("skia-rs msaa resolve pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.view,
-                        resolve_target: Some(&resolve_view),
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-            }
-
-            resolve_texture_holder = resolve_texture;
-            &resolve_texture_holder
-        } else {
-            &self.texture
-        };
-
-        encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: copy_texture_ref,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &staging_buffer,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(aligned_bytes_per_row as u32),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-
-        if rx.recv().map(|r| r.is_ok()).unwrap_or(false) {
-            let data = slice.get_mapped_range();
-
-            // Copy row by row (handling alignment)
-            for y in 0..self.height as usize {
-                let src_offset = y * aligned_bytes_per_row;
-                let dst_offset = y * dst_row_bytes;
-                let row_bytes = self.width as usize * bytes_per_pixel;
-
-                if dst_offset + row_bytes <= dst.len() && src_offset + row_bytes <= data.len() {
-                    dst[dst_offset..dst_offset + row_bytes]
-                        .copy_from_slice(&data[src_offset..src_offset + row_bytes]);
-                }
-            }
-
-            drop(data);
-            staging_buffer.unmap();
-            true
-        } else {
-            false
-        }
+        self.read_pixels_impl(dst, dst_row_bytes).is_ok()
     }
 
     fn flush(&mut self) {
@@ -462,7 +684,7 @@ impl GpuSurface for WgpuSurface {
 // ---------------------------------------------------------------------------
 
 /// Translate a crate vertex format to wgpu.
-fn convert_vertex_format(f: CrateVertexFormat) -> wgpu::VertexFormat {
+const fn convert_vertex_format(f: CrateVertexFormat) -> wgpu::VertexFormat {
     match f {
         CrateVertexFormat::Float32 => wgpu::VertexFormat::Float32,
         CrateVertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
@@ -480,7 +702,7 @@ fn convert_vertex_format(f: CrateVertexFormat) -> wgpu::VertexFormat {
     }
 }
 
-fn convert_topology(t: CratePrimitiveTopology) -> wgpu::PrimitiveTopology {
+const fn convert_topology(t: CratePrimitiveTopology) -> wgpu::PrimitiveTopology {
     match t {
         CratePrimitiveTopology::PointList => wgpu::PrimitiveTopology::PointList,
         CratePrimitiveTopology::LineList => wgpu::PrimitiveTopology::LineList,
@@ -490,7 +712,7 @@ fn convert_topology(t: CratePrimitiveTopology) -> wgpu::PrimitiveTopology {
     }
 }
 
-fn convert_blend_factor(f: CrateBlendFactor) -> wgpu::BlendFactor {
+const fn convert_blend_factor(f: CrateBlendFactor) -> wgpu::BlendFactor {
     match f {
         CrateBlendFactor::Zero => wgpu::BlendFactor::Zero,
         CrateBlendFactor::One => wgpu::BlendFactor::One,
@@ -508,7 +730,7 @@ fn convert_blend_factor(f: CrateBlendFactor) -> wgpu::BlendFactor {
     }
 }
 
-fn convert_blend_op(o: CrateBlendOperation) -> wgpu::BlendOperation {
+const fn convert_blend_op(o: CrateBlendOperation) -> wgpu::BlendOperation {
     match o {
         CrateBlendOperation::Add => wgpu::BlendOperation::Add,
         CrateBlendOperation::Subtract => wgpu::BlendOperation::Subtract,
@@ -518,7 +740,7 @@ fn convert_blend_op(o: CrateBlendOperation) -> wgpu::BlendOperation {
     }
 }
 
-fn convert_blend_state(state: CrateBlendState) -> wgpu::BlendState {
+const fn convert_blend_state(state: CrateBlendState) -> wgpu::BlendState {
     wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: convert_blend_factor(state.color.src_factor),
@@ -550,7 +772,11 @@ fn convert_write_mask(mask: ColorWriteMask) -> wgpu::ColorWrites {
     out
 }
 
-fn convert_texture_format(format: TextureFormat) -> Option<wgpu::TextureFormat> {
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "kept fallible so a TextureFormat without a wgpu equivalent becomes an error, not a silent substitution"
+)]
+const fn convert_texture_format(format: TextureFormat) -> Option<wgpu::TextureFormat> {
     match format {
         TextureFormat::Rgba8Unorm => Some(wgpu::TextureFormat::Rgba8Unorm),
         TextureFormat::Rgba8UnormSrgb => Some(wgpu::TextureFormat::Rgba8UnormSrgb),
@@ -565,7 +791,7 @@ fn convert_texture_format(format: TextureFormat) -> Option<wgpu::TextureFormat> 
     }
 }
 
-fn convert_index_format(f: CrateIndexFormat) -> wgpu::IndexFormat {
+const fn convert_index_format(f: CrateIndexFormat) -> wgpu::IndexFormat {
     match f {
         CrateIndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
         CrateIndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
@@ -578,7 +804,56 @@ fn convert_index_format(f: CrateIndexFormat) -> wgpu::IndexFormat {
 /// never became a real GPU pipeline. Here we compile both shader modules
 /// via the device, translate the vertex layout, blend and multisample
 /// state, and produce a pipeline the executor can bind.
+///
+/// Every failure is reported as `Err`: the WGSL is validated with naga
+/// first (for a readable message), obviously invalid state is rejected, and
+/// shader-module + pipeline creation run inside a wgpu error scope so a
+/// wrong entry-point name, a layout mismatch or any other validation error
+/// comes back as [`GpuError::OperationFailed`] rather than reaching wgpu's
+/// panicking uncaptured-error handler.
 fn build_wgpu_pipeline(
+    device: &wgpu::Device,
+    desc: &RenderPipelineDescriptor,
+) -> GpuResult<wgpu::RenderPipeline> {
+    let compiler = crate::shader::ShaderCompiler::new();
+    for (stage, source) in [
+        ("vertex", &desc.vertex_shader),
+        ("fragment", &desc.fragment_shader),
+    ] {
+        let report = compiler.validate_detailed(source);
+        if !report.is_valid() {
+            return Err(GpuError::OperationFailed(format!(
+                "{stage} shader is not valid WGSL: {}",
+                report.error().unwrap_or("unknown error")
+            )));
+        }
+    }
+    if let Some(ds) = &desc.depth_stencil {
+        if !ds.format.is_depth() {
+            return Err(GpuError::OperationFailed(format!(
+                "{:?} is not a depth/stencil format",
+                ds.format
+            )));
+        }
+    }
+    if !SUPPORTED_SAMPLE_COUNTS.contains(&desc.multisample.count) {
+        return Err(GpuError::OperationFailed(format!(
+            "unsupported pipeline sample count {} (supported: 1, 4)",
+            desc.multisample.count
+        )));
+    }
+
+    with_error_scope(device, || build_wgpu_pipeline_unscoped(device, desc))
+        .map_err(|e| GpuError::OperationFailed(format!("pipeline creation failed: {e}")))?
+}
+
+/// Translate the descriptor and create the pipeline. Must be called inside
+/// an error scope (see [`build_wgpu_pipeline`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "field-by-field descriptor translation; splitting it would not make it clearer"
+)]
+fn build_wgpu_pipeline_unscoped(
     device: &wgpu::Device,
     desc: &RenderPipelineDescriptor,
 ) -> GpuResult<wgpu::RenderPipeline> {
@@ -608,7 +883,7 @@ fn build_wgpu_pipeline(
             .iter()
             .map(|a| wgpu::VertexAttribute {
                 format: convert_vertex_format(a.format),
-                offset: a.offset as u64,
+                offset: u64::from(a.offset),
                 shader_location: a.location,
             })
             .collect();
@@ -619,7 +894,7 @@ fn build_wgpu_pipeline(
         .iter()
         .zip(attr_storage.iter())
         .map(|(vb, attrs)| wgpu::VertexBufferLayout {
-            array_stride: vb.stride as u64,
+            array_stride: u64::from(vb.stride),
             step_mode: match vb.step_mode {
                 crate::pipeline::VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
                 crate::pipeline::VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
@@ -642,7 +917,7 @@ fn build_wgpu_pipeline(
         .collect();
 
     // Validate that every requested target format is supported.
-    if color_targets.iter().any(|t| t.is_none()) {
+    if color_targets.iter().any(std::option::Option::is_none) {
         return Err(GpuError::OperationFailed(
             "unsupported colour target format for wgpu".into(),
         ));
@@ -657,8 +932,8 @@ fn build_wgpu_pipeline(
             depth_write_enabled: ds.depth_write_enabled,
             depth_compare: convert_compare(ds.depth_compare),
             stencil: wgpu::StencilState {
-                front: convert_stencil_face(&ds.stencil_front),
-                back: convert_stencil_face(&ds.stencil_back),
+                front: convert_stencil_face(ds.stencil_front),
+                back: convert_stencil_face(ds.stencil_back),
                 read_mask: ds.stencil_read_mask,
                 write_mask: ds.stencil_write_mask,
             },
@@ -691,18 +966,14 @@ fn build_wgpu_pipeline(
         vertex: wgpu::VertexState {
             module: &vs_module,
             entry_point: Some(desc.vertex_entry.as_str()),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &vb_layouts,
         },
         fragment: Some(wgpu::FragmentState {
             module: fragment_module,
             entry_point: Some(desc.fragment_entry.as_str()),
-            compilation_options: Default::default(),
-            targets: color_targets
-                .iter()
-                .map(|t| t.clone())
-                .collect::<Vec<_>>()
-                .as_slice(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: color_targets.as_slice(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: convert_topology(desc.primitive.topology),
@@ -734,7 +1005,7 @@ fn build_wgpu_pipeline(
 }
 
 /// True if a target format applies an sRGB transfer function on write.
-fn format_is_srgb(format: TextureFormat) -> bool {
+const fn format_is_srgb(format: TextureFormat) -> bool {
     matches!(
         format,
         TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb
@@ -747,12 +1018,16 @@ fn format_is_srgb(format: TextureFormat) -> bool {
 /// target the hardware then re-encodes them to sRGB on write. So an sRGB
 /// clear color (e.g. from an 8-bit `Color`) must be linearized first,
 /// otherwise the visible result is too bright. Non-sRGB targets pass through.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "color components are in [0, 1]; f32 precision is ample for the sRGB transfer function"
+)]
 fn clear_color_for_format(r: f64, g: f64, b: f64, a: f64, format: TextureFormat) -> wgpu::Color {
     if format_is_srgb(format) {
         wgpu::Color {
-            r: crate::gradient::srgb_to_linear(r as f32) as f64,
-            g: crate::gradient::srgb_to_linear(g as f32) as f64,
-            b: crate::gradient::srgb_to_linear(b as f32) as f64,
+            r: f64::from(crate::gradient::srgb_to_linear(r as f32)),
+            g: f64::from(crate::gradient::srgb_to_linear(g as f32)),
+            b: f64::from(crate::gradient::srgb_to_linear(b as f32)),
             a, // alpha is always linear
         }
     } else {
@@ -760,7 +1035,7 @@ fn clear_color_for_format(r: f64, g: f64, b: f64, a: f64, format: TextureFormat)
     }
 }
 
-fn convert_compare(c: crate::pipeline::CompareFunction) -> wgpu::CompareFunction {
+const fn convert_compare(c: crate::pipeline::CompareFunction) -> wgpu::CompareFunction {
     use crate::pipeline::CompareFunction as CF;
     match c {
         CF::Never => wgpu::CompareFunction::Never,
@@ -774,7 +1049,7 @@ fn convert_compare(c: crate::pipeline::CompareFunction) -> wgpu::CompareFunction
     }
 }
 
-fn convert_stencil_op(op: crate::pipeline::StencilOperation) -> wgpu::StencilOperation {
+const fn convert_stencil_op(op: crate::pipeline::StencilOperation) -> wgpu::StencilOperation {
     use crate::pipeline::StencilOperation as SO;
     match op {
         SO::Keep => wgpu::StencilOperation::Keep,
@@ -788,7 +1063,7 @@ fn convert_stencil_op(op: crate::pipeline::StencilOperation) -> wgpu::StencilOpe
     }
 }
 
-fn convert_stencil_face(f: &crate::pipeline::StencilFaceState) -> wgpu::StencilFaceState {
+const fn convert_stencil_face(f: crate::pipeline::StencilFaceState) -> wgpu::StencilFaceState {
     wgpu::StencilFaceState {
         compare: convert_compare(f.compare),
         fail_op: convert_stencil_op(f.fail_op),
@@ -811,11 +1086,16 @@ pub struct WgpuPipelineCache {
 
 impl WgpuPipelineCache {
     /// Create an empty cache.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Get or compile a pipeline for the descriptor.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::OperationFailed`] if the shaders are not valid WGSL or
+    /// wgpu rejects the pipeline.
     pub fn get_or_create(
         &self,
         device: &wgpu::Device,
@@ -899,10 +1179,13 @@ pub struct WgpuExecutor {
     /// must declare a matching depth/stencil state, so this is opt-in for
     /// stencil-cover workloads.
     stencil: Mutex<Option<wgpu::Texture>>,
+    /// Mapping from the recorded `bind_group_id` fields to real bind groups.
+    bind_groups: Mutex<HashMap<u64, Arc<wgpu::BindGroup>>>,
 }
 
 impl WgpuExecutor {
     /// Create a new executor.
+    #[must_use]
     pub fn new(context: &WgpuContext) -> Self {
         Self {
             device: context.device.clone(),
@@ -911,6 +1194,7 @@ impl WgpuExecutor {
             pipeline_by_id: Mutex::new(HashMap::new()),
             buffers: Mutex::new(HashMap::new()),
             stencil: Mutex::new(None),
+            bind_groups: Mutex::new(HashMap::new()),
         }
     }
 
@@ -923,6 +1207,7 @@ impl WgpuExecutor {
             pipeline_by_id: Mutex::new(HashMap::new()),
             buffers: Mutex::new(HashMap::new()),
             stencil: Mutex::new(None),
+            bind_groups: Mutex::new(HashMap::new()),
         }
     }
 
@@ -932,22 +1217,45 @@ impl WgpuExecutor {
     /// start, so stencil state does not leak between path draws. Only enable
     /// this for stencil-cover workloads: pipelines drawn under it must declare
     /// a matching depth/stencil state.
+    ///
+    /// If the attachment cannot be created (unsupported sample count, size
+    /// above the device limit) the stencil attachment is left disabled; use
+    /// [`Self::try_enable_stencil`] to observe the error.
     pub fn enable_stencil(&self, width: u32, height: u32, sample_count: u32) {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("skia-rs executor stencil"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: sample_count.max(1),
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth24PlusStencil8,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let _ = self.try_enable_stencil(width, height, sample_count);
+    }
+
+    /// Fallible form of [`Self::enable_stencil`]. On error any previously
+    /// enabled stencil attachment is disabled.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::SurfaceCreation`] for an unsupported sample count or
+    /// an oversized attachment, and [`GpuError::ResourceCreation`] if wgpu
+    /// rejects the texture.
+    pub fn try_enable_stencil(&self, width: u32, height: u32, sample_count: u32) -> GpuResult<()> {
+        *self.stencil.lock() = None;
+        let props = GpuSurfaceProps::new(width.max(1), height.max(1))
+            .with_sample_count(sample_count.max(1));
+        validate_surface_props(&props, self.device.limits().max_texture_dimension_2d)?;
+        let texture = with_error_scope(&self.device, || {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("skia-rs executor stencil"),
+                size: wgpu::Extent3d {
+                    width: props.width,
+                    height: props.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: props.sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth24PlusStencil8,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        })
+        .map_err(GpuError::ResourceCreation)?;
         *self.stencil.lock() = Some(texture);
+        Ok(())
     }
 
     /// Disable the stencil attachment (return to plain color rendering).
@@ -956,13 +1264,17 @@ impl WgpuExecutor {
     }
 
     /// Access the underlying pipeline cache.
-    pub fn pipeline_cache(&self) -> &Arc<WgpuPipelineCache> {
+    pub const fn pipeline_cache(&self) -> &Arc<WgpuPipelineCache> {
         &self.pipelines
     }
 
     /// Register a render pipeline with a stable id.
     ///
     /// The id is the value you pass to `CommandBuffer::set_pipeline`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::OperationFailed`] if the shaders are not valid WGSL or
+    /// wgpu rejects the pipeline; nothing is registered in that case.
     pub fn register_pipeline(
         &self,
         pipeline_id: u64,
@@ -986,12 +1298,39 @@ impl WgpuExecutor {
         self.buffers.lock().insert(buffer_id, Arc::new(buffer));
     }
 
+    /// Register a bind group under a stable id.
+    ///
+    /// The id is the value passed to `CommandBuffer::set_bind_group` /
+    /// `RenderPassEncoder::set_bind_group`. Build the bind group against the
+    /// pipeline's auto-derived layout: fetch the pipeline with
+    /// [`Self::pipeline`] and call `get_bind_group_layout(index)` on it.
+    pub fn register_bind_group(&self, bind_group_id: u64, bind_group: wgpu::BindGroup) {
+        self.bind_groups
+            .lock()
+            .insert(bind_group_id, Arc::new(bind_group));
+    }
+
+    /// Look up a registered pipeline (e.g. to derive bind group layouts).
+    pub fn pipeline(&self, pipeline_id: u64) -> Option<Arc<wgpu::RenderPipeline>> {
+        self.pipeline_by_id.lock().get(&pipeline_id).cloned()
+    }
+
+    /// Look up an uploaded buffer.
+    pub fn buffer(&self, buffer_id: u64) -> Option<Arc<wgpu::Buffer>> {
+        self.buffers.lock().get(&buffer_id).cloned()
+    }
+
+    /// Number of registered bind groups.
+    pub fn registered_bind_group_count(&self) -> usize {
+        self.bind_groups.lock().len()
+    }
+
     /// Number of pipelines currently cached.
     pub fn pipeline_count(&self) -> usize {
         self.pipelines.len()
     }
 
-    /// Number of registered (pipeline_id → pipeline) mappings.
+    /// Number of registered (`pipeline_id` → pipeline) mappings.
     pub fn registered_pipeline_count(&self) -> usize {
         self.pipeline_by_id.lock().len()
     }
@@ -1001,11 +1340,39 @@ impl WgpuExecutor {
     /// Walks the `DrawCommand` stream, translates each entry to the wgpu
     /// equivalent, and submits the resulting command buffer to the queue.
     ///
-    /// This is the operation that previously did not exist: until now the
-    /// crate's `CommandBuffer` was a write-only sink. The executor closes
-    /// the loop so callers can submit their recorded commands to the GPU
-    /// and see pixels change.
+    /// # Errors
+    ///
+    /// Nothing is submitted and [`GpuError::OperationFailed`] is returned if
+    /// the stream cannot be executed faithfully:
+    ///
+    /// * a pipeline, buffer or bind group id that was never registered;
+    /// * a buffer range, draw range or scissor rectangle that overflows or
+    ///   lies outside the buffer / surface;
+    /// * a texture copy command (not supported by this executor);
+    /// * anything wgpu itself rejects (drawing without a pipeline, a missing
+    ///   bind group, mismatched attachments, ...): encoding and submission
+    ///   run inside an error scope, so these come back as `Err` instead of
+    ///   reaching wgpu's panicking uncaptured-error handler.
+    ///
+    /// Compute dispatches (and compute-pass pipeline/bind-group state) are
+    /// skipped and counted in
+    /// [`ExecuteStats::unsupported_compute_dispatches`].
     pub fn execute(
+        &self,
+        surface: &WgpuSurface,
+        commands: &CommandBuffer,
+    ) -> GpuResult<ExecuteStats> {
+        with_error_scope(&self.device, || self.execute_unscoped(surface, commands)).map_err(
+            |e| GpuError::OperationFailed(format!("command buffer rejected by wgpu: {e}")),
+        )?
+    }
+
+    /// Body of [`Self::execute`]; must run inside an error scope.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the registry guards must outlive the encoder calls that borrow the objects they hold"
+    )]
+    fn execute_unscoped(
         &self,
         surface: &WgpuSurface,
         commands: &CommandBuffer,
@@ -1025,206 +1392,28 @@ impl WgpuExecutor {
         // For the first pass with no prior Clear the surface is loaded (not
         // cleared). This matches the default wgpu behaviour and lets
         // consumers record a Clear command explicitly when they want one.
-        enum PassState {
-            None,
-            Open { clear: Option<wgpu::Color> },
-        }
-
-        let mut state = PassState::None;
+        //
+        // `open` is `None` outside a pass and `Some(clear)` inside one.
+        let mut open: Option<Option<wgpu::Color>> = None;
         let mut pending_ops: Vec<&DrawCommand> = Vec::new();
-
-        let flush_pass = |enc: &mut wgpu::CommandEncoder,
-                          clear: Option<wgpu::Color>,
-                          ops: &[&DrawCommand],
-                          stats: &mut ExecuteStats,
-                          ctx: &WgpuExecutor,
-                          view: &wgpu::TextureView|
-         -> GpuResult<()> {
-            if clear.is_none() && ops.is_empty() {
-                return Ok(());
-            }
-            {
-                // Attach the stencil buffer (if enabled) and clear it at pass
-                // start, so stencil-then-cover works and no stencil state
-                // leaks between path draws.
-                let stencil_guard = ctx.stencil.lock();
-                let stencil_view = stencil_guard
-                    .as_ref()
-                    .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
-                let depth_stencil_attachment =
-                    stencil_view
-                        .as_ref()
-                        .map(|v| wgpu::RenderPassDepthStencilAttachment {
-                            view: v,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Discard,
-                            }),
-                            stencil_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                        });
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("skia-rs render pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: match clear {
-                                Some(c) => wgpu::LoadOp::Clear(c),
-                                None => wgpu::LoadOp::Load,
-                            },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-
-                // We need to hold pipeline and buffer references alive for
-                // the pass; collect them before issuing bind calls.
-                let pipelines = ctx.pipeline_by_id.lock();
-                let buffers = ctx.buffers.lock();
-                // Keep a local cache so SetVertexBuffer can slice into a
-                // live reference.
-                for cmd in ops {
-                    match *cmd {
-                        DrawCommand::SetPipeline { pipeline_id } => {
-                            if let Some(p) = pipelines.get(pipeline_id) {
-                                pass.set_pipeline(p);
-                                stats.pipeline_switches += 1;
-                            }
-                        }
-                        DrawCommand::SetVertexBuffer {
-                            slot,
-                            buffer_id,
-                            offset,
-                            size,
-                        } => {
-                            if let Some(buf) = buffers.get(buffer_id) {
-                                let slice = match size {
-                                    Some(sz) => buf.slice(*offset..*offset + sz),
-                                    None => buf.slice(*offset..),
-                                };
-                                pass.set_vertex_buffer(*slot, slice);
-                            }
-                        }
-                        DrawCommand::SetIndexBuffer {
-                            buffer_id,
-                            format,
-                            offset,
-                            size,
-                        } => {
-                            if let Some(buf) = buffers.get(buffer_id) {
-                                let slice = match size {
-                                    Some(sz) => buf.slice(*offset..*offset + sz),
-                                    None => buf.slice(*offset..),
-                                };
-                                pass.set_index_buffer(slice, convert_index_format(*format));
-                            }
-                        }
-                        DrawCommand::SetScissor { rect } => {
-                            pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-                        }
-                        DrawCommand::SetViewport { viewport } => {
-                            pass.set_viewport(
-                                viewport.x,
-                                viewport.y,
-                                viewport.width,
-                                viewport.height,
-                                viewport.min_depth,
-                                viewport.max_depth,
-                            );
-                        }
-                        DrawCommand::SetBlendConstant { color } => {
-                            pass.set_blend_constant(wgpu::Color {
-                                r: color[0] as f64,
-                                g: color[1] as f64,
-                                b: color[2] as f64,
-                                a: color[3] as f64,
-                            });
-                        }
-                        DrawCommand::SetStencilReference { reference } => {
-                            pass.set_stencil_reference(*reference);
-                        }
-                        DrawCommand::Draw {
-                            vertex_count,
-                            instance_count,
-                            first_vertex,
-                            first_instance,
-                        } => {
-                            pass.draw(
-                                *first_vertex..*first_vertex + *vertex_count,
-                                *first_instance..*first_instance + *instance_count,
-                            );
-                            stats.draws += 1;
-                        }
-                        DrawCommand::DrawIndexed {
-                            index_count,
-                            instance_count,
-                            first_index,
-                            base_vertex,
-                            first_instance,
-                        } => {
-                            pass.draw_indexed(
-                                *first_index..*first_index + *index_count,
-                                *base_vertex,
-                                *first_instance..*first_instance + *instance_count,
-                            );
-                            stats.indexed_draws += 1;
-                        }
-                        DrawCommand::PushDebugGroup { label } => {
-                            pass.push_debug_group(label);
-                        }
-                        DrawCommand::PopDebugGroup => {
-                            pass.pop_debug_group();
-                        }
-                        DrawCommand::InsertDebugMarker { label } => {
-                            pass.insert_debug_marker(label);
-                        }
-                        // Bind groups are not yet wired through the
-                        // executor — callers register them externally via
-                        // wgpu. We skip without erroring.
-                        DrawCommand::SetBindGroup { .. } => {}
-                        // Copy commands cannot happen inside a render pass;
-                        // they're split out before we reach here.
-                        DrawCommand::CopyBufferToBuffer { .. }
-                        | DrawCommand::CopyBufferToTexture { .. }
-                        | DrawCommand::CopyTextureToBuffer { .. }
-                        | DrawCommand::CopyTextureToTexture { .. }
-                        | DrawCommand::Clear { .. } => unreachable!(),
-                        // Compute dispatches are filtered out before the pass
-                        // is built (this executor has no compute pass); they
-                        // must never be replayed as a draw.
-                        DrawCommand::DispatchCompute { .. } => {}
-                    }
-                }
-            }
-            Ok(())
-        };
 
         for cmd in commands.commands() {
             match cmd {
                 DrawCommand::Clear { color } => {
                     // Close any existing pass first, then start a fresh one
                     // with the clear color recorded.
-                    if let PassState::Open { clear } = &state {
-                        let refs: Vec<&DrawCommand> = pending_ops.iter().copied().collect();
-                        flush_pass(&mut encoder, *clear, &refs, &mut stats, self, &surface.view)?;
+                    if let Some(clear) = open.take() {
+                        self.encode_pass(&mut encoder, clear, &pending_ops, &mut stats, surface)?;
                         pending_ops.clear();
                     }
                     stats.clears += 1;
-                    state = PassState::Open {
-                        clear: Some(clear_color_for_format(
-                            color.red() as f64 / 255.0,
-                            color.green() as f64 / 255.0,
-                            color.blue() as f64 / 255.0,
-                            color.alpha() as f64 / 255.0,
-                            surface.format,
-                        )),
-                    };
+                    open = Some(Some(clear_color_for_format(
+                        f64::from(color.red()) / 255.0,
+                        f64::from(color.green()) / 255.0,
+                        f64::from(color.blue()) / 255.0,
+                        f64::from(color.alpha()) / 255.0,
+                        surface.format,
+                    )));
                 }
                 DrawCommand::CopyBufferToBuffer {
                     src,
@@ -1235,25 +1424,25 @@ impl WgpuExecutor {
                 } => {
                     // Flush any open render pass first — copies must run
                     // outside a render pass.
-                    if let PassState::Open { clear } = &state {
-                        let refs: Vec<&DrawCommand> = pending_ops.iter().copied().collect();
-                        flush_pass(&mut encoder, *clear, &refs, &mut stats, self, &surface.view)?;
+                    if let Some(clear) = open.take() {
+                        self.encode_pass(&mut encoder, clear, &pending_ops, &mut stats, surface)?;
                         pending_ops.clear();
-                        state = PassState::None;
                     }
                     let buffers = self.buffers.lock();
-                    if let (Some(s), Some(d)) = (buffers.get(src), buffers.get(dst)) {
-                        encoder.copy_buffer_to_buffer(s, *src_offset, d, *dst_offset, *size);
-                        stats.bytes_copied += *size;
-                    }
+                    let source = buffers.get(src).ok_or_else(|| unknown_id("buffer", *src))?;
+                    let dest = buffers.get(dst).ok_or_else(|| unknown_id("buffer", *dst))?;
+                    encoder.copy_buffer_to_buffer(source, *src_offset, dest, *dst_offset, *size);
+                    stats.bytes_copied = stats.bytes_copied.saturating_add(*size);
                 }
                 DrawCommand::CopyBufferToTexture { .. }
                 | DrawCommand::CopyTextureToBuffer { .. }
                 | DrawCommand::CopyTextureToTexture { .. } => {
-                    // Not yet wired to the executor — skip gracefully.
-                    // Callers that need these today can still use
-                    // `copy_texture_to_buffer` on the surface directly via
-                    // `read_pixels`.
+                    // The executor has no texture registry. Dropping the
+                    // command would silently produce the wrong frame, so
+                    // refuse the whole buffer instead.
+                    return Err(GpuError::OperationFailed(
+                        "texture copy commands are not supported by WgpuExecutor".into(),
+                    ));
                 }
                 DrawCommand::DispatchCompute { .. } => {
                     // This render-pass executor does not support compute
@@ -1262,10 +1451,14 @@ impl WgpuExecutor {
                     // draw call.
                     stats.unsupported_compute_dispatches += 1;
                 }
+                // Compute-pass state belongs to the skipped dispatches; it
+                // must not open or leak into a render pass.
+                DrawCommand::SetComputePipeline { .. }
+                | DrawCommand::SetComputeBindGroup { .. } => {}
                 other => {
                     // Anything else is pass content.
-                    if matches!(state, PassState::None) {
-                        state = PassState::Open { clear: None };
+                    if open.is_none() {
+                        open = Some(None);
                     }
                     pending_ops.push(other);
                 }
@@ -1273,14 +1466,257 @@ impl WgpuExecutor {
         }
 
         // Flush any remaining pending pass.
-        if let PassState::Open { clear } = &state {
-            let refs: Vec<&DrawCommand> = pending_ops.iter().copied().collect();
-            flush_pass(&mut encoder, *clear, &refs, &mut stats, self, &surface.view)?;
+        if let Some(clear) = open.take() {
+            self.encode_pass(&mut encoder, clear, &pending_ops, &mut stats, surface)?;
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         Ok(stats)
     }
+
+    /// Encode one render pass: optional clear plus `ops`.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the registry guards must outlive the encoder calls that borrow the objects they hold"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per DrawCommand; splitting the match would only hide the replay table"
+    )]
+    fn encode_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        clear: Option<wgpu::Color>,
+        ops: &[&DrawCommand],
+        stats: &mut ExecuteStats,
+        surface: &WgpuSurface,
+    ) -> GpuResult<()> {
+        if clear.is_none() && ops.is_empty() {
+            return Ok(());
+        }
+
+        // Attach the stencil buffer (if enabled) and clear it at pass
+        // start, so stencil-then-cover works and no stencil state
+        // leaks between path draws.
+        let stencil_guard = self.stencil.lock();
+        let stencil_view = stencil_guard
+            .as_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let depth_stencil_attachment =
+            stencil_view
+                .as_ref()
+                .map(|v| wgpu::RenderPassDepthStencilAttachment {
+                    view: v,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("skia-rs render pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &surface.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        // Hold the registries for the duration of the pass so the bound
+        // objects stay alive.
+        let pipelines = self.pipeline_by_id.lock();
+        let buffers = self.buffers.lock();
+        let bind_groups = self.bind_groups.lock();
+
+        for cmd in ops {
+            match *cmd {
+                DrawCommand::SetPipeline { pipeline_id } => {
+                    let pipeline = pipelines
+                        .get(pipeline_id)
+                        .ok_or_else(|| unknown_id("pipeline", *pipeline_id))?;
+                    pass.set_pipeline(pipeline);
+                    stats.pipeline_switches += 1;
+                }
+                DrawCommand::SetVertexBuffer {
+                    slot,
+                    buffer_id,
+                    offset,
+                    size,
+                } => {
+                    let buffer = buffers
+                        .get(buffer_id)
+                        .ok_or_else(|| unknown_id("buffer", *buffer_id))?;
+                    pass.set_vertex_buffer(*slot, checked_slice(buffer, *offset, *size)?);
+                }
+                DrawCommand::SetIndexBuffer {
+                    buffer_id,
+                    format,
+                    offset,
+                    size,
+                } => {
+                    let buffer = buffers
+                        .get(buffer_id)
+                        .ok_or_else(|| unknown_id("buffer", *buffer_id))?;
+                    pass.set_index_buffer(
+                        checked_slice(buffer, *offset, *size)?,
+                        convert_index_format(*format),
+                    );
+                }
+                DrawCommand::SetBindGroup {
+                    index,
+                    bind_group_id,
+                    dynamic_offsets,
+                } => {
+                    let bind_group = bind_groups
+                        .get(bind_group_id)
+                        .ok_or_else(|| unknown_id("bind group", *bind_group_id))?;
+                    pass.set_bind_group(*index, &**bind_group, dynamic_offsets);
+                }
+                DrawCommand::SetScissor { rect } => {
+                    let fits = |origin: u32, extent: u32, limit: u32| {
+                        origin.checked_add(extent).is_some_and(|end| end <= limit)
+                    };
+                    if !fits(rect.x, rect.width, surface.width)
+                        || !fits(rect.y, rect.height, surface.height)
+                    {
+                        return Err(GpuError::OperationFailed(format!(
+                            "scissor rect {rect:?} lies outside the {}x{} surface",
+                            surface.width, surface.height
+                        )));
+                    }
+                    pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                }
+                DrawCommand::SetViewport { viewport } => {
+                    pass.set_viewport(
+                        viewport.x,
+                        viewport.y,
+                        viewport.width,
+                        viewport.height,
+                        viewport.min_depth,
+                        viewport.max_depth,
+                    );
+                }
+                DrawCommand::SetBlendConstant { color } => {
+                    pass.set_blend_constant(wgpu::Color {
+                        r: f64::from(color[0]),
+                        g: f64::from(color[1]),
+                        b: f64::from(color[2]),
+                        a: f64::from(color[3]),
+                    });
+                }
+                DrawCommand::SetStencilReference { reference } => {
+                    pass.set_stencil_reference(*reference);
+                }
+                DrawCommand::Draw {
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                } => {
+                    pass.draw(
+                        checked_range("vertex", *first_vertex, *vertex_count)?,
+                        checked_range("instance", *first_instance, *instance_count)?,
+                    );
+                    stats.draws += 1;
+                }
+                DrawCommand::DrawIndexed {
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                } => {
+                    pass.draw_indexed(
+                        checked_range("index", *first_index, *index_count)?,
+                        *base_vertex,
+                        checked_range("instance", *first_instance, *instance_count)?,
+                    );
+                    stats.indexed_draws += 1;
+                }
+                DrawCommand::PushDebugGroup { label } => {
+                    pass.push_debug_group(label);
+                }
+                DrawCommand::PopDebugGroup => {
+                    pass.pop_debug_group();
+                }
+                DrawCommand::InsertDebugMarker { label } => {
+                    pass.insert_debug_marker(label);
+                }
+                // These are all split out by `execute_unscoped` before a
+                // pass is encoded; seeing one here is a bug in that split.
+                DrawCommand::CopyBufferToBuffer { .. }
+                | DrawCommand::CopyBufferToTexture { .. }
+                | DrawCommand::CopyTextureToBuffer { .. }
+                | DrawCommand::CopyTextureToTexture { .. }
+                | DrawCommand::Clear { .. }
+                | DrawCommand::DispatchCompute { .. }
+                | DrawCommand::SetComputePipeline { .. }
+                | DrawCommand::SetComputeBindGroup { .. } => {
+                    return Err(GpuError::OperationFailed(
+                        "non-pass command reached render pass encoding".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Error for a command that names an object the executor does not know.
+fn unknown_id(kind: &str, id: u64) -> GpuError {
+    GpuError::OperationFailed(format!("command buffer references unknown {kind} id {id}"))
+}
+
+/// `first..first + count`, or an error if the end overflows `u32`.
+fn checked_range(kind: &str, first: u32, count: u32) -> GpuResult<std::ops::Range<u32>> {
+    first
+        .checked_add(count)
+        .map(|end| first..end)
+        .ok_or_else(|| {
+            GpuError::OperationFailed(format!(
+                "{kind} range starting at {first} with count {count} overflows u32"
+            ))
+        })
+}
+
+/// Validate a `(buffer_size, offset, size)` binding range. `wgpu::Buffer::slice`
+/// panics on an empty or out-of-range slice, so this must be checked first.
+fn validate_buffer_range(buffer_size: u64, offset: u64, size: Option<u64>) -> GpuResult<()> {
+    let in_range = size.map_or(offset < buffer_size, |len| {
+        len > 0
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= buffer_size)
+    });
+    if in_range {
+        Ok(())
+    } else {
+        Err(GpuError::OperationFailed(format!(
+            "buffer range (offset {offset}, size {size:?}) is empty or outside a buffer of {buffer_size} bytes"
+        )))
+    }
+}
+
+/// Slice `buffer` after validating the range.
+fn checked_slice(
+    buffer: &wgpu::Buffer,
+    offset: u64,
+    size: Option<u64>,
+) -> GpuResult<wgpu::BufferSlice<'_>> {
+    validate_buffer_range(buffer.size(), offset, size)?;
+    Ok(size.map_or_else(
+        || buffer.slice(offset..),
+        |len| buffer.slice(offset..offset + len),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,12 +1760,14 @@ impl WgpuStencilSurface {
     }
 
     /// Access the stencil view (for passing into a render pass).
-    pub fn view(&self) -> &wgpu::TextureView {
+    #[must_use]
+    pub const fn view(&self) -> &wgpu::TextureView {
         &self.depth_stencil_view
     }
 
     /// Access the stencil texture.
-    pub fn texture(&self) -> &wgpu::Texture {
+    #[must_use]
+    pub const fn texture(&self) -> &wgpu::Texture {
         &self.depth_stencil_texture
     }
 }
@@ -1369,12 +1807,13 @@ impl std::fmt::Debug for WgpuGpuImageBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WgpuGpuImageBackend")
             .field("live_textures", &self.textures.lock().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl WgpuGpuImageBackend {
     /// Build a backend from an existing `WgpuContext`.
+    #[must_use]
     pub fn new(context: &WgpuContext) -> Self {
         Self {
             device: context.device.clone(),
@@ -1385,12 +1824,17 @@ impl WgpuGpuImageBackend {
     }
 
     /// Number of live GPU textures held by this backend.
+    #[must_use]
     pub fn live_texture_count(&self) -> usize {
         self.textures.lock().len()
     }
 }
 
-fn codec_format_to_wgpu(
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "kept fallible so a codec format without a wgpu equivalent becomes UnsupportedFormat, not a silent substitution"
+)]
+const fn codec_format_to_wgpu(
     format: CodecGpuTextureFormat,
 ) -> Result<wgpu::TextureFormat, GpuImageError> {
     Ok(match format {
@@ -1401,6 +1845,60 @@ fn codec_format_to_wgpu(
         CodecGpuTextureFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
         CodecGpuTextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
     })
+}
+
+/// Validated dimensions of an image transfer.
+struct ImageLayout {
+    width: u32,
+    height: u32,
+    /// Bytes in one row of pixels (no padding).
+    row_len: u32,
+}
+
+/// Validate image dimensions for a transfer of `bytes_per_pixel`-sized
+/// texels against the device's texture size limit.
+fn image_layout(
+    info: &CodecImageInfo,
+    bytes_per_pixel: usize,
+    max_dimension: u32,
+) -> Result<ImageLayout, String> {
+    let width = u32::try_from(info.width()).ok().filter(|w| *w > 0);
+    let height = u32::try_from(info.height()).ok().filter(|h| *h > 0);
+    let (Some(width), Some(height)) = (width, height) else {
+        return Err("empty image".into());
+    };
+    if width > max_dimension || height > max_dimension {
+        return Err(format!(
+            "image size {width}x{height} exceeds the device limit of {max_dimension}"
+        ));
+    }
+    let row_len = u32::try_from(bytes_per_pixel)
+        .ok()
+        .and_then(|bpp| width.checked_mul(bpp))
+        .ok_or_else(|| String::from("row size overflows"))?;
+    Ok(ImageLayout {
+        width,
+        height,
+        row_len,
+    })
+}
+
+/// Check that a pixel buffer of `len` bytes with rows `stride` apart holds
+/// the whole image described by `layout`.
+fn check_pixel_buffer(layout: &ImageLayout, len: usize, stride: usize) -> Result<(), String> {
+    let needed = required_pixel_bytes(layout.row_len as usize, layout.height as usize, stride)
+        .ok_or_else(|| {
+            format!(
+                "row stride {stride} is smaller than one row of pixels ({} bytes)",
+                layout.row_len
+            )
+        })?;
+    if len < needed {
+        return Err(format!(
+            "pixel buffer holds {len} bytes but the image needs {needed}"
+        ));
+    }
+    Ok(())
 }
 
 impl GpuImageBackend for WgpuGpuImageBackend {
@@ -1415,47 +1913,63 @@ impl GpuImageBackend for WgpuGpuImageBackend {
             return Err(GpuImageError::UploadFailed("empty image".into()));
         }
         let wgpu_format = codec_format_to_wgpu(format)?;
-        let width = info.width() as u32;
-        let height = info.height() as u32;
 
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("skia-rs gpu image"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        // Validate everything wgpu would otherwise reject with a validation
+        // error (a panic by default): dimensions, stride, buffer length.
+        let layout = image_layout(
+            info,
+            format.bytes_per_pixel(),
+            self.device.limits().max_texture_dimension_2d,
+        )
+        .map_err(GpuImageError::UploadFailed)?;
+        check_pixel_buffer(&layout, pixels.len(), row_bytes)
+            .map_err(GpuImageError::UploadFailed)?;
+        let bytes_per_row = u32::try_from(row_bytes)
+            .map_err(|_| GpuImageError::UploadFailed("row stride does not fit in u32".into()))?;
+        let (width, height) = (layout.width, layout.height);
 
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixels,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes as u32),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        // Ensure the write is visible to subsequent read-backs immediately.
-        self.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        let texture = with_error_scope(&self.device, || {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("skia-rs gpu image"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu_format,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            // Ensure the write is visible to subsequent read-backs immediately.
+            self.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+            texture
+        })
+        .map_err(GpuImageError::UploadFailed)?;
 
         let id = self
             .next_id
@@ -1468,6 +1982,23 @@ impl GpuImageBackend for WgpuGpuImageBackend {
         })
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn read_back(
+        &self,
+        _handle: &CodecGpuTextureHandle,
+        _info: &CodecImageInfo,
+        _format: CodecGpuTextureFormat,
+        _dst: &mut [u8],
+        _dst_row_bytes: usize,
+    ) -> Result<(), GpuImageError> {
+        // Buffer mapping only completes on the browser event loop; blocking
+        // on it here would hang.
+        Err(GpuImageError::ReadBackFailed(
+            "synchronous read-back is not available on wasm32".into(),
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn read_back(
         &self,
         handle: &CodecGpuTextureHandle,
@@ -1476,54 +2007,84 @@ impl GpuImageBackend for WgpuGpuImageBackend {
         dst: &mut [u8],
         dst_row_bytes: usize,
     ) -> Result<(), GpuImageError> {
-        let width = info.width() as u32;
-        let height = info.height() as u32;
-        let bpp = format.bytes_per_pixel() as u32;
+        let fail = GpuImageError::ReadBackFailed;
+
+        // Validate the request before any GPU work: dimensions, that `dst`
+        // can hold every row at the given stride (a too-small stride used to
+        // make rows overwrite each other and still return `Ok`), and that
+        // the request matches the texture being read.
+        let layout = image_layout(
+            info,
+            format.bytes_per_pixel(),
+            self.device.limits().max_texture_dimension_2d,
+        )
+        .map_err(fail)?;
+        check_pixel_buffer(&layout, dst.len(), dst_row_bytes).map_err(fail)?;
+        let (width, height) = (layout.width, layout.height);
+        let unpadded_bpr = layout.row_len;
         // wgpu requires buffer rows to be aligned to COPY_BYTES_PER_ROW_ALIGNMENT (256).
-        let unpadded_bpr = width * bpp;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let buffer_size = (padded_bpr * height) as u64;
+        let padded_bpr =
+            padded_row_bytes(unpadded_bpr).ok_or_else(|| fail("row size overflows".into()))?;
+        let buffer_size = u64::from(padded_bpr)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| fail("buffer size overflows".into()))?;
 
         let textures = self.textures.lock();
-        let texture = textures.get(&handle.id).ok_or_else(|| {
-            GpuImageError::ReadBackFailed(format!("unknown handle {}", handle.id))
-        })?;
+        let texture = textures
+            .get(&handle.id)
+            .ok_or_else(|| fail(format!("unknown handle {}", handle.id)))?;
+        if texture.width() != width || texture.height() != height {
+            return Err(fail(format!(
+                "requested {width}x{height} but the texture is {}x{}",
+                texture.width(),
+                texture.height()
+            )));
+        }
+        if codec_format_to_wgpu(format)? != texture.format() {
+            return Err(fail(format!(
+                "requested format {format:?} does not match the texture format {:?}",
+                texture.format()
+            )));
+        }
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skia-rs gpu image staging"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("skia-rs gpu image readback"),
+        let staging = with_error_scope(&self.device, || {
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skia-rs gpu image staging"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
             });
-        encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &staging,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(height),
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("skia-rs gpu image readback"),
+                });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
+                wgpu::ImageCopyBuffer {
+                    buffer: &staging,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(Some(encoder.finish()));
+            staging
+        })
+        .map_err(fail)?;
 
         // Release the textures lock before blocking on map_async.
         drop(textures);
@@ -1535,20 +2096,21 @@ impl GpuImageBackend for WgpuGpuImageBackend {
         });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .map_err(|e| GpuImageError::ReadBackFailed(e.to_string()))?
-            .map_err(|e| GpuImageError::ReadBackFailed(e.to_string()))?;
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(|e| fail(e.to_string()))?;
 
-        let data = slice.get_mapped_range();
-        for y in 0..height as usize {
-            let src_off = y * padded_bpr as usize;
-            let dst_off = y * dst_row_bytes;
+        {
+            let data = slice.get_mapped_range();
             let len = unpadded_bpr as usize;
-            if dst_off + len > dst.len() {
-                return Err(GpuImageError::ReadBackFailed("dst buffer too small".into()));
+            for y in 0..height as usize {
+                let src_off = y * padded_bpr as usize;
+                let dst_off = y * dst_row_bytes;
+                let src_row = data
+                    .get(src_off..src_off + len)
+                    .ok_or_else(|| fail("mapped buffer is shorter than expected".into()))?;
+                dst[dst_off..dst_off + len].copy_from_slice(src_row);
             }
-            dst[dst_off..dst_off + len].copy_from_slice(&data[src_off..src_off + len]);
         }
-        drop(data);
         staging.unmap();
 
         Ok(())
@@ -1564,10 +2126,526 @@ impl GpuImageBackend for WgpuGpuImageBackend {
 mod tests {
     use super::*;
 
+    /// A real device, or `None` (with a note on stderr) when the host has
+    /// no adapter. Device-dependent tests skip in that case.
+    fn test_context() -> Option<WgpuContext> {
+        match WgpuContext::new_blocking() {
+            Ok(ctx) => Some(ctx),
+            Err(e) => {
+                eprintln!("no wgpu adapter available ({e}); skipping device test");
+                None
+            }
+        }
+    }
+
+    fn surface(ctx: &WgpuContext, width: u32, height: u32, format: TextureFormat) -> WgpuSurface {
+        ctx.create_surface(&GpuSurfaceProps::new(width, height).with_format(format))
+            .expect("valid surface props")
+    }
+
+    fn read_rgba(surface: &WgpuSurface) -> Vec<u8> {
+        let mut pixels = vec![0u8; (surface.width() * surface.height() * 4) as usize];
+        surface
+            .try_read_pixels(&mut pixels, surface.width() as usize * 4)
+            .expect("read back");
+        pixels
+    }
+
     #[test]
-    fn test_format_conversion() {
-        use crate::TextureFormat;
-        assert_eq!(TextureFormat::Rgba8Unorm.bytes_per_pixel(), 4);
+    fn test_validate_surface_props() {
+        // Regression: `GpuSurfaceProps::default()` is 0x0 and used to reach
+        // wgpu, whose validation error panics by default.
+        let max = 8192;
+        assert!(matches!(
+            validate_surface_props(&GpuSurfaceProps::default(), max),
+            Err(GpuError::SurfaceCreation(_))
+        ));
+        assert!(validate_surface_props(&GpuSurfaceProps::new(0, 16), max).is_err());
+        assert!(validate_surface_props(&GpuSurfaceProps::new(16, 0), max).is_err());
+        assert!(validate_surface_props(&GpuSurfaceProps::new(max + 1, 16), max).is_err());
+        assert!(validate_surface_props(&GpuSurfaceProps::new(16, max + 1), max).is_err());
+        for bad in [0, 2, 3, 8, 16] {
+            let props = GpuSurfaceProps::new(16, 16).with_sample_count(bad);
+            assert!(
+                validate_surface_props(&props, max).is_err(),
+                "sample count {bad}"
+            );
+        }
+        assert!(validate_surface_props(&GpuSurfaceProps::new(max, 1), max).is_ok());
+        let msaa = GpuSurfaceProps::new(16, 16).with_sample_count(4);
+        assert!(validate_surface_props(&msaa, max).is_ok());
+    }
+
+    #[test]
+    fn test_required_pixel_bytes() {
+        // 3 rows of 8 bytes, 10 apart: last row needs only its 8 bytes.
+        assert_eq!(required_pixel_bytes(8, 3, 10), Some(28));
+        assert_eq!(required_pixel_bytes(8, 3, 8), Some(24));
+        assert_eq!(required_pixel_bytes(8, 1, 8), Some(8));
+        // Stride smaller than a row would make rows overlap.
+        assert_eq!(required_pixel_bytes(8, 3, 7), None);
+        assert_eq!(required_pixel_bytes(8, 3, 0), None);
+        assert_eq!(required_pixel_bytes(8, 0, 8), Some(0));
+        assert_eq!(required_pixel_bytes(8, usize::MAX, usize::MAX), None);
+        assert_eq!(padded_row_bytes(1), Some(256));
+        assert_eq!(padded_row_bytes(256), Some(256));
+        assert_eq!(padded_row_bytes(257), Some(512));
+        assert_eq!(padded_row_bytes(u32::MAX), None);
+    }
+
+    #[test]
+    fn test_buffer_and_draw_range_validation() {
+        // Regression: `offset + size` / `first + count` overflowed, and
+        // `wgpu::Buffer::slice` panics on empty or out-of-range slices.
+        assert!(validate_buffer_range(64, 0, None).is_ok());
+        assert!(validate_buffer_range(64, 16, Some(48)).is_ok());
+        assert!(validate_buffer_range(64, 64, None).is_err(), "empty tail");
+        assert!(validate_buffer_range(64, 16, Some(49)).is_err());
+        assert!(validate_buffer_range(64, 0, Some(0)).is_err());
+        assert!(validate_buffer_range(64, u64::MAX, Some(2)).is_err());
+        assert!(validate_buffer_range(0, 0, None).is_err());
+
+        assert_eq!(checked_range("vertex", 2, 6).unwrap(), 2..8);
+        assert!(matches!(
+            checked_range("vertex", u32::MAX, 1),
+            Err(GpuError::OperationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_image_layout_validation() {
+        use skia_rs_core::{AlphaType, ColorType};
+        let info = |w, h| CodecImageInfo::new(w, h, ColorType::Rgba8888, AlphaType::Premul);
+        let layout = image_layout(&info(3, 2), 4, 8192).unwrap();
+        assert_eq!((layout.width, layout.height, layout.row_len), (3, 2, 12));
+        assert!(image_layout(&info(0, 2), 4, 8192).is_err());
+        assert!(image_layout(&info(9000, 2), 4, 8192).is_err());
+
+        // 2 rows of 12 bytes, 16 apart -> 28 bytes.
+        assert!(check_pixel_buffer(&layout, 28, 16).is_ok());
+        assert!(check_pixel_buffer(&layout, 27, 16).is_err(), "short buffer");
+        assert!(check_pixel_buffer(&layout, 64, 11).is_err(), "stride < row");
+    }
+
+    #[test]
+    fn test_surface_creation_rejects_invalid_props() {
+        let Some(ctx) = test_context() else { return };
+        // Each of these used to panic inside wgpu.
+        assert!(matches!(
+            ctx.create_surface(&GpuSurfaceProps::default()),
+            Err(GpuError::SurfaceCreation(_))
+        ));
+        assert!(
+            ctx.create_surface(&GpuSurfaceProps::new(16, 16).with_sample_count(3))
+                .is_err()
+        );
+        let too_big = ctx.capabilities().max_texture_size + 1;
+        assert!(
+            ctx.create_surface(&GpuSurfaceProps::new(too_big, 4))
+                .is_err()
+        );
+        assert!(
+            ctx.create_surface(
+                &GpuSurfaceProps::new(4, 4).with_format(TextureFormat::Depth32Float)
+            )
+            .is_err()
+        );
+
+        let ok = ctx.create_surface(&GpuSurfaceProps::new(8, 4)).unwrap();
+        assert_eq!((ok.width(), ok.height(), ok.sample_count()), (8, 4, 1));
+
+        let executor = WgpuExecutor::new(&ctx);
+        assert!(executor.try_enable_stencil(8, 4, 3).is_err());
+        assert!(executor.try_enable_stencil(8, 4, 1).is_ok());
+    }
+
+    #[test]
+    fn test_execute_clear_and_read_back() {
+        let Some(ctx) = test_context() else { return };
+        let surface = surface(&ctx, 5, 3, TextureFormat::Rgba8Unorm);
+        let executor = WgpuExecutor::new(&ctx);
+
+        let mut commands = CommandBuffer::new();
+        commands.clear(Color::from_argb(255, 255, 0, 0));
+        let stats = executor.execute(&surface, &commands).unwrap();
+        assert_eq!(stats.clears, 1);
+        assert_eq!(stats.draws + stats.indexed_draws, 0);
+
+        let pixels = read_rgba(&surface);
+        assert_eq!(pixels.len(), 5 * 3 * 4);
+        assert!(pixels.chunks(4).all(|px| px == [255, 0, 0, 255]));
+
+        // Stride larger than a row: rows land at the stride, padding untouched.
+        let mut padded = vec![7u8; 2 * 24 + 20];
+        surface.try_read_pixels(&mut padded, 24).unwrap();
+        assert_eq!(&padded[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&padded[20..24], &[7, 7, 7, 7], "padding must be untouched");
+        assert_eq!(&padded[24..28], &[255, 0, 0, 255]);
+
+        // Regression: a destination that cannot hold the surface used to
+        // get a partial copy and `true`.
+        let mut small = vec![9u8; 5 * 3 * 4 - 1];
+        assert!(!surface.read_pixels(&mut small, 20));
+        assert!(small.iter().all(|b| *b == 9), "failed read must not write");
+        let mut big = vec![9u8; 4096];
+        assert!(!surface.read_pixels(&mut big, 19), "stride < row bytes");
+        assert!(surface.read_pixels(&mut big, 20));
+    }
+
+    #[test]
+    fn test_begin_render_pass_linearizes_srgb_clear() {
+        // Regression: `begin_render_pass` passed the clear color through
+        // unlinearized, unlike `clear()` and the executor, so an sRGB 0.5
+        // clear read back as ~188 instead of ~128.
+        let Some(ctx) = test_context() else { return };
+        let surface = surface(&ctx, 2, 2, TextureFormat::Rgba8UnormSrgb);
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let _pass = surface.begin_render_pass(
+                &mut encoder,
+                &RenderPassDescriptor::color_clear(0.5, 0.5, 0.5, 1.0),
+            );
+        }
+        ctx.queue().submit(Some(encoder.finish()));
+        let via_pass = read_rgba(&surface);
+
+        let mut surface2 = surface_for_clear(&ctx);
+        surface2.clear(Color::from_argb(255, 128, 128, 128));
+        let via_clear = read_rgba(&surface2);
+
+        for (a, b) in via_pass.chunks(4).zip(via_clear.chunks(4)) {
+            assert!((i32::from(a[0]) - 128).abs() <= 1, "got {}", a[0]);
+            assert!((i32::from(a[0]) - i32::from(b[0])).abs() <= 1);
+            assert_eq!(a[3], 255);
+        }
+    }
+
+    fn surface_for_clear(ctx: &WgpuContext) -> WgpuSurface {
+        surface(ctx, 2, 2, TextureFormat::Rgba8UnormSrgb)
+    }
+
+    /// Register the solid-color pipeline, a full-target quad and its bind
+    /// group under id 1 / buffers 10, 11 / bind group 20.
+    fn setup_solid_quad(ctx: &WgpuContext, executor: &WgpuExecutor, rgba: [f32; 4]) {
+        use crate::pipeline::{
+            ColorTargetState, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+        };
+        use crate::shader::builtin;
+        use wgpu::util::DeviceExt;
+
+        let desc = RenderPipelineDescriptor::new(builtin::SOLID_COLOR_VS, builtin::SOLID_COLOR_FS)
+            .with_vertex_buffer(VertexBufferLayout {
+                stride: 16,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x2,
+                }],
+            })
+            .with_color_target(ColorTargetState::new(TextureFormat::Rgba8Unorm));
+        executor.register_pipeline(1, &desc).unwrap();
+
+        // Clip-space quad covering the whole target (identity transform).
+        let mesh =
+            crate::tessellation::tessellate_rect(skia_rs_core::Rect::new(-1.0, -1.0, 1.0, 1.0));
+        let mut vertex_bytes = Vec::new();
+        for v in &mesh.vertices {
+            for f in v.position.iter().chain(v.uv.iter()) {
+                vertex_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let index_bytes: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        executor.upload_buffer(10, &vertex_bytes, wgpu::BufferUsages::VERTEX);
+        executor.upload_buffer(11, &index_bytes, wgpu::BufferUsages::INDEX);
+
+        let identity: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let to_bytes =
+            |fs: &[f32]| -> Vec<u8> { fs.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let make_uniform = |contents: Vec<u8>| {
+            ctx.device()
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: &contents,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+        };
+        let transform = make_uniform(to_bytes(&identity));
+        let color = make_uniform(to_bytes(&rgba));
+        let pipeline = executor.pipeline(1).expect("registered pipeline");
+        let bind_group = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: transform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: color.as_entire_binding(),
+                },
+            ],
+        });
+        executor.register_bind_group(20, bind_group);
+    }
+
+    fn solid_quad_commands() -> CommandBuffer {
+        let mut commands = CommandBuffer::new();
+        commands.clear(Color::from_argb(255, 0, 0, 0));
+        commands.set_pipeline(1);
+        commands.set_bind_group(0, 20, &[]);
+        commands.set_vertex_buffer(0, 10, 0, None);
+        commands.set_index_buffer(11, CrateIndexFormat::Uint32, 0, None);
+        commands.draw_indexed(6, 1);
+        commands
+    }
+
+    #[test]
+    fn test_execute_draws_with_registered_bind_group() {
+        // The executor used to ignore `SetBindGroup`, so no built-in shader
+        // (they all declare @group(0) uniforms) could ever be drawn through
+        // it. With the registry, a solid-color quad reaches the target.
+        let Some(ctx) = test_context() else { return };
+        let surface = surface(&ctx, 4, 4, TextureFormat::Rgba8Unorm);
+        let executor = WgpuExecutor::new(&ctx);
+        setup_solid_quad(&ctx, &executor, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(executor.registered_bind_group_count(), 1);
+        assert!(executor.buffer(10).is_some() && executor.buffer(99).is_none());
+
+        let stats = executor.execute(&surface, &solid_quad_commands()).unwrap();
+        assert_eq!((stats.clears, stats.indexed_draws), (1, 1));
+        assert_eq!(stats.pipeline_switches, 1);
+
+        let pixels = read_rgba(&surface);
+        assert!(
+            pixels.chunks(4).all(|px| px == [0, 255, 0, 255]),
+            "quad must cover the target in green, got {:?}",
+            &pixels[..16]
+        );
+
+        // A scissor restricts the draw to the top-left 2x2 texels.
+        let mut scissored = CommandBuffer::new();
+        scissored.clear(Color::from_argb(255, 0, 0, 255));
+        scissored.set_pipeline(1);
+        scissored.set_bind_group(0, 20, &[]);
+        scissored.set_vertex_buffer(0, 10, 0, None);
+        scissored.set_index_buffer(11, CrateIndexFormat::Uint32, 0, None);
+        scissored.set_scissor(crate::command::ScissorRect::new(0, 0, 2, 2));
+        scissored.draw_indexed(6, 1);
+        executor.execute(&surface, &scissored).unwrap();
+        let pixels = read_rgba(&surface);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let px = &pixels[(y * 4 + x) * 4..][..4];
+                let expected: [u8; 4] = if x < 2 && y < 2 {
+                    [0, 255, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                assert_eq!(px, expected, "pixel ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_execute_reports_errors_instead_of_panicking() {
+        let Some(ctx) = test_context() else { return };
+        let surface = surface(&ctx, 4, 4, TextureFormat::Rgba8Unorm);
+        let executor = WgpuExecutor::new(&ctx);
+        setup_solid_quad(&ctx, &executor, [1.0, 1.0, 1.0, 1.0]);
+
+        // Paint a known background first; a rejected buffer must leave it.
+        let mut background = CommandBuffer::new();
+        background.clear(Color::from_argb(255, 10, 20, 30));
+        executor.execute(&surface, &background).unwrap();
+
+        let expect_err = |name: &str, build: &dyn Fn(&mut CommandBuffer)| {
+            let mut commands = CommandBuffer::new();
+            commands.clear(Color::from_argb(255, 255, 255, 255));
+            build(&mut commands);
+            match executor.execute(&surface, &commands) {
+                Err(GpuError::OperationFailed(_)) => {}
+                other => panic!("{name}: expected OperationFailed, got {other:?}"),
+            }
+            let pixels = read_rgba(&surface);
+            assert!(
+                pixels.chunks(4).all(|px| px == [10, 20, 30, 255]),
+                "{name}: a rejected command buffer must not be submitted"
+            );
+        };
+
+        expect_err("unknown pipeline", &|c| c.set_pipeline(999));
+        expect_err("unknown vertex buffer", &|c| {
+            c.set_vertex_buffer(0, 999, 0, None);
+        });
+        expect_err("unknown index buffer", &|c| {
+            c.set_index_buffer(999, CrateIndexFormat::Uint32, 0, None);
+        });
+        expect_err("unknown bind group", &|c| c.set_bind_group(0, 999, &[]));
+        expect_err("vertex slice past the buffer", &|c| {
+            c.set_vertex_buffer(0, 10, 0, Some(1 << 20));
+        });
+        expect_err("vertex slice offset overflow", &|c| {
+            c.set_vertex_buffer(0, 10, u64::MAX, Some(16));
+        });
+        expect_err("draw range overflow", &|c| {
+            c.set_pipeline(1);
+            c.draw_with_offsets(3, 1, u32::MAX, 0);
+        });
+        expect_err("scissor outside the surface", &|c| {
+            c.set_scissor(crate::command::ScissorRect::new(2, 2, 10, 10));
+        });
+        expect_err("scissor overflow", &|c| {
+            c.set_scissor(crate::command::ScissorRect::new(u32::MAX, 0, 2, 2));
+        });
+        expect_err("texture copy", &|c| {
+            c.record(DrawCommand::CopyTextureToTexture {
+                src_texture: 1,
+                src_origin: [0; 3],
+                dst_texture: 2,
+                dst_origin: [0; 3],
+                size: [1, 1, 1],
+            });
+        });
+        expect_err("unknown copy buffer", &|c| {
+            c.copy_buffer_to_buffer(10, 0, 999, 0, 4);
+        });
+        // Caught by wgpu validation inside the error scope, not by us.
+        expect_err("draw without a pipeline", &|c| c.draw(3, 1));
+        expect_err("draw without bind group", &|c| {
+            c.set_pipeline(1);
+            c.set_vertex_buffer(0, 10, 0, None);
+            c.draw(3, 1);
+        });
+
+        // Compute-pass state is skipped, not replayed and not an error.
+        let mut compute = CommandBuffer::new();
+        compute.record(DrawCommand::SetComputePipeline { pipeline_id: 999 });
+        compute.dispatch_compute(1, 1, 1);
+        let stats = executor.execute(&surface, &compute).unwrap();
+        assert_eq!(stats.unsupported_compute_dispatches, 1);
+        assert_eq!(stats.pipeline_switches, 0);
+
+        // The executor is still usable after all those failures.
+        executor.execute(&surface, &solid_quad_commands()).unwrap();
+        assert!(read_rgba(&surface).chunks(4).all(|px| px == [255; 4]));
+    }
+
+    #[test]
+    fn test_register_pipeline_reports_shader_errors() {
+        use crate::pipeline::ColorTargetState;
+        use crate::shader::builtin;
+        let Some(ctx) = test_context() else { return };
+        let executor = WgpuExecutor::new(&ctx);
+        let target = || ColorTargetState::new(TextureFormat::Rgba8Unorm);
+
+        let broken = RenderPipelineDescriptor::new("this is not wgsl", builtin::SOLID_COLOR_FS)
+            .with_color_target(target());
+        match executor.register_pipeline(1, &broken) {
+            Err(GpuError::OperationFailed(msg)) => assert!(msg.contains("vertex shader")),
+            other => panic!("expected OperationFailed, got {other:?}"),
+        }
+
+        // Valid WGSL, wrong entry point: only wgpu can tell.
+        let mut wrong_entry = RenderPipelineDescriptor::new(builtin::BLIT_VS, builtin::BLIT_FS)
+            .with_color_target(target());
+        wrong_entry.vertex_entry = "does_not_exist".into();
+        assert!(matches!(
+            executor.register_pipeline(2, &wrong_entry),
+            Err(GpuError::OperationFailed(_))
+        ));
+
+        let bad_depth = RenderPipelineDescriptor::new(builtin::BLIT_VS, builtin::BLIT_FS)
+            .with_color_target(target())
+            .with_depth_stencil(crate::pipeline::DepthStencilState {
+                format: TextureFormat::Rgba8Unorm,
+                ..Default::default()
+            });
+        assert!(executor.register_pipeline(3, &bad_depth).is_err());
+
+        assert_eq!(executor.registered_pipeline_count(), 0);
+        let good = RenderPipelineDescriptor::new(builtin::BLIT_VS, builtin::BLIT_FS)
+            .with_color_target(target());
+        executor.register_pipeline(4, &good).unwrap();
+        assert_eq!(executor.registered_pipeline_count(), 1);
+        assert!(executor.pipeline(4).is_some() && executor.pipeline(1).is_none());
+    }
+
+    #[test]
+    fn test_image_backend_round_trip_and_validation() {
+        use skia_rs_core::{AlphaType, ColorType};
+        let Some(ctx) = test_context() else { return };
+        let backend = WgpuGpuImageBackend::new(&ctx);
+        let info = CodecImageInfo::new(2, 2, ColorType::Rgba8888, AlphaType::Premul);
+        let format = CodecGpuTextureFormat::Rgba8Unorm;
+
+        // Rows 12 bytes apart: 8 bytes of pixels + 4 of padding.
+        let pixels: Vec<u8> = (0u8..20).collect();
+        let handle = backend.upload(&info, format, &pixels, 12).unwrap();
+        assert_eq!(backend.live_texture_count(), 1);
+
+        let mut out = vec![0xEEu8; 16];
+        backend
+            .read_back(&handle, &info, format, &mut out, 8)
+            .unwrap();
+        assert_eq!(&out[0..8], &pixels[0..8]);
+        assert_eq!(&out[8..16], &pixels[12..20]);
+
+        // Each of these used to panic in wgpu or silently corrupt `dst`.
+        assert!(matches!(
+            backend.upload(&info, format, &pixels[..19], 12),
+            Err(GpuImageError::UploadFailed(_))
+        ));
+        assert!(
+            backend.upload(&info, format, &pixels, 7).is_err(),
+            "stride < row"
+        );
+        let mut short = vec![0u8; 15];
+        assert!(matches!(
+            backend.read_back(&handle, &info, format, &mut short, 8),
+            Err(GpuImageError::ReadBackFailed(_))
+        ));
+        let mut out = vec![0u8; 64];
+        assert!(
+            backend
+                .read_back(&handle, &info, format, &mut out, 4)
+                .is_err()
+        );
+        let wrong = CodecImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        assert!(
+            backend
+                .read_back(&handle, &wrong, format, &mut out, 16)
+                .is_err()
+        );
+        assert!(
+            backend
+                .read_back(
+                    &handle,
+                    &info,
+                    CodecGpuTextureFormat::Bgra8Unorm,
+                    &mut out,
+                    8
+                )
+                .is_err()
+        );
+        assert_eq!(
+            backend.live_texture_count(),
+            1,
+            "failed uploads leave no texture"
+        );
+
+        backend.release(&handle);
+        assert_eq!(backend.live_texture_count(), 0);
+        assert!(
+            backend
+                .read_back(&handle, &info, format, &mut out, 8)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1632,11 +2710,7 @@ mod tests {
             TF::Depth24Stencil8,
             TF::Depth32Float,
         ] {
-            assert!(
-                convert_texture_format(f).is_some(),
-                "format {:?} unmapped",
-                f
-            );
+            assert!(convert_texture_format(f).is_some(), "format {f:?} unmapped");
         }
     }
 
@@ -1698,34 +2772,18 @@ mod tests {
     }
 
     #[test]
-    fn test_executor_buffer_registration() {
-        // We can register buffers against an executor without a real
-        // device only via the existing allocator, so here we just verify
-        // the data-structure invariants.
-        let cache = WgpuPipelineCache::new();
-        assert_eq!(cache.len(), 0);
-        cache.clear();
-        assert!(cache.is_empty());
-    }
-
-    #[test]
     fn test_build_all_builtin_pipelines_headless() {
         // Regression for the bind-group-layout fix: with the previous empty
         // pipeline layout, every builtin whose shader declared a @group(0)
         // binding failed pipeline creation. Auto-layout must let all of them
         // compile. Requires a GPU adapter; skips gracefully without one.
-        let ctx = match WgpuContext::new_blocking() {
-            Ok(c) => c,
-            Err(_) => {
-                eprintln!("no wgpu adapter available; skipping builtin pipeline test");
-                return;
-            }
-        };
         use crate::pipeline::{
             BlendState, ColorTargetState, RenderPipelineDescriptor, VertexAttribute,
             VertexBufferLayout, VertexFormat, VertexStepMode,
         };
         use crate::shader::builtin;
+
+        let Some(ctx) = test_context() else { return };
 
         let layout = VertexBufferLayout {
             stride: 16,
@@ -1784,7 +2842,7 @@ mod tests {
         assert!((c.r - 0.5).abs() < 1e-9, "non-sRGB passes through");
 
         let cs = clear_color_for_format(0.5, 0.5, 0.5, 1.0, TextureFormat::Rgba8UnormSrgb);
-        let expected = crate::gradient::srgb_to_linear(0.5) as f64;
+        let expected = f64::from(crate::gradient::srgb_to_linear(0.5));
         assert!(
             (cs.r - expected).abs() < 1e-6,
             "sRGB target linearizes clear"

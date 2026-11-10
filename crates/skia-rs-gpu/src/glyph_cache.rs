@@ -34,8 +34,11 @@ impl GlyphKey {
             font_id,
             glyph_id,
             size_px: u32_from_scalar_sat(size * 4.0), // Quarter pixel precision
-            sub_pixel_x: u8_from_scalar_sat(sub_pixel.x.fract() * 4.0).min(3),
-            sub_pixel_y: u8_from_scalar_sat(sub_pixel.y.fract() * 4.0).min(3),
+            // `rem_euclid` rather than `fract`: for a negative position
+            // `fract` is negative (-0.25 for x = -1.25), which saturated to
+            // bucket 0 instead of the correct bucket 3 (0.75).
+            sub_pixel_x: u8_from_scalar_sat(sub_pixel.x.rem_euclid(1.0) * 4.0).min(3),
+            sub_pixel_y: u8_from_scalar_sat(sub_pixel.y.rem_euclid(1.0) * 4.0).min(3),
             flags: 0,
         }
     }
@@ -63,6 +66,31 @@ pub struct CachedGlyph {
     pub advance: Scalar,
     /// Glyph bounding box (local).
     pub bounds: Rect,
+}
+
+/// A cached glyph whose atlas region moved during a compaction.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphRelocation {
+    /// The glyph that moved.
+    pub key: GlyphKey,
+    /// Where its texels used to live.
+    pub old_region: AtlasRegion,
+    /// Where the cache now says they live; the caller must upload the
+    /// glyph's bitmap here.
+    pub new_region: AtlasRegion,
+}
+
+/// Result of [`GlyphCache::insert_with_relocations`].
+#[derive(Debug, Clone)]
+pub struct GlyphInsertion {
+    /// Atlas region where the inserted glyph's data should be uploaded.
+    pub region: AtlasRegion,
+    /// Surviving glyphs that were moved to make room. Each must be
+    /// re-uploaded to its `new_region` before it is drawn again.
+    pub relocated: Vec<GlyphRelocation>,
+    /// True if the whole cache was reset (every previously cached glyph was
+    /// dropped) because eviction alone could not make room.
+    pub atlas_reset: bool,
 }
 
 /// Glyph cache statistics.
@@ -189,6 +217,23 @@ impl GlyphCache {
     /// Insert a glyph into the cache.
     ///
     /// Returns the atlas region where the glyph data should be uploaded.
+    ///
+    /// # Atlas-full behaviour
+    ///
+    /// When the atlas has no room, this method **resets the whole cache**
+    /// (every cached glyph is dropped and the atlas generation is bumped)
+    /// and then places the new glyph in the empty atlas. It never repacks
+    /// surviving glyphs: repacking moves them to new regions whose texels
+    /// the caller has not uploaded, and this method has no way to report
+    /// which glyphs moved. After a reset every other glyph simply misses on
+    /// [`Self::lookup`] and is re-rasterized and re-inserted on demand, so
+    /// a region returned by `lookup` always addresses texels the caller
+    /// uploaded for that glyph. Detect the reset by comparing
+    /// [`Self::atlas_generation`] before and after.
+    ///
+    /// Callers that can re-upload moved glyphs should prefer
+    /// [`Self::insert_with_relocations`], which evicts only the least
+    /// recently used glyphs and reports every relocation.
     pub fn insert(
         &mut self,
         key: GlyphKey,
@@ -197,9 +242,50 @@ impl GlyphCache {
         offset: Point,
         advance: Scalar,
     ) -> Option<AtlasRegion> {
+        self.insert_impl(key, width, height, offset, advance, false)
+            .map(|insertion| insertion.region)
+    }
+
+    /// Insert a glyph, reclaiming atlas space by LRU eviction + compaction
+    /// and reporting which surviving glyphs moved.
+    ///
+    /// When the atlas is full, the least recently used glyphs are evicted
+    /// and the atlas is repacked. Repacking moves surviving glyphs; each one
+    /// is listed in [`GlyphInsertion::relocated`] and the caller **must**
+    /// upload that glyph's bitmap to its `new_region` before drawing with
+    /// it (re-rasterize or keep a CPU copy — old and new regions of
+    /// different glyphs may overlap, so an in-texture copy is not safe).
+    /// If nothing is left to evict the cache is reset instead and
+    /// [`GlyphInsertion::atlas_reset`] is set.
+    ///
+    /// Returns `None` if the glyph can never fit in the atlas.
+    pub fn insert_with_relocations(
+        &mut self,
+        key: GlyphKey,
+        width: u32,
+        height: u32,
+        offset: Point,
+        advance: Scalar,
+    ) -> Option<GlyphInsertion> {
+        self.insert_impl(key, width, height, offset, advance, true)
+    }
+
+    fn insert_impl(
+        &mut self,
+        key: GlyphKey,
+        width: u32,
+        height: u32,
+        offset: Point,
+        advance: Scalar,
+        allow_relocation: bool,
+    ) -> Option<GlyphInsertion> {
         // Check if already cached
-        if self.cache.contains_key(&key) {
-            return self.cache.get(&key).map(|g| g.region);
+        if let Some(glyph) = self.cache.get(&key) {
+            return Some(GlyphInsertion {
+                region: glyph.region,
+                relocated: Vec::new(),
+                atlas_reset: false,
+            });
         }
 
         // Evict if at capacity
@@ -208,6 +294,11 @@ impl GlyphCache {
                 break;
             }
         }
+
+        // First and latest region of every glyph moved by a compaction during
+        // this insert (a glyph can move more than once).
+        let mut moves: HashMap<GlyphKey, (AtlasRegion, AtlasRegion)> = HashMap::new();
+        let mut atlas_reset = false;
 
         // Allocate in atlas. The loop is guaranteed to terminate: every
         // iteration either succeeds/returns, evicts+compacts (reclaiming
@@ -221,15 +312,26 @@ impl GlyphCache {
                     return None;
                 }
                 AtlasAllocResult::Full => {
-                    if self.evict_lru() {
+                    if allow_relocation && self.evict_lru() {
                         // Evicting marked the region freed; compact to
                         // actually reclaim the space, then retry.
-                        self.compact_atlas();
+                        for (moved_key, old, new) in self.compact_atlas() {
+                            moves
+                                .entry(moved_key)
+                                .and_modify(|entry| entry.1 = new)
+                                .or_insert((old, new));
+                        }
                     } else {
-                        // Nothing left to evict: hard-reset the atlas. This
-                        // bumps the atlas generation, invalidating any
-                        // outstanding GlyphBatch (which must revalidate).
+                        // Hard-reset the atlas: either the caller cannot be
+                        // told about relocations, or nothing is left to
+                        // evict. This bumps the atlas generation,
+                        // invalidating any outstanding GlyphBatch (which
+                        // must revalidate), and drops every cached glyph so
+                        // no stale region stays observable.
+                        self.stats.evictions += self.cache.len() as u64;
                         self.reset();
+                        moves.clear();
+                        atlas_reset = true;
                     }
                 }
             }
@@ -249,7 +351,27 @@ impl GlyphCache {
         self.lru_order.insert(0, key);
         self.stats.cached_count = self.cache.len();
 
-        Some(region)
+        // Report only glyphs that are still cached and really ended up
+        // somewhere else.
+        let mut relocated: Vec<GlyphRelocation> = moves
+            .into_iter()
+            .filter(|(moved_key, (old, new))| {
+                self.cache.contains_key(moved_key)
+                    && (old.x, old.y, old.layer) != (new.x, new.y, new.layer)
+            })
+            .map(|(moved_key, (old_region, new_region))| GlyphRelocation {
+                key: moved_key,
+                old_region,
+                new_region,
+            })
+            .collect();
+        relocated.sort_by_key(|r| (r.new_region.layer, r.new_region.y, r.new_region.x));
+
+        Some(GlyphInsertion {
+            region,
+            relocated,
+            atlas_reset,
+        })
     }
 
     /// Evict the least recently used glyph, freeing its atlas region so the
@@ -271,21 +393,26 @@ impl GlyphCache {
     /// remapped entries have their cached `region` updated; entries dropped by
     /// the compaction (freed or unplaceable) are removed from the cache.
     ///
+    /// Returns `(key, old_region, new_region)` for every cached glyph whose
+    /// region moved, so the caller can be told to re-upload it.
+    ///
     /// The atlas generation is bumped by `compact()`, so any previously
     /// emitted `GlyphBatch` becomes stale and must be revalidated against
     /// [`TextureAtlas::generation`] before being drawn.
-    fn compact_atlas(&mut self) {
+    fn compact_atlas(&mut self) -> Vec<(GlyphKey, AtlasRegion, AtlasRegion)> {
         let result = self.atlas.compact();
+        let mut relocations = Vec::new();
 
         if !result.remapped.is_empty() {
-            let moved: HashMap<AtlasEntryId, AtlasRegion> = result
+            let moved: HashMap<AtlasEntryId, (AtlasRegion, AtlasRegion)> = result
                 .remapped
                 .iter()
-                .map(|(id, _old, new)| (*id, *new))
+                .map(|(id, old, new)| (*id, (*old, *new)))
                 .collect();
-            for glyph in self.cache.values_mut() {
-                if let Some(new_region) = moved.get(&glyph.entry_id) {
+            for (key, glyph) in &mut self.cache {
+                if let Some((old_region, new_region)) = moved.get(&glyph.entry_id) {
                     glyph.region = *new_region;
+                    relocations.push((*key, *old_region, *new_region));
                 }
             }
         }
@@ -307,6 +434,8 @@ impl GlyphCache {
             }
             self.stats.cached_count = self.cache.len();
         }
+
+        relocations
     }
 
     /// Current atlas generation. Emit it into a [`GlyphBatch`] and revalidate
@@ -643,5 +772,185 @@ mod tests {
 
         cache.reset();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_glyph_key_negative_subpixel_bucket() {
+        // Regression: fract() of a negative position is negative, which
+        // saturated to bucket 0. -1.25 is 0.75 past the pixel at -2.
+        let key = GlyphKey::new(1, 65, 16.0, Point::new(-1.25, -0.5));
+        assert_eq!(key.sub_pixel_x, 3);
+        assert_eq!(key.sub_pixel_y, 2);
+        let key = GlyphKey::new(1, 65, 16.0, Point::new(-2.0, 3.75));
+        assert_eq!(key.sub_pixel_x, 0);
+        assert_eq!(key.sub_pixel_y, 3);
+    }
+
+    fn small_atlas_cache() -> GlyphCache {
+        GlyphCache::new(GlyphCacheConfig {
+            max_glyphs: 100_000,
+            atlas_config: AtlasConfig {
+                width: 128,
+                height: 128,
+                max_layers: 1,
+                padding: 1,
+                allow_resize: false,
+            },
+            sub_pixel_rendering: false,
+        })
+    }
+
+    /// Simulated GPU atlas: which glyph id owns each texel.
+    struct FakeTexture {
+        texels: Vec<Option<u32>>,
+    }
+
+    impl FakeTexture {
+        fn new() -> Self {
+            Self {
+                texels: vec![None; 128 * 128],
+            }
+        }
+
+        fn upload(&mut self, region: &AtlasRegion, glyph_id: u32) {
+            for y in region.y..region.y + region.height {
+                for x in region.x..region.x + region.width {
+                    self.texels[(y * 128 + x) as usize] = Some(glyph_id);
+                }
+            }
+        }
+
+        fn holds(&self, region: &AtlasRegion, glyph_id: u32) -> bool {
+            (region.y..region.y + region.height).all(|y| {
+                (region.x..region.x + region.width)
+                    .all(|x| self.texels[(y * 128 + x) as usize] == Some(glyph_id))
+            })
+        }
+    }
+
+    #[test]
+    fn test_insert_never_exposes_regions_without_uploaded_texels() {
+        // Regression: when the atlas filled, `insert` evicted + compacted,
+        // moving surviving glyphs to regions the caller never uploaded, and
+        // `lookup` then returned those regions. Model the GPU texture and
+        // check every lookup hit addresses texels uploaded for that glyph.
+        let mut cache = small_atlas_cache();
+        let mut texture = FakeTexture::new();
+        let mut generation = cache.atlas_generation();
+        let mut resets = 0;
+
+        for i in 0..200u32 {
+            let key = GlyphKey::new(1, i, 16.0, Point::zero());
+            // Vary the size so a repack would reorder entries.
+            let (w, h) = (20 + (i % 3) * 5, 20 + (i % 4) * 4);
+            let region = cache.insert(key, w, h, Point::zero(), 5.0).expect("fits");
+            if cache.atlas_generation() != generation {
+                // Atlas was reset: nothing but the new glyph may remain.
+                generation = cache.atlas_generation();
+                resets += 1;
+                texture = FakeTexture::new();
+                assert_eq!(cache.len(), 1, "reset must drop every other glyph");
+            }
+            texture.upload(&region, i);
+
+            for j in 0..=i {
+                let other = GlyphKey::new(1, j, 16.0, Point::zero());
+                if let Some(glyph) = cache.lookup(&other) {
+                    assert!(
+                        texture.holds(&glyph.region, j),
+                        "glyph {j} points at texels that are not its own after insert {i}"
+                    );
+                }
+            }
+        }
+        assert!(resets > 0, "the atlas must have filled at least once");
+    }
+
+    #[test]
+    fn test_insert_with_relocations_reports_every_move() {
+        // Following the reported relocations (re-uploading each moved glyph
+        // to its new region) must keep the simulated texture consistent
+        // with every lookup hit, while keeping more than one glyph alive.
+        let mut cache = small_atlas_cache();
+        let mut texture = FakeTexture::new();
+        let mut total_relocated = 0;
+        let mut max_survivors = 0;
+
+        for i in 0..200u32 {
+            let key = GlyphKey::new(1, i, 16.0, Point::zero());
+            let (w, h) = (20 + (i % 3) * 5, 20 + (i % 4) * 4);
+            let insertion = cache
+                .insert_with_relocations(key, w, h, Point::zero(), 5.0)
+                .expect("fits");
+            if insertion.atlas_reset {
+                assert!(insertion.relocated.is_empty());
+                assert_eq!(cache.len(), 1);
+            }
+            if insertion.atlas_reset || !insertion.relocated.is_empty() {
+                // Rebuild from scratch the way a renderer would after a
+                // repack: survivors that did not move keep their texels.
+                let mut next = FakeTexture::new();
+                for j in 0..i {
+                    let other = GlyphKey::new(1, j, 16.0, Point::zero());
+                    if !cache.contains(&other) {
+                        continue;
+                    }
+                    let moved = insertion.relocated.iter().find(|r| r.key == other);
+                    let region = cache.cache[&other].region;
+                    if let Some(r) = moved {
+                        assert_eq!((r.new_region.x, r.new_region.y), (region.x, region.y));
+                        assert!(texture.holds(&r.old_region, j), "old region was valid");
+                        next.upload(&r.new_region, j);
+                    } else {
+                        assert!(
+                            texture.holds(&region, j),
+                            "glyph {j} moved without being reported at insert {i}"
+                        );
+                        next.upload(&region, j);
+                    }
+                }
+                texture = next;
+            }
+            total_relocated += insertion.relocated.len();
+            texture.upload(&insertion.region, i);
+            max_survivors = max_survivors.max(cache.len());
+
+            for j in 0..=i {
+                let other = GlyphKey::new(1, j, 16.0, Point::zero());
+                if cache.contains(&other) {
+                    assert!(texture.holds(&cache.cache[&other].region, j));
+                }
+            }
+        }
+        assert!(cache.stats().evictions > 0);
+        assert!(
+            total_relocated > 0,
+            "compaction should have moved something"
+        );
+        assert!(max_survivors > 4, "eviction keeps most glyphs alive");
+    }
+
+    #[test]
+    fn test_insert_with_relocations_existing_key_and_too_large() {
+        let mut cache = small_atlas_cache();
+        let key = GlyphKey::new(1, 1, 16.0, Point::zero());
+        let first = cache
+            .insert_with_relocations(key, 16, 16, Point::zero(), 5.0)
+            .unwrap();
+        let again = cache
+            .insert_with_relocations(key, 16, 16, Point::zero(), 5.0)
+            .unwrap();
+        assert_eq!(
+            (first.region.x, first.region.y),
+            (again.region.x, again.region.y)
+        );
+        assert!(again.relocated.is_empty() && !again.atlas_reset);
+        assert_eq!(cache.len(), 1);
+        let big = GlyphKey::new(1, 2, 16.0, Point::zero());
+        assert!(
+            cache
+                .insert_with_relocations(big, 200, 10, Point::zero(), 5.0)
+                .is_none()
+        );
     }
 }
