@@ -383,8 +383,11 @@ const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 /// below a glyph of the original set are not followed, so the work is
 /// bounded by the size of `glyf` whatever the font claims.
 fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num_glyphs: u16) {
-    let mut pending: Vec<(u16, usize)> = keep.iter().map(|&gid| (gid, 0)).collect();
-    while let Some((gid, depth)) = pending.pop() {
+    // Breadth-first, so every glyph is first reached at its minimum depth and
+    // the depth cap never cuts off components that a shallower path keeps.
+    let mut pending: std::collections::VecDeque<(u16, usize)> =
+        keep.iter().map(|&gid| (gid, 0)).collect();
+    while let Some((gid, depth)) = pending.pop_front() {
         let Some(range) = glyph_range(glyf, offsets, usize::from(gid)) else {
             continue;
         };
@@ -403,7 +406,7 @@ fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num
             cursor += 4;
 
             if child_gid < num_glyphs && depth < MAX_COMPOSITE_DEPTH && keep.insert(child_gid) {
-                pending.push((child_gid, depth + 1));
+                pending.push_back((child_gid, depth + 1));
             }
 
             // Skip over argument payload.
