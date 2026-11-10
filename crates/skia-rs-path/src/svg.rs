@@ -18,7 +18,9 @@ use skia_rs_core::Scalar;
 /// # Errors
 ///
 /// Returns [`SvgPathError`] if `d` is not well-formed SVG path data (e.g. an
-/// unknown command, a malformed number, or a missing initial `moveto`).
+/// unknown command, a malformed number, or a missing initial `moveto`), or if
+/// a coordinate — given directly or computed from relative commands — does
+/// not fit in a finite `f32` ([`SvgPathError::InvalidNumber`]).
 pub fn parse_svg_path(d: &str) -> Result<Path, SvgPathError> {
     let parser = SvgPathParser::new(d);
     parser.parse()
@@ -91,7 +93,17 @@ impl<'a> SvgPathParser<'a> {
             self.skip_whitespace();
         }
 
-        Ok(self.builder.build())
+        let path = self.builder.build();
+        // Every literal is finite (see `parse_number`), but relative
+        // coordinates, S/T control-point reflection and arc conversion add
+        // and scale them, which can still overflow `f32`. Reject the path
+        // rather than hand non-finite geometry downstream.
+        if !path.points().iter().all(skia_rs_core::Point::is_finite) {
+            return Err(SvgPathError::InvalidNumber(String::from(
+                "coordinate out of range",
+            )));
+        }
+        Ok(path)
     }
 
     const fn is_end(&self) -> bool {
@@ -491,6 +503,28 @@ impl<'a> SvgPathParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_relative_coordinates_overflowing_f32_are_rejected() {
+        let out_of_range = Err(SvgPathError::InvalidNumber(String::from(
+            "coordinate out of range",
+        )));
+        // Each literal is finite; the relative sum is not.
+        assert_eq!(parse_svg_path("M 3e38 0 l 3e38 0"), out_of_range);
+        assert_eq!(parse_svg_path("M 0 -3e38 v -3e38"), out_of_range);
+        assert_eq!(parse_svg_path("M 3e38 3e38 m 3e38 0 L 0 0"), out_of_range);
+        assert_eq!(parse_svg_path("M 3e38 0 c 1 1 2 2 3e38 0"), out_of_range);
+        // S reflects the previous control point: 2 * 3e38 - (-3e38) overflows.
+        assert_eq!(
+            parse_svg_path("M 0 0 C 0 0 -3e38 0 3e38 0 S 1 1 2 2"),
+            out_of_range
+        );
+        // T likewise.
+        assert_eq!(parse_svg_path("M 0 0 Q -3e38 0 3e38 0 T 1 1"), out_of_range);
+        // Large but representable relative moves still parse.
+        let path = parse_svg_path("M 1e38 0 l 1e38 0").unwrap();
+        assert_eq!(path.points()[1], skia_rs_core::Point::new(2.0e38, 0.0));
+    }
 
     #[test]
     fn test_parse_simple_path() {

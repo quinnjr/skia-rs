@@ -137,17 +137,45 @@ pub fn flatten_conic_adaptive(
     weight: Scalar,
     tolerance: Scalar,
 ) {
+    // A conic is only defined for a finite, positive weight. Anything else
+    // degrades to the chord, as `SkPathBuilder::conicTo` does for `w <= 0`
+    // (a non-positive weight puts a pole on the curve: the rational
+    // denominator reaches zero inside `0..1`).
+    if weight.is_nan() || weight <= 0.0 || weight.is_infinite() {
+        output.push(end);
+        return;
+    }
     flatten_conic_recursive(output, start, ctrl, end, weight, 0.0, 1.0, tolerance, 0);
 }
 
-fn eval_conic(start: Point, ctrl: Point, end: Point, w: Scalar, t: Scalar) -> Point {
+/// Evaluate a conic (rational quadratic Bezier) at `t`.
+///
+/// The endpoints are returned exactly for `t <= 0` / `t >= 1`, and the
+/// rational form is evaluated in `f64`: with an `f32` weight near the top of
+/// its range the intermediate products overflow `f32` to infinity and the
+/// quotient to NaN, although the point itself (a weighted average of the
+/// control points for any positive weight) is always representable.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the f64 result is a weighted average of f32 control points, so narrowing back to Scalar (f32) cannot overflow; f64 is only used to keep the intermediates finite"
+)]
+pub(crate) fn eval_conic(start: Point, ctrl: Point, end: Point, w: Scalar, t: Scalar) -> Point {
+    if t <= 0.0 {
+        return start;
+    }
+    if t >= 1.0 {
+        return end;
+    }
+    let t = f64::from(t);
     let mt = 1.0 - t;
-    let denom = t.mul_add(t, (2.0 * w * t).mul_add(mt, mt * mt));
-    let inv_denom = 1.0 / denom;
-    Point::new(
-        (end.x * t).mul_add(t, (start.x * mt).mul_add(mt, 2.0 * ctrl.x * w * t * mt)) * inv_denom,
-        (end.y * t).mul_add(t, (start.y * mt).mul_add(mt, 2.0 * ctrl.y * w * t * mt)) * inv_denom,
-    )
+    let b0 = mt * mt;
+    let b1 = 2.0 * f64::from(w) * t * mt;
+    let b2 = t * t;
+    let denom = b0 + b1 + b2;
+    let axis = |s: Scalar, c: Scalar, e: Scalar| -> Scalar {
+        (b0.mul_add(f64::from(s), b1.mul_add(f64::from(c), b2 * f64::from(e))) / denom) as Scalar
+    };
+    Point::new(axis(start.x, ctrl.x, end.x), axis(start.y, ctrl.y, end.y))
 }
 
 #[allow(
@@ -207,6 +235,54 @@ fn flatten_conic_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_conic_with_huge_weight_flattens_to_finite_points() {
+        // `2 * ctrl * w` overflows f32 for these weights; the old f32
+        // evaluation produced inf/NaN points (and a NaN endpoint).
+        let start = Point::new(0.0, 0.0);
+        let ctrl = Point::new(10.0, 0.0);
+        let end = Point::new(10.0, 10.0);
+        for w in [1.0e30, 1.0e38, Scalar::MAX] {
+            let mut pts = Vec::new();
+            flatten_conic_adaptive(&mut pts, start, ctrl, end, w, 0.25);
+            assert!(pts.iter().all(Point::is_finite), "w = {w}: {pts:?}");
+            assert_eq!(pts.last(), Some(&end));
+            // A huge weight pulls the curve onto its control polygon.
+            assert!(
+                pts.iter().any(|p| p.distance(&ctrl) < 0.01),
+                "w = {w}: curve should pass the control point"
+            );
+            for p in &pts {
+                assert!((0.0..=10.0).contains(&p.x) && (0.0..=10.0).contains(&p.y));
+            }
+        }
+        assert_eq!(eval_conic(start, ctrl, end, 1.0e38, 0.0), start);
+        assert_eq!(eval_conic(start, ctrl, end, 1.0e38, 1.0), end);
+        // Weight 1 is the plain quadratic: midpoint (7.5, 2.5).
+        assert_eq!(eval_conic(start, ctrl, end, 1.0, 0.5), Point::new(7.5, 2.5));
+    }
+
+    #[test]
+    fn test_conic_with_invalid_weight_flattens_to_its_chord() {
+        // w = -1 with the control point at the chord midpoint used to give
+        // 0 * inf = NaN at t = 0.5.
+        let start = Point::new(0.0, 0.0);
+        let ctrl = Point::new(10.0, 0.0);
+        let end = Point::new(20.0, 0.0);
+        for w in [
+            -1.0,
+            0.0,
+            -2.5,
+            Scalar::NAN,
+            Scalar::INFINITY,
+            Scalar::NEG_INFINITY,
+        ] {
+            let mut pts = Vec::new();
+            flatten_conic_adaptive(&mut pts, start, ctrl, end, w, 0.25);
+            assert_eq!(pts, vec![end], "w = {w}");
+        }
+    }
 
     #[test]
     fn test_flatten_quad_simple() {

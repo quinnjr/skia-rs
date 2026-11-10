@@ -478,10 +478,12 @@ impl<'a> Pixmap<'a> {
         if x < 0 || x >= self.width() || y < 0 || y >= self.height() {
             return None;
         }
+        // `info` is a public field, so it may no longer describe `pixels`:
+        // every step is checked and the slice is fetched with `get`.
         let bpp = self.info.bytes_per_pixel();
-        let offset = usize::try_from(y).unwrap_or(0) * self.row_bytes
-            + usize::try_from(x).unwrap_or(0) * bpp;
-        Some(&self.pixels[offset..offset + bpp])
+        let row_offset = usize::try_from(y).ok()?.checked_mul(self.row_bytes)?;
+        let offset = row_offset.checked_add(usize::try_from(x).ok()?.checked_mul(bpp)?)?;
+        self.pixels.get(offset..offset.checked_add(bpp)?)
     }
 }
 
@@ -1899,6 +1901,26 @@ mod tests {
         assert!(pm.row(50).is_none());
         pm.info.dimensions = ISize::new(-1, 5);
         assert_eq!(pm.info.min_row_bytes(), 0);
+    }
+
+    #[test]
+    fn test_pixmap_pixel_addr_is_none_when_public_info_is_inconsistent() {
+        let info = ImageInfo::new(2, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut pm = Pixmap::new(info, &buf, 8).unwrap();
+        assert_eq!(pm.pixel_addr(1, 0), Some(&buf[4..8]));
+        assert_eq!(pm.pixel_addr(2, 0), None);
+
+        // Dimensions grown past the buffer: in "bounds" per `info`, but the
+        // pixel lies outside the backing slice (used to panic on indexing).
+        pm.info.dimensions = ISize::new(100, 100);
+        assert_eq!(pm.pixel_addr(50, 50), None);
+        assert_eq!(pm.pixel_addr(1, 0), Some(&buf[4..8]));
+
+        // A wider pixel format than the buffer was validated for.
+        pm.info.dimensions = ISize::new(2, 1);
+        pm.info.color_type = ColorType::RgbaF32;
+        assert_eq!(pm.pixel_addr(1, 0), None);
     }
 
     #[test]

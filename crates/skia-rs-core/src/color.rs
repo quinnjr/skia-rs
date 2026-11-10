@@ -532,9 +532,9 @@ impl Color {
                 let decode = |x: f32| x.signum() * x.abs().powf(563.0 / 256.0);
                 let (r, g, b) = (decode(r), decode(g), decode(b));
                 // Adobe RGB → linear sRGB (approximate)
-                let lr = 1.04788 * r + -0.02908 * g + -0.00923 * b;
-                let lg = -0.01726 * r + 0.99835 * g + 0.00754 * b;
-                let lb = 0.00612 * r + -0.03608 * g + 1.03988 * b;
+                let lr = 1.398_36 * r + -0.398_36 * g + 0.0 * b;
+                let lg = 0.0 * r + 1.0 * g + 0.0 * b;
+                let lb = 0.0 * r + -0.042_93 * g + 1.042_93 * b;
                 (lr, lg, lb)
             }
             // rec2020 and prophoto-rgb not supported — no matrix
@@ -744,13 +744,15 @@ impl From<Color> for u32 {
 #[inline]
 #[must_use]
 pub const fn mul_div_255_round(a: u32, b: u32) -> u8 {
-    let prod = a * b + 128;
+    // Widen so inputs outside the documented domain cannot overflow (which
+    // would panic in debug builds); in-domain results are unchanged.
+    let prod = a as u64 * b as u64 + 128;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "result is <= 255 for the documented 0..=255 input domain; preserves Skia's wrapping truncation"
     )]
     {
-        ((prod + (prod >> 8)) >> 8) as u8
+        (prod.wrapping_add(prod >> 8) >> 8) as u8
     }
 }
 
@@ -1657,11 +1659,14 @@ mod icc {
         // tabulated TRCs on display profiles); otherwise fall back to a
         // gamma 2.2 approximation. Callers needing exact evaluation can
         // parse the raw bytes from raw_data().
-        if data.len() < 12 + count * 2 {
+        // `count` comes from the file: on 32-bit targets `count * 2` can
+        // overflow `usize`, so every offset is computed with checked math.
+        let table_end = count.checked_mul(2)?.checked_add(12)?;
+        if data.len() < table_end {
             return None;
         }
         let first = read_u16_be(data, 12)?;
-        let last = read_u16_be(data, 12 + (count - 1) * 2)?;
+        let last = read_u16_be(data, table_end - 2)?;
         if first <= 8 && last >= 0xFF00 {
             Some(TransferFunction::Srgb)
         } else {
@@ -1859,6 +1864,38 @@ mod icc {
             }
         }
         ColorGamut::Custom
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{TransferFunction, parse_curv};
+
+        /// A `curv` tag body with the given entry count and table values.
+        fn curv(count: u32, table: &[u16]) -> Vec<u8> {
+            let mut data = b"curv\0\0\0\0".to_vec();
+            data.extend_from_slice(&count.to_be_bytes());
+            for v in table {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            data
+        }
+
+        #[test]
+        fn test_parse_curv_rejects_count_larger_than_the_table() {
+            // Counts whose byte size would overflow a 32-bit usize.
+            assert_eq!(parse_curv(&curv(0x8000_0000, &[0, 0xFFFF])), None);
+            assert_eq!(parse_curv(&curv(u32::MAX, &[0, 0xFFFF])), None);
+            assert_eq!(parse_curv(&curv(3, &[0, 0xFFFF])), None);
+        }
+
+        #[test]
+        fn test_parse_curv_reads_first_and_last_table_entries() {
+            assert_eq!(
+                parse_curv(&curv(3, &[0, 0x8000, 0xFFFF])),
+                Some(TransferFunction::Srgb)
+            );
+            assert_eq!(parse_curv(&curv(0, &[])), Some(TransferFunction::Linear));
+        }
     }
 }
 
@@ -2729,6 +2766,31 @@ mod tests {
                 assert!((126..=130).contains(&ch), "{space}: got {ch}");
             }
         }
+    }
+
+    #[test]
+    fn test_color_function_a98_rgb_saturated_primaries() {
+        // Adobe RGB shares sRGB's red and blue chromaticities; only its green
+        // primary lies outside sRGB and clips onto pure sRGB green.
+        let red = Color::from_css("color(a98-rgb 1 0 0)").unwrap();
+        assert_eq!((red.red(), red.green(), red.blue()), (255, 0, 0));
+        let green = Color::from_css("color(a98-rgb 0 1 0)").unwrap();
+        assert_eq!((green.red(), green.green(), green.blue()), (0, 255, 0));
+        let blue = Color::from_css("color(a98-rgb 0 0 1)").unwrap();
+        assert_eq!((blue.red(), blue.green(), blue.blue()), (0, 0, 255));
+        // In-gamut mix: red is pulled down by the wider green primary.
+        let mix = Color::from_css("color(a98-rgb 0.5 1 0.5)").unwrap();
+        assert_eq!((mix.red(), mix.green()), (0, 255));
+    }
+
+    #[test]
+    fn test_mul_div_255_round_does_not_overflow_out_of_domain() {
+        // Outside the documented 0..=255 domain the product used to overflow
+        // u32 (a debug-build panic); it now wraps like Skia's truncation.
+        assert_eq!(mul_div_255_round(u32::MAX, u32::MAX), 0);
+        assert_eq!(mul_div_255_round(100_000, 100_000), 240);
+        assert_eq!(mul_div_255_round(1000, 1000), 82);
+        assert_eq!(mul_div_255_round(255, 128), 128);
     }
 
     #[test]

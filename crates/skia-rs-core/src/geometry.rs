@@ -636,15 +636,19 @@ impl IRect {
         let right = self.right.min(other.right);
         let bottom = self.bottom.min(other.bottom);
 
-        if left < right && top < bottom {
-            Some(Self {
-                left,
-                top,
-                right,
-                bottom,
-            })
-        } else {
+        // Matches `SkIRect::intersect`: the result must itself be non-empty,
+        // which also rejects a span that does not fit in an `i32` (only
+        // possible when an operand already had such a span).
+        let result = Self {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if result.is_empty() {
             None
+        } else {
+            Some(result)
         }
     }
 
@@ -892,10 +896,14 @@ impl Rect {
     #[inline]
     #[must_use]
     pub fn intersects(&self, other: &Self) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
+        // Matches `SkRect::Intersects`: the intersection itself must have
+        // positive area, so an empty rect never intersects anything (the
+        // pairwise edge test reports an empty rect lying inside another).
+        let left = self.left.max(other.left);
+        let right = self.right.min(other.right);
+        let top = self.top.max(other.top);
+        let bottom = self.bottom.min(other.bottom);
+        left < right && top < bottom
     }
 
     /// Returns the union (bounding box) of two rectangles.
@@ -1702,6 +1710,34 @@ mod tests {
             values: [0.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
         };
         assert!(zero_scale.invert().is_none());
+    }
+
+    #[test]
+    fn test_irect_intersect_rejects_span_wider_than_i32() {
+        // Both operands span more than i32::MAX, and so does their overlap:
+        // `intersect` must not hand back a rect `is_empty()` rejects.
+        let a = IRect::new(i32::MIN, 0, i32::MAX, 10);
+        let b = IRect::new(i32::MIN + 1, 0, i32::MAX - 1, 10);
+        assert_eq!(a.intersect(&b), None);
+        // A wide operand clipped by a normal rect still intersects.
+        let c = IRect::new(0, 0, 10, 10);
+        assert_eq!(a.intersect(&c), Some(c));
+        assert_eq!(
+            c.intersect(&IRect::new(5, 5, 20, 20)),
+            Some(IRect::new(5, 5, 10, 10))
+        );
+        assert_eq!(c.intersect(&IRect::new(10, 0, 20, 10)), None);
+    }
+
+    #[test]
+    fn test_rect_intersects_is_false_for_empty_rects() {
+        let big = Rect::new(0.0, 0.0, 10.0, 10.0);
+        // An empty rect inside another does not intersect it (SkRect::intersects).
+        assert!(!big.intersects(&Rect::new(5.0, 5.0, 5.0, 5.0)));
+        assert!(!Rect::new(5.0, 5.0, 5.0, 5.0).intersects(&big));
+        assert!(!big.intersects(&Rect::new(5.0, 2.0, 5.0, 8.0)));
+        assert!(big.intersects(&Rect::new(5.0, 5.0, 15.0, 15.0)));
+        assert!(!big.intersects(&Rect::new(10.0, 0.0, 20.0, 10.0)));
     }
 
     #[test]

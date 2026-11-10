@@ -4,10 +4,10 @@
 //! to create dashed lines, rounded corners, jittery edges, and more.
 
 use crate::{
-    Path, PathBuilder, PathElement,
-    flatten::{flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive},
+    FillType, Path, PathBuilder, PathElement,
+    flatten::{eval_conic, flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive},
 };
-use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
+use skia_rs_core::cast::{ceil_to_i32, round_to_i32, scalar_from_i32};
 use skia_rs_core::{Point, Scalar};
 use std::sync::Arc;
 
@@ -732,12 +732,14 @@ impl PathEffect for DiscreteEffect {
                     }
                     current_pos = end;
                 }
-                PathElement::Conic(ctrl, end, _w) => {
+                PathElement::Conic(ctrl, end, w) => {
                     let steps = self.step_count(quadratic_length(current_pos, ctrl, end), 4);
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                        let p = quadratic_point(current_pos, ctrl, end, t);
+                        // The rational form: a conic is not the quadratic
+                        // through the same control points unless `w == 1`.
+                        let p = eval_conic(current_pos, ctrl, end, w, t);
 
                         let dx = Self::random(seed) * self.deviation;
                         seed = seed.wrapping_add(1);
@@ -1203,9 +1205,169 @@ impl PathEffect for Path1DEffect {
 const PATH_2D_MAX_TILES: i64 = 100_000;
 
 /// Maximum number of lines emitted by one [`Line2DEffect::apply`] call.
-const LINE_2D_MAX_LINES: i64 = 100_000;
+const LINE_2D_MAX_LINES: usize = 100_000;
+
+/// Maximum number of lattice rows a 2D effect scans for one source path.
+const LATTICE_MAX_ROWS: i64 = 100_000;
+
+/// Curve-flattening tolerance, in lattice units, used when scan-converting
+/// the source path of a 2D effect.
+const LATTICE_FLATTEN_TOLERANCE: Scalar = 0.05;
+
+/// A horizontal run of lattice cells: `count` cells starting at `(x, y)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LatticeSpan {
+    x: i32,
+    y: i32,
+    count: i32,
+}
+
+/// Record where the edge `a -> b` crosses the centre line of each lattice
+/// row, as `(x, winding direction)` in that row's bucket of `crossings`
+/// (bucket 0 is row `top`).
+fn lattice_add_edge(crossings: &mut [Vec<(Scalar, i32)>], top: i32, a: Point, b: Point) {
+    let (lo, hi, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+    // Written so a horizontal (or NaN) edge is skipped.
+    if lo.y.partial_cmp(&hi.y) != Some(std::cmp::Ordering::Less) {
+        return;
+    }
+    let slope = (hi.x - lo.x) / (hi.y - lo.y);
+    // Rows whose centre `row + 0.5` lies in `[lo.y, hi.y)`.
+    let first = i64::from(ceil_to_i32(lo.y - 0.5)).max(i64::from(top));
+    let last = i64::from(ceil_to_i32(hi.y - 0.5)) - 1;
+    for row in first..=last {
+        let Ok(bucket) = usize::try_from(row - i64::from(top)) else {
+            continue;
+        };
+        let Some(bucket) = crossings.get_mut(bucket) else {
+            break;
+        };
+        let Ok(row) = i32::try_from(row) else {
+            break;
+        };
+        let centre = scalar_from_i32(row) + 0.5;
+        // Guard the half-open rule against rounding in `first`/`last`.
+        if lo.y <= centre && centre < hi.y {
+            bucket.push(((centre - lo.y).mul_add(slope, lo.x), dir));
+        }
+    }
+}
+
+/// Scan-convert `path` (already mapped into lattice space) into the lattice
+/// cells whose centres it fills, as row-ordered spans.
+///
+/// This is the `SkRegion::setPath` step of `Sk2DPathEffect::onFilterPath`: a
+/// cell `(x, y)` belongs to the path when its centre `(x + 0.5, y + 0.5)` is
+/// inside under the path's fill rule (an inverse fill is complemented within
+/// the path's rounded bounds, the effect's clip).
+///
+/// Returns `None` for non-finite geometry or a path taller than
+/// [`LATTICE_MAX_ROWS`] rows.
+fn lattice_spans(path: &Path) -> Option<Vec<LatticeSpan>> {
+    if !path.points().iter().all(Point::is_finite) {
+        return None;
+    }
+    let flattened = flatten_path_to_lines(path, LATTICE_FLATTEN_TOLERANCE);
+    if !flattened.points().iter().all(Point::is_finite) {
+        return None;
+    }
+    let bounds = flattened.bounds();
+    let left = round_to_i32(bounds.left);
+    let right = round_to_i32(bounds.right);
+    let top = round_to_i32(bounds.top);
+    let bottom = round_to_i32(bounds.bottom);
+    let rows = i64::from(bottom) - i64::from(top);
+    if rows <= 0 || left >= right {
+        return Some(Vec::new());
+    }
+    if rows > LATTICE_MAX_ROWS {
+        return None;
+    }
+
+    let mut crossings: Vec<Vec<(Scalar, i32)>> = vec![Vec::new(); usize::try_from(rows).ok()?];
+    let mut current = Point::zero();
+    let mut contour_start = Point::zero();
+    for element in &flattened {
+        match element {
+            PathElement::Move(p) => {
+                // Filling treats every contour as closed.
+                lattice_add_edge(&mut crossings, top, current, contour_start);
+                current = p;
+                contour_start = p;
+            }
+            PathElement::Line(p) => {
+                lattice_add_edge(&mut crossings, top, current, p);
+                current = p;
+            }
+            PathElement::Close => {
+                lattice_add_edge(&mut crossings, top, current, contour_start);
+                current = contour_start;
+            }
+            // `flatten_path_to_lines` leaves no curves behind.
+            PathElement::Quad(_, p) | PathElement::Conic(_, p, _) | PathElement::Cubic(_, _, p) => {
+                current = p;
+            }
+        }
+    }
+    lattice_add_edge(&mut crossings, top, current, contour_start);
+
+    let fill = path.fill_type();
+    let even_odd = matches!(fill, FillType::EvenOdd | FillType::InverseEvenOdd);
+    let is_inside = |winding: i32| {
+        if even_odd {
+            winding & 1 != 0
+        } else {
+            winding != 0
+        }
+    };
+
+    let mut spans = Vec::new();
+    let mut push_span = |y: i32, from: i32, to: i32| {
+        if to > from {
+            spans.push(LatticeSpan {
+                x: from,
+                y,
+                count: to - from,
+            });
+        }
+    };
+    for (row, y) in crossings.iter_mut().zip(top..bottom) {
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // `cursor` is the first cell of the row not yet classified.
+        let mut cursor = left;
+        let mut winding = 0;
+        let mut span_start = 0.0;
+        for &(x, dir) in row.iter() {
+            let was_inside = is_inside(winding);
+            winding += dir;
+            let now_inside = is_inside(winding);
+            if now_inside && !was_inside {
+                span_start = x;
+            } else if was_inside && !now_inside {
+                // Cells whose centre lies in `[span_start, x)`.
+                let from = round_to_i32(span_start).clamp(cursor, right);
+                let to = round_to_i32(x).clamp(from, right);
+                if fill.is_inverse() {
+                    push_span(y, cursor, from);
+                } else {
+                    push_span(y, from, to);
+                }
+                cursor = to;
+            }
+        }
+        if fill.is_inverse() {
+            push_span(y, cursor, right);
+        }
+    }
+    Some(spans)
+}
 
 /// 2D path effect that tiles a path in a 2D pattern.
+///
+/// The matrix maps a unit lattice into the source path's space. The stamp is
+/// placed (translated, not otherwise transformed) at the centre of every
+/// lattice cell whose centre lies inside the source path, so the pattern
+/// takes the shape of the path rather than of its bounding box.
 ///
 /// Corresponds to Skia's `SkPath2DPathEffect`.
 #[derive(Debug, Clone)]
@@ -1251,37 +1413,29 @@ impl PathEffect for Path2DEffect {
         }
         let mut builder = PathBuilder::new();
 
-        // Compute the inverse matrix to find tile positions
+        // Map the source into lattice space and find the cells it covers
+        // (`Sk2DPathEffect::onFilterPath`).
         let inverse = self.matrix.invert()?;
-
-        // Transform bounds to tile space
-        let transformed_bounds = inverse.map_rect(&bounds);
-
-        // Compute tile range
-        let start_x = floor_to_i32(transformed_bounds.left) - 1;
-        let end_x = ceil_to_i32(transformed_bounds.right) + 1;
-        let start_y = floor_to_i32(transformed_bounds.top) - 1;
-        let end_y = ceil_to_i32(transformed_bounds.bottom) + 1;
+        let spans = lattice_spans(&src_path.transformed(&inverse))?;
 
         // Refuse a lattice that is too dense for the path, instead of
-        // silently emitting only the first rows of tiles. The count is
-        // computed up front in i64 so a saturated tile range cannot overflow
-        // or spin through billions of empty iterations.
-        let columns = i64::from(end_x) - i64::from(start_x) + 1;
-        let rows = i64::from(end_y) - i64::from(start_y) + 1;
-        if columns.saturating_mul(rows) > PATH_2D_MAX_TILES {
+        // silently emitting only the first rows of tiles.
+        let tiles: i64 = spans.iter().map(|span| i64::from(span.count)).sum();
+        if tiles > PATH_2D_MAX_TILES {
             return None;
         }
 
-        for y in start_y..=end_y {
-            for x in start_x..=end_x {
-                // Transform tile to world space
-                let tile_offset =
-                    skia_rs_core::Matrix::translate(scalar_from_i32(x), scalar_from_i32(y));
-                let tile_matrix = self.matrix.concat(&tile_offset);
-                let transformed_path = self.path.transformed(&tile_matrix);
-
-                builder.add_path(&transformed_path);
+        for span in &spans {
+            let centre_y = scalar_from_i32(span.y) + 0.5;
+            for x in span.x..span.x.saturating_add(span.count) {
+                // `SkPath2DPathEffect::next`: translate the stamp to the
+                // mapped cell centre.
+                let centre = Point::new(scalar_from_i32(x) + 0.5, centre_y);
+                let loc = self.matrix.map_point(centre);
+                let stamp = self
+                    .path
+                    .transformed(&skia_rs_core::Matrix::translate(loc.x, loc.y));
+                builder.add_path(&stamp);
             }
         }
 
@@ -1297,9 +1451,16 @@ impl PathEffect for Path2DEffect {
 // Line2D Effect
 // =============================================================================
 
-/// 2D line effect that fills a region with parallel lines.
+/// 2D line effect that fills a path with parallel lines.
 ///
-/// Corresponds to Skia's `SkLine2DPathEffect`.
+/// The matrix maps a unit lattice into the source path's space. Each run of
+/// lattice cells whose centres lie inside the source path becomes one line
+/// of the given width along the lattice row, from the centre of the run's
+/// first cell to the centre of the cell after its last, so the hatching
+/// takes the shape of the path rather than of its bounding box.
+///
+/// Corresponds to Skia's `SkLine2DPathEffect` (which strokes the lines with
+/// `width`; this effect returns the stroked lines as a fill path).
 #[derive(Debug, Clone, Copy)]
 pub struct Line2DEffect {
     /// Line width.
@@ -1347,27 +1508,26 @@ impl PathEffect for Line2DEffect {
         }
         let mut builder = PathBuilder::new();
 
-        // Compute the inverse matrix
+        // Map the source into lattice space and find the cell runs it covers
+        // (`Sk2DPathEffect::onFilterPath`).
         let inverse = self.matrix.invert()?;
-
-        // Transform bounds to line space
-        let transformed_bounds = inverse.map_rect(&bounds);
-
-        // Generate horizontal lines in transformed space
-        let start_y = floor_to_i32(transformed_bounds.top) - 1;
-        let end_y = ceil_to_i32(transformed_bounds.bottom) + 1;
+        let spans = lattice_spans(&src_path.transformed(&inverse))?;
 
         // Refuse a pattern that is too dense for the path, instead of
         // silently emitting only the first lines.
-        if i64::from(end_y) - i64::from(start_y) + 1 > LINE_2D_MAX_LINES {
+        if spans.len() > LINE_2D_MAX_LINES {
             return None;
         }
 
-        for y in start_y..=end_y {
-            // Create a line from left to right
-            let y_pos = scalar_from_i32(y);
-            let p0 = Point::new(transformed_bounds.left - 10.0, y_pos);
-            let p1 = Point::new(transformed_bounds.right + 10.0, y_pos);
+        for span in &spans {
+            // `SkLine2DPathEffect::nextSpan`: from the centre of the first
+            // cell to the centre of the cell after the last.
+            let y_pos = scalar_from_i32(span.y) + 0.5;
+            let p0 = Point::new(scalar_from_i32(span.x) + 0.5, y_pos);
+            let p1 = Point::new(
+                scalar_from_i32(span.x.saturating_add(span.count)) + 0.5,
+                y_pos,
+            );
 
             // Transform back to world space
             let world_p0 = self.matrix.map_point(p0);
@@ -1780,18 +1940,21 @@ mod tests {
 
     #[test]
     fn test_path_2d_tiles_whole_bounds() {
-        // A 500x500 region on a 10-unit lattice needs 53x53 tiles (the bounds
-        // plus a one-tile margin); the old 1000-tile cap dropped most rows.
+        // A 500x500 region on a 10-unit lattice has 50x50 cell centres inside
+        // it; the old 1000-tile cap dropped most rows.
         let mut b = PathBuilder::new();
         b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 500.0, 500.0));
         let region = b.build();
         let effect =
             Path2DEffect::new(skia_rs_core::Matrix::scale(10.0, 10.0), unit_stamp()).unwrap();
         let out = effect.apply(&region).unwrap();
-        assert_eq!(out.contour_count(), 53 * 53);
-        let bounds = out.bounds();
-        assert!(bounds.bottom >= 500.0, "last rows are tiled: {bounds:?}");
-        assert!(bounds.right >= 500.0, "last columns are tiled: {bounds:?}");
+        assert_eq!(out.contour_count(), 50 * 50);
+        // Stamps sit at the mapped cell centres: (5, 5) ... (495, 495).
+        assert_eq!(out.points()[0], Point::new(5.0, 5.0));
+        assert_eq!(
+            out.bounds(),
+            skia_rs_core::Rect::new(5.0, 5.0, 496.0, 496.0)
+        );
     }
 
     #[test]
@@ -1808,15 +1971,20 @@ mod tests {
 
     #[test]
     fn test_line_2d_covers_whole_bounds() {
-        // One line per unit over a 1000-unit-tall region: 1003 lines including
-        // the margin. The old 500-line cap left the bottom half empty.
+        // One line per unit row over a 1000-unit-tall region. The old
+        // 500-line cap left the bottom half empty.
         let mut b = PathBuilder::new();
         b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 1000.0));
         let region = b.build();
         let effect = Line2DEffect::new(0.5, skia_rs_core::Matrix::IDENTITY).unwrap();
         let out = effect.apply(&region).unwrap();
-        assert_eq!(out.contour_count(), 1003);
-        assert!(out.bounds().bottom >= 1000.0);
+        assert_eq!(out.contour_count(), 1000);
+        // Row centres 0.5 ... 999.5, each line 0.5 wide, running from the
+        // first cell centre to the centre of the cell after the last.
+        assert_eq!(
+            out.bounds(),
+            skia_rs_core::Rect::new(0.5, 0.25, 10.5, 999.75)
+        );
     }
 
     #[test]
@@ -1831,6 +1999,165 @@ mod tests {
         let region = b.build();
         let dense = Line2DEffect::new(0.5, skia_rs_core::Matrix::scale(1.0, 1.0e-4)).unwrap();
         assert!(dense.apply(&region).is_none());
+    }
+
+    /// A circle of radius 50 centred on (50, 50).
+    fn circle_r50() -> Path {
+        let mut b = PathBuilder::new();
+        b.add_circle(50.0, 50.0, 50.0);
+        b.build()
+    }
+
+    /// Cells per row of a 10x10 lattice whose centres lie inside a circle of
+    /// radius 5 centred on (5, 5).
+    const CIRCLE_ROW_SPANS: [(i32, i32); 10] = [
+        (3, 4),
+        (1, 8),
+        (1, 8),
+        (0, 10),
+        (0, 10),
+        (0, 10),
+        (0, 10),
+        (1, 8),
+        (1, 8),
+        (3, 4),
+    ];
+
+    #[test]
+    fn test_lattice_spans_follow_the_path_not_its_bounds() {
+        let lattice = circle_r50().transformed(&skia_rs_core::Matrix::scale(0.1, 0.1));
+        let spans = lattice_spans(&lattice).unwrap();
+        let expected: Vec<LatticeSpan> = CIRCLE_ROW_SPANS
+            .iter()
+            .zip(0..)
+            .map(|(&(x, count), y)| LatticeSpan { x, y, count })
+            .collect();
+        assert_eq!(spans, expected);
+
+        // Even-odd ring: outer 10x10 square with a 6x6 hole.
+        let mut b = PathBuilder::with_fill_type(FillType::EvenOdd);
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 10.0));
+        b.add_rect(&skia_rs_core::Rect::new(2.0, 2.0, 8.0, 8.0));
+        let ring = b.build();
+        let spans = lattice_spans(&ring).unwrap();
+        assert_eq!(spans.len(), 2 + 6 * 2 + 2);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: 0,
+                y: 0,
+                count: 10
+            }
+        );
+        assert_eq!(
+            spans[2],
+            LatticeSpan {
+                x: 0,
+                y: 2,
+                count: 2
+            }
+        );
+        assert_eq!(
+            spans[3],
+            LatticeSpan {
+                x: 8,
+                y: 2,
+                count: 2
+            }
+        );
+
+        // The same contours under winding fill have no hole.
+        let mut solid = ring.clone();
+        solid.set_fill_type(FillType::Winding);
+        assert_eq!(lattice_spans(&solid).unwrap().len(), 10);
+
+        // An inverse fill is complemented within the path's bounds.
+        let mut inverse = ring;
+        inverse.set_fill_type(FillType::InverseEvenOdd);
+        let spans = lattice_spans(&inverse).unwrap();
+        assert_eq!(spans.len(), 6);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: 2,
+                y: 2,
+                count: 6
+            }
+        );
+
+        // Non-finite geometry and absurd row counts are refused.
+        assert!(lattice_spans(&hline(Scalar::NAN)).is_none());
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 1.0, 1.0e7));
+        assert!(lattice_spans(&b.build()).is_none());
+    }
+
+    #[test]
+    fn test_path_2d_stamps_only_inside_the_path() {
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(10.0, 10.0), unit_stamp()).unwrap();
+        let out = effect.apply(&circle_r50()).unwrap();
+
+        // 80 lattice centres lie inside the circle (100 inside its bounds).
+        let cells: i32 = CIRCLE_ROW_SPANS.iter().map(|&(_, count)| count).sum();
+        assert_eq!(cells, 80);
+        assert_eq!(out.contour_count(), 80);
+        // First stamp: row 0 starts at cell 3, centre (3.5, 0.5) -> (35, 5).
+        assert_eq!(out.points()[0], Point::new(35.0, 5.0));
+        assert_eq!(out.points()[2], Point::new(36.0, 6.0));
+        // The bounding box's corner cell is outside the circle: no stamp.
+        assert!(!out.contains(Point::new(5.5, 5.5)));
+        assert!(!out.contains(Point::new(95.5, 95.5)));
+        // A cell well inside is stamped at its centre.
+        assert!(out.contains(Point::new(45.5, 45.5)));
+        assert_eq!(out.bounds(), skia_rs_core::Rect::new(5.0, 5.0, 96.0, 96.0));
+    }
+
+    #[test]
+    fn test_line_2d_lines_only_inside_the_path() {
+        let effect = Line2DEffect::new(1.0, skia_rs_core::Matrix::scale(10.0, 10.0)).unwrap();
+        let out = effect.apply(&circle_r50()).unwrap();
+
+        // One line per lattice row, each as a 4-point rectangle.
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.point_count(), 40);
+        // Row 0 covers cells 3..7: from centre (3.5, 0.5) to (7.5, 0.5),
+        // i.e. (35, 5) -> (75, 5), 1 unit wide.
+        assert_eq!(
+            &out.points()[..4],
+            &[
+                Point::new(35.0, 5.5),
+                Point::new(75.0, 5.5),
+                Point::new(75.0, 4.5),
+                Point::new(35.0, 4.5),
+            ]
+        );
+        assert!(out.contains(Point::new(50.0, 5.0)));
+        // The old bounding-box hatching ran every line across the whole
+        // width (and 100 units beyond): nothing may reach the box corners.
+        assert!(!out.contains(Point::new(8.0, 5.0)));
+        assert!(!out.contains(Point::new(92.0, 95.0)));
+        assert_eq!(out.bounds(), skia_rs_core::Rect::new(5.0, 4.5, 105.0, 95.5));
+    }
+
+    #[test]
+    fn test_discrete_conic_follows_the_rational_curve() {
+        // A unit quarter circle as a conic of weight sqrt(2)/2. With no
+        // deviation every emitted point must lie on the circle; treating the
+        // conic as a plain quadratic bulged it out to radius 1.06.
+        let mut b = PathBuilder::new();
+        b.move_to(100.0, 0.0);
+        b.conic_to(100.0, 100.0, 0.0, 100.0, std::f32::consts::FRAC_1_SQRT_2);
+        let arc = b.build();
+
+        let effect = DiscreteEffect::new(10.0, 0.0, 3).unwrap();
+        let out = effect.apply(&arc).unwrap();
+        assert!(out.verb_count() > 10);
+        for p in out.points() {
+            let radius = p.x.hypot(p.y);
+            assert!((radius - 100.0).abs() < 0.01, "{p:?} has radius {radius}");
+        }
+        assert_eq!(out.last_point(), Some(Point::new(0.0, 100.0)));
     }
 
     #[test]

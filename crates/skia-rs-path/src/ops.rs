@@ -48,7 +48,7 @@ pub enum PathOp {
 ///
 /// # Returns
 /// The resulting path, or `None` if the operation fails (either path
-/// contains a non-finite coordinate).
+/// contains a non-finite coordinate or conic weight, or flattens to one).
 ///
 /// # Algorithm
 ///
@@ -72,7 +72,7 @@ pub fn op(path1: &Path, path2: &Path, op: PathOp) -> Option<Path> {
     if !is_finite_path(path1) || !is_finite_path(path2) {
         return None;
     }
-    Some(PathOps::new(path1, path2, op).compute())
+    PathOps::new(path1, path2, op).compute()
 }
 
 /// Simplify a path by resolving self-intersections and overlaps.
@@ -82,7 +82,8 @@ pub fn op(path1: &Path, path2: &Path, op: PathOp) -> Option<Path> {
 /// [`FillType::EvenOdd`] (or [`FillType::InverseEvenOdd`] for an inverse-filled
 /// input), like Skia's `Simplify`.
 ///
-/// Returns `None` if the path contains a non-finite coordinate.
+/// Returns `None` if the path contains a non-finite coordinate or conic
+/// weight, or flattens to a non-finite point.
 pub fn simplify(path: &Path) -> Option<Path> {
     if !is_finite_path(path) {
         return None;
@@ -93,7 +94,7 @@ pub fn simplify(path: &Path) -> Option<Path> {
         result.set_fill_type(result_fill_type(inverse));
         return Some(result);
     }
-    Some(region_to_path(&path_to_region(path), inverse))
+    Some(region_to_path(&path_to_region(path)?, inverse))
 }
 
 /// True if every point and conic weight of the path is finite.
@@ -165,7 +166,7 @@ impl<'a> PathOps<'a> {
         Self { path1, path2, op }
     }
 
-    fn compute(&self) -> Path {
+    fn compute(&self) -> Option<Path> {
         let fill1 = self.path1.fill_type();
         let fill2 = self.path2.fill_type();
 
@@ -174,7 +175,7 @@ impl<'a> PathOps<'a> {
         // inverse-filled. Everything else goes through the region pipeline.
         if !fill1.is_inverse() && !fill2.is_inverse() {
             if let Some(result) = self.compute_trivial(fill1, fill2) {
-                return result;
+                return Some(result);
             }
         }
 
@@ -229,10 +230,10 @@ impl<'a> PathOps<'a> {
         }
     }
 
-    fn compute_polygon_ops(&self) -> Path {
+    fn compute_polygon_ops(&self) -> Option<Path> {
         // Resolve each operand's fill rule into a clean region.
-        let region1 = path_to_region(self.path1);
-        let region2 = path_to_region(self.path2);
+        let region1 = path_to_region(self.path1)?;
+        let region2 = path_to_region(self.path2)?;
 
         let (op, inverse) = resolve_inverse(
             self.op,
@@ -250,7 +251,7 @@ impl<'a> PathOps<'a> {
             PathOp::Xor => region1.xor(&region2),
         };
 
-        region_to_path(&result, inverse)
+        Some(region_to_path(&result, inverse))
     }
 }
 
@@ -399,8 +400,19 @@ fn path_to_polygons(path: &Path, tolerance: Scalar) -> Vec<Polygon> {
 /// winding for [`FillType::Winding`] / [`FillType::InverseWinding`], even-odd
 /// for the even-odd types. The returned `MultiPolygon` is clean (its rings do
 /// not overlap), so later operations may evaluate it with either rule.
-fn path_to_region(path: &Path) -> MultiPolygon<f64> {
-    let rings: Vec<GeoPolygon<f64>> = path_to_polygons(path, OPS_FLATTEN_TOLERANCE)
+///
+/// Returns `None` if flattening produced a non-finite point. The sweep-line
+/// backend requires finite coordinates: it asserts on NaN in debug builds and
+/// silently collapses the geometry otherwise.
+fn path_to_region(path: &Path) -> Option<MultiPolygon<f64>> {
+    let polygons = path_to_polygons(path, OPS_FLATTEN_TOLERANCE);
+    if !polygons
+        .iter()
+        .all(|poly| poly.points.iter().all(Point::is_finite))
+    {
+        return None;
+    }
+    let rings: Vec<GeoPolygon<f64>> = polygons
         .iter()
         .map(|poly| {
             let coords: Vec<Coord<f64>> = poly
@@ -422,7 +434,7 @@ fn path_to_region(path: &Path) -> MultiPolygon<f64> {
 
     // A union with the empty set under the path's fill rule resolves
     // self-intersections and overlapping contours into a clean region.
-    MultiPolygon(rings).union_with_fill_rule(&MultiPolygon::<f64>(Vec::new()), fill_rule)
+    Some(MultiPolygon(rings).union_with_fill_rule(&MultiPolygon::<f64>(Vec::new()), fill_rule))
 }
 
 /// Convert a `geo` ring back into path points, dropping the duplicated
@@ -852,6 +864,52 @@ mod tests {
                 assert!(op(&quad, &square, kind).is_none());
                 assert!(op(&square, &quad, kind).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn test_conic_with_huge_weight_is_resolved_not_poisoned() {
+        // A finite weight this large used to flatten to inf/NaN points, which
+        // the sweep-line backend asserts on (debug) or collapses (release).
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.conic_to(10.0, 0.0, 10.0, 10.0, 1.0e38);
+        b.close();
+        let wedge = b.build();
+        assert_eq!(wedge.verbs()[1], crate::Verb::Conic);
+
+        // The curve hugs its control polygon: the triangle (0,0) (10,0) (10,10).
+        let simplified = simplify(&wedge).expect("finite geometry simplifies");
+        assert!(simplified.points().iter().all(Point::is_finite));
+        assert!(simplified.contains(Point::new(8.0, 2.0)));
+        assert!(simplified.contains(Point::new(9.5, 0.5)));
+        assert!(!simplified.contains(Point::new(2.0, 8.0)));
+
+        let square = rect_path(5.0, -5.0, 10.0);
+        let clipped = op(&wedge, &square, PathOp::Intersect).expect("op succeeds");
+        assert!(clipped.contains(Point::new(8.0, 2.0)));
+        assert!(!clipped.contains(Point::new(3.0, 1.0)));
+        assert!(!clipped.contains(Point::new(12.0, 2.0)));
+    }
+
+    #[test]
+    fn test_region_is_refused_for_non_finite_flattened_points() {
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(10.0, 0.0);
+        b.line_to(10.0, 10.0);
+        b.close();
+        let triangle = b.build();
+        assert_eq!(path_to_region(&triangle).map(|r| r.0.len()), Some(1));
+
+        // `op`/`simplify` screen the path's own points first; the region
+        // builder must independently refuse whatever flattening hands it.
+        for bad in [Scalar::NAN, Scalar::INFINITY, Scalar::NEG_INFINITY] {
+            let mut poisoned = triangle.clone();
+            poisoned.points[1] = Point::new(bad, 0.0);
+            assert!(path_to_region(&poisoned).is_none());
+            assert!(simplify(&poisoned).is_none());
+            assert!(op(&triangle, &poisoned, PathOp::Union).is_none());
         }
     }
 

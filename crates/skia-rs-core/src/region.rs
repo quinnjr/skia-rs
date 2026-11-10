@@ -33,8 +33,15 @@ pub enum RegionOp {
 /// Corresponds to Skia's `SkRegion`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Region {
-    /// The rectangles composing this region (in scanline order).
+    /// The rectangles composing this region, in canonical scanline order:
+    /// grouped into horizontal bands (every rect of a band shares its top and
+    /// bottom), bands sorted by y and disjoint, rects within a band sorted by
+    /// x and disjoint. Every rect is non-empty.
     rects: Vec<IRect>,
+    /// Cached bounding box of `rects` (plain min/max of their edges;
+    /// `IRect::empty()` for an empty region). Kept in sync by every mutator,
+    /// so it never affects equality beyond what `rects` already decides.
+    bounds: IRect,
 }
 
 impl Region {
@@ -42,7 +49,10 @@ impl Region {
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self { rects: Vec::new() }
+        Self {
+            rects: Vec::new(),
+            bounds: IRect::empty(),
+        }
     }
 
     /// Create a region from a single rectangle.
@@ -51,7 +61,51 @@ impl Region {
         if rect.is_empty() {
             return Self::new();
         }
-        Self { rects: vec![rect] }
+        Self {
+            rects: vec![rect],
+            bounds: rect,
+        }
+    }
+
+    /// Create a region covering the union of `rects`.
+    ///
+    /// Empty rectangles are ignored; the rest may overlap and come in any
+    /// order. Corresponds to Skia's `SkRegion::setRects`.
+    ///
+    /// The rectangles are canonicalized in a single pass, so this is the
+    /// efficient way to build a region from many spans (for example one or
+    /// more per scanline): repeated [`Region::op_rect`] unions re-canonicalize
+    /// the whole region on every call.
+    #[must_use]
+    pub fn from_rects(rects: &[IRect]) -> Self {
+        Self::from_canonical(canonicalize_rects(rects))
+    }
+
+    /// Wrap rectangles that are already in canonical scanline order.
+    fn from_canonical(rects: Vec<IRect>) -> Self {
+        let bounds = bounds_of(&rects);
+        Self { rects, bounds }
+    }
+
+    /// Replace the rectangles (already in canonical scanline order) and
+    /// refresh the cached bounds.
+    fn set_canonical(&mut self, rects: Vec<IRect>) {
+        self.bounds = bounds_of(&rects);
+        self.rects = rects;
+    }
+
+    /// The band (run of rects sharing one top/bottom) starting at `start`.
+    fn band_from(&self, start: usize) -> Option<&[IRect]> {
+        let tail = self.rects.get(start..)?;
+        let top = tail.first()?.top;
+        let len = tail.partition_point(|r| r.top == top);
+        Some(&tail[..len])
+    }
+
+    /// Index of the first rect of the first band whose bottom is below `y`
+    /// (that is, the band containing `y`, or else the next band down).
+    fn first_band_below(&self, y: i32) -> usize {
+        self.rects.partition_point(|r| r.bottom <= y)
     }
 
     /// Create a region from a floating-point rectangle (rounds outward).
@@ -82,17 +136,16 @@ impl Region {
     }
 
     /// Returns the bounding rectangle of this region.
+    ///
+    /// The edges are the plain minimum/maximum over the region's rectangles
+    /// (cached, so this is O(1)). A region whose extent exceeds `i32::MAX`
+    /// therefore has bounds that [`IRect::is_empty`] reports as empty (such a
+    /// span does not fit in an `i32`), while [`IRect::contains`] on them
+    /// stays exact.
     #[inline]
     #[must_use]
-    pub fn bounds(&self) -> IRect {
-        if self.rects.is_empty() {
-            return IRect::empty();
-        }
-        let mut bounds = self.rects[0];
-        for rect in &self.rects[1..] {
-            bounds = bounds.union(rect);
-        }
-        bounds
+    pub const fn bounds(&self) -> IRect {
+        self.bounds
     }
 
     /// Returns the number of rectangles in the region.
@@ -118,6 +171,7 @@ impl Region {
     /// Clear the region to empty.
     pub fn set_empty(&mut self) {
         self.rects.clear();
+        self.bounds = IRect::empty();
     }
 
     /// Set the region to a single rectangle.
@@ -128,27 +182,33 @@ impl Region {
         }
         self.rects.clear();
         self.rects.push(rect);
+        self.bounds = rect;
         true
     }
 
     /// Set the region to another region.
     pub fn set_region(&mut self, other: &Self) -> bool {
         self.rects.clone_from(&other.rects);
+        self.bounds = other.bounds;
         !self.is_empty()
     }
 
     /// Returns true if the point is contained in the region.
     #[must_use]
     pub fn contains(&self, x: i32, y: i32) -> bool {
-        if !self.bounds().contains(x, y) {
+        if !self.bounds.contains(x, y) {
             return false;
         }
-        for rect in &self.rects {
-            if rect.contains(x, y) {
-                return true;
-            }
+        // Binary search for the band containing `y`, then for the rect of
+        // that band containing `x`.
+        let Some(band) = self.band_from(self.first_band_below(y)) else {
+            return false;
+        };
+        if band[0].top > y {
+            return false;
         }
-        false
+        let i = band.partition_point(|r| r.right <= x);
+        band.get(i).is_some_and(|r| r.left <= x)
     }
 
     /// Returns true if the rectangle is completely contained in the region.
@@ -156,84 +216,54 @@ impl Region {
     pub fn contains_rect(&self, rect: &IRect) -> bool {
         // Matches `SkRegion::contains(const SkIRect&)`: an empty rect is
         // never contained.
-        if rect.is_empty() {
-            return false;
-        }
-        if self.is_empty() {
+        if rect.is_empty() || self.is_empty() {
             return false;
         }
 
-        // Quick bounds check
-        let bounds = self.bounds();
-        if let Some(intersection) = bounds.intersect(rect) {
-            if intersection != *rect {
-                return false;
-            }
-        } else {
+        // Quick bounds check (edge comparisons: the bounds of a wide region
+        // may span more than `i32::MAX`).
+        let bounds = self.bounds;
+        if rect.left < bounds.left
+            || rect.top < bounds.top
+            || rect.right > bounds.right
+            || rect.bottom > bounds.bottom
+        {
             return false;
         }
 
-        // For a single rectangle, simple containment check
-        if self.is_rect() {
-            return true;
-        }
-
-        // For complex regions: verify each y-band of the query rect is
-        // x-covered by the union of region rects active in that band.
-        let query_top = rect.top;
-        let query_bottom = rect.bottom;
-
-        // Collect y-edges from region rects that overlap the query range
-        let mut y_edges: Vec<i32> = vec![query_top, query_bottom];
-        for r in &self.rects {
-            if r.top < query_bottom && r.bottom > query_top {
-                if r.top > query_top && r.top < query_bottom {
-                    y_edges.push(r.top);
-                }
-                if r.bottom > query_top && r.bottom < query_bottom {
-                    y_edges.push(r.bottom);
-                }
-            }
-        }
-        y_edges.sort_unstable();
-        y_edges.dedup();
-
-        // Process each y-band
-        let mut x_intervals: Vec<(i32, i32)> = Vec::with_capacity(self.rects.len());
-        for window in y_edges.windows(2) {
-            let band_top = window[0];
-            let band_bottom = window[1];
-
-            x_intervals.clear();
-            x_intervals.extend(
-                self.rects
-                    .iter()
-                    .filter(|r| r.top <= band_top && r.bottom >= band_bottom)
-                    .map(|r| (r.left, r.right)),
-            );
-
-            if x_intervals.is_empty() {
+        // Walk the bands overlapping the query top to bottom: they must be
+        // contiguous in y and each must cover the query's whole x-range.
+        let mut y = rect.top;
+        let mut idx = self.first_band_below(y);
+        loop {
+            let Some(band) = self.band_from(idx) else {
                 return false;
+            };
+            if band[0].top > y {
+                return false; // vertical gap
             }
 
-            x_intervals.sort_unstable_by_key(|&(l, _)| l);
+            let mut covered = rect.left;
+            let mut i = band.partition_point(|r| r.right <= covered);
+            while covered < rect.right {
+                match band.get(i) {
+                    // Adjacent rects only occur where merging them would
+                    // exceed `i32::MAX`; together they still cover the range.
+                    Some(r) if r.left <= covered => {
+                        covered = r.right;
+                        i += 1;
+                    }
+                    _ => return false, // horizontal gap
+                }
+            }
 
-            let mut covered_right = rect.left;
-            for (l, r) in x_intervals.iter().copied() {
-                if l > covered_right {
-                    return false; // Gap in coverage
-                }
-                covered_right = covered_right.max(r);
-                if covered_right >= rect.right {
-                    break;
-                }
+            let bottom = band[0].bottom;
+            if bottom >= rect.bottom {
+                return true;
             }
-            if covered_right < rect.right {
-                return false;
-            }
+            y = bottom;
+            idx += band.len();
         }
-
-        true
     }
 
     /// Returns true if this region intersects with a rectangle.
@@ -242,13 +272,21 @@ impl Region {
         if self.is_empty() || rect.is_empty() {
             return false;
         }
-        if self.bounds().intersect(rect).is_none() {
+        if !edges_overlap(&self.bounds, rect) {
             return false;
         }
-        for r in &self.rects {
-            if r.intersect(rect).is_some() {
+        // Only the bands overlapping the query's y-range are visited, and
+        // within each the candidate rect is found by binary search.
+        let mut idx = self.first_band_below(rect.top);
+        while let Some(band) = self.band_from(idx) {
+            if band[0].top >= rect.bottom {
+                break;
+            }
+            let i = band.partition_point(|r| r.right <= rect.left);
+            if band.get(i).is_some_and(|r| r.left < rect.right) {
                 return true;
             }
+            idx += band.len();
         }
         false
     }
@@ -259,27 +297,43 @@ impl Region {
         if self.is_empty() || other.is_empty() {
             return false;
         }
-        if self.bounds().intersect(&other.bounds()).is_none() {
+        if !edges_overlap(&self.bounds, &other.bounds) {
             return false;
         }
-        for r1 in &self.rects {
-            for r2 in &other.rects {
-                if r1.intersect(r2).is_some() {
-                    return true;
-                }
-            }
-        }
-        false
+        // Probe the smaller region's rects against the larger one's bands.
+        let (probe, target) = if self.rects.len() <= other.rects.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        probe.rects.iter().any(|r| target.intersects_rect(r))
     }
 
     /// Translate the region by (dx, dy).
     pub fn translate(&mut self, dx: i32, dy: i32) {
+        if self.rects.is_empty() {
+            return;
+        }
         for rect in &mut self.rects {
             *rect = rect.offset(dx, dy);
         }
-        // `offset` saturates, so rects pushed against the `i32` limits can
-        // collapse; drop them to keep the "no empty rects" invariant.
-        self.rects.retain(|r| !r.is_empty());
+        let fits =
+            |edge: i32, delta: i32| i32::try_from(i64::from(edge) + i64::from(delta)).is_ok();
+        let bounds = self.bounds;
+        if fits(bounds.left, dx)
+            && fits(bounds.right, dx)
+            && fits(bounds.top, dy)
+            && fits(bounds.bottom, dy)
+        {
+            // A plain shift keeps the canonical order.
+            self.bounds = bounds.offset(dx, dy);
+        } else {
+            // `offset` saturated: rects pushed against the `i32` limits can
+            // collapse (and are dropped) or become mergeable with their
+            // neighbours, so restore the canonical form.
+            let rects = canonicalize_rects(&self.rects);
+            self.set_canonical(rects);
+        }
     }
 
     /// Returns a translated copy of this region.
@@ -321,7 +375,7 @@ impl Region {
         }
 
         // Quick bounds check
-        if self.bounds().intersect(&other.bounds()).is_none() {
+        if !edges_overlap(&self.bounds, &other.bounds) {
             self.set_empty();
             return false;
         }
@@ -337,7 +391,7 @@ impl Region {
 
         // Canonicalize to strict scanline form so PartialEq, is_rect(),
         // rect_count() and iteration order match SkRegion semantics.
-        self.rects = canonicalize_rects(&result_rects);
+        self.set_canonical(canonicalize_rects(&result_rects));
         !self.is_empty()
     }
 
@@ -356,7 +410,7 @@ impl Region {
         let mut all_rects = std::mem::take(&mut self.rects);
         all_rects.extend(other.rects.iter().copied());
 
-        self.rects = canonicalize_rects(&all_rects);
+        self.set_canonical(canonicalize_rects(&all_rects));
         !self.is_empty()
     }
 
@@ -381,7 +435,7 @@ impl Region {
         }
 
         // Quick bounds check
-        if self.bounds().intersect(&other.bounds()).is_none() {
+        if !edges_overlap(&self.bounds, &other.bounds) {
             return !self.is_empty();
         }
 
@@ -401,9 +455,43 @@ impl Region {
 
         // Canonicalize to strict scanline form so PartialEq, is_rect(),
         // rect_count() and iteration order match SkRegion semantics.
-        self.rects = canonicalize_rects(&result_rects);
+        self.set_canonical(canonicalize_rects(&result_rects));
         !self.is_empty()
     }
+}
+
+/// Bounding box of a rect list: the plain minimum/maximum of the edges, or
+/// `IRect::empty()` for an empty list.
+///
+/// Not [`IRect::union`]: that discards an operand whose span exceeds
+/// `i32::MAX`, which the running bounds of a wide region can do.
+fn bounds_of(rects: &[IRect]) -> IRect {
+    let Some((first, rest)) = rects.split_first() else {
+        return IRect::empty();
+    };
+    let mut bounds = *first;
+    for rect in rest {
+        bounds.left = bounds.left.min(rect.left);
+        bounds.top = bounds.top.min(rect.top);
+        bounds.right = bounds.right.max(rect.right);
+        bounds.bottom = bounds.bottom.max(rect.bottom);
+    }
+    bounds
+}
+
+/// True if two rectangles overlap, judged by their edges alone.
+///
+/// Unlike [`IRect::intersect`], this stays correct for region bounds whose
+/// span exceeds `i32::MAX` (which [`IRect::is_empty`] reports as empty).
+const fn edges_overlap(a: &IRect, b: &IRect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// True if `[start, end)` has a positive length that fits in an `i32`, i.e.
+/// it can be one side of a rectangle [`IRect::is_empty`] accepts.
+const fn span_fits(start: i32, end: i32) -> bool {
+    let len = end as i64 - start as i64;
+    len > 0 && len <= i32::MAX as i64
 }
 
 /// Subtract rect2 from rect1, returning the resulting fragments.
@@ -470,45 +558,57 @@ type Band = (i32, i32, Vec<(i32, i32)>);
 /// 3. Attempt to extend the previous output band downward when the current
 ///    band has an identical x-interval list, eliminating redundant splits.
 ///
-/// The result is equivalent to Skia's canonical `SkRegion` scanline format.
+/// The result is equivalent to Skia's canonical `SkRegion` scanline format,
+/// with one exception: intervals and bands are never merged into a rectangle
+/// whose width or height would exceed `i32::MAX`. [`IRect::is_empty`] reports
+/// such a rectangle as empty, so it would be dropped by the next operation;
+/// the coverage is kept as adjacent rectangles instead.
 fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
-    if input.is_empty() {
+    // Sweep top to bottom over the non-empty rects, keeping only the rects
+    // that span the current band in `active`. For spans that are already
+    // y-sorted and x-disjoint the active set stays as small as one scanline,
+    // so the whole pass is O(n log n).
+    let mut pending: Vec<IRect> = input.iter().copied().filter(|r| !r.is_empty()).collect();
+    if pending.is_empty() {
         return Vec::new();
     }
+    pending.sort_by_key(|r| r.top);
 
-    // Collect all unique y-edges, skipping empty rects.
-    let mut y_edges: Vec<i32> = Vec::with_capacity(input.len() * 2);
-    for r in input {
-        if r.is_empty() {
-            continue;
-        }
+    // Collect all unique y-edges.
+    let mut y_edges: Vec<i32> = Vec::with_capacity(pending.len() * 2);
+    for r in &pending {
         y_edges.push(r.top);
         y_edges.push(r.bottom);
-    }
-    if y_edges.is_empty() {
-        return Vec::new();
     }
     y_edges.sort_unstable();
     y_edges.dedup();
 
-    let mut result: Vec<IRect> = Vec::new();
+    let mut result: Vec<IRect> = Vec::with_capacity(pending.len());
     let mut prev_band: Option<Band> = None;
 
     // Reusable buffers - allocate once, clear per-band.
-    let mut intervals: Vec<(i32, i32)> = Vec::with_capacity(input.len());
-    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(input.len());
+    let mut active: Vec<IRect> = Vec::new();
+    let mut next_pending = 0;
+    let mut intervals: Vec<(i32, i32)> = Vec::new();
+    let mut merged: Vec<(i32, i32)> = Vec::new();
 
     for window in y_edges.windows(2) {
         let band_top = window[0];
         let band_bottom = window[1];
 
+        // Every rect edge is a band edge, so a rect that starts at or above
+        // `band_top` and ends below it spans the whole band.
+        active.retain(|r| r.bottom > band_top);
+        while let Some(r) = pending.get(next_pending) {
+            if r.top > band_top {
+                break;
+            }
+            active.push(*r);
+            next_pending += 1;
+        }
+
         intervals.clear();
-        intervals.extend(
-            input
-                .iter()
-                .filter(|r| !r.is_empty() && r.top <= band_top && r.bottom >= band_bottom)
-                .map(|r| (r.left, r.right)),
-        );
+        intervals.extend(active.iter().map(|r| (r.left, r.right)));
 
         if intervals.is_empty() {
             if let Some((top, bottom, ints)) = prev_band.take() {
@@ -525,7 +625,15 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
         for &(l, r) in &intervals[1..] {
             if l <= cur.1 {
                 if r > cur.1 {
-                    cur.1 = r;
+                    if span_fits(cur.0, r) {
+                        cur.1 = r;
+                    } else {
+                        // Merging would exceed `i32::MAX`: keep the part
+                        // beyond the current interval as its own interval.
+                        let split = cur.1;
+                        merged.push(cur);
+                        cur = (split, r);
+                    }
                 }
             } else {
                 merged.push(cur);
@@ -537,7 +645,9 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
         // Try to extend the previous band downward when x-intervals match.
         match prev_band.take() {
             Some((prev_top, prev_bottom, ref prev_intervals))
-                if prev_bottom == band_top && prev_intervals == &merged =>
+                if prev_bottom == band_top
+                    && prev_intervals == &merged
+                    && span_fits(prev_top, band_bottom) =>
             {
                 prev_band = Some((prev_top, band_bottom, std::mem::take(&mut merged)));
             }
@@ -604,6 +714,240 @@ impl<'a> IntoIterator for &'a Region {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point-by-point reference for the region covered by `rects`.
+    fn brute_contains(rects: &[IRect], x: i32, y: i32) -> bool {
+        rects.iter().any(|r| r.contains(x, y))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_from_rects_equals_repeated_union(
+            raw in proptest::collection::vec((-20i32..20, -20i32..20, 0i32..12, 0i32..12), 0..12),
+            query in (-22i32..30, -22i32..30, 0i32..10, 0i32..10),
+        ) {
+            let rects: Vec<IRect> = raw
+                .iter()
+                .map(|&(x, y, w, h)| IRect::from_xywh(x, y, w, h))
+                .collect();
+            let built = Region::from_rects(&rects);
+
+            let mut unioned = Region::new();
+            for r in &rects {
+                unioned.op_rect(*r, RegionOp::Union);
+            }
+            proptest::prop_assert_eq!(&built, &unioned);
+            proptest::prop_assert_eq!(built.bounds(), unioned.bounds());
+
+            // Queries agree with a brute-force evaluation of the input rects.
+            let mut covered = 0;
+            for y in -22..34 {
+                for x in -22..34 {
+                    let expected = brute_contains(&rects, x, y);
+                    covered += i32::from(expected);
+                    proptest::prop_assert_eq!(built.contains(x, y), expected, "({}, {})", x, y);
+                }
+            }
+            proptest::prop_assert_eq!(built.is_empty(), covered == 0);
+
+            let q = IRect::from_xywh(query.0, query.1, query.2, query.3);
+            let mut all = !q.is_empty();
+            let mut any = false;
+            for y in q.top..q.bottom {
+                for x in q.left..q.right {
+                    let inside = brute_contains(&rects, x, y);
+                    all &= inside;
+                    any |= inside;
+                }
+            }
+            proptest::prop_assert_eq!(built.contains_rect(&q), all, "contains_rect {:?}", q);
+            proptest::prop_assert_eq!(built.intersects_rect(&q), any, "intersects_rect {:?}", q);
+            proptest::prop_assert_eq!(
+                built.intersects_region(&Region::from_rect(q)),
+                any,
+                "intersects_region {:?}",
+                q
+            );
+        }
+    }
+
+    #[test]
+    fn test_from_rects_canonicalizes_and_ignores_empty_rects() {
+        assert!(Region::from_rects(&[]).is_empty());
+        assert_eq!(Region::from_rects(&[]), Region::new());
+        assert!(Region::from_rects(&[IRect::new(5, 5, 5, 9), IRect::empty()]).is_empty());
+
+        // Unsorted, overlapping and adjacent input collapses to one rect.
+        let region = Region::from_rects(&[
+            IRect::new(10, 10, 20, 20),
+            IRect::new(0, 0, 20, 10),
+            IRect::new(3, 3, 3, 30),
+            IRect::new(0, 10, 12, 20),
+        ]);
+        assert_eq!(region.rects(), &[IRect::new(0, 0, 20, 20)]);
+        assert_eq!(region.bounds(), IRect::new(0, 0, 20, 20));
+
+        // Two spans per scanline stay two columns after band merging.
+        let spans: Vec<IRect> = (0..10)
+            .flat_map(|y| [IRect::new(0, y, 4, y + 1), IRect::new(8, y, 12, y + 1)])
+            .collect();
+        let columns = Region::from_rects(&spans);
+        assert_eq!(
+            columns.rects(),
+            &[IRect::new(0, 0, 4, 10), IRect::new(8, 0, 12, 10)]
+        );
+        assert_eq!(columns.bounds(), IRect::new(0, 0, 12, 10));
+    }
+
+    #[test]
+    fn test_cached_bounds_follow_every_mutator() {
+        let mut region = Region::from_rect(IRect::new(0, 0, 10, 10));
+        region.op_rect(IRect::new(20, 20, 30, 30), RegionOp::Union);
+        assert_eq!(region.bounds(), IRect::new(0, 0, 30, 30));
+        region.translate(5, -5);
+        assert_eq!(region.bounds(), IRect::new(5, -5, 35, 25));
+        assert!(region.contains(6, -4));
+        region.op_rect(IRect::new(0, 0, 100, 100), RegionOp::Difference);
+        assert_eq!(region.bounds(), IRect::new(5, -5, 15, 0));
+        region.op_rect(IRect::new(40, 40, 50, 50), RegionOp::Xor);
+        assert_eq!(region.bounds(), IRect::new(5, -5, 50, 50));
+        region.op_rect(IRect::new(0, 0, 45, 45), RegionOp::ReverseDifference);
+        assert_eq!(region.bounds(), IRect::new(0, 0, 45, 45));
+        region.op_rect(IRect::new(30, 30, 60, 60), RegionOp::Intersect);
+        assert_eq!(region.bounds(), IRect::new(30, 30, 45, 45));
+        assert_eq!(region.rect_count(), 2);
+
+        let mut copy = Region::new();
+        copy.set_region(&region);
+        assert_eq!(copy.bounds(), region.bounds());
+        assert_eq!(copy, region);
+        copy.set_rect(IRect::new(1, 2, 3, 4));
+        assert_eq!(copy.bounds(), IRect::new(1, 2, 3, 4));
+        copy.set_empty();
+        assert_eq!(copy.bounds(), IRect::empty());
+        assert_eq!(copy, Region::default());
+
+        // A saturating translate drops collapsed rects and keeps the bounds exact.
+        let mut edge = Region::from_rects(&[
+            IRect::new(0, 0, 10, 10),
+            IRect::new(i32::MAX - 5, 20, i32::MAX, 30),
+        ]);
+        edge.translate(10, 0);
+        assert_eq!(edge.rects(), &[IRect::new(10, 0, 20, 10)]);
+        assert_eq!(edge.bounds(), IRect::new(10, 0, 20, 10));
+        // Translating an empty region leaves it equal to a new one.
+        let mut empty = Region::new();
+        empty.translate(7, 7);
+        assert_eq!(empty, Region::new());
+    }
+
+    #[test]
+    fn test_scanline_region_build_and_queries_are_fast() {
+        // One span per row with a different extent on every row, so no two
+        // bands merge: 2000 bands. Then 100 000 point queries.
+        let rows = 2000;
+        let spans: Vec<IRect> = (0..rows)
+            .map(|y| IRect::new(y % 7, y, 500 + (y % 13), y + 1))
+            .collect();
+
+        let start = std::time::Instant::now();
+        let region = Region::from_rects(&spans);
+        assert_eq!(region.rect_count(), 2000);
+        assert_eq!(region.bounds(), IRect::new(0, 0, 512, rows));
+
+        let mut hits = 0u32;
+        let mut expected_hits = 0u32;
+        for i in 0..100_000i32 {
+            let x = (i * 37) % 600;
+            let y = (i * 101) % (rows + 100);
+            let expected = y < rows && x >= y % 7 && x < 500 + (y % 13);
+            expected_hits += u32::from(expected);
+            hits += u32::from(region.contains(x, y));
+        }
+        assert_eq!(hits, expected_hits);
+        assert!(hits > 50_000, "most probes land inside: {hits}");
+        assert!(region.contains_rect(&IRect::new(6, 0, 500, rows)));
+        assert!(!region.contains_rect(&IRect::new(5, 0, 500, rows)));
+        assert!(region.intersects_rect(&IRect::new(505, 0, 600, rows)));
+        assert!(!region.intersects_rect(&IRect::new(512, 0, 600, rows)));
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "region build + queries took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_wide_region_bounds_cover_every_rect() {
+        // Three valid rects whose combined extent exceeds i32::MAX.
+        let mut region = Region::from_rect(IRect::new(i32::MIN, 0, i32::MIN + 10, 10));
+        region.op_rect(IRect::new(0, 0, 10, 10), RegionOp::Union);
+        region.op_rect(IRect::new(i32::MAX - 10, 0, i32::MAX, 10), RegionOp::Union);
+
+        assert_eq!(region.rect_count(), 3);
+        assert_eq!(region.bounds(), IRect::new(i32::MIN, 0, i32::MAX, 10));
+        assert!(region.contains(5, 5));
+        assert!(region.contains(i32::MIN + 5, 5));
+        assert!(region.contains(i32::MAX - 5, 5));
+        assert!(region.intersects_rect(&IRect::new(0, 0, 10, 10)));
+        assert!(region.contains_rect(&IRect::new(2, 2, 8, 8)));
+        assert!(region.intersects_region(&Region::from_rect(IRect::new(5, 5, 20, 20))));
+
+        // Intersecting must keep the middle rect instead of emptying the region.
+        let mut clipped = region.clone();
+        assert!(clipped.op_rect(IRect::new(0, 0, 10, 10), RegionOp::Intersect));
+        assert_eq!(clipped.rects(), &[IRect::new(0, 0, 10, 10)]);
+
+        // Subtracting must reach the middle rect too.
+        let mut cut = region;
+        cut.op_rect(IRect::new(0, 0, 10, 10), RegionOp::Difference);
+        assert_eq!(cut.rect_count(), 2);
+        assert!(!cut.contains(5, 5));
+    }
+
+    #[test]
+    fn test_wide_region_adjacent_rects_keep_their_coverage() {
+        // Adjacent intervals whose merged span would exceed i32::MAX stay as
+        // two valid rects rather than one rect `is_empty()` rejects.
+        let mut region = Region::from_rect(IRect::new(i32::MIN + 1, 0, 0, 10));
+        region.op_rect(IRect::new(0, 0, i32::MAX, 10), RegionOp::Union);
+        assert_eq!(
+            region.rects(),
+            &[
+                IRect::new(i32::MIN + 1, 0, 0, 10),
+                IRect::new(0, 0, i32::MAX, 10)
+            ]
+        );
+
+        // A later op re-canonicalizes: the coverage must survive it.
+        region.op_rect(IRect::new(0, 20, 5, 25), RegionOp::Union);
+        assert_eq!(region.rect_count(), 3);
+        assert!(region.rects().iter().all(|r| !r.is_empty()));
+        assert!(region.contains(-5, 5));
+        assert!(region.contains(5, 5));
+        assert!(region.contains(i32::MAX - 1, 9));
+        assert!(region.contains(2, 22));
+
+        // Overlapping (not just adjacent) intervals split without overlap.
+        let mut overlap = Region::from_rect(IRect::new(-2_000_000_000, 0, 100, 10));
+        overlap.op_rect(IRect::new(-100, 0, 2_000_000_000, 10), RegionOp::Union);
+        assert_eq!(
+            overlap.rects(),
+            &[
+                IRect::new(-2_000_000_000, 0, 100, 10),
+                IRect::new(100, 0, 2_000_000_000, 10)
+            ]
+        );
+
+        // The same holds vertically: bands are not merged past i32::MAX.
+        let mut tall = Region::from_rect(IRect::new(0, i32::MIN + 1, 10, 0));
+        tall.op_rect(IRect::new(0, 0, 10, i32::MAX), RegionOp::Union);
+        assert_eq!(tall.rect_count(), 2);
+        tall.op_rect(IRect::new(20, 0, 25, 5), RegionOp::Union);
+        assert!(tall.contains(5, -5));
+        assert!(tall.contains(5, i32::MAX - 1));
+    }
 
     #[test]
     fn test_empty_region() {

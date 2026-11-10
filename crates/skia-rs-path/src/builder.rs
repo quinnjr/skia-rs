@@ -84,6 +84,12 @@ impl PathBuilder {
     }
 
     /// Conic curve (weighted quadratic).
+    ///
+    /// The weight is sanitized like `SkPathBuilder::conicTo`, so a stored
+    /// conic always has a finite, positive weight other than 1:
+    /// - `w <= 0` or NaN: a line to `(x2, y2)`;
+    /// - infinite `w`: lines to `(x1, y1)` and `(x2, y2)` (the curve's limit);
+    /// - `w == 1`: the equivalent quadratic.
     #[inline]
     pub fn conic_to(
         &mut self,
@@ -93,6 +99,19 @@ impl PathBuilder {
         y2: Scalar,
         w: Scalar,
     ) -> &mut Self {
+        if w.is_nan() || w <= 0.0 {
+            return self.line_to(x2, y2);
+        }
+        if w.is_infinite() {
+            return self.line_to(x1, y1).line_to(x2, y2);
+        }
+        #[allow(
+            clippy::float_cmp,
+            reason = "exact comparison mirrors upstream SkPathBuilder::conicTo: only a weight of exactly 1 is a quadratic"
+        )]
+        if w == 1.0 {
+            return self.quad_to(x1, y1, x2, y2);
+        }
         self.ensure_move();
         self.path.verbs.push(Verb::Conic);
         self.path.points.push(Point::new(x1, y1));
@@ -674,6 +693,41 @@ fn angle_between(ux: Scalar, uy: Scalar, vx: Scalar, vy: Scalar) -> Scalar {
 mod tests {
     use super::*;
     use crate::Verb;
+
+    #[test]
+    fn test_conic_to_sanitizes_weight() {
+        // Ported from SkPathBuilder::conicTo.
+        let build = |w: Scalar| {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 0.0).conic_to(10.0, 0.0, 10.0, 10.0, w);
+            b.build()
+        };
+        let ctrl = Point::new(10.0, 0.0);
+        let end = Point::new(10.0, 10.0);
+
+        for w in [0.0, -1.0, Scalar::NAN, Scalar::NEG_INFINITY] {
+            let path = build(w);
+            assert_eq!(path.verbs(), &[Verb::Move, Verb::Line], "w = {w}");
+            assert_eq!(path.points()[1], end);
+            assert!(path.conic_weights.is_empty());
+        }
+
+        let path = build(Scalar::INFINITY);
+        assert_eq!(path.verbs(), &[Verb::Move, Verb::Line, Verb::Line]);
+        assert_eq!(&path.points()[1..], &[ctrl, end]);
+        assert!(path.conic_weights.is_empty());
+
+        let path = build(1.0);
+        assert_eq!(path.verbs(), &[Verb::Move, Verb::Quad]);
+        assert_eq!(&path.points()[1..], &[ctrl, end]);
+        assert!(path.conic_weights.is_empty());
+
+        for w in [0.5, 2.0, 1.0e38] {
+            let path = build(w);
+            assert_eq!(path.verbs(), &[Verb::Move, Verb::Conic], "w = {w}");
+            assert_eq!(path.conic_weights.as_slice(), &[w]);
+        }
+    }
 
     #[test]
     fn test_line_after_close_injects_move() {
