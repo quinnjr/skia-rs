@@ -385,6 +385,9 @@ pub struct PictureRecorder {
     commands: Vec<DrawCommand>,
     cull_rect: Rect,
     is_recording: bool,
+    /// Save count implied by the recorded commands (starts at 1), tracked
+    /// incrementally so `save`/`restore` do not rescan the command list.
+    save_count: usize,
 }
 
 impl Default for PictureRecorder {
@@ -401,6 +404,7 @@ impl PictureRecorder {
             commands: Vec::new(),
             cull_rect: Rect::EMPTY,
             is_recording: false,
+            save_count: 1,
         }
     }
 
@@ -409,6 +413,7 @@ impl PictureRecorder {
         self.commands.clear();
         self.cull_rect = cull_rect;
         self.is_recording = true;
+        self.save_count = 1;
         // Safety: we're returning a reference that allows recording
         unsafe { &mut *std::ptr::from_mut(self).cast::<RecordingCanvas>() }
     }
@@ -445,16 +450,8 @@ impl RecordingCanvas {
     ///
     /// Mirrors `SkCanvas::getSaveCount`: starts at 1, +1 per Save/SaveLayer,
     /// -1 per Restore (never below 1).
-    fn save_count(&self) -> usize {
-        let mut count = 1usize;
-        for cmd in &self.inner.commands {
-            match cmd {
-                DrawCommand::Save | DrawCommand::SaveLayer { .. } => count += 1,
-                DrawCommand::Restore => count = count.saturating_sub(1).max(1),
-                _ => {}
-            }
-        }
-        count
+    const fn save_count(&self) -> usize {
+        self.inner.save_count
     }
 
     /// Record a save command.
@@ -464,6 +461,7 @@ impl RecordingCanvas {
     pub fn save(&mut self) -> usize {
         let prev = self.save_count();
         self.inner.commands.push(DrawCommand::Save);
+        self.inner.save_count += 1;
         prev
     }
 
@@ -474,6 +472,7 @@ impl RecordingCanvas {
     pub fn restore(&mut self) {
         if self.save_count() > 1 {
             self.inner.commands.push(DrawCommand::Restore);
+            self.inner.save_count -= 1;
         }
     }
 
@@ -483,6 +482,7 @@ impl RecordingCanvas {
             bounds,
             paint: paint.cloned(),
         });
+        self.inner.save_count += 1;
     }
 
     /// Record a translate command.
@@ -1222,6 +1222,42 @@ mod tests {
         assert!(
             pixel.blue() > 200,
             "scaled rect should draw at scaled position"
+        );
+    }
+
+    #[test]
+    fn test_recording_canvas_save_count_is_tracked_incrementally() {
+        // save()/restore() used to rescan the whole command list: this
+        // recording (400k saves/restores among 1.2M commands) was quadratic.
+        let start = std::time::Instant::now();
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+        for _ in 0..200_000 {
+            assert_eq!(canvas.save(), 1);
+            canvas.translate(1.0, 0.0);
+            canvas.translate(-1.0, 0.0);
+            canvas.restore();
+        }
+        // Counts: saves and layers nest, restore never goes below 1.
+        assert_eq!(canvas.save(), 1);
+        canvas.save_layer(None, None);
+        assert_eq!(canvas.save(), 3);
+        canvas.restore();
+        canvas.restore();
+        canvas.restore();
+        canvas.restore(); // unbalanced: not recorded
+        assert_eq!(canvas.save(), 1);
+        let picture = recorder.finish_recording().unwrap();
+        assert_eq!(picture.approximate_op_count(), 800_000 + 7);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+        // A new recording starts from save count 1 again.
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+        canvas.restore();
+        assert_eq!(canvas.save(), 1);
+        assert_eq!(
+            recorder.finish_recording().unwrap().approximate_op_count(),
+            1
         );
     }
 }

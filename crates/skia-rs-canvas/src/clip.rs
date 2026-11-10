@@ -265,6 +265,68 @@ fn compute_rect_coverage(px: f32, py: f32, left: f32, top: f32, right: f32, bott
     (coverage * 255.0) as u8
 }
 
+/// Clamp `rect` to `bounds` edge by edge (the result may be inverted, i.e.
+/// empty, when they do not overlap).
+///
+/// A rounded clip rect can span more than `i32::MAX` (e.g. a "clip to
+/// everything" rect saturating at both ends), which [`IRect::is_empty`] and
+/// the region operations treat as *empty*. Clamping it to the bounds of the
+/// clip it is combined with first keeps the operation's result and makes
+/// the span representable.
+fn clamp_irect(rect: IRect, bounds: &IRect) -> IRect {
+    IRect::new(
+        rect.left.max(bounds.left),
+        rect.top.max(bounds.top),
+        rect.right.min(bounds.right),
+        rect.bottom.min(bounds.bottom),
+    )
+}
+
+/// Width and height of `rect` in `i64` (never wrapping; non-positive when
+/// the rect is inverted or degenerate).
+pub(crate) fn irect_span(rect: &IRect) -> (i64, i64) {
+    (
+        i64::from(rect.right) - i64::from(rect.left),
+        i64::from(rect.bottom) - i64::from(rect.top),
+    )
+}
+
+/// The exact region covering `rect`, also when its span exceeds `i32::MAX`.
+///
+/// [`IRect::is_empty`] (like `SkIRect::isEmpty`) reports such a rect as
+/// empty, so `Region::from_rect` / `Region::op_rect` would silently turn a
+/// "clip to everything" rect into an *empty* region. Over-wide rects are
+/// tiled into pieces whose spans fit in an `i32` instead.
+fn irect_region(rect: IRect) -> Region {
+    let (width, height) = irect_span(&rect);
+    if width <= 0 || height <= 0 {
+        return Region::new();
+    }
+    let max = i64::from(i32::MAX);
+    if width <= max && height <= max {
+        return Region::from_rect(rect);
+    }
+    // At most three pieces per axis (the full i32 range spans 2^32 - 1).
+    let pieces = |lo: i32, hi: i32| {
+        let mut out = Vec::with_capacity(3);
+        let mut start = lo;
+        while start < hi {
+            let end = i32::try_from((i64::from(start) + max).min(i64::from(hi))).unwrap_or(hi);
+            out.push((start, end));
+            start = end;
+        }
+        out
+    };
+    let columns = pieces(rect.left, rect.right);
+    let mut rects = Vec::with_capacity(9);
+    for (top, bottom) in pieces(rect.top, rect.bottom) {
+        for &(left, right) in &columns {
+            rects.push(IRect::new(left, top, right, bottom));
+        }
+    }
+    Region::from_rects(&rects)
+}
+
 /// Represents a clip state that can be either rectangular, regional, or masked.
 #[derive(Debug, Clone)]
 pub enum ClipState {
@@ -305,7 +367,7 @@ impl ClipState {
 
     /// Get the bounding rectangle of this clip.
     #[must_use]
-    pub fn bounds(&self) -> Rect {
+    pub const fn bounds(&self) -> Rect {
         use skia_rs_core::cast::scalar_from_i32;
 
         match self {
@@ -404,14 +466,18 @@ impl ClipState {
                 }
             }
             Self::Region(r) => {
-                r.op_rect(rect.round(), skia_rs_core::RegionOp::Intersect);
+                let irect = clamp_irect(rect.round(), &r.bounds());
+                r.op_region(&irect_region(irect), skia_rs_core::RegionOp::Intersect);
             }
             Self::Mask(m) => {
                 m.clip_rect(&rect.round());
             }
             Self::RegionAndMask(r, m) => {
                 let irect = rect.round();
-                r.op_rect(irect, skia_rs_core::RegionOp::Intersect);
+                r.op_region(
+                    &irect_region(clamp_irect(irect, &r.bounds())),
+                    skia_rs_core::RegionOp::Intersect,
+                );
                 m.clip_rect(&irect);
             }
         }
@@ -422,7 +488,7 @@ impl ClipState {
         match self {
             Self::Rect(r) => {
                 // Non-AA conversion rounds to nearest (rect.round()).
-                let mut new_region = Region::from_rect(r.round());
+                let mut new_region = irect_region(r.round());
                 new_region.op_region(region, skia_rs_core::RegionOp::Intersect);
                 *self = Self::Region(new_region);
             }
@@ -462,12 +528,17 @@ impl ClipState {
         match self {
             Self::Rect(r) => {
                 // Convert to region for difference operation
-                let mut region = Region::from_rect(r.round());
-                region.op_rect(rect.round(), skia_rs_core::RegionOp::Difference);
+                let current = r.round();
+                let mut region = irect_region(current);
+                region.op_region(
+                    &irect_region(clamp_irect(rect.round(), &current)),
+                    skia_rs_core::RegionOp::Difference,
+                );
                 *self = Self::Region(region);
             }
             Self::Region(r) => {
-                r.op_rect(rect.round(), skia_rs_core::RegionOp::Difference);
+                let irect = clamp_irect(rect.round(), &r.bounds());
+                r.op_region(&irect_region(irect), skia_rs_core::RegionOp::Difference);
             }
             Self::Mask(m) => {
                 // Zero out coverage in the rect area
@@ -483,9 +554,12 @@ impl ClipState {
                 }
             }
             Self::RegionAndMask(r, m) => {
-                r.op_rect(rect.round(), skia_rs_core::RegionOp::Difference);
-                // Also zero out coverage in the rect area
                 let irect = rect.round();
+                r.op_region(
+                    &irect_region(clamp_irect(irect, &r.bounds())),
+                    skia_rs_core::RegionOp::Difference,
+                );
+                // Also zero out coverage in the rect area
                 for y in 0..m.height {
                     for x in 0..m.width {
                         let dx = x + m.bounds.left;
@@ -498,6 +572,22 @@ impl ClipState {
             }
         }
     }
+}
+
+/// Largest anti-aliased coverage mask (in pixels) the clip stack will build.
+///
+/// A mask is one byte per pixel of the area the clip can reach. On a huge
+/// *logical* device (null / recording canvases) an anti-aliased difference
+/// or inverse-fill clip reaches the whole device, which cannot (or should
+/// not) be allocated; such clips fall back to their non-anti-aliased form.
+const MAX_MASK_PIXELS: i64 = 1 << 28;
+
+/// Whether a coverage mask spanning `bounds` is within [`MAX_MASK_PIXELS`].
+fn mask_fits(bounds: &IRect) -> bool {
+    // Spans in i64: a rect wider than `i32::MAX` reports itself as empty,
+    // but it is the opposite of a mask that fits.
+    let (width, height) = irect_span(bounds);
+    width <= 0 || height <= 0 || width.saturating_mul(height) <= MAX_MASK_PIXELS
 }
 
 /// A stack of clip states for save/restore semantics.
@@ -552,7 +642,7 @@ impl ClipStack {
 
     /// Get the current clip bounds.
     #[must_use]
-    pub fn bounds(&self) -> Rect {
+    pub const fn bounds(&self) -> Rect {
         self.current.bounds()
     }
 
@@ -608,15 +698,17 @@ impl ClipStack {
             device_bounds.left,
             device_bounds.top,
         );
-        if device_bounds.is_empty() {
+        // Edge-wise clamping, not `IRect::intersect` / `is_empty`: the
+        // device, the clip and the shape may each span more than `i32::MAX`
+        // (which those report as empty), and so may their intersection.
+        let mut bounds = clamp_irect(self.current.bounds().round_out(), device_bounds);
+        if let Some(shape) = shape {
+            bounds = clamp_irect(shape.round_out(), &bounds);
+        }
+        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
             return empty;
         }
-        let Some(bounds) = device_bounds.intersect(&self.current.bounds().round_out()) else {
-            return empty;
-        };
-        shape.map_or(bounds, |shape| {
-            bounds.intersect(&shape.round_out()).unwrap_or(empty)
-        })
+        bounds
     }
 
     /// Replace the current clip with a plain rectangle, keeping the save
@@ -632,6 +724,11 @@ impl ClipStack {
         // Only the part of the device both the current clip and the rect
         // can reach needs a mask.
         let bounds = self.mask_bounds(device_bounds, Some(rect));
+        if !mask_fits(&bounds) {
+            // Too large to mask (huge logical device): clip without AA.
+            self.clip_rect(rect);
+            return;
+        }
         let mask = ClipMask::from_rect_aa(rect, &bounds);
         match &mut self.current {
             ClipState::Rect(r) => {
@@ -668,7 +765,10 @@ impl ClipStack {
                     ceil_to_i32(rect.right),
                     ceil_to_i32(rect.bottom),
                 );
-                r.op_rect(rounded_rect, RegionOp::Intersect);
+                r.op_region(
+                    &irect_region(clamp_irect(rounded_rect, &r.bounds())),
+                    RegionOp::Intersect,
+                );
                 m.intersect(&mask);
             }
         }
@@ -695,6 +795,13 @@ impl ClipStack {
                     // Subtract ONLY the rect: the existing clip is retained
                     // and coverage inside the rect is zeroed (anti-aliased at
                     // its edges). No pre-intersection with the rect.
+                    // The result needs a mask over the whole current clip;
+                    // when that is too large (huge logical device), subtract
+                    // without AA instead of clipping everything out.
+                    if !mask_fits(&self.mask_bounds(device_bounds, None)) {
+                        self.current.difference_rect(rect);
+                        return;
+                    }
                     let bounds = self.mask_bounds(device_bounds, Some(rect));
                     let sub = ClipMask::from_rect_aa(rect, &bounds);
                     self.subtract_coverage(&sub, device_bounds);
@@ -736,7 +843,7 @@ impl ClipStack {
         use skia_rs_core::RegionOp;
         match &mut self.current {
             ClipState::Rect(r) => {
-                let mut cur = Region::from_rect(r.round());
+                let mut cur = irect_region(r.round());
                 cur.op_region(sub, RegionOp::Difference);
                 self.current = ClipState::Region(cur);
             }
@@ -781,10 +888,13 @@ impl ClipStack {
     }
 
     /// Intersect the current clip with a path.
+    ///
+    /// Anti-aliased clips whose mask would exceed the mask budget (huge
+    /// logical devices) are applied without anti-aliasing.
     pub fn clip_path(&mut self, path: &Path, device_bounds: &IRect, anti_alias: bool) {
-        if anti_alias {
-            let bounds = self.path_mask_bounds(path, device_bounds);
-            let mask = ClipMask::from_path_aa(path, &bounds);
+        let mask_bounds = self.path_mask_bounds(path, device_bounds);
+        if anti_alias && mask_fits(&mask_bounds) {
+            let mask = ClipMask::from_path_aa(path, &mask_bounds);
             match &mut self.current {
                 ClipState::Rect(r) => {
                     let mut new_mask = mask;
@@ -799,12 +909,24 @@ impl ClipStack {
                     m.intersect(&mask);
                 }
             }
-        } else {
-            // Non-AA path clip: scan-convert the actual path into a region
-            // (SkRegion::setPath), not merely its bounds.
-            let region = crate::raster::path_to_region(path, device_bounds);
-            self.current.intersect_region(&region);
+            return;
         }
+
+        // Non-AA path clip: scan-convert the actual path into a region
+        // (SkRegion::setPath), not merely its bounds. Only the scanlines
+        // the current clip can reach are walked.
+        let scan = self.mask_bounds(device_bounds, None);
+        if let Some(region) = crate::raster::path_to_region(path, &scan) {
+            self.current.intersect_region(&region);
+        } else if !path.fill_type().is_inverse() {
+            // Too many scanlines to walk (huge logical device): clip to the
+            // path's bounds, a conservative superset of the path.
+            // (Clamped to the scan area so its span stays representable.)
+            let bounds = clamp_irect(path.bounds().round_out(), &scan);
+            self.current.intersect_rect(&Rect::from(bounds));
+        }
+        // (An inverse fill that cannot be scanned leaves the clip as is,
+        // which is likewise a superset of the exact result.)
     }
 
     /// Apply a clip operation with a path, optionally anti-aliased.
@@ -820,15 +942,19 @@ impl ClipStack {
             ClipOp::Intersect => self.clip_path(path, device_bounds, anti_alias),
             ClipOp::Difference => {
                 // Rasterize the ACTUAL path coverage and subtract it from the
-                // existing clip; works in every state combination.
-                if anti_alias {
+                // existing clip; works in every state combination. The AA
+                // form needs a mask over the whole current clip, so it is
+                // only used when that mask is within budget.
+                let reach = self.mask_bounds(device_bounds, None);
+                if anti_alias && mask_fits(&reach) {
                     let bounds = self.path_mask_bounds(path, device_bounds);
                     let sub = ClipMask::from_path_aa(path, &bounds);
                     self.subtract_coverage(&sub, device_bounds);
-                } else {
-                    let sub = crate::raster::path_to_region(path, device_bounds);
+                } else if let Some(sub) = crate::raster::path_to_region(path, &reach) {
                     self.subtract_region(&sub);
                 }
+                // (A path that cannot be scanned leaves the clip as is: a
+                // conservative superset on a huge logical device.)
             }
         }
     }
@@ -1272,5 +1398,268 @@ mod tests {
         assert!(stack.contains(20, 19));
         assert!(!stack.contains(21, 19));
         assert!(!stack.contains(20, 20));
+    }
+
+    // ============ Second-pass review regression tests ============
+
+    fn circle_path(cx: f32, cy: f32, r: f32) -> Path {
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_circle(cx, cy, r);
+        builder.build()
+    }
+
+    #[test]
+    fn test_non_aa_path_clip_build_and_query_cost_is_bounded() {
+        // A circular non-AA clip spanning ~3800 rows. Building the region
+        // used to union one row at a time (cubic in the row count) and each
+        // containment query scanned every rect.
+        let start = std::time::Instant::now();
+        let device_bounds = IRect::new(0, 0, 4000, 4000);
+        let mut stack = ClipStack::new(&Rect::from(device_bounds));
+        stack.clip_path(&circle_path(2000.0, 2000.0, 1900.0), &device_bounds, false);
+
+        assert!(stack.contains(2000, 2000));
+        assert!(stack.contains(2000, 105) && stack.contains(105, 2000));
+        assert!(!stack.contains(2000, 95) && !stack.contains(95, 2000));
+        assert!(
+            !stack.contains(600, 600),
+            "outside the circle, inside its bounds"
+        );
+        assert!(stack.contains(800, 800));
+        assert_eq!(stack.bounds(), Rect::new(100.0, 100.0, 3900.0, 3900.0));
+
+        // Four million per-pixel queries (a 2000 x 2000 fill).
+        let mut inside = 0u32;
+        for y in (0..4000).step_by(2) {
+            for x in (0..4000).step_by(2) {
+                inside += u32::from(stack.get_coverage(x, y) == 255);
+            }
+        }
+        // pi * 950^2 ~= 2.835e6 sample points.
+        assert!((2_820_000..2_850_000).contains(&inside), "{inside}");
+
+        // Difference of a second large shape goes through the same path.
+        stack.clip_path_with_op(
+            &circle_path(2000.0, 2000.0, 1000.0),
+            &device_bounds,
+            crate::ClipOp::Difference,
+            false,
+        );
+        assert!(!stack.contains(2000, 2000));
+        assert!(stack.contains(2000, 500));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "non-AA path clip took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_non_aa_path_clip_on_huge_device_scans_only_the_current_clip() {
+        let start = std::time::Instant::now();
+        let huge = IRect::new(0, 0, i32::MAX, i32::MAX);
+        let mut diamond = skia_rs_path::PathBuilder::new();
+        diamond
+            .move_to(50.0, -1e9)
+            .line_to(1e9, 50.0)
+            .line_to(50.0, 1e9)
+            .line_to(-1e9, 50.0)
+            .close();
+        let diamond = diamond.build();
+
+        // With a small current clip only its 100 rows are scanned, and the
+        // result is exact.
+        let mut stack = ClipStack::new(&Rect::from(huge));
+        stack.clip_rect(&Rect::new(0.0, 0.0, 100.0, 100.0));
+        stack.clip_path(&diamond, &huge, false);
+        assert!(stack.contains(50, 50) && stack.contains(0, 0) && stack.contains(99, 99));
+        assert!(!stack.contains(100, 50));
+        let mut triangle = skia_rs_path::PathBuilder::new();
+        triangle
+            .move_to(0.0, 0.0)
+            .line_to(1e9, 0.0)
+            .line_to(0.0, 1e9)
+            .close();
+        stack.clip_path_with_op(&triangle.build(), &huge, crate::ClipOp::Difference, false);
+        assert!(!stack.contains(10, 10));
+
+        // With the whole huge device as the clip the scan is refused and
+        // the clip falls back to a conservative superset (the path bounds
+        // for Intersect, unchanged for Difference) instead of hanging.
+        let mut stack = ClipStack::new(&Rect::from(huge));
+        stack.clip_path(&diamond, &huge, false);
+        assert!(stack.contains(50, 50) && stack.contains(1_000_000, 1_000_000));
+        stack.clip_path_with_op(&diamond, &huge, crate::ClipOp::Difference, false);
+        assert!(stack.contains(1_000_000, 1_000_000));
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_aa_difference_and_inverse_clips_on_huge_device_stay_bounded() {
+        let start = std::time::Instant::now();
+        // i32::MAX^2 cannot be masked at all; 60_000^2 could be allocated
+        // (3.6 GB) but must not be.
+        for size in [i32::MAX, 60_000] {
+            let device = IRect::new(0, 0, size, size);
+
+            // AA rect difference: only the rect is removed (without AA).
+            let mut stack = ClipStack::new(&Rect::from(device));
+            stack.clip_rect_with_op(
+                &Rect::new(10.0, 10.0, 20.0, 20.0),
+                crate::ClipOp::Difference,
+                &device,
+                true,
+            );
+            assert_eq!(stack.get_coverage(15, 15), 0, "size {size}");
+            assert_eq!(stack.get_coverage(5, 5), 255, "size {size}");
+            assert_eq!(stack.get_coverage(50_000, 50_000), 255, "size {size}");
+            assert!(!stack.quick_reject(&Rect::new(100.0, 100.0, 200.0, 200.0)));
+
+            // AA path difference.
+            let mut stack = ClipStack::new(&Rect::from(device));
+            stack.clip_path_with_op(
+                &circle_path(100.0, 100.0, 50.0),
+                &device,
+                crate::ClipOp::Difference,
+                true,
+            );
+            assert_eq!(stack.get_coverage(100, 100), 0, "size {size}");
+            assert_eq!(stack.get_coverage(100, 160), 255, "size {size}");
+            assert_eq!(stack.get_coverage(50_000, 50_000), 255, "size {size}");
+
+            // AA inverse-fill path clip: everything outside the circle
+            // stays visible.
+            let mut inverse = circle_path(100.0, 100.0, 50.0);
+            inverse.set_fill_type(skia_rs_path::FillType::InverseWinding);
+            let mut stack = ClipStack::new(&Rect::from(device));
+            stack.clip_path(&inverse, &device, true);
+            assert_eq!(stack.get_coverage(100, 160), 255, "size {size}");
+            assert_eq!(stack.get_coverage(50_000, 50_000), 255, "size {size}");
+            if size == 60_000 {
+                // Scannable device: the inverse clip is exact.
+                assert_eq!(stack.get_coverage(100, 100), 0);
+            }
+        }
+
+        // After a small intersect the same clips are exact *and* AA.
+        let huge = IRect::new(0, 0, i32::MAX, i32::MAX);
+        let mut stack = ClipStack::new(&Rect::from(huge));
+        stack.clip_rect(&Rect::new(0.0, 0.0, 100.0, 100.0));
+        stack.clip_rect_with_op(
+            &Rect::new(10.5, 10.0, 20.0, 20.0),
+            crate::ClipOp::Difference,
+            &huge,
+            true,
+        );
+        assert!(stack.is_anti_aliased());
+        let edge = stack.get_coverage(10, 15);
+        assert!((120..=135).contains(&edge), "edge coverage {edge}");
+        assert_eq!(stack.get_coverage(15, 15), 0);
+        assert_eq!(stack.get_coverage(50, 50), 255);
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn test_clip_rects_wider_than_i32_are_not_treated_as_empty() {
+        // A "clip to everything" rect saturates at both ends; its rounded
+        // span exceeds i32::MAX, which region ops treat as empty. Against a
+        // region clip that used to clip everything out (Intersect) or
+        // subtract nothing (Difference).
+        let device_bounds = IRect::new(0, 0, 100, 100);
+        let everything = Rect::new(-1e10, -1e10, 1e10, 1e10);
+        let hole = Rect::new(40.0, 40.0, 60.0, 60.0);
+
+        // Region state.
+        let mut stack = ClipStack::new(&Rect::from(device_bounds));
+        stack.clip_rect_op(&hole, crate::ClipOp::Difference);
+        stack.clip_rect(&everything);
+        assert!(stack.contains(10, 10) && stack.contains(99, 99));
+        assert!(!stack.contains(50, 50));
+        stack.save();
+        stack.clip_rect_op(&everything, crate::ClipOp::Difference);
+        assert!(!stack.contains(10, 10) && !stack.contains(99, 99));
+        stack.restore();
+
+        // Rect state, difference with everything.
+        let mut stack = ClipStack::new(&Rect::from(device_bounds));
+        stack.clip_rect_op(&everything, crate::ClipOp::Difference);
+        assert!(!stack.contains(10, 10) && !stack.contains(50, 50));
+
+        // RegionAndMask state (region + AA path), AA and non-AA intersect.
+        for anti_alias in [false, true] {
+            let mut stack = ClipStack::new(&Rect::from(device_bounds));
+            stack.clip_rect_op(&hole, crate::ClipOp::Difference);
+            stack.clip_path(&circle_path(50.0, 50.0, 45.0), &device_bounds, true);
+            stack.clip_rect_with_op(
+                &everything,
+                crate::ClipOp::Intersect,
+                &device_bounds,
+                anti_alias,
+            );
+            assert_eq!(stack.get_coverage(50, 20), 255, "aa={anti_alias}");
+            assert_eq!(stack.get_coverage(50, 50), 0, "aa={anti_alias}");
+            assert_eq!(stack.get_coverage(2, 2), 0, "aa={anti_alias}");
+        }
+    }
+
+    #[test]
+    fn test_huge_clip_rects_on_a_full_range_device() {
+        // A clip stack over the whole i32 range (wider than i32::MAX in
+        // both axes): no rect -> region conversion may collapse to empty.
+        let device = IRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        let all = Rect::new(-3e9, -3e9, 3e9, 3e9);
+        let huge = Rect::new(-1.2e9, -1.2e9, 1.2e9, 1.2e9);
+        let hole = Rect::new(-10.0, -10.0, 10.0, 10.0);
+        let far = [(-1_000_000_000, -1_000_000_000), (1_000_000_000, 5)];
+
+        // Difference turns the full-range rect clip into a region.
+        let mut stack = ClipStack::new(&all);
+        stack.clip_rect_with_op(&hole, crate::ClipOp::Difference, &device, false);
+        assert!(!stack.contains(0, 0));
+        for &(x, y) in &far {
+            assert!(stack.contains(x, y), "({x}, {y}) after the hole");
+        }
+        // A huge Intersect (itself wider than i32::MAX) keeps what it covers.
+        stack.clip_rect_with_op(&huge, crate::ClipOp::Intersect, &device, false);
+        assert!(!stack.contains(0, 0));
+        for &(x, y) in &far {
+            assert!(stack.contains(x, y), "({x}, {y}) after the intersect");
+        }
+        assert!(!stack.contains(1_500_000_000, 0));
+        // AA variants take the bounded (non-AA) route and agree.
+        stack.clip_rect_with_op(&huge, crate::ClipOp::Intersect, &device, true);
+        assert!(stack.contains(1_000_000_000, 5) && !stack.contains(0, 0));
+        // A region clip (wider than i32::MAX) intersects correctly too.
+        stack.clip_region(&irect_region(huge.round()));
+        assert!(stack.contains(-1_000_000_000, -1_000_000_000));
+        // A huge Difference removes everything it covers.
+        stack.save();
+        stack.clip_rect_with_op(&huge, crate::ClipOp::Difference, &device, true);
+        for &(x, y) in &far {
+            assert!(!stack.contains(x, y), "({x}, {y}) after the difference");
+        }
+        stack.restore();
+        assert!(stack.contains(1_000_000_000, 5));
+
+        // Straight from the rect state.
+        let mut stack = ClipStack::new(&all);
+        stack.clip_rect_with_op(&huge, crate::ClipOp::Difference, &device, false);
+        assert!(!stack.contains(0, 0) && !stack.contains(1_000_000_000, 5));
+        assert!(stack.contains(1_500_000_000, 0) && stack.contains(0, -1_500_000_000));
+
+        // Path clips: a small AA clip is exact; an unscannable non-AA one
+        // falls back to a superset instead of an empty clip.
+        let mut stack = ClipStack::new(&all);
+        stack.clip_path(&circle_path(0.0, 0.0, 1e9), &device, false);
+        assert!(stack.contains(0, 0) && stack.contains(-500_000_000, 500_000_000));
+        stack.clip_path(&circle_path(0.0, 0.0, 50.0), &device, true);
+        assert_eq!(stack.get_coverage(0, 0), 255);
+        assert_eq!(stack.get_coverage(-30, 0), 255);
+        assert_eq!(stack.get_coverage(60, 0), 0);
+        stack.clip_path(&circle_path(0.0, 0.0, 20.0), &device, false);
+        assert_eq!(stack.get_coverage(-10, 0), 255);
+        assert_eq!(stack.get_coverage(-30, 0), 0);
     }
 }

@@ -238,7 +238,7 @@ impl<'a> Canvas<'a> {
     /// Get the current clip bounds.
     #[inline]
     #[must_use]
-    pub fn clip_bounds(&self) -> Rect {
+    pub const fn clip_bounds(&self) -> Rect {
         self.clip_stack.bounds()
     }
 
@@ -329,7 +329,9 @@ impl<'a> Canvas<'a> {
             });
             let device_rect = hinted
                 .and_then(|r| r.intersect(&device_full))
-                .map_or_else(|| IRect::new(0, 0, 0, 0), |r| r.round());
+                // Round OUT (SkCanvas::clipRectBounds): rounding to nearest
+                // would cut partially covered edge pixels off the layer.
+                .map_or_else(|| IRect::new(0, 0, 0, 0), |r| r.round_out());
 
             let (w, h) = (device_rect.width().max(0), device_rect.height().max(0));
             let buffer = PixelBuffer::new(w, h);
@@ -639,7 +641,9 @@ impl<'a> Canvas<'a> {
         use skia_rs_core::cast::scalar_from_i32;
 
         let matrix = *self.matrix_stack.last().unwrap();
-        let clip_stack = self.clip_stack.clone();
+        // Borrowed, not cloned: the stack (with every saved AA mask) lives
+        // in a field disjoint from the layer stack and the backing.
+        let clip_stack = &self.clip_stack;
 
         // An active layer takes priority over the base backing. The layer
         // buffer is positioned at its device origin, so we pre-compose a
@@ -655,7 +659,7 @@ impl<'a> Canvas<'a> {
             };
             let mut raster = Rasterizer::new(&mut layer.buffer);
             raster.set_matrix(&adjusted);
-            raster.set_clip_stack(clip_stack);
+            raster.set_clip_stack_ref(clip_stack);
             raster.set_origin(ox, oy);
             return Some(f(&mut raster));
         }
@@ -663,7 +667,7 @@ impl<'a> Canvas<'a> {
         if let Backing::Raster(buffer) = &mut self.backing {
             let mut raster = Rasterizer::new(buffer);
             raster.set_matrix(&matrix);
-            raster.set_clip_stack(clip_stack);
+            raster.set_clip_stack_ref(clip_stack);
             Some(f(&mut raster))
         } else {
             None
@@ -762,6 +766,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a point.
+    ///
+    /// Like `SkCanvas::drawPoint` (`drawPoints(kPoints, 1, ..)`): with a
+    /// positive stroke width the point is a width-sized square (butt or
+    /// square cap) or circle (round cap); width 0 is a one-pixel hairline.
     pub fn draw_point(&mut self, pt: Point, paint: &Paint) {
         match &mut self.backing {
             Backing::Raster(_) => {
@@ -787,28 +795,10 @@ impl<'a> Canvas<'a> {
         }
         match mode {
             PointMode::Points => {
-                // SkDraw::drawPoints: with a positive stroke width, each
-                // point is a width-sized square (butt/square cap) or circle
-                // (round cap). Width 0 stays a hairline point.
-                let width = paint.stroke_width();
-                if width <= 0.0 {
-                    for &p in points {
-                        self.draw_point(p, paint);
-                    }
-                } else {
-                    let half = width / 2.0;
-                    let mut fill = paint.clone();
-                    fill.set_style(skia_rs_paint::Style::Fill);
-                    if paint.stroke_cap() == skia_rs_paint::StrokeCap::Round {
-                        for &p in points {
-                            self.draw_circle(p, half, &fill);
-                        }
-                    } else {
-                        for &p in points {
-                            let r = Rect::from_xywh(p.x - half, p.y - half, width, width);
-                            self.draw_rect(&r, &fill);
-                        }
-                    }
+                // drawPoint handles the stroke width and cap (a positive
+                // width draws a square or, with a round cap, a circle).
+                for &p in points {
+                    self.draw_point(p, paint);
                 }
             }
             PointMode::Lines => {
@@ -827,6 +817,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a line.
+    ///
+    /// Like `SkCanvas::drawLine`, the line is always stroked with the
+    /// paint's stroke width and cap, whatever the paint style; width 0 is a
+    /// hairline.
     pub fn draw_line(&mut self, p0: Point, p1: Point, paint: &Paint) {
         match &mut self.backing {
             Backing::Raster(_) => {
@@ -1883,6 +1877,20 @@ impl Canvas<'_> {
 
         let img_w = image.width();
         let img_h = image.height();
+
+        // SkCanvas::drawImageNine requires the center to lie inside the
+        // image; anything else (including values that would overflow the
+        // edge arithmetic) draws the image as a single stretched rect.
+        if center.left < 0
+            || center.top < 0
+            || center.right > img_w
+            || center.bottom > img_h
+            || center.left > center.right
+            || center.top > center.bottom
+        {
+            self.draw_image_rect(image, None, dst, paint);
+            return;
+        }
 
         let left_w = scalar_from_i32(center.left);
         let right_w = scalar_from_i32(img_w - center.right);
@@ -4665,5 +4673,330 @@ mod tests {
         let _ = PointMode::Points;
         let _ = PointMode::Lines;
         let _ = PointMode::Polygon;
+    }
+
+    // =========================================================================
+    // Second-pass review regression tests
+    // =========================================================================
+
+    #[test]
+    fn test_canvas_draw_line_and_points_honor_stroke_width() {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_style(Style::Stroke);
+        paint.set_stroke_width(10.0);
+
+        // draw_line, direct and through a recorded picture.
+        let mut direct = PixelBuffer::new(100, 100);
+        Canvas::new_raster(&mut direct).draw_line(
+            Point::new(10.0, 50.0),
+            Point::new(90.0, 50.0),
+            &paint,
+        );
+        let mut cmds = Vec::new();
+        Canvas::new_recording(&mut cmds, 100, 100).draw_line(
+            Point::new(10.0, 50.0),
+            Point::new(90.0, 50.0),
+            &paint,
+        );
+        let picture = crate::Picture::from_parts(cmds, Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+        let mut replayed = PixelBuffer::new(100, 100);
+        picture.playback(&mut Canvas::new_raster(&mut replayed));
+        for buffer in [&direct, &replayed] {
+            assert_eq!(buffer.get_pixel(50, 46).unwrap().red(), 255);
+            assert_eq!(buffer.get_pixel(50, 54).unwrap().red(), 255);
+            assert_eq!(buffer.get_pixel(50, 43).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(50, 56).unwrap().alpha(), 0);
+        }
+
+        // PointMode::Lines / Polygon stroke too.
+        for mode in [PointMode::Lines, PointMode::Polygon] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            Canvas::new_raster(&mut buffer).draw_points(
+                mode,
+                &[Point::new(50.0, 10.0), Point::new(50.0, 90.0)],
+                &paint,
+            );
+            assert_eq!(buffer.get_pixel(46, 50).unwrap().red(), 255, "{mode:?}");
+            assert_eq!(buffer.get_pixel(54, 50).unwrap().red(), 255, "{mode:?}");
+            assert_eq!(buffer.get_pixel(43, 50).unwrap().alpha(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_canvas_draw_point_matches_draw_points() {
+        // drawPoint == drawPoints(kPoints, 1): same pixels, direct and
+        // through a recorded picture, for every cap.
+        for cap in [
+            skia_rs_paint::StrokeCap::Butt,
+            skia_rs_paint::StrokeCap::Round,
+        ] {
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            paint.set_stroke_width(10.0);
+            paint.set_stroke_cap(cap);
+            let pt = Point::new(20.0, 20.0);
+
+            let mut single = PixelBuffer::new(40, 40);
+            Canvas::new_raster(&mut single).draw_point(pt, &paint);
+            let mut many = PixelBuffer::new(40, 40);
+            Canvas::new_raster(&mut many).draw_points(PointMode::Points, &[pt], &paint);
+            let mut cmds = Vec::new();
+            Canvas::new_recording(&mut cmds, 40, 40).draw_point(pt, &paint);
+            let picture = crate::Picture::from_parts(cmds, Rect::from_xywh(0.0, 0.0, 40.0, 40.0));
+            let mut replayed = PixelBuffer::new(40, 40);
+            picture.playback(&mut Canvas::new_raster(&mut replayed));
+
+            assert_eq!(single.get_pixel(16, 20).unwrap().red(), 255, "{cap:?}");
+            assert_eq!(single.get_pixel(24, 20).unwrap().red(), 255, "{cap:?}");
+            assert_eq!(single.get_pixel(13, 20).unwrap().alpha(), 0, "{cap:?}");
+            assert_eq!(single.pixels, many.pixels, "{cap:?}");
+            assert_eq!(single.pixels, replayed.pixels, "{cap:?}");
+        }
+    }
+
+    #[test]
+    fn test_save_layer_fractional_bounds_keep_partially_covered_edge() {
+        // Layer bounds round OUT: the 40%-covered column 0 of an AA rect
+        // starting at x = 0.6 must survive the layer round trip.
+        let rect = Rect::new(0.6, 0.0, 10.0, 10.0);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_anti_alias(true);
+
+        let mut direct = PixelBuffer::new(12, 12);
+        Canvas::new_raster(&mut direct).draw_rect(&rect, &paint);
+
+        let mut layered = PixelBuffer::new(12, 12);
+        {
+            let mut canvas = Canvas::new_raster(&mut layered);
+            canvas.save_layer(&SaveLayerRec {
+                bounds: Some(&rect),
+                paint: None,
+                flags: SaveLayerFlags::NONE,
+            });
+            canvas.draw_rect(&rect, &paint);
+            canvas.restore();
+        }
+
+        let edge = layered.get_pixel(0, 5).unwrap().alpha();
+        assert!((95..=110).contains(&edge), "edge alpha {edge}");
+        assert_eq!(layered.get_pixel(5, 5).unwrap().alpha(), 255);
+        assert_eq!(direct.pixels, layered.pixels);
+    }
+
+    #[test]
+    fn test_draws_do_not_copy_the_clip_stack() {
+        // Every draw used to clone the whole clip stack, i.e. one AA mask
+        // per save level: 64 saves x 1 MB x 3000 draws ~= 190 GB of copies.
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(1024, 1024);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(
+            &Rect::new(0.5, 0.5, 1023.5, 1023.5),
+            ClipOp::Intersect,
+            true,
+        );
+        // Building the saves copies the mask once per level (64 MB total).
+        for _ in 0..64 {
+            canvas.save();
+        }
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        for i in 0u16..3000 {
+            let x = f32::from(i % 1000) + 5.0;
+            canvas.draw_point(Point::new(x, 500.0), &paint);
+        }
+        canvas.restore_to_count(1);
+        drop(canvas);
+        assert_eq!(buffer.get_pixel(505, 500).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(505, 501).unwrap().alpha(), 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "3000 clipped draws took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_non_aa_path_clip_fill_cost_is_bounded() {
+        // A rotated (diamond) non-AA clip over a 2000-row surface, then a
+        // full-surface fill through it: seconds-to-minutes before (cubic
+        // region build, linear per-pixel containment).
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(2000, 2000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.translate(1000.0, 1000.0);
+        canvas.rotate(45.0);
+        canvas.clip_rect(
+            &Rect::new(-700.0, -700.0, 700.0, 700.0),
+            ClipOp::Intersect,
+            false,
+        );
+        canvas.reset_matrix();
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 255, 0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 2000.0, 2000.0), &paint);
+        drop(canvas);
+
+        // Diamond |x - 1000| + |y - 1000| <= ~990.
+        assert_eq!(buffer.get_pixel(1000, 1000).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1000, 20).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1980, 1000).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1400, 600).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1600, 400).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(100, 100).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(1000, 5).unwrap().alpha(), 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "clip + fill took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_huge_null_canvas_clips_stay_bounded_and_do_not_clip_everything() {
+        let start = std::time::Instant::now();
+        let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+        // AA difference as the first clip: only the hole is removed.
+        canvas.clip_rect(&Rect::new(10.0, 10.0, 20.0, 20.0), ClipOp::Difference, true);
+        assert!(!canvas.clip_bounds().is_empty());
+        assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+        assert_eq!(canvas.clip_stack.get_coverage(15, 15), 0);
+        assert_eq!(canvas.clip_stack.get_coverage(500, 500), 255);
+
+        // A rotated non-AA clip of a huge rect neither hangs nor empties
+        // the clip.
+        canvas.save();
+        canvas.rotate(30.0);
+        canvas.clip_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), ClipOp::Intersect, false);
+        assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+        canvas.restore();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_nine_with_invalid_center_does_not_overflow() {
+        // A center outside the image (here at the i32 extremes) used to
+        // overflow `img_w - center.right`. Like SkCanvas::drawImageNine it
+        // now draws the whole image stretched into dst.
+        let image = coordinate_image(10, 10);
+        let dst = Rect::from_xywh(0.0, 0.0, 20.0, 20.0);
+        for center in [
+            IRect::new(i32::MIN, i32::MIN, i32::MIN, i32::MIN),
+            IRect::new(2, 2, i32::MAX, i32::MAX),
+            IRect::new(-5, 2, 8, 8),
+            IRect::new(8, 2, 2, 8),
+        ] {
+            let mut nine = PixelBuffer::new(20, 20);
+            Canvas::new_raster(&mut nine).draw_image_nine(&image, &center, &dst, None);
+            let mut plain = PixelBuffer::new(20, 20);
+            Canvas::new_raster(&mut plain).draw_image_rect(&image, None, &dst, None);
+            assert_eq!(nine.pixels, plain.pixels, "{center:?}");
+            assert_eq!(nine.get_pixel(10, 10).unwrap().alpha(), 255);
+        }
+
+        // A valid center still nine-patches: corners keep their size.
+        let mut buffer = PixelBuffer::new(20, 20);
+        Canvas::new_raster(&mut buffer).draw_image_nine(
+            &image,
+            &IRect::new(2, 2, 8, 8),
+            &dst,
+            None,
+        );
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!((p.red(), p.green()), (20, 20));
+        let p = buffer.get_pixel(19, 19).unwrap();
+        assert_eq!((p.red(), p.green()), (180, 180));
+    }
+
+    #[test]
+    fn test_huge_clip_rects_are_clamped_not_emptied() {
+        // A +/-1.2e9 clip rect rounds to an IRect wider than i32::MAX,
+        // which `IRect::is_empty` reports as empty. Intersect must leave
+        // drawing unaffected; Difference must remove everything.
+        let huge = Rect::new(-1.2e9, -1.2e9, 1.2e9, 1.2e9);
+        let hole = Rect::from_xywh(8.0, 8.0, 4.0, 4.0);
+        let mut red = Paint::new();
+        red.set_color32(Color::from_argb(255, 255, 0, 0));
+        let fill = Rect::from_xywh(0.0, 0.0, 20.0, 20.0);
+
+        for anti_alias in [false, true] {
+            // `with_hole` puts the clip in region state first; without it
+            // the huge rect meets the plain device-rect clip.
+            for with_hole in [false, true] {
+                let tag = format!("aa={anti_alias} hole={with_hole}");
+
+                // Intersect: same pixels as without the huge clip.
+                let mut expected = PixelBuffer::new(20, 20);
+                let mut actual = PixelBuffer::new(20, 20);
+                for (buffer, clip_huge) in [(&mut expected, false), (&mut actual, true)] {
+                    let mut canvas = Canvas::new_raster(buffer);
+                    if with_hole {
+                        canvas.clip_rect(&hole, ClipOp::Difference, false);
+                    }
+                    if clip_huge {
+                        canvas.clip_rect(&huge, ClipOp::Intersect, anti_alias);
+                    }
+                    canvas.draw_rect(&fill, &red);
+                }
+                assert_eq!(expected.pixels, actual.pixels, "{tag}");
+                assert_eq!(actual.get_pixel(2, 2).unwrap().red(), 255, "{tag}");
+                assert_eq!(actual.get_pixel(19, 19).unwrap().red(), 255, "{tag}");
+                assert_eq!(
+                    actual.get_pixel(10, 10).unwrap().alpha() == 0,
+                    with_hole,
+                    "{tag}"
+                );
+
+                // Difference: nothing inside the device survives.
+                let mut buffer = PixelBuffer::new(20, 20);
+                {
+                    let mut canvas = Canvas::new_raster(&mut buffer);
+                    if with_hole {
+                        canvas.clip_rect(&hole, ClipOp::Difference, false);
+                    }
+                    canvas.clip_rect(&huge, ClipOp::Difference, anti_alias);
+                    canvas.draw_rect(&fill, &red);
+                }
+                assert!(buffer.pixels.iter().all(|&b| b == 0), "{tag}");
+
+                // The same on a very large logical canvas.
+                let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+                if with_hole {
+                    canvas.clip_rect(&hole, ClipOp::Difference, false);
+                }
+                canvas.save();
+                canvas.clip_rect(&huge, ClipOp::Intersect, anti_alias);
+                assert_eq!(canvas.clip_stack.get_coverage(2, 2), 255, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_000_000_000, 1_000_000_000),
+                    255,
+                    "{tag}"
+                );
+                assert_eq!(canvas.clip_stack.get_coverage(1_500_000_000, 5), 0, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(10, 10) == 0,
+                    with_hole,
+                    "{tag}"
+                );
+                assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+                canvas.restore();
+
+                canvas.clip_rect(&huge, ClipOp::Difference, anti_alias);
+                assert_eq!(canvas.clip_stack.get_coverage(2, 2), 0, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_000_000_000, 1_000_000_000),
+                    0,
+                    "{tag}"
+                );
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_500_000_000, 5),
+                    255,
+                    "{tag}"
+                );
+            }
+        }
     }
 }

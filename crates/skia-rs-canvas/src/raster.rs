@@ -31,6 +31,8 @@ use skia_rs_path::PathBuilder;
 use crate::simd::mul_div_255_round;
 use skia_rs_path::{FillType, Path, PathElement};
 
+use std::borrow::Cow;
+
 use crate::clip::ClipStack;
 
 /// A pixel buffer for rasterization.
@@ -401,8 +403,10 @@ pub struct Rasterizer<'a> {
     buffer: &'a mut PixelBuffer,
     /// Simple rectangular clip (for backward compatibility and fast path).
     clip: Rect,
-    /// Advanced clip stack with region and AA support.
-    clip_stack: ClipStack,
+    /// Advanced clip stack with region and AA support. Borrowed from the
+    /// canvas for the duration of a draw (no per-draw copy of the saved
+    /// masks); only cloned if the rasterizer's own clip methods mutate it.
+    clip_stack: Cow<'a, ClipStack>,
     /// Whether to use the advanced clip stack.
     use_advanced_clip: bool,
     matrix: Matrix,
@@ -427,7 +431,7 @@ impl<'a> Rasterizer<'a> {
             scalar_from_i32(buffer.width),
             scalar_from_i32(buffer.height),
         );
-        let clip_stack = ClipStack::new(&clip);
+        let clip_stack = Cow::Owned(ClipStack::new(&clip));
         Self {
             buffer,
             clip,
@@ -463,25 +467,42 @@ impl<'a> Rasterizer<'a> {
 
     /// Set the clip stack (advanced mode).
     pub fn set_clip_stack(&mut self, clip_stack: ClipStack) {
-        self.clip_stack = clip_stack;
+        self.clip_stack = Cow::Owned(clip_stack);
         self.clip = self.clip_stack.bounds();
         self.use_advanced_clip = true;
     }
 
-    /// Get the device bounds as an `IRect`.
+    /// Use a borrowed clip stack (advanced mode) without copying it.
+    ///
+    /// Equivalent to [`set_clip_stack`](Self::set_clip_stack), but the stack
+    /// (and every saved mask in it) is only cloned if one of the
+    /// rasterizer's own clip methods later modifies it.
+    pub fn set_clip_stack_ref(&mut self, clip_stack: &'a ClipStack) {
+        self.clip_stack = Cow::Borrowed(clip_stack);
+        self.clip = self.clip_stack.bounds();
+        self.use_advanced_clip = true;
+    }
+
+    /// The buffer's bounds in **device** coordinates (the space the clip
+    /// stack lives in): the buffer rect offset by the device origin.
     const fn device_bounds(&self) -> IRect {
-        IRect::new(0, 0, self.buffer.width, self.buffer.height)
+        IRect::new(
+            self.origin.0,
+            self.origin.1,
+            self.origin.0.saturating_add(self.buffer.width),
+            self.origin.1.saturating_add(self.buffer.height),
+        )
     }
 
     /// Save the current clip state.
     pub fn save_clip(&mut self) {
         self.use_advanced_clip = true;
-        self.clip_stack.save();
+        self.clip_stack.to_mut().save();
     }
 
     /// Restore the previous clip state.
     pub fn restore_clip(&mut self) {
-        self.clip_stack.restore();
+        self.clip_stack.to_mut().restore();
     }
 
     /// Clip to a region.
@@ -490,27 +511,30 @@ impl<'a> Rasterizer<'a> {
     /// multi-rectangle clip areas.
     pub fn clip_region(&mut self, region: &Region) {
         self.use_advanced_clip = true;
-        self.clip_stack.clip_region(region);
+        self.clip_stack.to_mut().clip_region(region);
     }
 
-    /// Clip to a path.
+    /// Clip to a **device-space** path.
     ///
     /// If `anti_alias` is true, the clip edges will be anti-aliased
-    /// using a coverage mask.
+    /// using a coverage mask. Like the clip stack itself, the path is in
+    /// device coordinates (see [`set_origin`](Self::set_origin)).
     pub fn clip_path(&mut self, path: &Path, anti_alias: bool) {
         self.use_advanced_clip = true;
         let device_bounds = self.device_bounds();
-        self.clip_stack.clip_path(path, &device_bounds, anti_alias);
+        self.clip_stack
+            .to_mut()
+            .clip_path(path, &device_bounds, anti_alias);
     }
 
-    /// Clip to a rectangle with optional anti-aliasing.
+    /// Clip to a **device-space** rectangle with optional anti-aliasing.
     pub fn clip_rect_aa(&mut self, rect: &Rect, anti_alias: bool) {
         self.use_advanced_clip = true;
         if anti_alias {
             let device_bounds = self.device_bounds();
-            self.clip_stack.clip_rect_aa(rect, &device_bounds);
+            self.clip_stack.to_mut().clip_rect_aa(rect, &device_bounds);
         } else {
-            self.clip_stack.clip_rect(rect);
+            self.clip_stack.to_mut().clip_rect(rect);
         }
     }
 
@@ -565,7 +589,12 @@ impl<'a> Rasterizer<'a> {
     /// Check if the current clip is anti-aliased.
     #[must_use]
     pub const fn is_clip_anti_aliased(&self) -> bool {
-        self.use_advanced_clip && self.clip_stack.is_anti_aliased()
+        // (`Cow`'s `Deref` is not const.)
+        let stack: &ClipStack = match &self.clip_stack {
+            Cow::Borrowed(stack) => stack,
+            Cow::Owned(stack) => stack,
+        };
+        self.use_advanced_clip && stack.is_anti_aliased()
     }
 
     /// Build the pixel source for `paint`: a premultiplied solid color, or
@@ -680,15 +709,10 @@ impl<'a> Rasterizer<'a> {
 
     /// Reset the clip to device bounds.
     pub fn reset_clip(&mut self) {
-        use skia_rs_core::cast::scalar_from_i32;
-        let bounds = Rect::from_xywh(
-            0.0,
-            0.0,
-            scalar_from_i32(self.buffer.width),
-            scalar_from_i32(self.buffer.height),
-        );
+        // The clip lives in device space: the buffer rect at its origin.
+        let bounds = Rect::from(self.device_bounds());
         self.clip = bounds;
-        self.clip_stack.reset(&bounds);
+        self.clip_stack.to_mut().reset(&bounds);
         self.use_advanced_clip = false;
     }
 
@@ -699,6 +723,29 @@ impl<'a> Rasterizer<'a> {
     )]
     pub fn draw_point(&mut self, point: Point, paint: &Paint) {
         use skia_rs_core::cast::round_to_i32;
+        // SkCanvas::drawPoint is drawPoints(kPoints, 1): a positive stroke
+        // width makes the point a width-sized circle (round cap) or square
+        // (butt/square cap), whatever the paint style. Width 0 is a
+        // one-pixel hairline point.
+        let width = paint.stroke_width();
+        if width > 0.0 {
+            let half = width / 2.0;
+            let mut fill = paint.clone();
+            fill.set_style(Style::Fill);
+            let mut b = PathBuilder::new();
+            if paint.stroke_cap() == skia_rs_paint::StrokeCap::Round {
+                b.add_circle(point.x, point.y, half);
+            } else {
+                b.add_rect(&Rect::from_xywh(
+                    point.x - half,
+                    point.y - half,
+                    width,
+                    width,
+                ));
+            }
+            self.fill_path(&b.build(), &fill);
+            return;
+        }
         let transformed = self.matrix.map_point(point);
         if !point_is_finite(transformed) {
             return;
@@ -709,8 +756,24 @@ impl<'a> Rasterizer<'a> {
         self.blit_pixel_cov(x, y, 255, &source, paint.blend_mode());
     }
 
-    /// Draw a line using Bresenham's algorithm (aliased) or Wu's algorithm (anti-aliased).
+    /// Draw a line.
+    ///
+    /// Like `SkCanvas::drawLine`, the line is always stroked with the
+    /// paint's stroke width, cap and join, whatever the paint style. Width 0
+    /// is a hairline (midpoint line when aliased, Wu's algorithm when
+    /// anti-aliased).
     pub fn draw_line(&mut self, p0: Point, p1: Point, paint: &Paint) {
+        if paint.stroke_width() > 0.0 {
+            let mut b = PathBuilder::new();
+            b.move_to(p0.x, p0.y).line_to(p1.x, p1.y);
+            self.stroke_path(&b.build(), paint);
+            return;
+        }
+        self.draw_hairline(p0, p1, paint);
+    }
+
+    /// Draw a one-pixel hairline between two local-space points.
+    fn draw_hairline(&mut self, p0: Point, p1: Point, paint: &Paint) {
         let t0 = self.matrix.map_point(p0);
         let t1 = self.matrix.map_point(p1);
         let source = self.make_source(paint);
@@ -841,73 +904,65 @@ impl<'a> Rasterizer<'a> {
         let dy = y1 - y0;
         let gradient = if dx.abs() < 0.0001 { 1.0 } else { dy / dx };
 
+        // Fractional part relative to the floor (`f32::fract` is negative
+        // for negative values, which would move an endpoint's coverage off
+        // the visible row/column next to the origin).
+        let frac = |v: f32| v - v.floor();
+
         // Handle first endpoint
-        let xend = x0.round();
-        let yend = gradient.mul_add(xend - x0, y0);
-        let xgap = 1.0 - (x0 + 0.5).fract();
-        let xpxl1 = floor_to_i32(xend);
+        let xend1 = x0.round();
+        let yend = gradient.mul_add(xend1 - x0, y0);
+        let xgap = 1.0 - frac(x0 + 0.5);
+        let xpxl1 = floor_to_i32(xend1);
         let ypxl1 = floor_to_i32(yend);
         let first_y = yend;
+        let (near, far) = ((1.0 - frac(yend)) * xgap, frac(yend) * xgap);
 
         if steep {
-            self.plot_aa(
-                ypxl1,
-                xpxl1,
-                (1.0 - yend.fract()) * xgap,
-                source,
-                blend_mode,
-            );
-            self.plot_aa(ypxl1 + 1, xpxl1, yend.fract() * xgap, source, blend_mode);
+            self.plot_aa(ypxl1, xpxl1, near, source, blend_mode);
+            self.plot_aa(ypxl1.saturating_add(1), xpxl1, far, source, blend_mode);
         } else {
-            self.plot_aa(
-                xpxl1,
-                ypxl1,
-                (1.0 - yend.fract()) * xgap,
-                source,
-                blend_mode,
-            );
-            self.plot_aa(xpxl1, ypxl1 + 1, yend.fract() * xgap, source, blend_mode);
+            self.plot_aa(xpxl1, ypxl1, near, source, blend_mode);
+            self.plot_aa(xpxl1, ypxl1.saturating_add(1), far, source, blend_mode);
         }
 
         // Handle second endpoint
         let xend = x1.round();
         let yend = gradient.mul_add(xend - x1, y1);
-        let xgap = (x1 + 0.5).fract();
+        let xgap = frac(x1 + 0.5);
         let xpxl2 = floor_to_i32(xend);
         let ypxl2 = floor_to_i32(yend);
+        let (near, far) = ((1.0 - frac(yend)) * xgap, frac(yend) * xgap);
 
         if steep {
-            self.plot_aa(
-                ypxl2,
-                xpxl2,
-                (1.0 - yend.fract()) * xgap,
-                source,
-                blend_mode,
-            );
-            self.plot_aa(ypxl2 + 1, xpxl2, yend.fract() * xgap, source, blend_mode);
+            self.plot_aa(ypxl2, xpxl2, near, source, blend_mode);
+            self.plot_aa(ypxl2.saturating_add(1), xpxl2, far, source, blend_mode);
         } else {
-            self.plot_aa(
-                xpxl2,
-                ypxl2,
-                (1.0 - yend.fract()) * xgap,
-                source,
-                blend_mode,
-            );
-            self.plot_aa(xpxl2, ypxl2 + 1, yend.fract() * xgap, source, blend_mode);
+            self.plot_aa(xpxl2, ypxl2, near, source, blend_mode);
+            self.plot_aa(xpxl2, ypxl2.saturating_add(1), far, source, blend_mode);
         }
 
         // Main loop, restricted to the part of the major axis inside the
         // clip. The minor coordinate is evaluated in closed form per column
-        // (no accumulated error, and no dependence on skipped columns).
+        // (no accumulated error, and no dependence on skipped columns),
+        // anchored on whichever endpoint is nearer the column. The anchors
+        // are the *float* endpoint columns: the saturated integer `xpxl1`
+        // is not the true column of an endpoint beyond +/-2^31.
         let (clip_lo, clip_hi) = if steep {
             (clip_y0, clip_y1)
         } else {
             (clip_x0, clip_x1)
         };
+        let last_y = yend;
         let lo = xpxl1.saturating_add(1).max(clip_lo);
         let hi = xpxl2.min(clip_hi);
         for x in lo..hi {
-            let intery = gradient.mul_add(scalar_from_i32(x) - scalar_from_i32(xpxl1), first_y);
+            let xf = scalar_from_i32(x);
+            let intery = if (xf - xend1).abs() <= (xend - xf).abs() {
+                gradient.mul_add(xf - xend1, first_y)
+            } else {
+                gradient.mul_add(xf - xend, last_y)
+            };
             if !intery.is_finite() {
                 continue;
             }
@@ -915,10 +970,10 @@ impl<'a> Rasterizer<'a> {
             let frac = intery - intery.floor();
             if steep {
                 self.plot_aa(y, x, 1.0 - frac, source, blend_mode);
-                self.plot_aa(y + 1, x, frac, source, blend_mode);
+                self.plot_aa(y.saturating_add(1), x, frac, source, blend_mode);
             } else {
                 self.plot_aa(x, y, 1.0 - frac, source, blend_mode);
-                self.plot_aa(x, y + 1, frac, source, blend_mode);
+                self.plot_aa(x, y.saturating_add(1), frac, source, blend_mode);
             }
         }
     }
@@ -1064,10 +1119,10 @@ impl<'a> Rasterizer<'a> {
         let bl = Point::new(rect.left, rect.bottom);
         let br = Point::new(rect.right, rect.bottom);
 
-        self.draw_line(tl, tr, paint);
-        self.draw_line(tr, br, paint);
-        self.draw_line(br, bl, paint);
-        self.draw_line(bl, tl, paint);
+        self.draw_hairline(tl, tr, paint);
+        self.draw_hairline(tr, br, paint);
+        self.draw_hairline(br, bl, paint);
+        self.draw_hairline(bl, tl, paint);
     }
 
     /// Draw a rectangle (filled or stroked based on paint style).
@@ -1168,15 +1223,29 @@ impl<'a> Rasterizer<'a> {
         let mut d = 1 - r;
 
         while x <= y {
-            // Plot pixels in all 8 octants
-            self.blit_pixel_cov(cx + x, cy + y, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx - x, cy + y, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx + x, cy - y, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx - x, cy - y, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx + y, cy + x, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx - y, cy + x, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx + y, cy - x, 255, &source, blend_mode);
-            self.blit_pixel_cov(cx - y, cy - x, 255, &source, blend_mode);
+            // Plot the 8 octant mirrors, each distinct pixel exactly once
+            // (x == 0 and x == y make mirrors coincide; a translucent paint
+            // would otherwise blend those pixels twice).
+            let mut pts = [(0i32, 0i32); 8];
+            let mut count = 0usize;
+            for (ox, oy) in [
+                (x, y),
+                (-x, y),
+                (x, -y),
+                (-x, -y),
+                (y, x),
+                (-y, x),
+                (y, -x),
+                (-y, -x),
+            ] {
+                if !pts[..count].contains(&(ox, oy)) {
+                    pts[count] = (ox, oy);
+                    count += 1;
+                }
+            }
+            for &(ox, oy) in &pts[..count] {
+                self.blit_pixel_cov(cx + ox, cy + oy, 255, &source, blend_mode);
+            }
 
             x += 1;
             if d < 0 {
@@ -1311,6 +1380,14 @@ impl<'a> Rasterizer<'a> {
 
     /// Draw an oval (conic-based geometry via the path crate).
     pub fn draw_oval(&mut self, rect: &Rect, paint: &Paint) {
+        // SkCanvas::drawOval sorts the rect first (an inverted rect still
+        // draws its oval).
+        let rect = &Rect::new(
+            rect.left.min(rect.right),
+            rect.top.min(rect.bottom),
+            rect.left.max(rect.right),
+            rect.top.max(rect.bottom),
+        );
         let center = Point::new(
             f32::midpoint(rect.left, rect.right),
             f32::midpoint(rect.top, rect.bottom),
@@ -1658,6 +1735,11 @@ pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8
     }
 }
 
+/// Largest number of scanlines [`path_to_region`] will walk. Far beyond any
+/// raster surface; it only bounds path clips on huge *logical* devices
+/// (null / recording canvases), which have no pixels to scan for.
+const MAX_REGION_SCAN_ROWS: i64 = 1 << 22;
+
 /// Scan-convert a device-space `path` into a [`Region`], clipped to
 /// `clip_bounds`.
 ///
@@ -1665,9 +1747,12 @@ pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8
 /// span x-intersections round to nearest, and inverse fill types produce the
 /// complement of the path within `clip_bounds`. Used by the clip stack so
 /// non-AA path clips scan-convert the actual path rather than its bounds.
-/// Only the scanlines inside `clip_bounds` are visited.
-pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Region {
-    use skia_rs_core::RegionOp;
+///
+/// Only the scanlines inside `clip_bounds` are visited, the row spans are
+/// collected (vertically identical rows merged) and the region is built
+/// once, so the cost is linear in the number of rows. Returns `None` when
+/// more than [`MAX_REGION_SCAN_ROWS`] scanlines would have to be walked.
+pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Option<Region> {
     use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, round_to_i32, scalar_from_i32};
 
     let fill_type = path.fill_type();
@@ -1675,46 +1760,97 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Region {
         fill_type,
         FillType::InverseWinding | FillType::InverseEvenOdd
     );
+    // Spans in i64: `IRect::is_empty` also reports a rect wider than
+    // `i32::MAX` as empty, which here is "too large to scan", not "nothing".
+    let (width, height) = crate::clip::irect_span(clip_bounds);
+    if width <= 0 || height <= 0 {
+        return Some(Region::new());
+    }
+    if width > i64::from(i32::MAX) {
+        return None;
+    }
 
-    let mut region = Region::new();
-    let edges = collect_edges(path, &Matrix::IDENTITY);
-    if !edges.is_empty() && !clip_bounds.is_empty() {
-        let mut get = GlobalEdgeTable::new(edges);
-        if let Some(y_start) = get.y_min() {
-            let y_end = get.y_max();
-            // Clamp to the clip: the first visited scanline activates every
-            // edge that started above it at its exact x for that scanline.
-            let y_min = floor_to_i32(y_start).max(clip_bounds.top);
-            let y_max = ceil_to_i32(y_end).min(clip_bounds.bottom);
+    let mut get = GlobalEdgeTable::new(collect_edges(path, &Matrix::IDENTITY));
+    // Row range: the path's vertical extent, or the whole of `clip_bounds`
+    // for inverse fills (rows the path does not reach are fully inside).
+    let (row_start, row_end) = match (inverse, get.y_min()) {
+        (true, _) => (clip_bounds.top, clip_bounds.bottom),
+        (false, None) => return Some(Region::new()),
+        (false, Some(y_start)) => (
+            floor_to_i32(y_start).max(clip_bounds.top),
+            ceil_to_i32(get.y_max()).min(clip_bounds.bottom),
+        ),
+    };
+    if height > i64::from(i32::MAX)
+        || i64::from(row_end) - i64::from(row_start) > MAX_REGION_SCAN_ROWS
+    {
+        return None;
+    }
 
-            let mut aet = ActiveEdgeTable::new();
-            for y in y_min..y_max {
-                let scanline = scalar_from_i32(y) + 0.5;
-                aet.add_edges(get.get_new_edges_at(scanline), scanline);
-                aet.remove_inactive(scanline);
+    // Finished rects, plus the index where the previous row's rects start
+    // (so a row with identical spans just extends them downward).
+    let mut rects: Vec<IRect> = Vec::new();
+    let mut prev_row_start = 0usize;
+    let mut row: Vec<(i32, i32)> = Vec::new();
+    let mut aet = ActiveEdgeTable::new();
 
-                if !aet.is_empty() {
-                    aet.sort_by_x();
-                    for (x0, x1) in aet.get_spans(fill_type) {
-                        let xs = round_to_i32(x0).max(clip_bounds.left);
-                        let xe = round_to_i32(x1).min(clip_bounds.right);
-                        if xs < xe {
-                            region.op_rect(IRect::new(xs, y, xe, y + 1), RegionOp::Union);
-                        }
-                    }
+    for y in row_start..row_end {
+        let scanline = scalar_from_i32(y) + 0.5;
+        // The first visited scanline activates every edge that started
+        // above it at its exact x for that scanline.
+        aet.add_edges(get.get_new_edges_at(scanline), scanline);
+        aet.remove_inactive(scanline);
+
+        // Sorted, disjoint, non-empty spans of this row within the clip.
+        row.clear();
+        if !aet.is_empty() {
+            aet.sort_by_x();
+            for (x0, x1) in aet.get_spans(fill_type) {
+                let xs = round_to_i32(x0).max(clip_bounds.left);
+                let xe = round_to_i32(x1).min(clip_bounds.right);
+                if xs >= xe {
+                    continue;
                 }
-
-                aet.step_all();
+                match row.last_mut() {
+                    Some(last) if xs <= last.1 => last.1 = last.1.max(xe),
+                    _ => row.push((xs, xe)),
+                }
             }
+            aet.step_all();
+        }
+        if inverse {
+            let mut complement = Vec::with_capacity(row.len() + 1);
+            let mut cursor = clip_bounds.left;
+            for &(xs, xe) in &row {
+                if xs > cursor {
+                    complement.push((cursor, xs));
+                }
+                cursor = cursor.max(xe);
+            }
+            if cursor < clip_bounds.right {
+                complement.push((cursor, clip_bounds.right));
+            }
+            row = complement;
+        }
+
+        let prev = &mut rects[prev_row_start..];
+        let same_as_prev = !row.is_empty()
+            && prev.len() == row.len()
+            && prev
+                .iter()
+                .zip(&row)
+                .all(|(r, &(xs, xe))| r.bottom == y && r.left == xs && r.right == xe);
+        if same_as_prev {
+            for r in prev {
+                r.bottom = y + 1;
+            }
+        } else {
+            prev_row_start = rects.len();
+            rects.extend(row.iter().map(|&(xs, xe)| IRect::new(xs, y, xe, y + 1)));
         }
     }
 
-    if inverse {
-        let mut complement = Region::from_rect(*clip_bounds);
-        complement.op_region(&region, RegionOp::Difference);
-        return complement;
-    }
-    region
+    Some(Region::from_rects(&rects))
 }
 
 /// An edge for scanline rasterization with winding direction.
@@ -1747,8 +1883,12 @@ impl Edge {
             return None;
         }
         let dy = p1.y - p0.y;
-        if dy.abs() < 0.001 {
-            return None; // Horizontal edge
+        // Only exactly horizontal edges contribute nothing. A nearly
+        // horizontal edge still carries a crossing for any scanline that
+        // falls inside its (tiny) y range; dropping it would unbalance the
+        // winding there and lose that row's span.
+        if dy == 0.0 {
+            return None;
         }
 
         // Determine winding direction based on original edge direction
@@ -1759,12 +1899,17 @@ impl Edge {
 
         let dy = bottom.y - top.y;
         let dx = bottom.x - top.x;
+        let inv_slope = dx / dy;
+        if !inv_slope.is_finite() {
+            // dx / dy overflowed: the edge is horizontal for every purpose.
+            return None;
+        }
 
         Some(Self {
             y_min: top.y,
             y_max: bottom.y,
             x_at_y_min: top.x,
-            inv_slope: dx / dy,
+            inv_slope,
             winding,
         })
     }
@@ -2868,7 +3013,7 @@ mod tests {
         r.draw_path(&wild, &hair);
         hair.set_anti_alias(true);
         r.draw_path(&wild, &hair);
-        let _ = path_to_region(&wild, &IRect::new(0, 0, 64, 64));
+        assert!(path_to_region(&wild, &IRect::new(0, 0, 64, 64)).is_some());
 
         assert!(
             start.elapsed() < std::time::Duration::from_secs(10),
@@ -3091,5 +3236,284 @@ mod tests {
             (p.alpha(), p.red(), p.green(), p.blue()),
             (255, 255, 255, 255)
         );
+    }
+
+    // ============ Second-pass review regression tests ============
+
+    #[test]
+    fn test_draw_line_honors_stroke_width() {
+        // SkCanvas::drawLine always strokes with the paint's width, even
+        // for a Fill-style paint; width 0 stays a one-pixel hairline.
+        for style in [Style::Stroke, Style::Fill] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut r = Rasterizer::new(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            paint.set_style(style);
+            paint.set_stroke_width(10.0);
+            r.draw_line(Point::new(10.0, 50.0), Point::new(90.0, 50.0), &paint);
+            // Rows 45..55 are covered between x = 10 and x = 90.
+            for y in [45, 47, 50, 53, 54] {
+                assert_eq!(buffer.get_pixel(50, y).unwrap().red(), 255, "row {y}");
+            }
+            assert_eq!(buffer.get_pixel(50, 44).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(50, 55).unwrap().alpha(), 0);
+            // Butt cap: nothing past the endpoints.
+            assert_eq!(buffer.get_pixel(8, 50).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(92, 50).unwrap().alpha(), 0);
+        }
+
+        // Round cap extends by half the width past the endpoints.
+        let mut buffer = PixelBuffer::new(100, 100);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_stroke_width(10.0);
+        paint.set_stroke_cap(skia_rs_paint::StrokeCap::Round);
+        r.draw_line(Point::new(20.0, 50.0), Point::new(80.0, 50.0), &paint);
+        assert_eq!(buffer.get_pixel(17, 50).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(82, 50).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(12, 50).unwrap().alpha(), 0);
+
+        // Width 0: exactly one row.
+        let mut buffer = PixelBuffer::new(100, 100);
+        let mut r = Rasterizer::new(&mut buffer);
+        paint.set_stroke_width(0.0);
+        r.draw_line(Point::new(10.0, 50.0), Point::new(90.0, 50.0), &paint);
+        assert_eq!(buffer.get_pixel(50, 50).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(50, 49).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(50, 51).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_draw_point_honors_stroke_width_and_cap() {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_stroke_width(10.0);
+
+        // Butt cap: a 10x10 square centered on the point, [15, 25).
+        let mut buffer = PixelBuffer::new(40, 40);
+        Rasterizer::new(&mut buffer).draw_point(Point::new(20.0, 20.0), &paint);
+        assert_eq!(buffer.get_pixel(15, 15).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(24, 24).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(14, 20).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(25, 20).unwrap().alpha(), 0);
+        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        assert_eq!(drawn, 100);
+
+        // Round cap: a radius-5 circle (the square's corner stays empty).
+        let mut buffer = PixelBuffer::new(40, 40);
+        paint.set_stroke_cap(skia_rs_paint::StrokeCap::Round);
+        Rasterizer::new(&mut buffer).draw_point(Point::new(20.0, 20.0), &paint);
+        assert_eq!(buffer.get_pixel(20, 20).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(24, 20).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(15, 15).unwrap().alpha(), 0);
+
+        // Width 0: a single pixel.
+        let mut buffer = PixelBuffer::new(40, 40);
+        paint.set_stroke_width(0.0);
+        Rasterizer::new(&mut buffer).draw_point(Point::new(20.0, 20.0), &paint);
+        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        assert_eq!(drawn, 1);
+    }
+
+    #[test]
+    fn test_aa_line_with_endpoint_beyond_i32_is_positioned_correctly() {
+        // From far off-surface to (100, 100) with a tiny slope: the visible
+        // part runs along y ~= 100. Anchoring on the saturated integer
+        // column of the far endpoint used to draw it near y = 71.6.
+        let mut buffer = PixelBuffer::new(200, 200);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 255, 255));
+        paint.set_anti_alias(true);
+        r.draw_line(Point::new(-3e9, 0.0), Point::new(100.0, 100.0), &paint);
+        for x in [5, 50, 95] {
+            let on = u32::from(buffer.get_pixel(x, 99).unwrap().alpha())
+                + u32::from(buffer.get_pixel(x, 100).unwrap().alpha());
+            assert!(on >= 250, "column {x}: coverage {on} at y ~= 100");
+            for y in 60..90 {
+                assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 0, "({x}, {y})");
+            }
+        }
+
+        // Mirrored: the far endpoint is the second one.
+        let mut buffer = PixelBuffer::new(200, 200);
+        let mut r = Rasterizer::new(&mut buffer);
+        r.draw_line(Point::new(100.0, 100.0), Point::new(3e9, 0.0), &paint);
+        let on = u32::from(buffer.get_pixel(150, 99).unwrap().alpha())
+            + u32::from(buffer.get_pixel(150, 100).unwrap().alpha());
+        assert!(on >= 250, "coverage {on}");
+        assert_eq!(buffer.get_pixel(150, 71).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(150, 28).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_aa_line_endpoint_at_negative_coordinate_covers_row_zero() {
+        // A horizontal AA line at y = -0.3 covers row 0 by 70% (row -1 by
+        // 30%). The endpoint columns used a negative `fract()` and put no
+        // coverage on row 0.
+        let mut buffer = PixelBuffer::new(60, 10);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 255, 255));
+        paint.set_anti_alias(true);
+        r.draw_line(Point::new(10.0, -0.3), Point::new(50.0, -0.3), &paint);
+        // Interior column: 70%.
+        let mid = buffer.get_pixel(30, 0).unwrap().alpha();
+        assert!((170..=187).contains(&mid), "interior alpha {mid}");
+        // Endpoint columns are half covered along x: 35%.
+        for x in [10, 50] {
+            let a = buffer.get_pixel(x, 0).unwrap().alpha();
+            assert!((80..=98).contains(&a), "endpoint column {x} alpha {a}");
+        }
+    }
+
+    #[test]
+    fn test_hairline_circle_translucent_blends_each_pixel_once() {
+        // The octant mirrors coincide on the axes and the diagonals; those
+        // pixels must not be blended twice.
+        let mut buffer = PixelBuffer::new(60, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 0, 0));
+        paint.set_style(Style::Stroke);
+        r.draw_circle(Point::new(30.0, 30.0), 20.0, &paint);
+        for &(x, y) in &[(30, 50), (30, 10), (50, 30), (10, 30)] {
+            assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 128, "({x}, {y})");
+        }
+        for px in buffer.pixels.chunks_exact(4) {
+            assert!(px[3] == 0 || px[3] == 128, "double-blended alpha {}", px[3]);
+        }
+
+        // Radius 0: one pixel, blended once.
+        let mut buffer = PixelBuffer::new(10, 10);
+        let mut r = Rasterizer::new(&mut buffer);
+        r.draw_circle(Point::new(5.0, 5.0), 0.0, &paint);
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().alpha(), 128);
+    }
+
+    #[test]
+    fn test_draw_oval_sorts_inverted_rect() {
+        // SkCanvas::drawOval sorts its rect: an inverted rect draws the
+        // same oval, both for the circle shortcut and the general path.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 255, 0));
+        for (inverted, sorted) in [
+            (
+                Rect::new(40.0, 40.0, 20.0, 20.0),
+                Rect::new(20.0, 20.0, 40.0, 40.0),
+            ),
+            (
+                Rect::new(50.0, 40.0, 10.0, 20.0),
+                Rect::new(10.0, 20.0, 50.0, 40.0),
+            ),
+        ] {
+            let mut a = PixelBuffer::new(60, 60);
+            Rasterizer::new(&mut a).draw_oval(&inverted, &paint);
+            let mut b = PixelBuffer::new(60, 60);
+            Rasterizer::new(&mut b).draw_oval(&sorted, &paint);
+            assert_eq!(a.get_pixel(30, 30).unwrap().green(), 255);
+            assert_eq!(a.pixels, b.pixels);
+        }
+    }
+
+    #[test]
+    fn test_nearly_horizontal_edge_keeps_its_crossing() {
+        // Edges with a tiny but non-zero dy are real edges.
+        assert!(Edge::new(Point::new(0.0, 10.4996), Point::new(100.0, 10.5004)).is_some());
+        assert!(Edge::new(Point::new(0.0, 10.5), Point::new(100.0, 10.5)).is_none());
+
+        // The top edge of this triangle straddles the y = 10.5 sample line
+        // (crossing it at x = 50). Dropping it left a single crossing on
+        // that scanline, so row 10 lost its span [0, 50).
+        let mut buffer = PixelBuffer::new(100, 60);
+        let mut r = Rasterizer::new(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 10.4996)
+            .line_to(100.0, 10.5004)
+            .line_to(50.0, 50.0)
+            .close();
+        r.draw_path(&b.build(), &paint);
+        assert_eq!(buffer.get_pixel(20, 10).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(45, 10).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(70, 10).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(50, 30).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(50, 9).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_rasterizer_clip_methods_use_device_space_with_origin() {
+        // A buffer at device origin (100, 100): the clip stack is in device
+        // space, so the rasterizer's own clip methods must build their
+        // masks/regions over the buffer's *device* rect.
+        for use_path in [false, true] {
+            for anti_alias in [false, true] {
+                let mut buffer = PixelBuffer::new(20, 20);
+                let mut r = Rasterizer::new(&mut buffer);
+                r.set_origin(100, 100);
+                r.set_matrix(&Matrix::translate(-100.0, -100.0));
+                r.reset_clip();
+                let clip = Rect::new(105.0, 105.0, 110.0, 110.0);
+                if use_path {
+                    let mut b = PathBuilder::new();
+                    b.add_rect(&clip);
+                    r.clip_path(&b.build(), anti_alias);
+                } else {
+                    r.clip_rect_aa(&clip, anti_alias);
+                }
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                r.fill_rect(&Rect::new(100.0, 100.0, 120.0, 120.0), &paint);
+                let tag = format!("path={use_path} aa={anti_alias}");
+                assert_eq!(buffer.get_pixel(7, 7).unwrap().red(), 255, "{tag}");
+                assert_eq!(buffer.get_pixel(5, 5).unwrap().red(), 255, "{tag}");
+                assert_eq!(buffer.get_pixel(9, 9).unwrap().red(), 255, "{tag}");
+                assert_eq!(buffer.get_pixel(4, 7).unwrap().alpha(), 0, "{tag}");
+                assert_eq!(buffer.get_pixel(10, 7).unwrap().alpha(), 0, "{tag}");
+                assert_eq!(buffer.get_pixel(15, 15).unwrap().alpha(), 0, "{tag}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_path_to_region_merges_rows_and_handles_inverse() {
+        let mut b = PathBuilder::new();
+        b.add_rect(&Rect::new(10.0, 10.0, 30.0, 40.0));
+        let mut path = b.build();
+        let bounds = IRect::new(0, 0, 50, 50);
+        let region = path_to_region(&path, &bounds).unwrap();
+        assert_eq!(region.rect_count(), 1);
+        assert!(region.contains(10, 10) && region.contains(29, 39));
+        assert!(!region.contains(30, 20) && !region.contains(20, 40));
+
+        path.set_fill_type(FillType::InverseWinding);
+        let inverse = path_to_region(&path, &bounds).unwrap();
+        assert!(!inverse.contains(20, 20));
+        assert!(inverse.contains(0, 0) && inverse.contains(49, 49));
+        assert!(inverse.contains(5, 20) && inverse.contains(35, 20));
+        assert!(inverse.contains(20, 5) && inverse.contains(20, 45));
+        assert!(!inverse.contains(50, 20));
+
+        // Too many scanlines (huge logical device): refused, not walked.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, -1e9)
+            .line_to(1e9, 0.0)
+            .line_to(0.0, 1e9)
+            .line_to(-1e9, 0.0)
+            .close();
+        let diamond = b.build();
+        let huge = IRect::new(0, 0, i32::MAX, i32::MAX);
+        assert!(path_to_region(&diamond, &huge).is_none());
+        // A full-range device (wider than i32::MAX) is "too large", not
+        // "empty": it must not yield an empty region.
+        let full = IRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert!(path_to_region(&diamond, &full).is_none());
+        let wide = IRect::new(i32::MIN, 0, i32::MAX, 10);
+        assert!(path_to_region(&diamond, &wide).is_none());
+        let inverted = IRect::new(10, 10, 0, 0);
+        assert_eq!(path_to_region(&diamond, &inverted).unwrap().rect_count(), 0);
     }
 }
