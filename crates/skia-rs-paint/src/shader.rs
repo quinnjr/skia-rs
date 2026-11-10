@@ -37,16 +37,18 @@ pub(crate) const SHADER_KIND_EMPTY: u8 = 11;
 /// Serialize a child shader (recursively).
 ///
 /// Format: [1 byte present] [4 bytes length] [data]
-/// If the shader cannot be serialized, writes 0 for absent.
-fn serialize_child_shader(buf: &mut Vec<u8>, shader: &ShaderRef) {
-    if let Some(child_data) = shader.serialize() {
-        buf.push(1);
-        let len = u32::try_from(child_data.len()).unwrap_or(u32::MAX);
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(&child_data);
-    } else {
-        buf.push(0);
-    }
+///
+/// Returns `None` if the child cannot be serialized (or is too large for the
+/// 32-bit length prefix). A composite shader with such a child is itself not
+/// serializable: writing an "absent" marker instead would produce bytes that
+/// [`deserialize_shader`] can never read back.
+fn serialize_child_shader(buf: &mut Vec<u8>, shader: &ShaderRef) -> Option<()> {
+    let child_data = shader.serialize()?;
+    let len = u32::try_from(child_data.len()).ok()?;
+    buf.push(1);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&child_data);
+    Some(())
 }
 
 /// Serialize common gradient data (colors, positions, `tile_mode`, flags, `local_matrix`).
@@ -74,8 +76,10 @@ fn serialize_gradient_common(
         buf.extend_from_slice(&color.a.to_le_bytes());
     }
 
-    // Positions (1 byte present flag + data if present)
-    if let Some(positions) = positions {
+    // Positions (1 byte present flag + data if present). The reader expects
+    // exactly one position per color, so a mismatched list — which sampling
+    // ignores in favor of uniform stops — is written as absent.
+    if let Some(positions) = positions.filter(|p| p.len() == colors.len()) {
         buf.push(1);
         for pos in positions {
             buf.extend_from_slice(&pos.to_le_bytes());
@@ -276,20 +280,30 @@ fn read_pixel_rgba8(
         return Color4f::new(0.0, 0.0, 0.0, 0.0);
     }
 
+    // Straight-alpha sources are premultiplied on read so the result honors
+    // the premultiplied `Shader::sample` contract.
+    let finish = |c: Color4f| {
+        if info.alpha_type == skia_rs_core::color::AlphaType::Unpremul {
+            c.premul()
+        } else {
+            c
+        }
+    };
+
     match info.color_type {
         ColorType::Rgba8888 => {
             let r = f32::from(pixels[offset]) / 255.0;
             let g = f32::from(pixels[offset + 1]) / 255.0;
             let b = f32::from(pixels[offset + 2]) / 255.0;
             let a = f32::from(pixels[offset + 3]) / 255.0;
-            Color4f::new(r, g, b, a)
+            finish(Color4f::new(r, g, b, a))
         }
         ColorType::Bgra8888 => {
             let b = f32::from(pixels[offset]) / 255.0;
             let g = f32::from(pixels[offset + 1]) / 255.0;
             let r = f32::from(pixels[offset + 2]) / 255.0;
             let a = f32::from(pixels[offset + 3]) / 255.0;
-            Color4f::new(r, g, b, a)
+            finish(Color4f::new(r, g, b, a))
         }
         ColorType::Rgb888x => {
             let r = f32::from(pixels[offset]) / 255.0;
@@ -390,6 +404,29 @@ pub trait Shader: Send + Sync + std::fmt::Debug {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+}
+
+/// Sample `shader` at a point given in the space *outside* its local matrix.
+///
+/// [`Shader::sample`] expects coordinates that already had the shader's
+/// [`Shader::local_matrix`] removed. This helper performs that step: it maps
+/// `(x, y)` through the inverse of the shader's local matrix (if any) and then
+/// samples. Composite shaders use it for their children, and it is the right
+/// entry point for any caller holding coordinates in the parent's space.
+///
+/// A non-invertible local matrix draws nothing (transparent), matching Skia.
+/// The returned color is premultiplied.
+#[must_use]
+pub fn sample_with_local_matrix(shader: &dyn Shader, x: Scalar, y: Scalar) -> Color4f {
+    shader.local_matrix().map_or_else(
+        || shader.sample(x, y),
+        |matrix| {
+            matrix.invert().map_or_else(Color4f::transparent, |inv| {
+                let p = inv.map_point(Point::new(x, y));
+                shader.sample(p.x, p.y)
+            })
+        },
+    )
 }
 
 /// Kind of shader (for debugging/inspection).
@@ -563,7 +600,8 @@ impl Shader for LinearGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        self.colors.iter().all(|c| c.a >= 1.0)
+        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
+        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -724,7 +762,8 @@ impl Shader for RadialGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        self.colors.iter().all(|c| c.a >= 1.0)
+        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
+        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -894,7 +933,8 @@ impl Shader for SweepGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        self.colors.iter().all(|c| c.a >= 1.0)
+        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
+        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -1074,7 +1114,9 @@ impl Shader for TwoPointConicalGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        self.colors.iter().all(|c| c.a >= 1.0)
+        // Areas outside the cone are left transparent, so a conical gradient
+        // is never opaque even with opaque stops (`SkConicalGradient`).
+        false
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -1122,7 +1164,13 @@ impl Shader for TwoPointConicalGradient {
 
         let t_opt = if a.abs() < 1e-7 {
             // Linear case (d.d == dr^2): B*t + C = 0
-            if b.abs() < 1e-7 { None } else { Some(-c / b) }
+            // The single root is only valid where the interpolated radius is
+            // non-negative; elsewhere the point is outside the cone.
+            if b.abs() < 1e-7 {
+                None
+            } else {
+                Some(-c / b).filter(|&t| t.mul_add(dr, self.start_radius) >= 0.0)
+            }
         } else {
             let disc = (4.0 * a).mul_add(-c, b * b);
             if disc < 0.0 {
@@ -1380,6 +1428,12 @@ impl Shader for ImageShader {
             return Color4f::new(0.0, 0.0, 0.0, 0.0);
         }
 
+        // Non-finite coordinates (e.g. from a degenerate matrix) sample
+        // nothing in either filter mode.
+        if !x.is_finite() || !y.is_finite() {
+            return Color4f::new(0.0, 0.0, 0.0, 0.0);
+        }
+
         match self.sampling.filter {
             FilterMode::Nearest => {
                 // Apply tile mode to map (x, y) into [0, width) x [0, height).
@@ -1557,8 +1611,9 @@ impl Shader for BlendShader {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
-        let src = self.src.sample(x, y);
-        let dst = self.dst.sample(x, y);
+        // Children are sampled through their own local matrices.
+        let src = sample_with_local_matrix(self.src.as_ref(), x, y);
+        let dst = sample_with_local_matrix(self.dst.as_ref(), x, y);
         self.blend_mode.apply(src, dst)
     }
 
@@ -1570,10 +1625,10 @@ impl Shader for BlendShader {
         buf.push(self.blend_mode as u8);
 
         // Src shader (recursive)
-        serialize_child_shader(&mut buf, &self.src);
+        serialize_child_shader(&mut buf, &self.src)?;
 
         // Dst shader (recursive)
-        serialize_child_shader(&mut buf, &self.dst);
+        serialize_child_shader(&mut buf, &self.dst)?;
 
         Some(buf)
     }
@@ -1638,6 +1693,11 @@ impl PerlinNoiseGenerator {
 
     /// Evaluate classic 2D Perlin noise at (x, y). Returns approximately [-1, 1].
     fn noise_2d(&self, x: f32, y: f32) -> f32 {
+        // The lattice is periodic with period 256 (indices are masked with
+        // 255 below), so wrap first. This keeps the integer conversion from
+        // saturating — and the fractional part meaningful — for large inputs.
+        let x = x.rem_euclid(256.0);
+        let y = y.rem_euclid(256.0);
         let xi = floor_to_i32(x);
         let yi = floor_to_i32(y);
         let xf = x - scalar_from_i32(xi);
@@ -1673,7 +1733,11 @@ impl PerlinNoiseGenerator {
         let mut amp = 1.0_f32;
         let mut max_val = 0.0_f32;
         for _ in 0..octaves {
-            total = self.noise_2d(x * freq, y * freq).mul_add(amp, total);
+            let (sx, sy) = (x * freq, y * freq);
+            if !sx.is_finite() || !sy.is_finite() {
+                break;
+            }
+            total = self.noise_2d(sx, sy).mul_add(amp, total);
             max_val += amp;
             freq *= 2.0;
             amp *= 0.5;
@@ -1688,7 +1752,11 @@ impl PerlinNoiseGenerator {
         let mut amp = 1.0_f32;
         let mut max_val = 0.0_f32;
         for _ in 0..octaves {
-            total = self.noise_2d(x * freq, y * freq).abs().mul_add(amp, total);
+            let (sx, sy) = (x * freq, y * freq);
+            if !sx.is_finite() || !sy.is_finite() {
+                break;
+            }
+            total = self.noise_2d(sx, sy).abs().mul_add(amp, total);
             max_val += amp;
             freq *= 2.0;
             amp *= 0.5;
@@ -1711,6 +1779,9 @@ fn fade(t: f32) -> f32 {
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     (b - a).mul_add(t, a)
 }
+
+/// Largest octave count evaluated per sample (Skia's `kMaxOctaves`).
+const MAX_PERLIN_OCTAVES: i32 = 255;
 
 /// Perlin noise shader.
 ///
@@ -1837,7 +1908,9 @@ impl Shader for PerlinNoiseShader {
             .get_or_init(|| PerlinNoiseGenerator::new(self.seed as u32));
         let fx = x * self.base_frequency_x;
         let fy = y * self.base_frequency_y;
-        let octaves = u32::try_from(self.num_octaves.max(1)).unwrap_or(1);
+        // Bound the per-sample work: Skia rejects more than 255 octaves
+        // (`SkPerlinNoiseShader::kMaxOctaves`); out-of-range counts clamp.
+        let octaves = u32::try_from(self.num_octaves.clamp(1, MAX_PERLIN_OCTAVES)).unwrap_or(1);
 
         let value = match self.noise_type {
             NoiseType::FractalNoise => {
@@ -1936,16 +2009,11 @@ impl Shader for LocalMatrixShader {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
-        // Apply the inverse of the local matrix to map destination coords
-        // back into the inner shader's coordinate space. If the matrix is
-        // not invertible, fall back to sampling the inner shader at the
-        // untransformed coordinates.
-        let inv = self.matrix.invert();
-        let (sx, sy) = inv.map_or((x, y), |m| {
-            let p = m.map_point(Point::new(x, y));
-            (p.x, p.y)
-        });
-        self.inner.sample(sx, sy)
+        // Per the `Shader::sample` contract the caller has already removed
+        // this shader's matrix (it is reported by `local_matrix()`), so it
+        // must not be applied again here. Only the inner shader's own local
+        // matrix, which no caller can see, remains to be applied.
+        sample_with_local_matrix(self.inner.as_ref(), x, y)
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -1958,7 +2026,7 @@ impl Shader for LocalMatrixShader {
         }
 
         // Inner shader (recursive)
-        serialize_child_shader(&mut buf, &self.inner);
+        serialize_child_shader(&mut buf, &self.inner)?;
 
         Some(buf)
     }
@@ -2020,8 +2088,9 @@ impl Shader for ComposeShader {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
-        let dst = self.inner.sample(x, y);
-        let src = self.outer.sample(x, y);
+        // Children are sampled through their own local matrices.
+        let dst = sample_with_local_matrix(self.inner.as_ref(), x, y);
+        let src = sample_with_local_matrix(self.outer.as_ref(), x, y);
         self.blend_mode.apply(src, dst)
     }
 
@@ -2033,10 +2102,10 @@ impl Shader for ComposeShader {
         buf.push(self.blend_mode as u8);
 
         // Outer shader (recursive)
-        serialize_child_shader(&mut buf, &self.outer);
+        serialize_child_shader(&mut buf, &self.outer)?;
 
         // Inner shader (recursive)
-        serialize_child_shader(&mut buf, &self.inner);
+        serialize_child_shader(&mut buf, &self.inner)?;
 
         Some(buf)
     }
@@ -2080,7 +2149,31 @@ impl Shader for EmptyShader {
 ///
 /// Returns `None` if the data is invalid or the shader type is unsupported.
 pub(crate) fn deserialize_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
-    if *offset >= bytes.len() {
+    deserialize_shader_at_depth(bytes, offset, 0)
+}
+
+/// Maximum nesting of serialized shaders/filters accepted on read.
+///
+/// Decoding is recursive, so untrusted input must not be able to choose the
+/// recursion depth.
+pub(crate) const MAX_DESERIALIZE_DEPTH: usize = 32;
+
+/// Overflow-safe check that `len` bytes are available at `offset`.
+#[inline]
+pub(crate) fn has_bytes(bytes: &[u8], offset: usize, len: usize) -> bool {
+    bytes
+        .len()
+        .checked_sub(offset)
+        .is_some_and(|remaining| len <= remaining)
+}
+
+/// [`deserialize_shader`] with an explicit nesting depth.
+fn deserialize_shader_at_depth(
+    bytes: &[u8],
+    offset: &mut usize,
+    depth: usize,
+) -> Option<ShaderRef> {
+    if depth > MAX_DESERIALIZE_DEPTH || *offset >= bytes.len() {
         return None;
     }
     let kind = bytes[*offset];
@@ -2094,16 +2187,16 @@ pub(crate) fn deserialize_shader(bytes: &[u8], offset: &mut usize) -> Option<Sha
         SHADER_KIND_TWO_POINT_CONICAL => deserialize_two_point_conical(bytes, offset),
         SHADER_KIND_IMAGE => deserialize_image_shader(bytes, offset),
         SHADER_KIND_PERLIN_NOISE => deserialize_perlin_noise(bytes, offset),
-        SHADER_KIND_BLEND => deserialize_blend_shader(bytes, offset),
-        SHADER_KIND_LOCAL_MATRIX => deserialize_local_matrix_shader(bytes, offset),
-        SHADER_KIND_COMPOSE => deserialize_compose_shader(bytes, offset),
+        SHADER_KIND_BLEND => deserialize_blend_shader(bytes, offset, depth),
+        SHADER_KIND_LOCAL_MATRIX => deserialize_local_matrix_shader(bytes, offset, depth),
+        SHADER_KIND_COMPOSE => deserialize_compose_shader(bytes, offset, depth),
         SHADER_KIND_EMPTY => Some(Arc::new(EmptyShader::new())),
         _ => None, // Unknown shader kind
     }
 }
 
 /// Helper to read a child shader (recursively).
-fn deserialize_child_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
+fn deserialize_child_shader(bytes: &[u8], offset: &mut usize, depth: usize) -> Option<ShaderRef> {
     if *offset >= bytes.len() {
         return None;
     }
@@ -2126,7 +2219,7 @@ fn deserialize_child_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     ]) as usize;
     *offset += 4;
 
-    if *offset + len > bytes.len() {
+    if !has_bytes(bytes, *offset, len) {
         return None;
     }
 
@@ -2134,7 +2227,7 @@ fn deserialize_child_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     *offset += len;
 
     let mut child_offset = 0;
-    deserialize_shader(child_bytes, &mut child_offset)
+    deserialize_shader_at_depth(child_bytes, &mut child_offset, depth + 1)
 }
 
 /// Helper to deserialize common gradient data.
@@ -2191,7 +2284,10 @@ fn deserialize_gradient_common(bytes: &[u8], offset: &mut usize) -> Option<Gradi
     *offset += 4;
 
     // Colors (16 bytes each)
-    if *offset + color_count * 16 > bytes.len() {
+    if !color_count
+        .checked_mul(16)
+        .is_some_and(|n| has_bytes(bytes, *offset, n))
+    {
         return None;
     }
     let mut colors = Vec::with_capacity(color_count);
@@ -2231,7 +2327,10 @@ fn deserialize_gradient_common(bytes: &[u8], offset: &mut usize) -> Option<Gradi
     let positions_present = bytes[*offset];
     *offset += 1;
     let positions = if positions_present == 1 {
-        if *offset + color_count * 4 > bytes.len() {
+        if !color_count
+            .checked_mul(4)
+            .is_some_and(|n| has_bytes(bytes, *offset, n))
+        {
             return None;
         }
         let mut pos_vec = Vec::with_capacity(color_count);
@@ -2652,8 +2751,9 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     *offset += 1;
 
     let (pixels, image_info) = if image_present == 1 {
-        // ImageInfo fields
-        if *offset + 6 > bytes.len() {
+        // ImageInfo fields: width (4) + height (4) + color type (1) +
+        // alpha type (1).
+        if !has_bytes(bytes, *offset, 10) {
             return None;
         }
         let width = i32::from_le_bytes([
@@ -2715,7 +2815,7 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
         ]) as usize;
         *offset += 4;
 
-        if *offset + pixel_len > bytes.len() {
+        if !has_bytes(bytes, *offset, pixel_len) {
             return None;
         }
         let pixel_data = bytes[*offset..*offset + pixel_len].to_vec();
@@ -2839,7 +2939,7 @@ fn deserialize_perlin_noise(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     Some(Arc::new(shader))
 }
 
-fn deserialize_blend_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
+fn deserialize_blend_shader(bytes: &[u8], offset: &mut usize, depth: usize) -> Option<ShaderRef> {
     // Blend mode (1 byte)
     if *offset >= bytes.len() {
         return None;
@@ -2848,15 +2948,19 @@ fn deserialize_blend_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     *offset += 1;
 
     // Src shader (recursive)
-    let src = deserialize_child_shader(bytes, offset)?;
+    let src = deserialize_child_shader(bytes, offset, depth)?;
 
     // Dst shader (recursive)
-    let dst = deserialize_child_shader(bytes, offset)?;
+    let dst = deserialize_child_shader(bytes, offset, depth)?;
 
     Some(Arc::new(BlendShader::new(blend_mode, dst, src)))
 }
 
-fn deserialize_local_matrix_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
+fn deserialize_local_matrix_shader(
+    bytes: &[u8],
+    offset: &mut usize,
+    depth: usize,
+) -> Option<ShaderRef> {
     // Matrix (36 bytes)
     if *offset + 36 > bytes.len() {
         return None;
@@ -2873,12 +2977,12 @@ fn deserialize_local_matrix_shader(bytes: &[u8], offset: &mut usize) -> Option<S
     }
 
     // Inner shader (recursive)
-    let inner = deserialize_child_shader(bytes, offset)?;
+    let inner = deserialize_child_shader(bytes, offset, depth)?;
 
     Some(Arc::new(LocalMatrixShader::new(inner, matrix)))
 }
 
-fn deserialize_compose_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
+fn deserialize_compose_shader(bytes: &[u8], offset: &mut usize, depth: usize) -> Option<ShaderRef> {
     // Blend mode (1 byte)
     if *offset >= bytes.len() {
         return None;
@@ -2887,10 +2991,10 @@ fn deserialize_compose_shader(bytes: &[u8], offset: &mut usize) -> Option<Shader
     *offset += 1;
 
     // Outer shader (recursive)
-    let outer = deserialize_child_shader(bytes, offset)?;
+    let outer = deserialize_child_shader(bytes, offset, depth)?;
 
     // Inner shader (recursive)
-    let inner = deserialize_child_shader(bytes, offset)?;
+    let inner = deserialize_child_shader(bytes, offset, depth)?;
 
     Some(Arc::new(ComposeShader::new(outer, inner, blend_mode)))
 }
@@ -3096,16 +3200,374 @@ mod tests {
         assert_eq!(linear.shader_kind(), ShaderKind::LinearGradient);
     }
 
+    /// Red -> blue horizontal gradient over x in [0, 100].
+    fn red_blue_gradient() -> LinearGradient {
+        LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(100.0, 0.0),
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        )
+    }
+
+    /// A shader with no serialized form (like a runtime shader).
+    #[derive(Debug)]
+    struct UnserializableShader;
+
+    impl Shader for UnserializableShader {
+        fn local_matrix(&self) -> Option<&Matrix> {
+            None
+        }
+        fn is_opaque(&self) -> bool {
+            false
+        }
+        fn shader_kind(&self) -> ShaderKind {
+            ShaderKind::Empty
+        }
+    }
+
     #[test]
-    fn test_local_matrix_shader_translates() {
-        let base: Arc<dyn Shader> = Arc::new(ColorShader::new(Color4f::new(1.0, 0.0, 0.0, 1.0)));
-        // LocalMatrixShader with translate(50, 0) should still return red
-        // regardless of query point (ColorShader ignores coords).
-        let matrix = Matrix::translate(50.0, 0.0);
-        let wrapped = LocalMatrixShader::new(base, matrix);
-        let c = wrapped.sample(0.0, 0.0);
-        assert!((c.r - 1.0).abs() < 1e-5);
-        assert!((c.g - 0.0).abs() < 1e-5);
+    fn test_local_matrix_shader_applies_matrix_exactly_once() {
+        // Regression: LocalMatrixShader reported its matrix via
+        // `local_matrix()` AND applied the inverse inside `sample()`, so the
+        // raster path (which removes `local_matrix()` before sampling)
+        // transformed twice.
+        let base: ShaderRef = Arc::new(red_blue_gradient());
+        let wrapped = LocalMatrixShader::new(base, Matrix::translate(50.0, 0.0));
+
+        // Caller-side contract (what the rasterizer does): remove the
+        // reported local matrix, then sample. x = 100 -> local 50 -> t = 0.5.
+        let c = sample_with_local_matrix(&wrapped, 100.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "translate(50) must shift the gradient by 50 exactly once, got {c:?}"
+        );
+
+        // `sample` itself takes coordinates with the matrix already removed.
+        let c = wrapped.sample(25.0, 0.0);
+        assert!(
+            (c.r - 0.75).abs() < 1e-4,
+            "sample() must not re-apply the matrix, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn test_local_matrix_shader_honors_inner_local_matrix() {
+        // Inner gradient carries its own scale(2, 1); the wrapper translates.
+        let inner: ShaderRef =
+            Arc::new(red_blue_gradient().with_local_matrix(Matrix::scale(2.0, 1.0)));
+        let wrapped = LocalMatrixShader::new(inner, Matrix::translate(50.0, 0.0));
+        // x = 150 -> minus translate -> 100 -> inverse scale -> 50 -> t = 0.5.
+        let c = sample_with_local_matrix(&wrapped, 150.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "inner local matrix must be applied, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn test_composite_shaders_honor_child_local_matrix() {
+        let scaled: ShaderRef =
+            Arc::new(red_blue_gradient().with_local_matrix(Matrix::scale(2.0, 1.0)));
+        let black: ShaderRef = Arc::new(ColorShader::new(Color4f::new(0.0, 0.0, 0.0, 1.0)));
+
+        // x = 100 in the parent's space is x = 50 in the scaled gradient.
+        let blend = BlendShader::new(crate::BlendMode::Src, black.clone(), scaled.clone());
+        let c = blend.sample(100.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "BlendShader dropped the child's local matrix, got {c:?}"
+        );
+
+        let compose = ComposeShader::new(scaled, black, crate::BlendMode::Src);
+        let c = compose.sample(100.0, 0.0);
+        assert!(
+            (c.r - 0.5).abs() < 1e-4 && (c.b - 0.5).abs() < 1e-4,
+            "ComposeShader dropped the child's local matrix, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn test_sample_with_non_invertible_local_matrix_is_transparent() {
+        let degenerate: ShaderRef =
+            Arc::new(red_blue_gradient().with_local_matrix(Matrix::scale(0.0, 0.0)));
+        let c = sample_with_local_matrix(degenerate.as_ref(), 10.0, 0.0);
+        assert_eq!(c.a, 0.0, "non-invertible local matrix draws nothing");
+    }
+
+    #[test]
+    fn test_two_point_conical_linear_case_rejects_negative_radius() {
+        // Focal point on the end circle: d.d == dr^2, so the quadratic
+        // degenerates to a linear equation. At P = (-5, 0) the root is
+        // t = -0.25 with radius -2.5: outside the cone, so transparent
+        // (previously Clamp pinned t to 0 and painted the first color).
+        let grad = TwoPointConicalGradient::new(
+            Point::new(0.0, 0.0),
+            0.0,
+            Point::new(10.0, 0.0),
+            10.0,
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        );
+        let outside = grad.sample(-5.0, 0.0);
+        assert_eq!(outside.a, 0.0, "behind the focal point must be transparent");
+        // Inside the cone the linear root still works: (5, 0) -> t = 0.25.
+        let inside = grad.sample(5.0, 0.0);
+        assert!(
+            (inside.r - 0.75).abs() < 1e-3 && (inside.b - 0.25).abs() < 1e-3,
+            "inside the cone t = 0.25, got {inside:?}"
+        );
+    }
+
+    #[test]
+    fn test_gradient_is_opaque_accounts_for_decal_and_cone() {
+        let opaque = vec![
+            Color4f::new(1.0, 0.0, 0.0, 1.0),
+            Color4f::new(0.0, 0.0, 1.0, 1.0),
+        ];
+        let clamp = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            opaque.clone(),
+            None,
+            TileMode::Clamp,
+        );
+        assert!(clamp.is_opaque());
+        let decal = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            opaque.clone(),
+            None,
+            TileMode::Decal,
+        );
+        assert!(!decal.is_opaque(), "decal is transparent outside [0, 1]");
+        assert_eq!(decal.sample(5.0, 0.0).a, 0.0);
+        let radial_decal = RadialGradient::new(
+            Point::new(0.0, 0.0),
+            1.0,
+            opaque.clone(),
+            None,
+            TileMode::Decal,
+        );
+        assert!(!radial_decal.is_opaque());
+        let conical = TwoPointConicalGradient::new(
+            Point::new(0.0, 0.0),
+            1.0,
+            Point::new(5.0, 0.0),
+            2.0,
+            opaque,
+            None,
+            TileMode::Clamp,
+        );
+        assert!(!conical.is_opaque(), "outside the cone is transparent");
+    }
+
+    #[test]
+    fn test_perlin_octave_count_is_bounded() {
+        // Regression: num_octaves was used unclamped, so i32::MAX octaves
+        // looped ~2^31 times per sample.
+        let shader = PerlinNoiseShader::fractal_noise(0.1, 0.1, i32::MAX, 7.0);
+        let c = shader.sample(3.0, 4.0);
+        assert!((0.0..=1.0).contains(&c.r), "r out of range: {}", c.r);
+        let shader = PerlinNoiseShader::turbulence(0.1, 0.1, i32::MAX, 7.0);
+        let c = shader.sample(3.0, 4.0);
+        assert!((0.0..=1.0).contains(&c.r), "r out of range: {}", c.r);
+    }
+
+    #[test]
+    fn test_perlin_large_and_non_finite_coordinates_stay_in_range() {
+        let shader = PerlinNoiseShader::fractal_noise(1.0, 1.0, 64, 3.0);
+        for &(x, y) in &[
+            (1.0e12_f32, 1.0e12_f32),
+            (-3.0e9, 2.5e9),
+            (f32::INFINITY, 0.0),
+            (f32::NAN, f32::NAN),
+        ] {
+            let c = shader.sample(x, y);
+            assert!(
+                (0.0..=1.0).contains(&c.r),
+                "noise at ({x}, {y}) out of range: {}",
+                c.r
+            );
+        }
+        // Wrapping must not change values inside the first lattice period.
+        let generator = PerlinNoiseGenerator::new(3);
+        let a = generator.noise_2d(10.25, 20.75);
+        let b = generator.noise_2d(10.25 + 256.0, 20.75 - 256.0);
+        assert!(
+            (a - b).abs() < 1e-4,
+            "noise must be 256-periodic: {a} vs {b}"
+        );
+    }
+
+    #[test]
+    fn test_image_shader_non_finite_coordinates_are_transparent() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        let info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        for sampling in [SamplingOptions::NEAREST, SamplingOptions::LINEAR] {
+            let shader = ImageShader::with_pixels(
+                Arc::new(vec![255u8, 255, 255, 255]),
+                info.clone(),
+                TileMode::Clamp,
+                TileMode::Clamp,
+                sampling,
+            );
+            for &(x, y) in &[(f32::NAN, 0.5_f32), (0.5, f32::INFINITY)] {
+                let c = shader.sample(x, y);
+                assert!(
+                    c.r == 0.0 && c.g == 0.0 && c.b == 0.0 && c.a == 0.0,
+                    "non-finite coords must sample transparent, got {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_image_shader_premultiplies_unpremul_pixels() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        // Straight-alpha 50% red must come out premultiplied.
+        let info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Unpremul).unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![255u8, 0, 0, 128]),
+            info,
+            TileMode::Clamp,
+            TileMode::Clamp,
+            SamplingOptions::NEAREST,
+        );
+        let c = shader.sample(0.5, 0.5);
+        let a = 128.0 / 255.0;
+        assert!((c.a - a).abs() < 1e-4);
+        assert!(
+            (c.r - a).abs() < 1e-4,
+            "r must be premultiplied, got {}",
+            c.r
+        );
+    }
+
+    #[test]
+    fn test_image_shader_deserialize_truncated_never_panics() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        use skia_rs_core::pixel::ImageInfo;
+        // Regression: the ImageInfo header guard checked 6 bytes but read 10.
+        let info = ImageInfo::new(2, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![255u8, 0, 0, 255, 0, 255, 0, 255]),
+            info,
+            TileMode::Repeat,
+            TileMode::Clamp,
+            SamplingOptions::LINEAR,
+        );
+        let bytes = shader.serialize().unwrap();
+        for cut in 0..bytes.len() {
+            let mut offset = 0;
+            assert!(
+                deserialize_shader(&bytes[..cut], &mut offset).is_none(),
+                "truncated at {cut} of {} must be rejected",
+                bytes.len()
+            );
+        }
+        let mut offset = 0;
+        let restored = deserialize_shader(&bytes, &mut offset).expect("full buffer round-trips");
+        assert_eq!(offset, bytes.len());
+        let c = restored.sample(0.5, 0.5);
+        assert!((c.r - 1.0).abs() < 1e-3 && c.g.abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_deserialize_shader_limits_nesting_depth() {
+        fn nested(levels: usize) -> Vec<u8> {
+            let mut shader: ShaderRef = Arc::new(EmptyShader::new());
+            for _ in 0..levels {
+                shader = Arc::new(LocalMatrixShader::new(shader, Matrix::identity()));
+            }
+            shader.serialize().unwrap()
+        }
+        let mut offset = 0;
+        assert!(deserialize_shader(&nested(8), &mut offset).is_some());
+        let mut offset = 0;
+        assert!(
+            deserialize_shader(&nested(MAX_DESERIALIZE_DEPTH + 8), &mut offset).is_none(),
+            "nesting beyond the depth cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_has_bytes_is_overflow_safe() {
+        let buf = [0u8; 4];
+        assert!(has_bytes(&buf, 0, 4));
+        assert!(has_bytes(&buf, 4, 0));
+        assert!(!has_bytes(&buf, 2, 3));
+        assert!(!has_bytes(&buf, 5, 0));
+        assert!(!has_bytes(&buf, 2, usize::MAX));
+    }
+
+    #[test]
+    fn test_gradient_with_mismatched_positions_round_trips() {
+        // Three colors but two positions: sampling falls back to uniform
+        // stops, and serialization must stay readable (it used to write two
+        // floats that the reader consumed as three).
+        let grad = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(100.0, 0.0),
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 1.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ],
+            Some(vec![0.0, 1.0]),
+            TileMode::Clamp,
+        )
+        .with_local_matrix(Matrix::translate(1.0, 2.0));
+        let bytes = grad.serialize().unwrap();
+        let mut offset = 0;
+        let restored = deserialize_shader(&bytes, &mut offset).expect("must round-trip");
+        assert_eq!(offset, bytes.len());
+        assert!(restored.local_matrix().is_some(), "matrix must survive");
+        for x in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            let (a, b) = (grad.sample(x, 0.0), restored.sample(x, 0.0));
+            assert!(
+                (a.r - b.r).abs() < 1e-5 && (a.g - b.g).abs() < 1e-5 && (a.b - b.b).abs() < 1e-5,
+                "round-trip changed the gradient at x = {x}: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_composite_with_unserializable_child_is_unserializable() {
+        // Writing an "absent" child produced bytes the reader always rejects;
+        // the composite must report that it cannot be serialized instead.
+        let good: ShaderRef = Arc::new(ColorShader::new(Color4f::new(1.0, 0.0, 0.0, 1.0)));
+        let bad: ShaderRef = Arc::new(UnserializableShader);
+        assert!(
+            BlendShader::new(crate::BlendMode::SrcOver, good.clone(), bad.clone())
+                .serialize()
+                .is_none()
+        );
+        assert!(
+            ComposeShader::new(bad.clone(), good.clone(), crate::BlendMode::SrcOver)
+                .serialize()
+                .is_none()
+        );
+        assert!(
+            LocalMatrixShader::new(bad, Matrix::identity())
+                .serialize()
+                .is_none()
+        );
+        // A fully serializable composite still round-trips.
+        let blend = BlendShader::new(crate::BlendMode::SrcOver, good.clone(), good);
+        let bytes = blend.serialize().unwrap();
+        let mut offset = 0;
+        assert!(deserialize_shader(&bytes, &mut offset).is_some());
     }
 
     #[test]
@@ -3195,10 +3657,23 @@ mod tests {
             TileMode::Clamp,
         );
 
-        // Far off-axis
+        // (200, 200) lies on no interpolated circle (negative discriminant:
+        // a = 2400, b = -20200, c = 79900), so it is outside the cone and
+        // transparent regardless of the tile mode.
         let c = gradient.sample(200.0, 200.0);
-        // Should be bounded, not NaN
-        assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite());
+        assert!(
+            c.r == 0.0 && c.g == 0.0 && c.b == 0.0 && c.a == 0.0,
+            "outside the cone must be transparent, got {c:?}"
+        );
+
+        // On the axis beyond the end circle the roots are t = 4.75 and
+        // t = 7.625 (center 381.25, radius 86.25 reaches back to x = 295);
+        // the larger one is taken and Clamp pins it to the last color (green).
+        let c = gradient.sample(295.0, 0.0);
+        assert!(
+            c.r.abs() < 1e-4 && (c.g - 1.0).abs() < 1e-4 && (c.a - 1.0).abs() < 1e-4,
+            "beyond the end circle clamps to the last color, got {c:?}"
+        );
     }
 
     #[test]

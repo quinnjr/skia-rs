@@ -1,7 +1,11 @@
 //! Color, mask, and image filters.
 
-use skia_rs_core::cast::{f32_to_u8_sat, round_to_i32, saturate_to_i32, scalar_from_i32};
+use crate::shader::{MAX_DESERIALIZE_DEPTH, TileMode, has_bytes, sample_with_local_matrix};
+use skia_rs_core::cast::{
+    f32_to_u8_sat, floor_to_i32, round_to_i32, saturate_to_i32, scalar_from_i32,
+};
 use skia_rs_core::{Color4f, Rect, Scalar, mul_div_255_round};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Truncating (non-rounding), saturating `f32` -> `u8` cast.
@@ -14,6 +18,40 @@ use std::sync::Arc;
 #[inline]
 fn f32_to_u8_trunc(x: f32) -> u8 {
     u8::try_from(saturate_to_i32(x).clamp(0, 255)).unwrap_or(0)
+}
+
+/// Validate a pixel buffer against its dimensions.
+///
+/// Returns the `width * height * channels` prefix of `buf`, or `None` when a
+/// dimension is zero, the size overflows, or the buffer is too short. Filters
+/// treat `None` as "nothing to do" instead of indexing out of bounds.
+fn checked_buffer(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Option<&mut [u8]> {
+    let len = width.checked_mul(height)?.checked_mul(channels)?;
+    if len == 0 {
+        return None;
+    }
+    buf.get_mut(..len)
+}
+
+/// Coordinate of the center of pixel `index` along one axis.
+#[inline]
+fn pixel_center(index: usize) -> Scalar {
+    scalar_from_i32(i32::try_from(index).unwrap_or(i32::MAX)) + 0.5
+}
+
+/// Source index read by destination `pos` after a shift by `offset` pixels.
+///
+/// Returns `None` when the source falls outside `0..size`; such taps are
+/// transparent (Skia's offset and drop-shadow filters do not extend edges).
+#[inline]
+fn shifted_index(pos: usize, offset: i64, size: usize) -> Option<usize> {
+    let src = i64::try_from(pos).ok()?.checked_sub(offset)?;
+    usize::try_from(src).ok().filter(|&s| s < size)
 }
 
 // =============================================================================
@@ -83,9 +121,10 @@ impl ColorMatrixFilter {
     pub fn saturation(sat: Scalar) -> Self {
         let s = sat;
         let ms = 1.0 - s;
-        let r = 0.2126 * ms;
-        let g = 0.7152 * ms;
-        let b = 0.0722 * ms;
+        // SkColorMatrix::setSaturation weights (kHueR/kHueG/kHueB).
+        let r = 0.213 * ms;
+        let g = 0.715 * ms;
+        let b = 0.072 * ms;
 
         Self::new([
             r + s,
@@ -313,12 +352,11 @@ impl MaskFilter for BlurMaskFilter {
     }
 
     fn apply_mask(&self, mask: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(mask) = checked_buffer(mask, width, height, 1) else {
             return;
-        }
-        // SkBlurMask::ConvertSigmaToRadius; do not truncate sigma directly.
-        let radius = sigma_to_int_box_radius(self.sigma);
-        if radius == 0 {
+        };
+        let window = gaussian_box_window(self.sigma);
+        if window <= 1 {
             // No effective blur. Per SkBlurMask::BoxBlur, Outer style then
             // produces an empty mask; other styles keep the original.
             if self.style == BlurStyle::Outer {
@@ -330,12 +368,9 @@ impl MaskFilter for BlurMaskFilter {
         // Keep the source mask for style composition.
         let src: Vec<u8> = mask.to_vec();
 
-        // Separable box blur (horizontal then vertical), three passes for
-        // the classic three-box Gaussian approximation.
-        for _ in 0..3 {
-            box_blur_horizontal(mask, width, height, radius);
-            box_blur_vertical(mask, width, height, radius);
-        }
+        // Separable three-pass box approximation of the Gaussian.
+        gaussian_blur_axis(mask, width, height, 1, true, window, TileMode::Clamp);
+        gaussian_blur_axis(mask, width, height, 1, false, window, TileMode::Clamp);
 
         // Compose the blur with the source per SkBlurMask's style handling.
         match self.style {
@@ -421,24 +456,15 @@ impl ImageFilter for BlurImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
-        }
-        // SkBlurMask::ConvertSigmaToRadius; do not truncate sigma directly.
-        let rx = sigma_to_int_box_radius(self.sigma_x);
-        let ry = sigma_to_int_box_radius(self.sigma_y);
-        if rx == 0 && ry == 0 {
-            return;
-        }
-        // Three-box approximation of a Gaussian.
-        for _ in 0..3 {
-            if rx > 0 {
-                rgba_box_blur_horizontal(pixels, width, height, rx);
-            }
-            if ry > 0 {
-                rgba_box_blur_vertical(pixels, width, height, ry);
-            }
-        }
+        };
+        // Three-box approximation of a Gaussian per axis, sampling beyond the
+        // image edges according to the filter's tile mode.
+        let window_x = gaussian_box_window(self.sigma_x);
+        let window_y = gaussian_box_window(self.sigma_y);
+        gaussian_blur_axis(pixels, width, height, 4, true, window_x, self.tile_mode);
+        gaussian_blur_axis(pixels, width, height, 4, false, window_y, self.tile_mode);
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -524,26 +550,36 @@ impl ImageFilter for DropShadowImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
-        }
+        };
         // 1. Extract alpha channel into shadow buffer
-        let mut shadow = vec![0u8; width * height];
-        for i in 0..width * height {
-            shadow[i] = pixels[i * 4 + 3];
-        }
-        // 2. Blur shadow (sigma converted per SkBlurMask::ConvertSigmaToRadius)
-        let rx = sigma_to_int_box_radius(self.sigma_x);
-        let ry = sigma_to_int_box_radius(self.sigma_y);
-        if rx > 0 {
-            box_blur_horizontal(&mut shadow, width, height, rx);
-        }
-        if ry > 0 {
-            box_blur_vertical(&mut shadow, width, height, ry);
-        }
+        let mut shadow: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+        // 2. Blur the shadow. The source is transparent outside its bounds,
+        //    so the blur uses decal edges.
+        let window_x = gaussian_box_window(self.sigma_x);
+        let window_y = gaussian_box_window(self.sigma_y);
+        gaussian_blur_axis(
+            &mut shadow,
+            width,
+            height,
+            1,
+            true,
+            window_x,
+            TileMode::Decal,
+        );
+        gaussian_blur_axis(
+            &mut shadow,
+            width,
+            height,
+            1,
+            false,
+            window_y,
+            TileMode::Decal,
+        );
         // 3. Colorize and offset the shadow, then composite
-        let dx = saturate_to_i32(self.dx.round());
-        let dy = saturate_to_i32(self.dy.round());
+        let dx = i64::from(saturate_to_i32(self.dx.round()));
+        let dy = i64::from(saturate_to_i32(self.dy.round()));
         let sr = f32_to_u8_trunc(self.color.r * 255.0);
         let sg = f32_to_u8_trunc(self.color.g * 255.0);
         let sb = f32_to_u8_trunc(self.color.b * 255.0);
@@ -551,14 +587,12 @@ impl ImageFilter for DropShadowImageFilter {
         let original = pixels.to_vec();
         for y in 0..height {
             for x in 0..width {
-                // Read shadow from offset position (clamp)
-                let x_i32 = i32::try_from(x).unwrap_or(i32::MAX);
-                let y_i32 = i32::try_from(y).unwrap_or(i32::MAX);
-                let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
-                let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-                let sx = usize::try_from((x_i32 - dx).clamp(0, width_i32 - 1)).unwrap_or(0);
-                let sy = usize::try_from((y_i32 - dy).clamp(0, height_i32 - 1)).unwrap_or(0);
-                let shadow_alpha = (f32::from(shadow[sy * width + sx]) / 255.0) * sa_mul;
+                // Read the shadow from the offset position; positions that
+                // map outside the image carry no shadow.
+                let coverage = shifted_index(x, dx, width)
+                    .zip(shifted_index(y, dy, height))
+                    .map_or(0, |(sx, sy)| shadow[sy * width + sx]);
+                let shadow_alpha = (f32::from(coverage) / 255.0) * sa_mul;
                 let shadow_rgba = [
                     f32_to_u8_trunc(f32::from(sr) * shadow_alpha),
                     f32_to_u8_trunc(f32::from(sg) * shadow_alpha),
@@ -569,26 +603,16 @@ impl ImageFilter for DropShadowImageFilter {
                 let idx = (y * width + x) * 4;
                 if self.shadow_only {
                     // Only shadow, no source
-                    pixels[idx] = shadow_rgba[0];
-                    pixels[idx + 1] = shadow_rgba[1];
-                    pixels[idx + 2] = shadow_rgba[2];
-                    pixels[idx + 3] = shadow_rgba[3];
+                    pixels[idx..idx + 4].copy_from_slice(&shadow_rgba);
                 } else {
                     // Composite source over shadow
                     let src_a = f32::from(original[idx + 3]) / 255.0;
                     let inv_a = 1.0 - src_a;
-                    pixels[idx] = f32_to_u8_trunc(
-                        f32::from(original[idx]) + f32::from(shadow_rgba[0]) * inv_a,
-                    );
-                    pixels[idx + 1] = f32_to_u8_trunc(
-                        f32::from(original[idx + 1]) + f32::from(shadow_rgba[1]) * inv_a,
-                    );
-                    pixels[idx + 2] = f32_to_u8_trunc(
-                        f32::from(original[idx + 2]) + f32::from(shadow_rgba[2]) * inv_a,
-                    );
-                    pixels[idx + 3] = f32_to_u8_trunc(
-                        f32::from(original[idx + 3]) + f32::from(shadow_rgba[3]) * inv_a,
-                    );
+                    for (c, &shadow_c) in shadow_rgba.iter().enumerate() {
+                        pixels[idx + c] = f32_to_u8_trunc(
+                            f32::from(shadow_c).mul_add(inv_a, f32::from(original[idx + c])),
+                        );
+                    }
                 }
             }
         }
@@ -623,6 +647,25 @@ impl ShaderMaskFilter {
 impl MaskFilter for ShaderMaskFilter {
     fn blur_radius(&self) -> Option<Scalar> {
         None
+    }
+
+    /// Modulate the mask by the shader's alpha, sampled at pixel centers
+    /// (`SkShaderMaskFilter`).
+    fn apply_mask(&self, mask: &mut [u8], width: usize, height: usize) {
+        let Some(mask) = checked_buffer(mask, width, height, 1) else {
+            return;
+        };
+        for (y, row) in mask.chunks_exact_mut(width).enumerate() {
+            for (x, coverage) in row.iter_mut().enumerate() {
+                let color = sample_with_local_matrix(
+                    self.shader.as_ref(),
+                    pixel_center(x),
+                    pixel_center(y),
+                );
+                let alpha = f32_to_u8_sat(color.a.clamp(0.0, 1.0) * 255.0);
+                *coverage = mul_div_255_round(u32::from(*coverage), u32::from(alpha));
+            }
+        }
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -664,6 +707,9 @@ impl TableMaskFilter {
     /// Create a clipping table.
     #[must_use]
     pub fn clip(min: u8, max: u8) -> Self {
+        // SkTableMaskFilter::MakeClipTable: keep the ramp non-degenerate.
+        let max = max.max(1);
+        let min = if min >= max { max - 1 } else { min };
         let mut table = [0u8; 256];
         for (i, v) in table.iter_mut().enumerate() {
             let i = u8::try_from(i).unwrap_or(u8::MAX);
@@ -688,6 +734,16 @@ impl TableMaskFilter {
 impl MaskFilter for TableMaskFilter {
     fn blur_radius(&self) -> Option<Scalar> {
         None
+    }
+
+    /// Map every coverage value through the lookup table.
+    fn apply_mask(&self, mask: &mut [u8], width: usize, height: usize) {
+        let Some(mask) = checked_buffer(mask, width, height, 1) else {
+            return;
+        };
+        for coverage in mask {
+            *coverage = self.table[usize::from(*coverage)];
+        }
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -796,68 +852,27 @@ impl ImageFilter for MorphologyImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
+        };
+        // Apply input filter first if present
+        if let Some(ref input) = self.input {
+            input.apply(pixels, width, height);
         }
-        let rx = usize::try_from(round_to_i32(self.radius_x.max(0.0))).unwrap_or(0);
-        let ry = usize::try_from(round_to_i32(self.radius_y.max(0.0))).unwrap_or(0);
-        if rx == 0 && ry == 0 {
-            return;
-        }
+        // A radius beyond the image covers the whole line, so clamp it.
+        let rx = usize::try_from(round_to_i32(self.radius_x.max(0.0)))
+            .unwrap_or(0)
+            .min(width);
+        let ry = usize::try_from(round_to_i32(self.radius_y.max(0.0)))
+            .unwrap_or(0)
+            .min(height);
         let is_dilate = matches!(self.morph_type, MorphologyType::Dilate);
-        let src = pixels.to_vec();
-        for y in 0..height {
-            for x in 0..width {
-                let mut r = if is_dilate { 0u8 } else { 255u8 };
-                let mut g = r;
-                let mut b = r;
-                let mut a = r;
-                let x_min = x.saturating_sub(rx);
-                let y_min = y.saturating_sub(ry);
-                let x_max = (x + rx).min(width - 1);
-                let y_max = (y + ry).min(height - 1);
-                for ny in y_min..=y_max {
-                    for nx in x_min..=x_max {
-                        let idx = (ny * width + nx) * 4;
-                        let sr = src[idx];
-                        let sg = src[idx + 1];
-                        let sb = src[idx + 2];
-                        let sa = src[idx + 3];
-                        if is_dilate {
-                            if sr > r {
-                                r = sr;
-                            }
-                            if sg > g {
-                                g = sg;
-                            }
-                            if sb > b {
-                                b = sb;
-                            }
-                            if sa > a {
-                                a = sa;
-                            }
-                        } else {
-                            if sr < r {
-                                r = sr;
-                            }
-                            if sg < g {
-                                g = sg;
-                            }
-                            if sb < b {
-                                b = sb;
-                            }
-                            if sa < a {
-                                a = sa;
-                            }
-                        }
-                    }
-                }
-                let idx = (y * width + x) * 4;
-                pixels[idx] = r;
-                pixels[idx + 1] = g;
-                pixels[idx + 2] = b;
-                pixels[idx + 3] = a;
-            }
+        // Min/max over a rectangle is separable: rows first, then columns.
+        if rx > 0 {
+            morphology_axis(pixels, width, height, true, rx, is_dilate);
+        }
+        if ry > 0 {
+            morphology_axis(pixels, width, height, false, ry, is_dilate);
         }
     }
 }
@@ -915,9 +930,9 @@ impl ImageFilter for ColorFilterImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
-        }
+        };
         // Apply inner filter first if present
         if let Some(ref input) = self.input {
             input.apply(pixels, width, height);
@@ -925,31 +940,28 @@ impl ImageFilter for ColorFilterImageFilter {
         // Apply the color filter per pixel. The buffer holds premultiplied
         // RGBA8; SkColorFilters::Matrix runs in unpremul space by default
         // (unpremul -> matrix -> clamp -> premul).
-        for y in 0..height {
-            for x in 0..width {
-                let idx = (y * width + x) * 4;
-                let a = f32::from(pixels[idx + 3]) / 255.0;
-                let unpremul = if a > 0.0 {
-                    Color4f {
-                        r: (f32::from(pixels[idx]) / 255.0) / a,
-                        g: (f32::from(pixels[idx + 1]) / 255.0) / a,
-                        b: (f32::from(pixels[idx + 2]) / 255.0) / a,
-                        a,
-                    }
-                } else {
-                    Color4f::new(0.0, 0.0, 0.0, 0.0)
-                };
-                let filtered = self.color_filter.filter_color(unpremul);
-                // Clamp in unpremul space, then re-premultiply.
-                let fa = filtered.a.clamp(0.0, 1.0);
-                let fr = filtered.r.clamp(0.0, 1.0) * fa;
-                let fg = filtered.g.clamp(0.0, 1.0) * fa;
-                let fb = filtered.b.clamp(0.0, 1.0) * fa;
-                pixels[idx] = f32_to_u8_sat(fr * 255.0);
-                pixels[idx + 1] = f32_to_u8_sat(fg * 255.0);
-                pixels[idx + 2] = f32_to_u8_sat(fb * 255.0);
-                pixels[idx + 3] = f32_to_u8_sat(fa * 255.0);
-            }
+        for px in pixels.chunks_exact_mut(4) {
+            let a = f32::from(px[3]) / 255.0;
+            let unpremul = if a > 0.0 {
+                Color4f {
+                    r: (f32::from(px[0]) / 255.0) / a,
+                    g: (f32::from(px[1]) / 255.0) / a,
+                    b: (f32::from(px[2]) / 255.0) / a,
+                    a,
+                }
+            } else {
+                Color4f::new(0.0, 0.0, 0.0, 0.0)
+            };
+            let filtered = self.color_filter.filter_color(unpremul);
+            // Clamp in unpremul space, then re-premultiply.
+            let fa = filtered.a.clamp(0.0, 1.0);
+            let fr = filtered.r.clamp(0.0, 1.0) * fa;
+            let fg = filtered.g.clamp(0.0, 1.0) * fa;
+            let fb = filtered.b.clamp(0.0, 1.0) * fa;
+            px[0] = f32_to_u8_sat(fr * 255.0);
+            px[1] = f32_to_u8_sat(fg * 255.0);
+            px[2] = f32_to_u8_sat(fb * 255.0);
+            px[3] = f32_to_u8_sat(fa * 255.0);
         }
     }
 }
@@ -1045,13 +1057,17 @@ impl ImageFilter for DisplacementMapImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
+        };
+        // The displacement map is the source run through the displacement
+        // input; the displaced colors are the source run through the optional
+        // color input.
+        let mut map = pixels.to_vec();
+        self.displacement.apply(&mut map, width, height);
+        if let Some(ref color) = self.color {
+            color.apply(pixels, width, height);
         }
-        // Baseline: use the source image's selected channels as displacement.
-        // A true implementation would apply the displacement filter input first,
-        // then use those pixels as the displacement map. This baseline uses the
-        // source image itself as the displacement map.
         let scale = self.scale;
         let src = pixels.to_vec();
         let x_channel_idx = match self.x_channel {
@@ -1066,25 +1082,23 @@ impl ImageFilter for DisplacementMapImageFilter {
             ColorChannel::B => 2,
             ColorChannel::A => 3,
         };
+        let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+        let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
         for y in 0..height {
             for x in 0..width {
                 let idx = (y * width + x) * 4;
-                // Read displacement channels (0..255 maps to -1..1)
-                let disp_x = (f32::from(src[idx + x_channel_idx]) / 127.5 - 1.0) * scale;
-                let disp_y = (f32::from(src[idx + y_channel_idx]) / 127.5 - 1.0) * scale;
+                // SkDisplacementMapEffect: offset = scale * (channel - 0.5),
+                // i.e. at most scale / 2 in either direction.
+                let disp_x = (f32::from(map[idx + x_channel_idx]) / 255.0 - 0.5) * scale;
+                let disp_y = (f32::from(map[idx + y_channel_idx]) / 255.0 - 0.5) * scale;
                 let x_i32 = i32::try_from(x).unwrap_or(i32::MAX);
                 let y_i32 = i32::try_from(y).unwrap_or(i32::MAX);
-                let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
-                let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
                 let sample_x = saturate_to_i32(scalar_from_i32(x_i32) + disp_x);
                 let sample_y = saturate_to_i32(scalar_from_i32(y_i32) + disp_y);
                 let sx = usize::try_from(sample_x.clamp(0, width_i32 - 1)).unwrap_or(0);
                 let sy = usize::try_from(sample_y.clamp(0, height_i32 - 1)).unwrap_or(0);
                 let src_idx = (sy * width + sx) * 4;
-                pixels[idx] = src[src_idx];
-                pixels[idx + 1] = src[src_idx + 1];
-                pixels[idx + 2] = src[src_idx + 2];
-                pixels[idx + 3] = src[src_idx + 3];
+                pixels[idx..idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
             }
         }
     }
@@ -1245,23 +1259,26 @@ impl ImageFilter for LightingImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
+        };
+        // Apply input filter first if present
+        if let Some(ref input) = self.input {
+            input.apply(pixels, width, height);
         }
         // Baseline lighting: modulate intensity by surface_scale factor.
         // A full implementation would compute per-pixel normals from the alpha
         // channel (height field) and evaluate the lighting model (Phong, diffuse).
         // This simplified version applies uniform lighting based on surface_scale.
         let scale = self.surface_scale.clamp(0.0, 10.0);
-        let factor = (1.0 + scale * 0.1).min(2.0);
+        let factor = scale.mul_add(0.1, 1.0).min(2.0);
         let lr = (self.light_color.r * 255.0).clamp(0.0, 255.0);
         let lg = (self.light_color.g * 255.0).clamp(0.0, 255.0);
         let lb = (self.light_color.b * 255.0).clamp(0.0, 255.0);
-        for i in 0..width * height {
-            let idx = i * 4;
-            pixels[idx] = f32_to_u8_trunc(f32::from(pixels[idx]) * factor * lr / 255.0);
-            pixels[idx + 1] = f32_to_u8_trunc(f32::from(pixels[idx + 1]) * factor * lg / 255.0);
-            pixels[idx + 2] = f32_to_u8_trunc(f32::from(pixels[idx + 2]) * factor * lb / 255.0);
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = f32_to_u8_trunc(f32::from(px[0]) * factor * lr / 255.0);
+            px[1] = f32_to_u8_trunc(f32::from(px[1]) * factor * lg / 255.0);
+            px[2] = f32_to_u8_trunc(f32::from(px[2]) * factor * lb / 255.0);
         }
     }
 }
@@ -1409,38 +1426,32 @@ impl ImageFilter for OffsetImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
-        }
+        };
         // Apply input filter first if present
         if let Some(ref input) = self.input {
             input.apply(pixels, width, height);
         }
-        // Shift pixels with clamp-to-edge
-        let offset_x = saturate_to_i32(self.dx.round());
-        let offset_y = saturate_to_i32(self.dy.round());
+        let offset_x = i64::from(saturate_to_i32(self.dx.round()));
+        let offset_y = i64::from(saturate_to_i32(self.dy.round()));
         if offset_x == 0 && offset_y == 0 {
             return;
         }
 
-        // Create a copy to read from
-        let mut copy = vec![0u8; width * height * 4];
-        copy.copy_from_slice(pixels);
-
-        let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
-        let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-        // Fill with shifted pixels
+        // Shift the pixels; the vacated region becomes transparent
+        // (SkOffsetImageFilter does not extend the edge pixels).
+        let copy = pixels.to_vec();
         for y in 0..height {
             for x in 0..width {
-                let x_i32 = i32::try_from(x).unwrap_or(i32::MAX);
-                let y_i32 = i32::try_from(y).unwrap_or(i32::MAX);
-                let src_x =
-                    usize::try_from((x_i32 - offset_x).clamp(0, width_i32 - 1)).unwrap_or(0);
-                let src_y =
-                    usize::try_from((y_i32 - offset_y).clamp(0, height_i32 - 1)).unwrap_or(0);
                 let dst_idx = (y * width + x) * 4;
-                let src_idx = (src_y * width + src_x) * 4;
-                pixels[dst_idx..dst_idx + 4].copy_from_slice(&copy[src_idx..src_idx + 4]);
+                let src = shifted_index(x, offset_x, width).zip(shifted_index(y, offset_y, height));
+                if let Some((src_x, src_y)) = src {
+                    let src_idx = (src_y * width + src_x) * 4;
+                    pixels[dst_idx..dst_idx + 4].copy_from_slice(&copy[src_idx..src_idx + 4]);
+                } else {
+                    pixels[dst_idx..dst_idx + 4].fill(0);
+                }
             }
         }
     }
@@ -1496,8 +1507,8 @@ impl ImageFilter for MatrixConvolutionImageFilter {
         let (kw, kh) = self.kernel_size;
         let (ox, oy) = self.kernel_offset;
         Rect::new(
-            src.left - scalar_from_i32(kw - ox - 1),
-            src.top - scalar_from_i32(kh - oy - 1),
+            src.left - scalar_from_i32(kw.saturating_sub(ox).saturating_sub(1)),
+            src.top - scalar_from_i32(kh.saturating_sub(oy).saturating_sub(1)),
             src.right + scalar_from_i32(ox),
             src.bottom + scalar_from_i32(oy),
         )
@@ -1532,17 +1543,33 @@ impl ImageFilter for MatrixConvolutionImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
+        };
+        // Apply input filter first if present
+        if let Some(ref input) = self.input {
+            input.apply(pixels, width, height);
         }
         let (kw, kh) = self.kernel_size;
-        if kw <= 0 || kh <= 0 || self.kernel.is_empty() {
+        let (ox, oy) = self.kernel_offset;
+        // SkImageFilters::MatrixConvolution rejects (returns no filter for) a
+        // kernel whose size does not match its dimensions or whose offset
+        // lies outside it; such a filter leaves the image untouched.
+        let kernel_len = usize::try_from(kw)
+            .ok()
+            .zip(usize::try_from(kh).ok())
+            .and_then(|(w, h)| w.checked_mul(h));
+        if kernel_len.is_none_or(|len| len == 0 || len != self.kernel.len())
+            || !(0..kw).contains(&ox)
+            || !(0..kh).contains(&oy)
+        {
             return;
         }
         let src = pixels.to_vec();
         let gain = self.gain;
-        let bias = self.bias;
-        let (ox, oy) = self.kernel_offset;
+        // Bias is specified in normalized [0, 1] units; the accumulators
+        // below are in byte units.
+        let bias = self.bias * 255.0;
 
         // Map a source coordinate through the tile mode. Returns None for
         // out-of-bounds Decal taps (which contribute transparent black).
@@ -1554,7 +1581,7 @@ impl ImageFilter for MatrixConvolutionImageFilter {
                 crate::shader::TileMode::Clamp => Some(v.clamp(0, size - 1)),
                 crate::shader::TileMode::Repeat => Some(v.rem_euclid(size)),
                 crate::shader::TileMode::Mirror => {
-                    let period = 2 * size;
+                    let period = size.saturating_mul(2);
                     let m = v.rem_euclid(period);
                     Some(if m < size { m } else { period - m - 1 })
                 }
@@ -1571,8 +1598,8 @@ impl ImageFilter for MatrixConvolutionImageFilter {
                 let mut acc = [0.0f32; 4];
                 for ky in 0..kh {
                     for kx in 0..kw {
-                        let sx = tile(x_i32 + kx - ox, width_i32);
-                        let sy = tile(y_i32 + ky - oy, height_i32);
+                        let sx = tile(x_i32.saturating_add(kx - ox), width_i32);
+                        let sy = tile(y_i32.saturating_add(ky - oy), height_i32);
                         let (sx, sy) = match (sx, sy) {
                             (Some(sx), Some(sy)) => (
                                 usize::try_from(sx).unwrap_or(0),
@@ -1604,10 +1631,17 @@ impl ImageFilter for MatrixConvolutionImageFilter {
                 }
                 let idx = (y * width + x) * 4;
                 if self.convolve_alpha {
-                    for c in 0..4 {
-                        let v = acc[c].mul_add(gain, bias);
+                    // Keep the result a valid premultiplied color: alpha is
+                    // pinned to [0, 255] and each channel to [0, alpha].
+                    // A NaN alpha (NaN gain/bias/kernel) is treated as 0 so
+                    // it can serve as a clamp bound.
+                    let a = acc[3].mul_add(gain, bias).clamp(0.0, 255.0);
+                    let a = if a.is_nan() { 0.0 } else { a };
+                    for c in 0..3 {
+                        let v = acc[c].mul_add(gain, bias).clamp(0.0, a);
                         pixels[idx + c] = f32_to_u8_sat(v);
                     }
+                    pixels[idx + 3] = f32_to_u8_sat(a);
                 } else {
                     // Re-premultiply the convolved RGB with the pixel's
                     // original (unchanged) alpha.
@@ -1674,8 +1708,12 @@ impl ImageFilter for TileImageFilter {
     }
 
     fn apply(&self, pixels: &mut [u8], width: usize, height: usize) {
-        if width == 0 || height == 0 {
+        let Some(pixels) = checked_buffer(pixels, width, height, 4) else {
             return;
+        };
+        // Apply input filter first if present
+        if let Some(ref input) = self.input {
+            input.apply(pixels, width, height);
         }
         // Tile the src_rect region across dst_rect only (SkTileImageFilter
         // fills its destination rect, not the whole buffer).
@@ -1701,8 +1739,10 @@ impl ImageFilter for TileImageFilter {
         let src = pixels.to_vec();
         for y in dy0..dy1 {
             for x in dx0..dx1 {
-                let tx = sx0 + ((x - dx0) % sw);
-                let ty = sy0 + ((y - dy0) % sh);
+                // The pattern is anchored at the source rect's origin, so the
+                // source tile itself stays in place.
+                let tx = sx0 + tile_phase(x, sx0, sw);
+                let ty = sy0 + tile_phase(y, sy0, sh);
                 let src_idx = (ty * width + tx) * 4;
                 let dst_idx = (y * width + x) * 4;
                 pixels[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
@@ -1892,159 +1932,272 @@ pub type ImageFilterRef = Arc<dyn ImageFilter + Send + Sync>;
 // Box Blur Helpers
 // =============================================================================
 
-/// Convert a Gaussian sigma to the box-blur radius of the three-box
-/// approximation, per `SkBlurMask::ConvertSigmaToRadius`:
-/// `radius = sigma > 0.5 ? (sigma - 0.5) / 0.57735 : 0`.
-#[inline]
-fn sigma_to_box_radius(sigma: Scalar) -> Scalar {
-    const K_BLUR_SIGMA_SCALE: Scalar = 0.57735;
-    if sigma > 0.5 {
-        (sigma - 0.5) / K_BLUR_SIGMA_SCALE
+/// Width in pixels of the box filter whose three successive passes
+/// approximate a Gaussian of standard deviation `sigma`.
+///
+/// This is the `feGaussianBlur` formula from the SVG specification, which is
+/// also what Skia's box-blur plan uses (`SkMaskBlurFilter`):
+/// `d = floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5)`, roughly `1.88 * sigma`.
+/// Three boxes of width `d` have a combined variance of about `sigma^2`.
+///
+/// A result of 0 or 1 means "no blur". Non-positive and NaN sigmas give 0;
+/// huge sigmas saturate (the passes run in time independent of the window).
+fn gaussian_box_window(sigma: Scalar) -> usize {
+    if sigma.is_nan() || sigma <= 0.0 {
+        return 0;
+    }
+    let window = (sigma * 0.75).mul_add(std::f32::consts::TAU.sqrt(), 0.5);
+    usize::try_from(floor_to_i32(window)).unwrap_or(0)
+}
+
+/// `(left, right)` tap extents of the three box passes for a window `window`
+/// (at least 2).
+///
+/// An odd window uses three centered boxes. An even window uses two boxes of
+/// that width, offset half a pixel to either side, and one centered box of
+/// width `window + 1` — the SVG / Skia construction that keeps the result
+/// centered.
+const fn box_passes(window: usize) -> [(usize, usize); 3] {
+    let half = window / 2;
+    if window % 2 == 1 {
+        [(half, half); 3]
     } else {
-        0.0
+        [(half, half - 1), (half - 1, half), (half, half)]
     }
 }
 
-/// Integer box radius for the three-box passes. Rounds to nearest instead of
-/// truncating so that e.g. sigma 0.9 (radius ~0.69) still blurs.
+/// Lossless-in-practice `usize` -> `u64` widening for the blur sums.
 #[inline]
-fn sigma_to_int_box_radius(sigma: Scalar) -> usize {
-    usize::try_from(round_to_i32(sigma_to_box_radius(sigma).max(0.0))).unwrap_or(0)
+fn widen(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn box_blur_horizontal(buf: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 {
-        return;
-    }
-    let r = radius;
-    let window = u32::try_from(2 * r + 1).unwrap_or(u32::MAX);
-    let mut row_copy = vec![0u8; width];
-    for y in 0..height {
-        let row_start = y * width;
-        // Copy current row
-        row_copy.copy_from_slice(&buf[row_start..row_start + width]);
-        // Initialize sum with edge clamping
-        let mut sum: u32 = 0;
-        for i in 0..=r {
-            sum += u32::from(row_copy[i.min(width - 1)]);
-        }
-        sum += u32::from(row_copy[0]) * u32::try_from(r).unwrap_or(u32::MAX); // clamp left edge
-        buf[row_start] = u8::try_from(sum / window).unwrap_or(u8::MAX);
-
-        for x in 1..width {
-            // Slide window: add right, remove left
-            let right_idx = (x + r).min(width - 1);
-            let left_idx = if x > r { x - r - 1 } else { 0 };
-            sum = sum.saturating_add(u32::from(row_copy[right_idx]));
-            sum = sum.saturating_sub(u32::from(row_copy[left_idx]));
-            buf[row_start + x] = u8::try_from(sum / window).unwrap_or(u8::MAX);
-        }
-    }
+/// Scratch buffers reused across the lines of one blur pass.
+#[derive(Default)]
+struct BlurScratch {
+    line: Vec<u8>,
+    out: Vec<u8>,
+    prefix: Vec<u64>,
 }
 
-fn box_blur_vertical(buf: &mut [u8], width: usize, height: usize, radius: usize) {
-    if height == 0 {
+/// Box-blur `scratch.line` into `scratch.out`: output `i` is the rounded mean
+/// of taps `i - left ..= i + right`, with out-of-range taps resolved by
+/// `tile`.
+///
+/// Runs in `O(line length)` regardless of the tap extents (prefix sums), with
+/// 64-bit sums, so arbitrarily large radii neither loop nor overflow.
+fn box_blur_line(scratch: &mut BlurScratch, left: usize, right: usize, tile: TileMode) {
+    let BlurScratch { line, out, prefix } = scratch;
+    let n = line.len();
+    out.clear();
+    if n == 0 {
         return;
     }
-    let r = radius;
-    let window = u32::try_from(2 * r + 1).unwrap_or(u32::MAX);
-    let mut col_copy = vec![0u8; height];
-    for x in 0..width {
-        // Copy column
-        for y in 0..height {
-            col_copy[y] = buf[y * width + x];
-        }
-        // Initialize sum with top edge clamping
-        let mut sum: u32 = 0;
-        for i in 0..=r {
-            sum += u32::from(col_copy[i.min(height - 1)]);
-        }
-        sum += u32::from(col_copy[0]) * u32::try_from(r).unwrap_or(u32::MAX);
-        buf[x] = u8::try_from(sum / window).unwrap_or(u8::MAX);
+    let window = widen(left) + widen(right) + 1;
+    let rounded_mean = |sum: u64| u8::try_from((sum + window / 2) / window).unwrap_or(u8::MAX);
 
-        for y in 1..height {
-            let bottom_idx = (y + r).min(height - 1);
-            let top_idx = if y > r { y - r - 1 } else { 0 };
-            sum = sum.saturating_add(u32::from(col_copy[bottom_idx]));
-            sum = sum.saturating_sub(u32::from(col_copy[top_idx]));
-            buf[y * width + x] = u8::try_from(sum / window).unwrap_or(u8::MAX);
-        }
-    }
-}
-
-fn rgba_box_blur_horizontal(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 {
-        return;
-    }
-    let stride = width * 4;
-    let window = u32::try_from(2 * radius + 1).unwrap_or(u32::MAX);
-    let mut row_copy = vec![0u8; stride];
-    for y in 0..height {
-        let row_start = y * stride;
-        row_copy.copy_from_slice(&pixels[row_start..row_start + stride]);
-        // 4 channels: track sum per channel
-        let mut sums: [u32; 4] = [0; 4];
-        for i in 0..=radius {
-            let idx = i.min(width - 1) * 4;
-            for c in 0..4 {
-                sums[c] += u32::from(row_copy[idx + c]);
+    prefix.clear();
+    prefix.push(0);
+    match tile {
+        TileMode::Clamp | TileMode::Decal => {
+            let mut acc = 0u64;
+            for &v in line.iter() {
+                acc += u64::from(v);
+                prefix.push(acc);
+            }
+            let (first, last) = (u64::from(line[0]), u64::from(line[n - 1]));
+            for i in 0..n {
+                let lo = i.saturating_sub(left);
+                let hi = i.saturating_add(right);
+                let mut sum = prefix[hi.min(n - 1) + 1] - prefix[lo];
+                if tile == TileMode::Clamp {
+                    // Taps beyond either end repeat the edge sample.
+                    sum += widen(left.saturating_sub(i)) * first;
+                    sum += widen(hi.saturating_sub(n - 1)) * last;
+                }
+                out.push(rounded_mean(sum));
             }
         }
-        for c in 0..4 {
-            sums[c] += u32::from(row_copy[c]) * u32::try_from(radius).unwrap_or(u32::MAX);
-        }
-        for c in 0..4 {
-            pixels[row_start + c] = u8::try_from(sums[c] / window).unwrap_or(u8::MAX);
-        }
-
-        for x in 1..width {
-            let right_idx = (x + radius).min(width - 1) * 4;
-            let left_idx = if x > radius { (x - radius - 1) * 4 } else { 0 };
-            for c in 0..4 {
-                sums[c] = sums[c].saturating_add(u32::from(row_copy[right_idx + c]));
-                sums[c] = sums[c].saturating_sub(u32::from(row_copy[left_idx + c]));
-                pixels[row_start + x * 4 + c] = u8::try_from(sums[c] / window).unwrap_or(u8::MAX);
+        TileMode::Repeat | TileMode::Mirror => {
+            // One period of the infinitely tiled line: the line itself, or
+            // the line followed by its reflection.
+            let mut acc = 0u64;
+            for &v in line.iter() {
+                acc += u64::from(v);
+                prefix.push(acc);
+            }
+            if tile == TileMode::Mirror {
+                for &v in line.iter().rev() {
+                    acc += u64::from(v);
+                    prefix.push(acc);
+                }
+            }
+            let period = widen(prefix.len() - 1);
+            let total = acc;
+            // Sum of the first `count` samples of the tiled line.
+            let head_sum = |count: u64| {
+                let partial = usize::try_from(count % period).unwrap_or(0);
+                (count / period) * total + prefix[partial]
+            };
+            // Shift by whole periods so the first tap index is non-negative.
+            let shift = widen(left).div_ceil(period) * period;
+            for i in 0..n {
+                let start = widen(i) + shift - widen(left);
+                let end = widen(i) + shift + widen(right) + 1;
+                out.push(rounded_mean(head_sum(end) - head_sum(start)));
             }
         }
     }
 }
 
-fn rgba_box_blur_vertical(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
-    if height == 0 {
+/// Box-blur every row (`horizontal`) or column of an interleaved
+/// `channels`-per-pixel buffer in place.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "plain buffer geometry plus the pass parameters; a struct would only be built to be destructured here"
+)]
+fn box_blur_axis(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    horizontal: bool,
+    left: usize,
+    right: usize,
+    tile: TileMode,
+) {
+    let (lines, len) = if horizontal {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let index = |line: usize, k: usize| {
+        if horizontal {
+            line * width + k
+        } else {
+            k * width + line
+        }
+    };
+    let mut scratch = BlurScratch::default();
+    for line in 0..lines {
+        for c in 0..channels {
+            scratch.line.clear();
+            scratch
+                .line
+                .extend((0..len).map(|k| buf[index(line, k) * channels + c]));
+            box_blur_line(&mut scratch, left, right, tile);
+            for (k, &v) in scratch.out.iter().enumerate() {
+                buf[index(line, k) * channels + c] = v;
+            }
+        }
+    }
+}
+
+/// Three-pass box approximation of a 1D Gaussian along one axis.
+///
+/// `window` comes from [`gaussian_box_window`]; windows of 0 or 1 are a no-op.
+fn gaussian_blur_axis(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    horizontal: bool,
+    window: usize,
+    tile: TileMode,
+) {
+    if window <= 1 {
         return;
     }
-    let stride = width * 4;
-    let window = u32::try_from(2 * radius + 1).unwrap_or(u32::MAX);
-    let mut col_copy = vec![0u8; height * 4];
-    for x in 0..width {
-        for y in 0..height {
-            for c in 0..4 {
-                col_copy[y * 4 + c] = pixels[y * stride + x * 4 + c];
-            }
-        }
-        let mut sums: [u32; 4] = [0; 4];
-        for i in 0..=radius {
-            let idx = i.min(height - 1) * 4;
-            for c in 0..4 {
-                sums[c] += u32::from(col_copy[idx + c]);
-            }
-        }
-        for c in 0..4 {
-            sums[c] += u32::from(col_copy[c]) * u32::try_from(radius).unwrap_or(u32::MAX);
-        }
-        for c in 0..4 {
-            pixels[x * 4 + c] = u8::try_from(sums[c] / window).unwrap_or(u8::MAX);
-        }
+    for (left, right) in box_passes(window) {
+        box_blur_axis(buf, width, height, channels, horizontal, left, right, tile);
+    }
+}
 
-        for y in 1..height {
-            let bottom_idx = (y + radius).min(height - 1) * 4;
-            let top_idx = if y > radius { (y - radius - 1) * 4 } else { 0 };
-            for c in 0..4 {
-                sums[c] = sums[c].saturating_add(u32::from(col_copy[bottom_idx + c]));
-                sums[c] = sums[c].saturating_sub(u32::from(col_copy[top_idx + c]));
-                pixels[y * stride + x * 4 + c] = u8::try_from(sums[c] / window).unwrap_or(u8::MAX);
+// =============================================================================
+// Morphology / Tile Helpers
+// =============================================================================
+
+/// Sliding-window maximum (`dilate`) or minimum of `line` into `out`, over
+/// the window `i - radius ..= i + radius` clipped to the line.
+///
+/// Uses a monotonic deque, so the cost is `O(line length)` for any radius.
+/// `radius` must not exceed `line.len()`.
+fn sliding_extreme(
+    line: &[u8],
+    out: &mut [u8],
+    radius: usize,
+    dilate: bool,
+    deque: &mut VecDeque<usize>,
+) {
+    let n = line.len();
+    deque.clear();
+    let dominates = |a: u8, b: u8| if dilate { a >= b } else { a <= b };
+    for j in 0..n + radius {
+        if j < n {
+            while deque.back().is_some_and(|&k| dominates(line[j], line[k])) {
+                deque.pop_back();
+            }
+            deque.push_back(j);
+        }
+        if j >= radius {
+            let i = j - radius;
+            while deque.front().is_some_and(|&k| k + radius < i) {
+                deque.pop_front();
+            }
+            if let Some(&k) = deque.front() {
+                out[i] = line[k];
             }
         }
+    }
+}
+
+/// Dilate or erode every row (`horizontal`) or column of an RGBA8 buffer in
+/// place with a window of `radius` pixels to either side.
+fn morphology_axis(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    horizontal: bool,
+    radius: usize,
+    dilate: bool,
+) {
+    let (lines, len) = if horizontal {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let index = |line: usize, k: usize| {
+        if horizontal {
+            line * width + k
+        } else {
+            k * width + line
+        }
+    };
+    let mut line_buf = vec![0u8; len];
+    let mut out = vec![0u8; len];
+    let mut deque = VecDeque::new();
+    for line in 0..lines {
+        for c in 0..4 {
+            for (k, v) in line_buf.iter_mut().enumerate() {
+                *v = pixels[index(line, k) * 4 + c];
+            }
+            sliding_extreme(&line_buf, &mut out, radius.min(len), dilate, &mut deque);
+            for (k, &v) in out.iter().enumerate() {
+                pixels[index(line, k) * 4 + c] = v;
+            }
+        }
+    }
+}
+
+/// Offset into a tile of `period` pixels anchored at `origin` for coordinate
+/// `pos` (a Euclidean remainder that also works left of / above the origin).
+#[inline]
+const fn tile_phase(pos: usize, origin: usize, period: usize) -> usize {
+    if pos >= origin {
+        (pos - origin) % period
+    } else {
+        let back = (origin - pos) % period;
+        if back == 0 { 0 } else { period - back }
     }
 }
 
@@ -2052,53 +2205,170 @@ fn rgba_box_blur_vertical(pixels: &mut [u8], width: usize, height: usize, radius
 // Deserialization Functions
 // =============================================================================
 
+/// Marker error for malformed serialized filter data.
+struct Malformed;
+
+/// Bounds-checked cursor over serialized filter bytes.
+///
+/// Every read returns `None` instead of indexing past the end, and length
+/// arithmetic cannot overflow.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        if !has_bytes(self.bytes, self.pos, len) {
+            return None;
+        }
+        let out = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Some(out)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn triple(&mut self) -> Option<(Scalar, Scalar, Scalar)> {
+        Some((self.f32()?, self.f32()?, self.f32()?))
+    }
+
+    fn color(&mut self) -> Option<Color4f> {
+        Some(Color4f::new(
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+        ))
+    }
+
+    fn rect(&mut self) -> Option<Rect> {
+        Some(Rect::new(
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+        ))
+    }
+
+    /// A flag byte followed by an `f32` when the flag is non-zero.
+    fn optional_f32(&mut self) -> Result<Option<f32>, Malformed> {
+        if self.u8().ok_or(Malformed)? == 0 {
+            Ok(None)
+        } else {
+            self.f32().map(Some).ok_or(Malformed)
+        }
+    }
+
+    fn tile_mode(&mut self) -> Option<TileMode> {
+        match self.u8()? {
+            0 => Some(TileMode::Clamp),
+            1 => Some(TileMode::Repeat),
+            2 => Some(TileMode::Mirror),
+            3 => Some(TileMode::Decal),
+            _ => None,
+        }
+    }
+
+    fn color_channel(&mut self) -> Option<ColorChannel> {
+        match self.u8()? {
+            0 => Some(ColorChannel::R),
+            1 => Some(ColorChannel::G),
+            2 => Some(ColorChannel::B),
+            3 => Some(ColorChannel::A),
+            _ => None,
+        }
+    }
+
+    /// A `u32` length prefix followed by that many bytes.
+    fn block(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.u32()?).ok()?;
+        self.take(len)
+    }
+
+    /// A length-prefixed nested image filter.
+    fn image_filter(&mut self, depth: usize) -> Option<ImageFilterRef> {
+        let block = self.block()?;
+        decode_image_filter(&mut Reader::new(block, 0), depth + 1)
+    }
+
+    /// A presence flag (1 = present) followed by a nested image filter.
+    ///
+    /// `Ok(None)` is an empty slot; `Err` is malformed data.
+    fn image_filter_slot(&mut self, depth: usize) -> Result<Option<ImageFilterRef>, Malformed> {
+        if self.u8().ok_or(Malformed)? == 1 {
+            self.image_filter(depth).map(Some).ok_or(Malformed)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Like [`Self::image_filter_slot`], but a slot missing entirely at the
+    /// end of the data reads as absent (accepted by earlier readers).
+    fn trailing_image_filter_slot(
+        &mut self,
+        depth: usize,
+    ) -> Result<Option<ImageFilterRef>, Malformed> {
+        if self.remaining() == 0 {
+            Ok(None)
+        } else {
+            self.image_filter_slot(depth)
+        }
+    }
+}
+
 /// Deserialize a `MaskFilter` from bytes.
 pub(crate) fn deserialize_mask_filter(bytes: &[u8], offset: &mut usize) -> Option<MaskFilterRef> {
-    if *offset >= bytes.len() {
-        return None;
-    }
-    let kind = bytes[*offset];
-    *offset += 1;
+    let mut r = Reader::new(bytes, *offset);
+    let filter = decode_mask_filter(&mut r);
+    *offset = r.pos;
+    filter
+}
 
-    match kind {
+fn decode_mask_filter(r: &mut Reader<'_>) -> Option<MaskFilterRef> {
+    match r.u8()? {
         MASK_FILTER_KIND_BLUR => {
-            if *offset + 5 > bytes.len() {
-                return None;
-            }
-            let style = match bytes[*offset] {
+            let style = match r.u8()? {
                 0 => BlurStyle::Normal,
                 1 => BlurStyle::Solid,
                 2 => BlurStyle::Outer,
                 3 => BlurStyle::Inner,
                 _ => return None,
             };
-            *offset += 1;
-            let sigma = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
+            let sigma = r.f32()?;
             Some(Arc::new(BlurMaskFilter::new(style, sigma)))
         }
         MASK_FILTER_KIND_SHADER => {
-            if *offset + 4 > bytes.len() {
-                return None;
-            }
-            let len = u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-            *offset += 4;
-            if *offset + len > bytes.len() {
-                return None;
-            }
-            let shader_bytes = &bytes[*offset..*offset + len];
-            *offset += len;
+            let shader_bytes = r.block()?;
             let mut shader_offset = 0;
             let shader = crate::shader::deserialize_shader(shader_bytes, &mut shader_offset)?;
             Some(Arc::new(ShaderMaskFilter::new(shader)))
         }
         MASK_FILTER_KIND_TABLE => {
-            if *offset + 256 > bytes.len() {
-                return None;
-            }
             let mut table = [0u8; 256];
-            table.copy_from_slice(&bytes[*offset..*offset + 256]);
-            *offset += 256;
+            table.copy_from_slice(r.take(256)?);
             Some(Arc::new(TableMaskFilter::new(table)))
         }
         _ => None,
@@ -2107,21 +2377,18 @@ pub(crate) fn deserialize_mask_filter(bytes: &[u8], offset: &mut usize) -> Optio
 
 /// Deserialize a `ColorFilter` from bytes.
 pub(crate) fn deserialize_color_filter(bytes: &[u8], offset: &mut usize) -> Option<ColorFilterRef> {
-    if *offset >= bytes.len() {
-        return None;
-    }
-    let kind = bytes[*offset];
-    *offset += 1;
+    let mut r = Reader::new(bytes, *offset);
+    let filter = decode_color_filter(&mut r);
+    *offset = r.pos;
+    filter
+}
 
-    match kind {
+fn decode_color_filter(r: &mut Reader<'_>) -> Option<ColorFilterRef> {
+    match r.u8()? {
         COLOR_FILTER_KIND_MATRIX => {
-            if *offset + 80 > bytes.len() {
-                return None;
-            }
             let mut matrix = [0.0f32; 20];
             for v in &mut matrix {
-                *v = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-                *offset += 4;
+                *v = r.f32()?;
             }
             Some(Arc::new(ColorMatrixFilter::new(matrix)))
         }
@@ -2130,202 +2397,187 @@ pub(crate) fn deserialize_color_filter(bytes: &[u8], offset: &mut usize) -> Opti
 }
 
 /// Deserialize an `ImageFilter` from bytes.
+///
+/// Nested filters are accepted up to [`MAX_DESERIALIZE_DEPTH`] levels.
+pub(crate) fn deserialize_image_filter(bytes: &[u8], offset: &mut usize) -> Option<ImageFilterRef> {
+    let mut r = Reader::new(bytes, *offset);
+    let filter = decode_image_filter(&mut r, 0);
+    *offset = r.pos;
+    filter
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one match arm per serialized image-filter kind tag; splitting would obscure the pairing with each filter's serialize()"
 )]
-pub(crate) fn deserialize_image_filter(bytes: &[u8], offset: &mut usize) -> Option<ImageFilterRef> {
-    if *offset >= bytes.len() {
+fn decode_image_filter(r: &mut Reader<'_>, depth: usize) -> Option<ImageFilterRef> {
+    if depth > MAX_DESERIALIZE_DEPTH {
         return None;
     }
-    let kind = bytes[*offset];
-    *offset += 1;
-
-    match kind {
+    match r.u8()? {
         IMAGE_FILTER_KIND_BLUR => {
-            if *offset + 9 > bytes.len() {
-                return None;
-            }
-            let sigma_x = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let sigma_y = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let tile_mode = match bytes[*offset] {
-                0 => crate::shader::TileMode::Clamp,
-                1 => crate::shader::TileMode::Repeat,
-                2 => crate::shader::TileMode::Mirror,
-                3 => crate::shader::TileMode::Decal,
-                _ => return None,
-            };
-            *offset += 1;
+            let sigma_x = r.f32()?;
+            let sigma_y = r.f32()?;
+            let tile_mode = r.tile_mode()?;
             Some(Arc::new(BlurImageFilter::new(sigma_x, sigma_y, tile_mode)))
         }
         IMAGE_FILTER_KIND_DROP_SHADOW => {
-            if *offset + 33 > bytes.len() {
-                return None;
-            }
-            let dx = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let dy = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let sigma_x = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let sigma_y = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let r = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let g = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let b = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let a = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let shadow_only = bytes[*offset] != 0;
-            *offset += 1;
+            let dx = r.f32()?;
+            let dy = r.f32()?;
+            let sigma_x = r.f32()?;
+            let sigma_y = r.f32()?;
+            let color = r.color()?;
+            let shadow_only = r.u8()? != 0;
             Some(Arc::new(DropShadowImageFilter::new(
                 dx,
                 dy,
                 sigma_x,
                 sigma_y,
-                Color4f::new(r, g, b, a),
+                color,
                 shadow_only,
             )))
         }
         IMAGE_FILTER_KIND_MORPHOLOGY => {
-            if *offset + 9 > bytes.len() {
-                return None;
-            }
-            let morph_type = match bytes[*offset] {
+            let morph_type = match r.u8()? {
                 0 => MorphologyType::Dilate,
                 1 => MorphologyType::Erode,
                 _ => return None,
             };
-            *offset += 1;
-            let radius_x = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let radius_y = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let input = if *offset < bytes.len() && bytes[*offset] == 1 {
-                *offset += 1;
-                if *offset + 4 > bytes.len() {
-                    return None;
-                }
-                let len = u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-                *offset += 4;
-                if *offset + len > bytes.len() {
-                    return None;
-                }
-                let input_bytes = &bytes[*offset..*offset + len];
-                *offset += len;
-                let mut input_offset = 0;
-                Some(deserialize_image_filter(input_bytes, &mut input_offset)?)
-            } else {
-                if *offset < bytes.len() {
-                    *offset += 1;
-                }
-                None
-            };
+            let radius_x = r.f32()?;
+            let radius_y = r.f32()?;
+            let input = r.trailing_image_filter_slot(depth).ok()?;
             Some(Arc::new(match morph_type {
                 MorphologyType::Dilate => MorphologyImageFilter::dilate(radius_x, radius_y, input),
                 MorphologyType::Erode => MorphologyImageFilter::erode(radius_x, radius_y, input),
             }))
         }
-        IMAGE_FILTER_KIND_OFFSET => {
-            if *offset + 8 > bytes.len() {
-                return None;
-            }
-            let dx = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let dy = f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?);
-            *offset += 4;
-            let input = if *offset < bytes.len() && bytes[*offset] == 1 {
-                *offset += 1;
-                if *offset + 4 > bytes.len() {
-                    return None;
-                }
-                let len = u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-                *offset += 4;
-                if *offset + len > bytes.len() {
-                    return None;
-                }
-                let input_bytes = &bytes[*offset..*offset + len];
-                *offset += len;
-                let mut input_offset = 0;
-                Some(deserialize_image_filter(input_bytes, &mut input_offset)?)
-            } else {
-                if *offset < bytes.len() {
-                    *offset += 1;
-                }
-                None
+        IMAGE_FILTER_KIND_COLOR_FILTER => {
+            let color_filter = decode_color_filter(&mut Reader::new(r.block()?, 0))?;
+            let input = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(ColorFilterImageFilter::new(color_filter, input)))
+        }
+        IMAGE_FILTER_KIND_DISPLACEMENT_MAP => {
+            let x_channel = r.color_channel()?;
+            let y_channel = r.color_channel()?;
+            let scale = r.f32()?;
+            let displacement = r.image_filter(depth)?;
+            let color = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(DisplacementMapImageFilter::new(
+                x_channel,
+                y_channel,
+                scale,
+                displacement,
+                color,
+            )))
+        }
+        IMAGE_FILTER_KIND_LIGHTING => {
+            let light = match r.u8()? {
+                0 => LightType::Distant {
+                    direction: r.triple()?,
+                },
+                1 => LightType::Point {
+                    location: r.triple()?,
+                },
+                2 => LightType::Spot {
+                    location: r.triple()?,
+                    target: r.triple()?,
+                    specular_exponent: r.f32()?,
+                    cutoff_angle: r.f32()?,
+                },
+                _ => return None,
             };
-            Some(Arc::new(OffsetImageFilter::new(dx, dy, input)))
+            Some(Arc::new(LightingImageFilter {
+                light,
+                surface_scale: r.f32()?,
+                diffuse_constant: r.optional_f32().ok()?,
+                specular_constant: r.optional_f32().ok()?,
+                specular_exponent: r.optional_f32().ok()?,
+                light_color: r.color()?,
+                input: r.image_filter_slot(depth).ok()?,
+            }))
         }
         IMAGE_FILTER_KIND_COMPOSE => {
-            if *offset + 8 > bytes.len() {
-                return None;
-            }
-            let outer_len =
-                u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-            *offset += 4;
-            if *offset + outer_len > bytes.len() {
-                return None;
-            }
-            let outer_bytes = &bytes[*offset..*offset + outer_len];
-            *offset += outer_len;
-            let mut outer_offset = 0;
-            let outer = deserialize_image_filter(outer_bytes, &mut outer_offset)?;
-
-            if *offset + 4 > bytes.len() {
-                return None;
-            }
-            let inner_len =
-                u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-            *offset += 4;
-            if *offset + inner_len > bytes.len() {
-                return None;
-            }
-            let inner_bytes = &bytes[*offset..*offset + inner_len];
-            *offset += inner_len;
-            let mut inner_offset = 0;
-            let inner = deserialize_image_filter(inner_bytes, &mut inner_offset)?;
-
+            let outer = r.image_filter(depth)?;
+            let inner = r.image_filter(depth)?;
             Some(Arc::new(ComposeImageFilter::new(outer, inner)))
         }
         IMAGE_FILTER_KIND_MERGE => {
-            if *offset + 4 > bytes.len() {
+            let count = usize::try_from(r.u32()?).ok()?;
+            // Every input occupies at least its presence byte, so a count
+            // larger than the remaining data is malformed. Checking first
+            // keeps the allocation bounded by the input size.
+            if count > r.remaining() {
                 return None;
             }
-            let count = u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-            *offset += 4;
             let mut inputs = Vec::with_capacity(count);
             for _ in 0..count {
-                if *offset >= bytes.len() {
-                    return None;
-                }
-                let input = if bytes[*offset] == 1 {
-                    *offset += 1;
-                    if *offset + 4 > bytes.len() {
-                        return None;
-                    }
-                    let len =
-                        u32::from_le_bytes(bytes[*offset..*offset + 4].try_into().ok()?) as usize;
-                    *offset += 4;
-                    if *offset + len > bytes.len() {
-                        return None;
-                    }
-                    let input_bytes = &bytes[*offset..*offset + len];
-                    *offset += len;
-                    let mut input_offset = 0;
-                    Some(deserialize_image_filter(input_bytes, &mut input_offset)?)
-                } else {
-                    *offset += 1;
-                    None
-                };
-                inputs.push(input);
+                inputs.push(r.image_filter_slot(depth).ok()?);
             }
             Some(Arc::new(MergeImageFilter::new(inputs)))
         }
-        _ => None, // Other filter types not yet implemented in deserialization
+        IMAGE_FILTER_KIND_OFFSET => {
+            let dx = r.f32()?;
+            let dy = r.f32()?;
+            let input = r.trailing_image_filter_slot(depth).ok()?;
+            Some(Arc::new(OffsetImageFilter::new(dx, dy, input)))
+        }
+        IMAGE_FILTER_KIND_MATRIX_CONVOLUTION => {
+            let kernel_size = (r.i32()?, r.i32()?);
+            let count = usize::try_from(r.u32()?).ok()?;
+            if count.checked_mul(4).is_none_or(|n| n > r.remaining()) {
+                return None;
+            }
+            let mut kernel = Vec::with_capacity(count);
+            for _ in 0..count {
+                kernel.push(r.f32()?);
+            }
+            let gain = r.f32()?;
+            let bias = r.f32()?;
+            let kernel_offset = (r.i32()?, r.i32()?);
+            let tile_mode = r.tile_mode()?;
+            let convolve_alpha = r.u8()? != 0;
+            let input = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(MatrixConvolutionImageFilter::new(
+                kernel_size,
+                kernel,
+                gain,
+                bias,
+                kernel_offset,
+                tile_mode,
+                convolve_alpha,
+                input,
+            )))
+        }
+        IMAGE_FILTER_KIND_TILE => {
+            let src_rect = r.rect()?;
+            let dst_rect = r.rect()?;
+            let input = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(TileImageFilter::new(src_rect, dst_rect, input)))
+        }
+        IMAGE_FILTER_KIND_BLEND => {
+            let mode = crate::BlendMode::from_u8(r.u8()?)?;
+            let background = r.image_filter_slot(depth).ok()?;
+            let foreground = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(BlendImageFilter::new(
+                mode, background, foreground,
+            )))
+        }
+        IMAGE_FILTER_KIND_ARITHMETIC => {
+            let (k1, k2, k3, k4) = (r.f32()?, r.f32()?, r.f32()?, r.f32()?);
+            let enforce_pm_color = r.u8()? != 0;
+            let background = r.image_filter_slot(depth).ok()?;
+            let foreground = r.image_filter_slot(depth).ok()?;
+            Some(Arc::new(ArithmeticImageFilter::new(
+                k1,
+                k2,
+                k3,
+                k4,
+                enforce_pm_color,
+                background,
+                foreground,
+            )))
+        }
+        _ => None,
     }
 }
 
@@ -2614,18 +2866,6 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_image_filter() {
-        let filter = OffsetImageFilter::new(1.0, 1.0, None);
-        let mut pixels = vec![0u8; 16 * 4]; // 4x4
-        pixels[0] = 255; // red at top-left
-        pixels[3] = 255; // alpha
-        filter.apply(&mut pixels, 4, 4);
-        // Pixel should have shifted right and down
-        // Top-left should now be clamped from what was at (-1, -1) = top-left
-        assert_eq!(pixels[0], 255, "clamp-to-edge should preserve top-left");
-    }
-
-    #[test]
     fn test_drop_shadow_image_filter_applies_shadow() {
         let filter =
             DropShadowImageFilter::new(2.0, 2.0, 1.0, 1.0, Color4f::new(0.0, 0.0, 0.0, 1.0), false);
@@ -2749,21 +2989,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lighting_image_filter() {
-        let light = LightType::Distant {
-            direction: (0.0, 0.0, 1.0),
-        };
-        let filter =
-            LightingImageFilter::diffuse(light, 1.0, 1.0, Color4f::new(1.0, 1.0, 1.0, 1.0), None);
-        let mut pixels = vec![128u8; 25 * 4]; // gray image
-        filter.apply(&mut pixels, 5, 5);
-        // Lighting should modulate the image (may brighten based on implementation).
-        // `pixels[0]` is a `u8`, so simply reading it back is the smoke test:
-        // this panics on out-of-bounds access if `apply` corrupted the buffer.
-        let _ = pixels[0];
-    }
-
-    #[test]
     fn test_matrix_convolution_identity() {
         // Identity kernel: center=1, rest=0
         let kernel = vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
@@ -2880,5 +3105,842 @@ mod tests {
         // Red rotated 180 degrees should be cyan-ish (low R, high G/B)
         assert!(result.r < 0.5);
         assert!((result.a - 1.0).abs() < 1e-3);
+    }
+
+    // --- Regression tests for the full-code-review fixes ---
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+    fn blur_none() -> ImageFilterRef {
+        Arc::new(BlurImageFilter::new(0.0, 0.0, TileMode::Clamp))
+    }
+
+    /// Shift-right-by-one filter, used to observe whether a filter applies
+    /// its `input`.
+    fn shift_right() -> ImageFilterRef {
+        Arc::new(OffsetImageFilter::new(1.0, 0.0, None))
+    }
+
+    /// Deterministic pseudo-random bytes.
+    fn noise_bytes(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                state.to_be_bytes()[1]
+            })
+            .collect()
+    }
+
+    /// Brute-force reference for `box_blur_line`.
+    fn reference_box_blur(line: &[u8], left: usize, right: usize, tile: TileMode) -> Vec<u8> {
+        let n = i64::try_from(line.len()).unwrap();
+        let at = |j: i64| u64::from(line[usize::try_from(j).unwrap()]);
+        let tap = |j: i64| -> u64 {
+            match tile {
+                TileMode::Clamp => at(j.clamp(0, n - 1)),
+                TileMode::Decal => {
+                    if (0..n).contains(&j) {
+                        at(j)
+                    } else {
+                        0
+                    }
+                }
+                TileMode::Repeat => at(j.rem_euclid(n)),
+                TileMode::Mirror => {
+                    let m = j.rem_euclid(2 * n);
+                    if m < n { at(m) } else { at(2 * n - 1 - m) }
+                }
+            }
+        };
+        let window = u64::try_from(left + right + 1).unwrap();
+        (0..n)
+            .map(|i| {
+                let lo = i - i64::try_from(left).unwrap();
+                let hi = i + i64::try_from(right).unwrap();
+                let sum: u64 = (lo..=hi).map(tap).sum();
+                u8::try_from((sum + window / 2) / window).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_box_blur_line_matches_reference_for_every_tile_mode() {
+        for len in [1usize, 2, 5, 9] {
+            let line = noise_bytes(len, 7 + u32::try_from(len).unwrap());
+            for tile in [
+                TileMode::Clamp,
+                TileMode::Decal,
+                TileMode::Repeat,
+                TileMode::Mirror,
+            ] {
+                for (left, right) in [(0, 0), (1, 0), (0, 1), (2, 2), (3, 7), (20, 19), (40, 40)] {
+                    let mut scratch = BlurScratch {
+                        line: line.clone(),
+                        ..BlurScratch::default()
+                    };
+                    box_blur_line(&mut scratch, left, right, tile);
+                    assert_eq!(
+                        scratch.out,
+                        reference_box_blur(&line, left, right, tile),
+                        "len {len} taps ({left}, {right}) {tile:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_gaussian_box_window_follows_svg_formula() {
+        // d = floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5)
+        assert_eq!(gaussian_box_window(10.0), 19);
+        assert_eq!(gaussian_box_window(2.0), 4);
+        assert_eq!(gaussian_box_window(0.9), 2);
+        assert_eq!(gaussian_box_window(0.5), 1);
+        assert_eq!(gaussian_box_window(0.0), 0);
+        assert_eq!(gaussian_box_window(-3.0), 0);
+        assert_eq!(gaussian_box_window(f32::NAN), 0);
+        assert!(gaussian_box_window(f32::INFINITY) > 1_000_000);
+        assert_eq!(box_passes(5), [(2, 2); 3]);
+        assert_eq!(box_passes(4), [(2, 1), (1, 2), (2, 2)]);
+    }
+
+    /// Standard deviation of the point-spread function recovered from the
+    /// blurred response to a step edge.
+    fn edge_response_sigma(profile: &[u8]) -> f32 {
+        let mut total = 0.0f32;
+        let mut mean = 0.0f32;
+        let weights: Vec<(f32, f32)> = profile
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let x = scalar_from_i32(i32::try_from(i).unwrap()) + 0.5;
+                (x, f32::from(w[1]) - f32::from(w[0]))
+            })
+            .collect();
+        for &(x, w) in &weights {
+            total += w;
+            mean = x.mul_add(w, mean);
+        }
+        mean /= total;
+        let variance: f32 = weights
+            .iter()
+            .map(|&(x, w)| w * (x - mean) * (x - mean))
+            .sum::<f32>()
+            / total;
+        variance.sqrt()
+    }
+
+    #[test]
+    fn test_blur_strength_matches_requested_sigma() {
+        // Regression: the per-pass box half-width was the legacy Gaussian
+        // *radius* ((sigma - 0.5) / 0.57735), which made every blur about
+        // 1.7x too strong (sigma 10 measured ~16.5). The effective sigma of
+        // the three-box approximation must be close to the requested one.
+        for sigma in [4.0f32, 10.0, 25.0] {
+            let width = 401usize;
+            let mut mask = vec![0u8; width];
+            mask[width / 2..].fill(255);
+            BlurMaskFilter::new(BlurStyle::Normal, sigma).apply_mask(&mut mask, width, 1);
+            let measured = edge_response_sigma(&mask);
+            assert!(
+                (measured / sigma - 1.0).abs() < 0.15,
+                "mask blur sigma {sigma} measured {measured}"
+            );
+
+            let mut pixels = vec![0u8; width * 4];
+            pixels[(width / 2) * 4..].fill(255);
+            BlurImageFilter::new(sigma, 0.0, TileMode::Clamp).apply(&mut pixels, width, 1);
+            let alpha: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+            let measured = edge_response_sigma(&alpha);
+            assert!(
+                (measured / sigma - 1.0).abs() < 0.15,
+                "image blur sigma {sigma} measured {measured}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_blur_huge_sigma_terminates_without_overflow() {
+        // Regression: the window sum was accumulated in u32 with an
+        // O(radius) loop per row; sigma >= ~5e6 overflowed (debug panic) and
+        // large sigmas effectively hung.
+        for sigma in [1.0e7f32, 1.0e9, 1.0e30, f32::INFINITY] {
+            let mut mask = vec![255u8; 64 * 64];
+            BlurMaskFilter::new(BlurStyle::Normal, sigma).apply_mask(&mut mask, 64, 64);
+            assert!(
+                mask.iter().all(|&v| v == 255),
+                "clamped blur of a constant mask stays constant (sigma {sigma})"
+            );
+
+            let mut pixels = vec![255u8; 16 * 16 * 4];
+            BlurImageFilter::new(sigma, sigma, TileMode::Decal).apply(&mut pixels, 16, 16);
+            assert!(
+                pixels.iter().all(|&v| v == 0),
+                "a decal blur far wider than the image fades to nothing (sigma {sigma})"
+            );
+        }
+        // NaN sigma is "no blur", not a saturated window.
+        let mut mask = vec![7u8, 200, 13, 90];
+        BlurMaskFilter::new(BlurStyle::Normal, f32::NAN).apply_mask(&mut mask, 4, 1);
+        assert_eq!(mask, [7, 200, 13, 90]);
+    }
+
+    #[test]
+    fn test_blur_image_filter_honors_tile_mode() {
+        // Regression: tile_mode was stored but every blur clamped.
+        let opaque = vec![255u8; 8 * 4];
+
+        let mut clamp = opaque.clone();
+        BlurImageFilter::new(2.0, 0.0, TileMode::Clamp).apply(&mut clamp, 8, 1);
+        assert_eq!(clamp, opaque, "clamp extends the opaque edge");
+
+        let mut decal = opaque.clone();
+        BlurImageFilter::new(2.0, 0.0, TileMode::Decal).apply(&mut decal, 8, 1);
+        assert!(decal[3] < 200, "decal fades the edge, got {}", decal[3]);
+        assert!(decal[4 * 4 + 3] > decal[3], "decal interior stays brighter");
+
+        for mode in [TileMode::Repeat, TileMode::Mirror] {
+            let mut tiled = opaque.clone();
+            BlurImageFilter::new(2.0, 0.0, mode).apply(&mut tiled, 8, 1);
+            assert_eq!(tiled, opaque, "{mode:?} of a constant image is constant");
+        }
+
+        // Repeat wraps: a pixel at the left edge bleeds into the right edge.
+        let mut wrapped = vec![0u8; 8 * 4];
+        wrapped[..4].fill(255);
+        let mut clamped = wrapped.clone();
+        BlurImageFilter::new(1.0, 0.0, TileMode::Repeat).apply(&mut wrapped, 8, 1);
+        BlurImageFilter::new(1.0, 0.0, TileMode::Decal).apply(&mut clamped, 8, 1);
+        assert!(wrapped[7 * 4 + 3] > 0, "repeat wraps around the edge");
+        assert_eq!(clamped[7 * 4 + 3], 0, "decal does not");
+    }
+
+    #[test]
+    fn test_drop_shadow_does_not_smear_edges() {
+        // 6x1 image, only the right-most pixel opaque. Shadow shifted left
+        // by 2 lands on x = 3 only; x = 4 and 5 would read beyond the image
+        // and must stay clear (they used to repeat the edge pixel).
+        let mut pixels = vec![0u8; 6 * 4];
+        pixels[5 * 4..].fill(255);
+        let filter =
+            DropShadowImageFilter::new(-2.0, 0.0, 0.0, 0.0, Color4f::new(0.0, 0.0, 0.0, 1.0), true);
+        filter.apply(&mut pixels, 6, 1);
+        let alpha: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+        assert_eq!(alpha, [0, 0, 0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn test_offset_image_filter() {
+        // 4x4 with a red pixel at the top-left, shifted by (1, 1).
+        let filter = OffsetImageFilter::new(1.0, 1.0, None);
+        let mut pixels = vec![0u8; 16 * 4];
+        pixels[..4].copy_from_slice(&RED);
+        filter.apply(&mut pixels, 4, 4);
+        let px = |x: usize, y: usize| &pixels[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+        assert_eq!(px(1, 1), RED, "the pixel moved to (1, 1)");
+        assert_eq!(px(0, 0), CLEAR, "the vacated corner is transparent");
+        assert_eq!(
+            pixels.iter().filter(|&&v| v != 0).count(),
+            2,
+            "nothing else was written (no edge smear)"
+        );
+    }
+
+    #[test]
+    fn test_offset_and_drop_shadow_extreme_offsets_do_not_overflow() {
+        // Regression: `x - offset` was computed in i32 and overflowed for
+        // offsets near i32::MIN once x >= 128.
+        for offset in [-3.0e9f32, 3.0e9, f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+            let mut pixels = vec![255u8; 200 * 4];
+            OffsetImageFilter::new(offset, offset, None).apply(&mut pixels, 200, 1);
+            assert!(
+                pixels.iter().all(|&v| v == 0),
+                "offset {offset} moves everything out of the image"
+            );
+
+            let mut pixels = vec![255u8; 200 * 4];
+            let shadow = DropShadowImageFilter::new(
+                offset,
+                0.0,
+                0.0,
+                0.0,
+                Color4f::new(0.0, 0.0, 0.0, 1.0),
+                true,
+            );
+            shadow.apply(&mut pixels, 200, 1);
+            assert!(
+                pixels.iter().all(|&v| v == 0),
+                "shadow offset {offset} leaves no shadow in the image"
+            );
+        }
+    }
+
+    #[test]
+    fn test_matrix_convolution_bias_is_normalized() {
+        // Zero kernel, bias 0.5: Skia's bias is in [0, 1] units -> mid gray.
+        // (It used to be added in byte units, yielding 1.)
+        let filter = MatrixConvolutionImageFilter::new(
+            (1, 1),
+            vec![0.0],
+            1.0,
+            0.5,
+            (0, 0),
+            TileMode::Clamp,
+            true,
+            None,
+        );
+        let mut pixels = vec![10u8, 20, 30, 255];
+        filter.apply(&mut pixels, 1, 1);
+        assert_eq!(pixels, [128, 128, 128, 128]);
+
+        let unpremul_path = MatrixConvolutionImageFilter::new(
+            (1, 1),
+            vec![0.0],
+            1.0,
+            0.5,
+            (0, 0),
+            TileMode::Clamp,
+            false,
+            None,
+        );
+        let mut pixels = vec![10u8, 20, 30, 255];
+        unpremul_path.apply(&mut pixels, 1, 1);
+        assert_eq!(pixels, [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn test_matrix_convolution_keeps_premultiplied_invariant() {
+        // Kernel [1, -1]: at x = 0 alpha is 100 - 100 = 0 while red would be
+        // 100 - 0 = 100. Color channels are pinned to the resulting alpha.
+        let filter = MatrixConvolutionImageFilter::new(
+            (2, 1),
+            vec![1.0, -1.0],
+            1.0,
+            0.0,
+            (0, 0),
+            TileMode::Clamp,
+            true,
+            None,
+        );
+        let mut pixels = vec![100u8, 0, 0, 100, 0, 0, 0, 100];
+        filter.apply(&mut pixels, 2, 1);
+        assert_eq!(&pixels[..4], CLEAR);
+    }
+
+    #[test]
+    fn test_matrix_convolution_rejects_invalid_kernels() {
+        let original = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        let cases = [
+            // Size does not match the kernel length (used to loop over the
+            // declared size reading zeros).
+            ((3, 3), vec![1.0], (1, 1)),
+            ((i32::MAX, i32::MAX), vec![1.0], (0, 0)),
+            ((0, 1), vec![], (0, 0)),
+            ((-1, 1), vec![1.0], (0, 0)),
+            // Offset outside the kernel (used to overflow i32 arithmetic).
+            ((1, 1), vec![1.0], (5, 0)),
+            ((1, 1), vec![1.0], (i32::MIN, 0)),
+            ((1, 1), vec![1.0], (0, i32::MAX)),
+        ];
+        for (size, kernel, offset) in cases {
+            let filter = MatrixConvolutionImageFilter::new(
+                size,
+                kernel,
+                2.0,
+                0.0,
+                offset,
+                TileMode::Mirror,
+                true,
+                None,
+            );
+            let mut pixels = original.clone();
+            filter.apply(&mut pixels, 2, 1);
+            assert_eq!(
+                pixels, original,
+                "invalid kernel {size:?} offset {offset:?} must leave the image untouched"
+            );
+            // Bounds computation must not overflow either.
+            let bounds = filter.filter_bounds(&Rect::new(0.0, 0.0, 2.0, 1.0));
+            assert!(!bounds.left.is_nan() && !bounds.right.is_nan());
+        }
+    }
+
+    #[test]
+    fn test_filters_apply_their_input_first() {
+        // Each of these accepted an `input` but ignored it. With an input
+        // that shifts right by one pixel and an otherwise identity
+        // configuration, [red, blue] must become [clear, red].
+        let filters: Vec<(&str, ImageFilterRef)> = vec![
+            (
+                "morphology",
+                Arc::new(MorphologyImageFilter::dilate(0.0, 0.0, Some(shift_right()))),
+            ),
+            (
+                "lighting",
+                Arc::new(LightingImageFilter::diffuse(
+                    LightType::Distant {
+                        direction: (0.0, 0.0, 1.0),
+                    },
+                    0.0,
+                    1.0,
+                    Color4f::new(1.0, 1.0, 1.0, 1.0),
+                    Some(shift_right()),
+                )),
+            ),
+            (
+                "matrix convolution",
+                Arc::new(MatrixConvolutionImageFilter::new(
+                    (1, 1),
+                    vec![1.0],
+                    1.0,
+                    0.0,
+                    (0, 0),
+                    TileMode::Clamp,
+                    true,
+                    Some(shift_right()),
+                )),
+            ),
+            (
+                "tile",
+                Arc::new(TileImageFilter::new(
+                    Rect::new(0.0, 0.0, 2.0, 1.0),
+                    Rect::new(0.0, 0.0, 2.0, 1.0),
+                    Some(shift_right()),
+                )),
+            ),
+            (
+                "displacement color input",
+                Arc::new(DisplacementMapImageFilter::new(
+                    ColorChannel::R,
+                    ColorChannel::G,
+                    0.0,
+                    blur_none(),
+                    Some(shift_right()),
+                )),
+            ),
+        ];
+        for (name, filter) in filters {
+            let mut pixels = [RED, BLUE].concat();
+            filter.apply(&mut pixels, 2, 1);
+            assert_eq!(pixels, [CLEAR, RED].concat(), "{name} ignored its input");
+        }
+    }
+
+    #[test]
+    fn test_tile_image_filter_phase_is_anchored_at_src_rect() {
+        // src = columns 0..2, dst = columns 1..4. The pattern is anchored at
+        // the source rect, so column 1 keeps source column 1 (it used to
+        // restart the tile at the dst origin and show column 0 there).
+        let filter = TileImageFilter::new(
+            Rect::new(0.0, 0.0, 2.0, 1.0),
+            Rect::new(1.0, 0.0, 4.0, 1.0),
+            None,
+        );
+        let p: [[u8; 4]; 4] = [
+            [1, 1, 1, 255],
+            [2, 2, 2, 255],
+            [3, 3, 3, 255],
+            [4, 4, 4, 255],
+        ];
+        let mut pixels = p.concat();
+        filter.apply(&mut pixels, 4, 1);
+        assert_eq!(pixels, [p[0], p[1], p[0], p[1]].concat());
+
+        // dst starting left of src exercises the negative phase.
+        let filter = TileImageFilter::new(
+            Rect::new(2.0, 0.0, 4.0, 1.0),
+            Rect::new(0.0, 0.0, 4.0, 1.0),
+            None,
+        );
+        let mut pixels = p.concat();
+        filter.apply(&mut pixels, 4, 1);
+        assert_eq!(pixels, [p[2], p[3], p[2], p[3]].concat());
+
+        assert_eq!(tile_phase(5, 2, 3), 0);
+        assert_eq!(tile_phase(1, 2, 3), 2);
+        assert_eq!(tile_phase(0, 6, 3), 0);
+    }
+
+    #[test]
+    fn test_displacement_map_scale_and_map_input() {
+        // The displacement input forces the map's red channel to 1.0, so
+        // every pixel is displaced by scale * (1.0 - 0.5) = 2 px in x (it
+        // used to be scale * 1.0 = 4 px, and the displacement input was
+        // ignored in favor of the source's own red channel, here 0).
+        let mut force_red = [0.0f32; 20];
+        force_red[4] = 1.0; // R' = 1
+        force_red[6] = 1.0;
+        force_red[12] = 1.0;
+        force_red[18] = 1.0;
+        let map: ImageFilterRef = Arc::new(ColorFilterImageFilter::new(
+            Arc::new(ColorMatrixFilter::new(force_red)),
+            None,
+        ));
+        // y channel: blue is constant 128 -> (128/255 - 0.5) * 4 ~ 0.008 px.
+        let filter =
+            DisplacementMapImageFilter::new(ColorChannel::R, ColorChannel::B, 4.0, map, None);
+        let width = 9usize;
+        let mut pixels = Vec::new();
+        for x in 0..width {
+            pixels.extend_from_slice(&[0, u8::try_from(x * 10).unwrap(), 128, 255]);
+        }
+        filter.apply(&mut pixels, width, 1);
+        let green: Vec<u8> = pixels.chunks_exact(4).map(|px| px[1]).collect();
+        assert_eq!(green, [20, 30, 40, 50, 60, 70, 80, 80, 80]);
+        assert!(
+            pixels.chunks_exact(4).all(|px| px[0] == 0),
+            "colors come from the source, not from the displacement map"
+        );
+    }
+
+    #[test]
+    fn test_morphology_matches_brute_force() {
+        let (width, height, rx, ry) = (7usize, 5usize, 2usize, 1usize);
+        let src = noise_bytes(width * height * 4, 99);
+        for dilate in [true, false] {
+            let mut expected = vec![0u8; src.len()];
+            for y in 0..height {
+                for x in 0..width {
+                    for c in 0..4 {
+                        let mut best = if dilate { 0u8 } else { 255u8 };
+                        for ny in y.saturating_sub(ry)..=(y + ry).min(height - 1) {
+                            for nx in x.saturating_sub(rx)..=(x + rx).min(width - 1) {
+                                let v = src[(ny * width + nx) * 4 + c];
+                                best = if dilate { best.max(v) } else { best.min(v) };
+                            }
+                        }
+                        expected[(y * width + x) * 4 + c] = best;
+                    }
+                }
+            }
+            let filter = if dilate {
+                MorphologyImageFilter::dilate(2.0, 1.0, None)
+            } else {
+                MorphologyImageFilter::erode(2.0, 1.0, None)
+            };
+            let mut pixels = src.clone();
+            filter.apply(&mut pixels, width, height);
+            assert_eq!(pixels, expected, "dilate = {dilate}");
+        }
+    }
+
+    #[test]
+    fn test_morphology_huge_radius_is_linear_time() {
+        // Regression: the 2D window loop was O(w * h * rx * ry); a radius
+        // larger than the image scanned the whole image per pixel.
+        let size = 256usize;
+        for radius in [1.0e9f32, f32::INFINITY] {
+            let mut pixels = vec![0u8; size * size * 4];
+            pixels[(100 * size + 37) * 4..(100 * size + 37) * 4 + 4].fill(200);
+            MorphologyImageFilter::dilate(radius, radius, None).apply(&mut pixels, size, size);
+            assert!(pixels.iter().all(|&v| v == 200), "dilate floods the image");
+
+            let mut pixels = vec![255u8; size * size * 4];
+            pixels[..4].fill(9);
+            MorphologyImageFilter::erode(radius, radius, None).apply(&mut pixels, size, size);
+            assert!(pixels.iter().all(|&v| v == 9), "erode floods the minimum");
+        }
+        // NaN radius is no morphology at all.
+        let mut pixels = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        MorphologyImageFilter::dilate(f32::NAN, f32::NAN, None).apply(&mut pixels, 2, 1);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn test_table_mask_filter_applies_table() {
+        // Regression: TableMaskFilter never overrode apply_mask (no-op).
+        let mut table = [0u8; 256];
+        for (i, v) in table.iter_mut().enumerate() {
+            *v = 255 - u8::try_from(i).unwrap();
+        }
+        let mut mask = vec![0u8, 10, 255, 128];
+        TableMaskFilter::new(table).apply_mask(&mut mask, 2, 2);
+        assert_eq!(mask, [255, 245, 0, 127]);
+    }
+
+    #[test]
+    fn test_table_mask_filter_clip_degenerate_range() {
+        // min == max used to divide 0 by 0; SkTableMaskFilter::MakeClipTable
+        // widens the range instead.
+        let table = *TableMaskFilter::clip(100, 100).table();
+        assert_eq!(table[50], 0);
+        assert_eq!(table[99], 0);
+        assert_eq!(table[100], 255);
+        assert_eq!(table[200], 255);
+        let table = *TableMaskFilter::clip(0, 0).table();
+        assert_eq!((table[0], table[1], table[255]), (0, 255, 255));
+        // A regular range still ramps linearly.
+        let table = *TableMaskFilter::clip(100, 200).table();
+        assert_eq!((table[100], table[150], table[200]), (0, 127, 255));
+    }
+
+    #[test]
+    fn test_shader_mask_filter_modulates_by_shader_alpha() {
+        // Regression: ShaderMaskFilter never overrode apply_mask (no-op).
+        let half: crate::shader::ShaderRef = Arc::new(crate::shader::ColorShader::new(
+            Color4f::new(1.0, 1.0, 1.0, 0.5),
+        ));
+        let mut mask = vec![255u8, 100];
+        ShaderMaskFilter::new(half).apply_mask(&mut mask, 2, 1);
+        assert_eq!(mask, [128, 50]);
+
+        // Alpha ramp 0 -> 1 over x in [0, 4], sampled at pixel centers.
+        let ramp: crate::shader::ShaderRef = Arc::new(crate::shader::LinearGradient::new(
+            skia_rs_core::Point::new(0.0, 0.0),
+            skia_rs_core::Point::new(4.0, 0.0),
+            vec![
+                Color4f::new(0.0, 0.0, 0.0, 0.0),
+                Color4f::new(0.0, 0.0, 0.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        ));
+        let mut mask = vec![255u8; 4];
+        ShaderMaskFilter::new(ramp).apply_mask(&mut mask, 4, 1);
+        assert_eq!(mask, [32, 96, 159, 223]);
+    }
+
+    #[test]
+    fn test_filters_tolerate_mismatched_buffers() {
+        // Regression: every apply() indexed `width * height * 4` bytes
+        // without checking the buffer, and OffsetImageFilter panicked even
+        // on a buffer that was too long.
+        let color: ColorFilterRef = Arc::new(ColorMatrixFilter::invert());
+        let image_filters: Vec<ImageFilterRef> = vec![
+            Arc::new(BlurImageFilter::new(2.0, 2.0, TileMode::Clamp)),
+            Arc::new(DropShadowImageFilter::new(
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                Color4f::new(0.0, 0.0, 0.0, 1.0),
+                false,
+            )),
+            Arc::new(MorphologyImageFilter::dilate(1.0, 1.0, None)),
+            Arc::new(ColorFilterImageFilter::new(color, None)),
+            Arc::new(DisplacementMapImageFilter::new(
+                ColorChannel::R,
+                ColorChannel::G,
+                3.0,
+                blur_none(),
+                None,
+            )),
+            Arc::new(LightingImageFilter::diffuse(
+                LightType::Distant {
+                    direction: (0.0, 0.0, 1.0),
+                },
+                1.0,
+                1.0,
+                Color4f::new(1.0, 1.0, 1.0, 1.0),
+                None,
+            )),
+            Arc::new(OffsetImageFilter::new(1.0, 0.0, None)),
+            Arc::new(MatrixConvolutionImageFilter::new(
+                (1, 1),
+                vec![1.0],
+                1.0,
+                0.0,
+                (0, 0),
+                TileMode::Clamp,
+                true,
+                None,
+            )),
+            Arc::new(TileImageFilter::new(
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+                Rect::new(0.0, 0.0, 2.0, 2.0),
+                None,
+            )),
+        ];
+        for filter in &image_filters {
+            // Too short for 2x2: left untouched.
+            let mut short = vec![9u8; 15];
+            filter.apply(&mut short, 2, 2);
+            assert_eq!(short, [9u8; 15], "{filter:?} wrote to a short buffer");
+            // Overflowing dimensions and empty images.
+            filter.apply(&mut short, usize::MAX, usize::MAX);
+            filter.apply(&mut short, 0, 7);
+            // Longer than needed: the excess is never touched.
+            let mut long = vec![9u8; 2 * 2 * 4 + 5];
+            filter.apply(&mut long, 2, 2);
+            assert_eq!(&long[16..], [9u8; 5], "{filter:?} wrote past the image");
+        }
+
+        let half: crate::shader::ShaderRef = Arc::new(crate::shader::ColorShader::new(
+            Color4f::new(0.0, 0.0, 0.0, 0.5),
+        ));
+        let mask_filters: Vec<MaskFilterRef> = vec![
+            Arc::new(BlurMaskFilter::new(BlurStyle::Outer, 2.0)),
+            Arc::new(BlurMaskFilter::new(BlurStyle::Outer, 0.0)),
+            Arc::new(TableMaskFilter::gamma(2.0)),
+            Arc::new(ShaderMaskFilter::new(half)),
+        ];
+        for filter in &mask_filters {
+            let mut short = vec![9u8; 3];
+            filter.apply_mask(&mut short, 2, 2);
+            assert_eq!(short, [9u8; 3], "{filter:?} wrote to a short mask");
+            filter.apply_mask(&mut short, usize::MAX, 2);
+            let mut long = vec![9u8; 4 + 3];
+            filter.apply_mask(&mut long, 2, 2);
+            assert_eq!(&long[4..], [9u8; 3], "{filter:?} wrote past the mask");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_merge_rejects_oversized_count() {
+        // Regression: the input count was passed straight to
+        // Vec::with_capacity (4 billion slots from a 5-byte input).
+        let mut offset = 0;
+        let bytes = [IMAGE_FILTER_KIND_MERGE, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(deserialize_image_filter(&bytes, &mut offset).is_none());
+        let mut offset = 0;
+        let bytes = [IMAGE_FILTER_KIND_MERGE, 3, 0, 0, 0, 0, 0];
+        assert!(deserialize_image_filter(&bytes, &mut offset).is_none());
+        // A well-formed merge of two absent inputs still decodes.
+        let mut offset = 0;
+        let bytes = [IMAGE_FILTER_KIND_MERGE, 2, 0, 0, 0, 0, 0];
+        assert!(deserialize_image_filter(&bytes, &mut offset).is_some());
+        assert_eq!(offset, bytes.len());
+    }
+
+    #[test]
+    fn test_deserialize_image_filter_limits_nesting_depth() {
+        fn nested(levels: usize) -> Vec<u8> {
+            let mut filter = blur_none();
+            for _ in 0..levels {
+                filter = Arc::new(ComposeImageFilter::new(filter, blur_none()));
+            }
+            filter.serialize().unwrap()
+        }
+        let mut offset = 0;
+        assert!(deserialize_image_filter(&nested(8), &mut offset).is_some());
+        let mut offset = 0;
+        assert!(
+            deserialize_image_filter(&nested(MAX_DESERIALIZE_DEPTH + 8), &mut offset).is_none(),
+            "nesting beyond the depth cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_filters_never_panic_on_truncation() {
+        let half: crate::shader::ShaderRef = Arc::new(crate::shader::ColorShader::new(
+            Color4f::new(0.0, 0.0, 0.0, 0.5),
+        ));
+        let masks: Vec<MaskFilterRef> = vec![
+            Arc::new(BlurMaskFilter::new(BlurStyle::Solid, 2.0)),
+            Arc::new(TableMaskFilter::gamma(2.0)),
+            Arc::new(ShaderMaskFilter::new(half)),
+        ];
+        for mask in masks {
+            let bytes = mask.serialize().unwrap();
+            for cut in 0..bytes.len() {
+                let mut offset = 0;
+                assert!(
+                    deserialize_mask_filter(&bytes[..cut], &mut offset).is_none(),
+                    "{mask:?} truncated at {cut}"
+                );
+            }
+            let mut offset = 0;
+            assert!(deserialize_mask_filter(&bytes, &mut offset).is_some());
+            assert_eq!(offset, bytes.len());
+        }
+
+        let color = ColorMatrixFilter::sepia().serialize().unwrap();
+        for cut in 0..color.len() {
+            let mut offset = 0;
+            assert!(deserialize_color_filter(&color[..cut], &mut offset).is_none());
+        }
+
+        // A graph touching every nested-slot shape. No prefix may panic, and
+        // a prefix shorter than the full encoding never decodes to the same
+        // bytes.
+        let graph: ImageFilterRef = Arc::new(ComposeImageFilter::new(
+            Arc::new(MergeImageFilter::new(vec![
+                Some(Arc::new(MorphologyImageFilter::erode(
+                    1.0,
+                    2.0,
+                    Some(blur_none()),
+                ))),
+                None,
+                Some(Arc::new(MatrixConvolutionImageFilter::new(
+                    (2, 1),
+                    vec![0.5, 0.5],
+                    1.0,
+                    0.0,
+                    (0, 0),
+                    TileMode::Repeat,
+                    false,
+                    Some(shift_right()),
+                ))),
+            ])),
+            Arc::new(DisplacementMapImageFilter::new(
+                ColorChannel::B,
+                ColorChannel::A,
+                2.0,
+                blur_none(),
+                Some(Arc::new(TileImageFilter::new(
+                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                    Rect::new(0.0, 0.0, 2.0, 2.0),
+                    None,
+                ))),
+            )),
+        ));
+        let bytes = graph.serialize().unwrap();
+        for cut in 0..bytes.len() {
+            let mut offset = 0;
+            let partial = deserialize_image_filter(&bytes[..cut], &mut offset);
+            assert!(
+                partial.is_none(),
+                "compose graph truncated at {cut} of {} must be rejected",
+                bytes.len()
+            );
+        }
+        let mut offset = 0;
+        let restored = deserialize_image_filter(&bytes, &mut offset).expect("full graph decodes");
+        assert_eq!(offset, bytes.len());
+        assert_eq!(restored.serialize().as_deref(), Some(bytes.as_slice()));
+    }
+
+    #[test]
+    fn test_color_matrix_saturation_uses_skia_luma_weights() {
+        // SkColorMatrix::setSaturation: 0.213 / 0.715 / 0.072.
+        let gray = ColorMatrixFilter::saturation(0.0);
+        let r = gray.filter_color(Color4f::new(1.0, 0.0, 0.0, 1.0));
+        let g = gray.filter_color(Color4f::new(0.0, 1.0, 0.0, 1.0));
+        let b = gray.filter_color(Color4f::new(0.0, 0.0, 1.0, 1.0));
+        assert!((r.r - 0.213).abs() < 1e-6 && (r.g - 0.213).abs() < 1e-6);
+        assert!((g.b - 0.715).abs() < 1e-6);
+        assert!((b.r - 0.072).abs() < 1e-6);
+        // Saturation 1 is the identity.
+        let same =
+            ColorMatrixFilter::saturation(1.0).filter_color(Color4f::new(0.2, 0.4, 0.6, 1.0));
+        assert!((same.r - 0.2).abs() < 1e-6 && (same.g - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_lighting_image_filter() {
+        // Baseline model: rgb *= min(1 + 0.1 * surface_scale, 2) * light.
+        let light = || LightType::Distant {
+            direction: (0.0, 0.0, 1.0),
+        };
+        let mut pixels = vec![128u8; 2 * 4];
+        LightingImageFilter::diffuse(light(), 1.0, 1.0, Color4f::new(1.0, 1.0, 1.0, 1.0), None)
+            .apply(&mut pixels, 2, 1);
+        // 128 * 1.1 = 140.8 -> 140; alpha is untouched.
+        assert_eq!(pixels, [140, 140, 140, 128, 140, 140, 140, 128]);
+
+        let mut pixels = vec![128u8; 4];
+        LightingImageFilter::diffuse(light(), 1.0, 1.0, Color4f::new(1.0, 0.5, 0.0, 1.0), None)
+            .apply(&mut pixels, 1, 1);
+        // Green is halved by the light color (70.4 -> 70), blue removed.
+        assert_eq!(pixels, [140, 70, 0, 128]);
+
+        // The brightening factor saturates at 2x.
+        let mut pixels = vec![100u8, 100, 100, 255];
+        LightingImageFilter::diffuse(light(), 50.0, 1.0, Color4f::new(1.0, 1.0, 1.0, 1.0), None)
+            .apply(&mut pixels, 1, 1);
+        assert_eq!(pixels, [200, 200, 200, 255]);
     }
 }

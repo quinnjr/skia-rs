@@ -353,7 +353,7 @@ fn soft_light_channel(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     let m4 = 4.0 * m;
 
     let dark_src = d * (s2 - sa).mul_add(1.0 - m, sa);
-    let dark_dst = (m4 * m4 + m4).mul_add(m - 1.0, 7.0 * m);
+    let dark_dst = m4.mul_add(m4, m4).mul_add(m - 1.0, 7.0 * m);
     let lite_dst = m.sqrt() - m;
     let lite_src = d.mul_add(
         sa,
