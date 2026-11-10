@@ -1,0 +1,51 @@
+#![no_main]
+
+use std::sync::Arc;
+
+use libfuzzer_sys::fuzz_target;
+use skia_rs_core::Point;
+use skia_rs_text::{Font, Shaper, TextBlobBuilder, Typeface};
+
+/// Font files larger than this are skipped.
+const MAX_FONT_LEN: usize = 64 * 1024;
+/// Text pushed through the loaded font: mapped and unmapped code points,
+/// combining marks, RTL and astral characters.
+const SAMPLE_TEXT: &str = "Ag fi\u{301} \u{5e9}\u{644} \u{4f60} \u{1f600}";
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_FONT_LEN {
+        return;
+    }
+
+    // Loading arbitrary bytes as a font (or collection) must never panic.
+    let _ = Typeface::from_data_index(data.to_vec(), 1);
+    let Some(typeface) = Typeface::from_data(data.to_vec()) else {
+        return;
+    };
+
+    // Everything derived from an accepted font must be panic-free too: the
+    // tables it reads (cmap, hmtx, glyf/CFF, name, OS/2) are still untrusted.
+    let _ = typeface.family_name();
+    let _ = typeface.units_per_em();
+    let _ = typeface.is_bold();
+    let _ = typeface.is_italic();
+    let _ = typeface.is_fixed_pitch();
+    let _ = typeface.raw_metrics();
+    let glyphs = typeface.chars_to_glyphs(SAMPLE_TEXT);
+
+    let font = Font::new(Arc::new(typeface), 16.0);
+    let _ = font.metrics();
+    let _ = font.measure_text(SAMPLE_TEXT);
+    let _ = font.get_widths(SAMPLE_TEXT);
+    for &glyph in glyphs.iter().take(8) {
+        let _ = font.glyph_advance(glyph);
+        let _ = font.glyph_bounds(glyph);
+        let _ = font.glyph_path(glyph);
+    }
+
+    let _ = Shaper::new().shape_auto(SAMPLE_TEXT, &font);
+
+    let mut builder = TextBlobBuilder::new();
+    builder.add_text(SAMPLE_TEXT, &font, Point::new(0.0, 0.0));
+    let _ = builder.build();
+});
