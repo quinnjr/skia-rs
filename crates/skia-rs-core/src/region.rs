@@ -494,6 +494,18 @@ const fn span_fits(start: i32, end: i32) -> bool {
     len > 0 && len <= i32::MAX as i64
 }
 
+/// Append the x-run `[start, end)` to `out`, cut into consecutive pieces of
+/// width `i32::MAX` (the last one shorter) when it is wider than that.
+fn push_split_run(out: &mut Vec<(i32, i32)>, (mut start, end): (i32, i32)) {
+    while i64::from(end) - i64::from(start) > i64::from(i32::MAX) {
+        // Cannot saturate: `start + i32::MAX < end`.
+        let split = start.saturating_add(i32::MAX);
+        out.push((start, split));
+        start = split;
+    }
+    out.push((start, end));
+}
+
 /// Subtract rect2 from rect1, returning the resulting fragments.
 fn subtract_rect(rect1: &IRect, rect2: &IRect) -> Vec<IRect> {
     if rect1.intersect(rect2).is_none() {
@@ -562,7 +574,9 @@ type Band = (i32, i32, Vec<(i32, i32)>);
 /// with one exception: intervals and bands are never merged into a rectangle
 /// whose width or height would exceed `i32::MAX`. [`IRect::is_empty`] reports
 /// such a rectangle as empty, so it would be dropped by the next operation;
-/// the coverage is kept as adjacent rectangles instead.
+/// the coverage is kept as adjacent rectangles instead. An over-long run is
+/// cut every `i32::MAX` units from its own start, so the form stays unique:
+/// two regions with the same coverage have the same rectangles.
 fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
     // Sweep top to bottom over the non-empty rects, keeping only the rects
     // that span the current band in `active`. For spans that are already
@@ -620,45 +634,48 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
         }
 
         intervals.sort_unstable_by_key(|&(l, _)| l);
+        // Merge overlapping/adjacent intervals into maximal runs; a run wider
+        // than `i32::MAX` is then cut at fixed offsets from its own start, so
+        // the pieces depend only on the coverage, not on the input rects.
         merged.clear();
         let mut cur = intervals[0];
         for &(l, r) in &intervals[1..] {
             if l <= cur.1 {
-                if r > cur.1 {
-                    if span_fits(cur.0, r) {
-                        cur.1 = r;
-                    } else {
-                        // Merging would exceed `i32::MAX`: keep the part
-                        // beyond the current interval as its own interval.
-                        let split = cur.1;
-                        merged.push(cur);
-                        cur = (split, r);
-                    }
-                }
+                cur.1 = cur.1.max(r);
             } else {
-                merged.push(cur);
+                push_split_run(&mut merged, cur);
                 cur = (l, r);
             }
         }
-        merged.push(cur);
+        push_split_run(&mut merged, cur);
 
         // Try to extend the previous band downward when x-intervals match.
         match prev_band.take() {
-            Some((prev_top, prev_bottom, ref prev_intervals))
-                if prev_bottom == band_top
-                    && prev_intervals == &merged
-                    && span_fits(prev_top, band_bottom) =>
+            Some((prev_top, prev_bottom, prev_intervals))
+                if prev_bottom == band_top && prev_intervals == merged =>
             {
-                prev_band = Some((prev_top, band_bottom, std::mem::take(&mut merged)));
+                if span_fits(prev_top, band_bottom) {
+                    prev_band = Some((prev_top, band_bottom, prev_intervals));
+                } else {
+                    // The merged band would be taller than `i32::MAX`: cut it
+                    // at a fixed offset from its top (at or below `band_top`,
+                    // since the previous band fits), again independent of
+                    // where the input rects happen to meet.
+                    let split = prev_top.saturating_add(i32::MAX);
+                    for &(l, r) in &prev_intervals {
+                        result.push(IRect::new(l, prev_top, r, split));
+                    }
+                    prev_band = Some((split, band_bottom, prev_intervals));
+                }
             }
             Some((prev_top, prev_bottom, prev_intervals)) => {
                 for (l, r) in prev_intervals {
                     result.push(IRect::new(l, prev_top, r, prev_bottom));
                 }
-                prev_band = Some((band_top, band_bottom, std::mem::take(&mut merged)));
+                prev_band = Some((band_top, band_bottom, merged.clone()));
             }
             None => {
-                prev_band = Some((band_top, band_bottom, std::mem::take(&mut merged)));
+                prev_band = Some((band_top, band_bottom, merged.clone()));
             }
         }
     }
@@ -932,11 +949,13 @@ mod tests {
         // Overlapping (not just adjacent) intervals split without overlap.
         let mut overlap = Region::from_rect(IRect::new(-2_000_000_000, 0, 100, 10));
         overlap.op_rect(IRect::new(-100, 0, 2_000_000_000, 10), RegionOp::Union);
+        // (Cut `i32::MAX` from the run's start, wherever the inputs met.)
+        let cut = -2_000_000_000 + i32::MAX;
         assert_eq!(
             overlap.rects(),
             &[
-                IRect::new(-2_000_000_000, 0, 100, 10),
-                IRect::new(100, 0, 2_000_000_000, 10)
+                IRect::new(-2_000_000_000, 0, cut, 10),
+                IRect::new(cut, 0, 2_000_000_000, 10)
             ]
         );
 
@@ -947,6 +966,62 @@ mod tests {
         tall.op_rect(IRect::new(20, 0, 25, 5), RegionOp::Union);
         assert!(tall.contains(5, -5));
         assert!(tall.contains(5, i32::MAX - 1));
+    }
+
+    #[test]
+    fn test_wide_regions_with_equal_coverage_compare_equal() {
+        // The same over-wide row built from rects that meet in different
+        // places (and in a different order) is the same region.
+        let row = |pieces: &[(i32, i32)]| {
+            let rects: Vec<IRect> = pieces
+                .iter()
+                .map(|&(l, r)| IRect::new(l, 0, r, 10))
+                .collect();
+            Region::from_rects(&rects)
+        };
+        let a = row(&[(-2_000_000_000, 100), (-100, 2_000_000_000)]);
+        let b = row(&[(-5, 2_000_000_000), (-2_000_000_000, -5)]);
+        let c = row(&[
+            (1_000_000_000, 2_000_000_000),
+            (-2_000_000_000, -1_000_000_000),
+            (-1_000_000_000, 1_000_000_000),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a.rect_count(), 2);
+        assert!(a.rects().iter().all(|r| !r.is_empty()));
+        let mut unioned = Region::from_rect(IRect::new(-5, 0, 2_000_000_000, 10));
+        unioned.op_rect(IRect::new(-2_000_000_000, 0, -5, 10), RegionOp::Union);
+        assert_eq!(a, unioned);
+        // The full i32 range needs three pieces.
+        let full = row(&[(5, i32::MAX), (i32::MIN, -5), (-5, 5)]);
+        assert_eq!(full.rect_count(), 3);
+        assert_eq!(full, row(&[(i32::MIN, -7), (-7, 1), (1, i32::MAX)]));
+        assert!(full.contains(i32::MIN, 5) && full.contains(i32::MAX - 1, 5));
+        assert!(full.contains_rect(&IRect::new(-1_000_000_000, 0, 1_000_000_000, 10)));
+
+        // The same vertically.
+        let column = |pieces: &[(i32, i32)]| {
+            let rects: Vec<IRect> = pieces
+                .iter()
+                .map(|&(t, b)| IRect::new(0, t, 10, b))
+                .collect();
+            Region::from_rects(&rects)
+        };
+        let a = column(&[(-2_000_000_000, 100), (100, 2_000_000_000)]);
+        let b = column(&[(-5, 2_000_000_000), (-2_000_000_000, -5)]);
+        let c = column(&[
+            (-2_000_000_000, -1_500_000_000),
+            (500_000_000, 2_000_000_000),
+            (-1_500_000_000, 500_000_000),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a.rect_count(), 2);
+        assert!(a.rects().iter().all(|r| !r.is_empty()));
+        assert!(a.contains(5, -2_000_000_000) && a.contains(5, 1_999_999_999));
+        assert!(a.contains_rect(&IRect::new(0, -1_000_000_000, 10, 1_000_000_000)));
+        assert!(!a.contains(5, 2_000_000_000));
     }
 
     #[test]

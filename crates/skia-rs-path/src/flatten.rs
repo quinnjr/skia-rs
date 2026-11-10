@@ -137,11 +137,18 @@ pub fn flatten_conic_adaptive(
     weight: Scalar,
     tolerance: Scalar,
 ) {
-    // A conic is only defined for a finite, positive weight. Anything else
-    // degrades to the chord, as `SkPathBuilder::conicTo` does for `w <= 0`
-    // (a non-positive weight puts a pole on the curve: the rational
-    // denominator reaches zero inside `0..1`).
-    if weight.is_nan() || weight <= 0.0 || weight.is_infinite() {
+    // A conic is only defined for a finite, positive weight. The rest is
+    // handled like `SkPathBuilder::conicTo` (and `PathBuilder::conic_to`):
+    // `w <= 0` or NaN degrades to the chord (a non-positive weight puts a
+    // pole on the curve: the rational denominator reaches zero inside
+    // `0..1`), and an infinite weight to the curve's limit, the control
+    // polygon.
+    if weight.is_nan() || weight <= 0.0 {
+        output.push(end);
+        return;
+    }
+    if weight.is_infinite() {
+        output.push(ctrl);
         output.push(end);
         return;
     }
@@ -268,20 +275,18 @@ mod tests {
         // w = -1 with the control point at the chord midpoint used to give
         // 0 * inf = NaN at t = 0.5.
         let start = Point::new(0.0, 0.0);
-        let ctrl = Point::new(10.0, 0.0);
+        let ctrl = Point::new(10.0, 5.0);
         let end = Point::new(20.0, 0.0);
-        for w in [
-            -1.0,
-            0.0,
-            -2.5,
-            Scalar::NAN,
-            Scalar::INFINITY,
-            Scalar::NEG_INFINITY,
-        ] {
+        for w in [-1.0, 0.0, -2.5, Scalar::NAN, Scalar::NEG_INFINITY] {
             let mut pts = Vec::new();
             flatten_conic_adaptive(&mut pts, start, ctrl, end, w, 0.25);
             assert_eq!(pts, vec![end], "w = {w}");
         }
+        // An infinite weight is the curve's limit, its control polygon,
+        // exactly as `PathBuilder::conic_to` stores it.
+        let mut pts = Vec::new();
+        flatten_conic_adaptive(&mut pts, start, ctrl, end, Scalar::INFINITY, 0.25);
+        assert_eq!(pts, vec![ctrl, end]);
     }
 
     #[test]

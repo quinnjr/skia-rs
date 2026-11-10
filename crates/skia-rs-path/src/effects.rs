@@ -1210,6 +1210,18 @@ const LINE_2D_MAX_LINES: usize = 100_000;
 /// Maximum number of lattice rows a 2D effect scans for one source path.
 const LATTICE_MAX_ROWS: i64 = 100_000;
 
+/// Maximum number of lattice columns a 2D effect scans for one source path.
+///
+/// Cell indices are converted to `f32` to map them back through the effect's
+/// matrix, and `f32` only represents integers exactly up to 2^24.
+const LATTICE_MAX_COLUMNS: i64 = 1 << 24;
+
+/// Maximum number of edge/row crossings recorded while scan-converting the
+/// source path of a 2D effect (one crossing per edge per lattice row it
+/// spans). Checked before any crossing is stored, so the scan's time and
+/// memory are bounded by this, not by `edges * rows`.
+const LATTICE_MAX_CROSSINGS: i64 = 4_000_000;
+
 /// Curve-flattening tolerance, in lattice units, used when scan-converting
 /// the source path of a 2D effect.
 const LATTICE_FLATTEN_TOLERANCE: Scalar = 0.05;
@@ -1222,10 +1234,85 @@ struct LatticeSpan {
     count: i32,
 }
 
+/// Index of the first lattice cell (or row) whose centre `index + 0.5` is at
+/// or beyond `v`.
+///
+/// The cells whose centres lie in the half-open range `[a, b)` are therefore
+/// `lattice_first_cell(a)..lattice_first_cell(b)`.
+fn lattice_first_cell(v: Scalar) -> i32 {
+    ceil_to_i32(v - 0.5)
+}
+
+/// The edges of a flattened path as `(start, end)` pairs, with every contour
+/// closed (filling treats open contours as closed). Horizontal edges cross
+/// no row centre line and are left out.
+fn lattice_edges(flattened: &Path) -> Vec<(Point, Point)> {
+    let mut edges = Vec::new();
+    let mut push = |a: Point, b: Point| {
+        #[allow(
+            clippy::float_cmp,
+            reason = "only an exactly horizontal edge spans no rows"
+        )]
+        if a.y != b.y {
+            edges.push((a, b));
+        }
+    };
+    let mut current = Point::zero();
+    let mut contour_start = Point::zero();
+    for element in flattened {
+        match element {
+            PathElement::Move(p) => {
+                push(current, contour_start);
+                current = p;
+                contour_start = p;
+            }
+            PathElement::Line(p) => {
+                push(current, p);
+                current = p;
+            }
+            PathElement::Close => {
+                push(current, contour_start);
+                current = contour_start;
+            }
+            // `flatten_path_to_lines` leaves no curves behind.
+            PathElement::Quad(_, p) | PathElement::Conic(_, p, _) | PathElement::Cubic(_, _, p) => {
+                current = p;
+            }
+        }
+    }
+    push(current, contour_start);
+    edges
+}
+
+/// The inclusive range of lattice rows in `top..bottom` whose centre line
+/// the y-extent `[lo_y, hi_y)` of an edge crosses (empty when `first > last`).
+fn lattice_edge_rows(top: i32, bottom: i32, lo_y: Scalar, hi_y: Scalar) -> (i64, i64) {
+    let first = i64::from(lattice_first_cell(lo_y)).max(i64::from(top));
+    let last = (i64::from(lattice_first_cell(hi_y)) - 1).min(i64::from(bottom) - 1);
+    (first, last)
+}
+
+/// Upper bound on the number of crossings `edges` record over the lattice
+/// rows `top..bottom` (saturating), computed without storing anything.
+fn lattice_crossing_count(edges: &[(Point, Point)], top: i32, bottom: i32) -> i64 {
+    let mut total = 0i64;
+    for &(a, b) in edges {
+        let (first, last) = lattice_edge_rows(top, bottom, a.y.min(b.y), a.y.max(b.y));
+        total = total.saturating_add((last - first + 1).max(0));
+    }
+    total
+}
+
 /// Record where the edge `a -> b` crosses the centre line of each lattice
-/// row, as `(x, winding direction)` in that row's bucket of `crossings`
-/// (bucket 0 is row `top`).
-fn lattice_add_edge(crossings: &mut [Vec<(Scalar, i32)>], top: i32, a: Point, b: Point) {
+/// row in `top..bottom`, as `(x, winding direction)` in that row's bucket of
+/// `crossings` (bucket 0 is row `top`).
+fn lattice_add_edge(
+    crossings: &mut [Vec<(Scalar, i32)>],
+    top: i32,
+    bottom: i32,
+    a: Point,
+    b: Point,
+) {
     let (lo, hi, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
     // Written so a horizontal (or NaN) edge is skipped.
     if lo.y.partial_cmp(&hi.y) != Some(std::cmp::Ordering::Less) {
@@ -1233,8 +1320,7 @@ fn lattice_add_edge(crossings: &mut [Vec<(Scalar, i32)>], top: i32, a: Point, b:
     }
     let slope = (hi.x - lo.x) / (hi.y - lo.y);
     // Rows whose centre `row + 0.5` lies in `[lo.y, hi.y)`.
-    let first = i64::from(ceil_to_i32(lo.y - 0.5)).max(i64::from(top));
-    let last = i64::from(ceil_to_i32(hi.y - 0.5)) - 1;
+    let (first, last) = lattice_edge_rows(top, bottom, lo.y, hi.y);
     for row in first..=last {
         let Ok(bucket) = usize::try_from(row - i64::from(top)) else {
             continue;
@@ -1261,8 +1347,11 @@ fn lattice_add_edge(crossings: &mut [Vec<(Scalar, i32)>], top: i32, a: Point, b:
 /// inside under the path's fill rule (an inverse fill is complemented within
 /// the path's rounded bounds, the effect's clip).
 ///
-/// Returns `None` for non-finite geometry or a path taller than
-/// [`LATTICE_MAX_ROWS`] rows.
+/// The work is bounded before anything large is allocated. Returns `None`
+/// for non-finite geometry, bounds that do not fit the `i32` cell grid, a
+/// path spanning more than [`LATTICE_MAX_ROWS`] rows or
+/// [`LATTICE_MAX_COLUMNS`] columns, or one whose edges cross more than
+/// [`LATTICE_MAX_CROSSINGS`] row centre lines in total.
 fn lattice_spans(path: &Path) -> Option<Vec<LatticeSpan>> {
     if !path.points().iter().all(Point::is_finite) {
         return None;
@@ -1276,40 +1365,32 @@ fn lattice_spans(path: &Path) -> Option<Vec<LatticeSpan>> {
     let right = round_to_i32(bounds.right);
     let top = round_to_i32(bounds.top);
     let bottom = round_to_i32(bounds.bottom);
+    // `round_to_i32` saturates: an edge at either `i32` limit means the path
+    // reaches beyond the representable cell grid, and scanning the clamped
+    // bounds would silently truncate (or overflow) its spans.
+    if [left, right, top, bottom]
+        .iter()
+        .any(|&edge| edge == i32::MIN || edge == i32::MAX)
+    {
+        return None;
+    }
     let rows = i64::from(bottom) - i64::from(top);
-    if rows <= 0 || left >= right {
+    let columns = i64::from(right) - i64::from(left);
+    if rows <= 0 || columns <= 0 {
         return Some(Vec::new());
     }
-    if rows > LATTICE_MAX_ROWS {
+    if rows > LATTICE_MAX_ROWS || columns > LATTICE_MAX_COLUMNS {
         return None;
     }
 
-    let mut crossings: Vec<Vec<(Scalar, i32)>> = vec![Vec::new(); usize::try_from(rows).ok()?];
-    let mut current = Point::zero();
-    let mut contour_start = Point::zero();
-    for element in &flattened {
-        match element {
-            PathElement::Move(p) => {
-                // Filling treats every contour as closed.
-                lattice_add_edge(&mut crossings, top, current, contour_start);
-                current = p;
-                contour_start = p;
-            }
-            PathElement::Line(p) => {
-                lattice_add_edge(&mut crossings, top, current, p);
-                current = p;
-            }
-            PathElement::Close => {
-                lattice_add_edge(&mut crossings, top, current, contour_start);
-                current = contour_start;
-            }
-            // `flatten_path_to_lines` leaves no curves behind.
-            PathElement::Quad(_, p) | PathElement::Conic(_, p, _) | PathElement::Cubic(_, _, p) => {
-                current = p;
-            }
-        }
+    let edges = lattice_edges(&flattened);
+    if lattice_crossing_count(&edges, top, bottom) > LATTICE_MAX_CROSSINGS {
+        return None;
     }
-    lattice_add_edge(&mut crossings, top, current, contour_start);
+    let mut crossings: Vec<Vec<(Scalar, i32)>> = vec![Vec::new(); usize::try_from(rows).ok()?];
+    for &(a, b) in &edges {
+        lattice_add_edge(&mut crossings, top, bottom, a, b);
+    }
 
     let fill = path.fill_type();
     let even_odd = matches!(fill, FillType::EvenOdd | FillType::InverseEvenOdd);
@@ -1345,8 +1426,8 @@ fn lattice_spans(path: &Path) -> Option<Vec<LatticeSpan>> {
                 span_start = x;
             } else if was_inside && !now_inside {
                 // Cells whose centre lies in `[span_start, x)`.
-                let from = round_to_i32(span_start).clamp(cursor, right);
-                let to = round_to_i32(x).clamp(from, right);
+                let from = lattice_first_cell(span_start).clamp(cursor, right);
+                let to = lattice_first_cell(x).clamp(from, right);
                 if fill.is_inverse() {
                     push_span(y, cursor, from);
                 } else {
@@ -2090,6 +2171,145 @@ mod tests {
         let mut b = PathBuilder::new();
         b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 1.0, 1.0e7));
         assert!(lattice_spans(&b.build()).is_none());
+    }
+
+    #[test]
+    fn test_lattice_wider_than_the_cell_grid_is_refused() {
+        // 5000 units wide on a 1e-6 lattice is 5e9 cells: the rounded bounds
+        // saturate at the i32 limits. The span width used to overflow
+        // (a debug-build panic; one bogus sliver per row otherwise).
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(-2500.0, 0.0, 2500.0, 10.0));
+        let centred = b.build();
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 5000.0, 10.0));
+        let from_origin = b.build();
+        let matrix = skia_rs_core::Matrix::scale(1.0e-6, 1.0);
+        let lines = Line2DEffect::new(0.5, matrix).unwrap();
+        let tiles = Path2DEffect::new(matrix, unit_stamp()).unwrap();
+        for path in [&centred, &from_origin] {
+            // (Only one edge saturates for `from_origin`: its lines used to
+            // be silently cut short at x = 2147.48.)
+            assert!(lines.apply(path).is_none());
+            assert!(tiles.apply(path).is_none());
+        }
+
+        // Saturated bounds and over-wide spans are refused directly.
+        let rect = |l: Scalar, r: Scalar| {
+            let mut b = PathBuilder::new();
+            b.add_rect(&skia_rs_core::Rect::new(l, 0.0, r, 10.0));
+            b.build()
+        };
+        assert!(lattice_spans(&rect(-3.0e9, 3.0e9)).is_none());
+        assert!(lattice_spans(&rect(0.0, 3.0e9)).is_none());
+        assert!(lattice_spans(&rect(0.0, 2.0e7)).is_none());
+        // Up to the column cap a wide row is one span, counted exactly.
+        let spans = lattice_spans(&rect(-8_000_000.0, 8_000_000.0)).unwrap();
+        assert_eq!(spans.len(), 10);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: -8_000_000,
+                y: 0,
+                count: 16_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn test_lattice_crossing_budget_is_checked_before_scanning() {
+        // A 2000-edge zigzag, each edge spanning all 50 000 lattice rows:
+        // 1e8 crossings. They used to be stored (1.4 GB, seconds) before the
+        // line budget refused the result.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..2000 {
+            let y = if i % 2 == 0 { 1000.0 } else { 0.0 };
+            b.line_to(scalar_from_i32(i) * 0.5, y);
+        }
+        b.close();
+        let zigzag = b.build();
+
+        let start = std::time::Instant::now();
+        let lattice = zigzag.transformed(&skia_rs_core::Matrix::scale(50.0, 50.0));
+        let edges = lattice_edges(&flatten_path_to_lines(&lattice, LATTICE_FLATTEN_TOLERANCE));
+        let count = lattice_crossing_count(&edges, 0, 50_000);
+        assert!((99_000_000..=101_000_000).contains(&count), "{count}");
+        assert!(count > LATTICE_MAX_CROSSINGS);
+        assert!(lattice_spans(&lattice).is_none());
+
+        let matrix = skia_rs_core::Matrix::scale(0.02, 0.02);
+        assert!(
+            Line2DEffect::new(0.5, matrix)
+                .unwrap()
+                .apply(&zigzag)
+                .is_none()
+        );
+        assert!(
+            Path2DEffect::new(matrix, unit_stamp())
+                .unwrap()
+                .apply(&zigzag)
+                .is_none()
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "refusal took {:?}",
+            start.elapsed()
+        );
+
+        // The count is exact for a simple shape, and a shape within the
+        // budget still scans: 2 crossings per row of a 100-row rectangle.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 100.0));
+        let rect = b.build();
+        assert_eq!(lattice_crossing_count(&lattice_edges(&rect), 0, 100), 200);
+        assert_eq!(lattice_spans(&rect).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn test_lattice_span_includes_a_cell_centred_on_its_entering_edge() {
+        // Cells whose centre lies in `[start, end)`: an edge exactly on a
+        // cell centre includes that cell where the span starts and excludes
+        // it where the span ends. (Rounding both ends to nearest dropped
+        // the first and added the second.)
+        let polygon = |pts: &[(Scalar, Scalar)]| {
+            let mut b = PathBuilder::new();
+            b.move_to(pts[0].0, pts[0].1);
+            for &(x, y) in &pts[1..] {
+                b.line_to(x, y);
+            }
+            b.close();
+            lattice_spans(&b.build()).unwrap()
+        };
+        let span = |x, y, count| LatticeSpan { x, y, count };
+
+        // Rows 2..4 start at x = 6.5, the centre of cell 6.
+        let starts = polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 4.0),
+            (6.5, 4.0),
+            (6.5, 2.0),
+            (0.0, 2.0),
+        ]);
+        assert_eq!(
+            starts,
+            vec![span(0, 0, 10), span(0, 1, 10), span(6, 2, 4), span(6, 3, 4)]
+        );
+
+        // Rows 2..4 end at x = 2.5, the centre of cell 2.
+        let ends = polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 2.0),
+            (2.5, 2.0),
+            (2.5, 4.0),
+            (0.0, 4.0),
+        ]);
+        assert_eq!(
+            ends,
+            vec![span(0, 0, 10), span(0, 1, 10), span(0, 2, 2), span(0, 3, 2)]
+        );
     }
 
     #[test]
