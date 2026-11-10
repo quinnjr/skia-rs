@@ -328,7 +328,7 @@ impl HardwareBuffer {
     }
 
     /// Lock the buffer for CPU write access.
-    pub fn lock_for_write(&mut self) -> Option<LockedBufferMut<'_>> {
+    pub const fn lock_for_write(&mut self) -> Option<LockedBufferMut<'_>> {
         #[cfg(not(target_os = "android"))]
         {
             // Precompute the locked region length and take the raw pointer up

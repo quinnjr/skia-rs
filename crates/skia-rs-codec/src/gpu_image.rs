@@ -450,12 +450,12 @@ impl GpuImage {
     fn replace_texture_handle(&self, handle: GpuTextureHandle) {
         let (id, kind) = (handle.id, handle.backend);
         let previous = self.inner.texture_handle.write().replace(handle);
-        if let Some(previous) = previous {
-            if previous.id != id || previous.backend != kind {
-                let backend = self.inner.backend.read().clone();
-                if let Some(backend) = backend {
-                    backend.release(&previous);
-                }
+        if let Some(previous) = previous
+            && (previous.id != id || previous.backend != kind)
+        {
+            let backend = self.inner.backend.read().clone();
+            if let Some(backend) = backend {
+                backend.release(&previous);
             }
         }
     }

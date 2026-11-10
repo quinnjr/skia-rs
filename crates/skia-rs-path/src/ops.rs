@@ -173,10 +173,11 @@ impl<'a> PathOps<'a> {
         // The shortcuts below return the operands' own geometry unchanged
         // (keeping their curves), which is only valid when no operand is
         // inverse-filled. Everything else goes through the region pipeline.
-        if !fill1.is_inverse() && !fill2.is_inverse() {
-            if let Some(result) = self.compute_trivial(fill1, fill2) {
-                return Some(result);
-            }
+        if !fill1.is_inverse()
+            && !fill2.is_inverse()
+            && let Some(result) = self.compute_trivial(fill1, fill2)
+        {
+            return Some(result);
         }
 
         self.compute_polygon_ops()
@@ -274,7 +275,7 @@ impl Polygon {
         self.points.push(p);
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.points.len() < 3
     }
 

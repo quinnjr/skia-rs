@@ -706,34 +706,34 @@ impl<'a> Validator<'a> {
         // `child.eval(coord)` on a child shader. Color-filter and blender
         // children are not evaluable by the interpreter, so they are
         // rejected rather than sampled as if they were shaders.
-        if method == "eval" {
-            if let Expr::Var(name) = receiver {
-                match self.uniforms.get(name) {
-                    Some(SkslType::Shader) => {
-                        if args.len() != 1 {
-                            return Err(ValidationError::ArityMismatch {
-                                function: format!("{name}.eval"),
-                                expected: 1,
-                                actual: args.len(),
-                            });
-                        }
-                        let at = self.validate_expr(&args[0])?;
-                        if !types_compatible(&SkslType::Vec2, &at) {
-                            return Err(ValidationError::TypeMismatch {
-                                expected: "vec2".into(),
-                                actual: at.to_string(),
-                                context: format!("argument to '{name}.eval'"),
-                            });
-                        }
-                        return Ok(SkslType::Half4);
+        if method == "eval"
+            && let Expr::Var(name) = receiver
+        {
+            match self.uniforms.get(name) {
+                Some(SkslType::Shader) => {
+                    if args.len() != 1 {
+                        return Err(ValidationError::ArityMismatch {
+                            function: format!("{name}.eval"),
+                            expected: 1,
+                            actual: args.len(),
+                        });
                     }
-                    Some(SkslType::ColorFilter | SkslType::Blender) => {
-                        return Err(ValidationError::Unsupported(format!(
-                            "'{name}.eval': colorFilter and blender children are not supported"
-                        )));
+                    let at = self.validate_expr(&args[0])?;
+                    if !types_compatible(&SkslType::Vec2, &at) {
+                        return Err(ValidationError::TypeMismatch {
+                            expected: "vec2".into(),
+                            actual: at.to_string(),
+                            context: format!("argument to '{name}.eval'"),
+                        });
                     }
-                    _ => {}
+                    return Ok(SkslType::Half4);
                 }
+                Some(SkslType::ColorFilter | SkslType::Blender) => {
+                    return Err(ValidationError::Unsupported(format!(
+                        "'{name}.eval': colorFilter and blender children are not supported"
+                    )));
+                }
+                _ => {}
             }
         }
         Err(ValidationError::InvalidOperator {
@@ -1395,15 +1395,15 @@ fn arithmetic_result_type(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Optio
     }
     // Linear algebra: matN * vecN and vecN * matN both yield vecN.
     if matches!(op, BinaryOp::Mul) {
-        if let (Some(dim), Some(n)) = (matrix_dim(lhs), rhs.vector_size()) {
-            if dim == n {
-                return Some(rhs.clone());
-            }
+        if let (Some(dim), Some(n)) = (matrix_dim(lhs), rhs.vector_size())
+            && dim == n
+        {
+            return Some(rhs.clone());
         }
-        if let (Some(n), Some(dim)) = (lhs.vector_size(), matrix_dim(rhs)) {
-            if dim == n {
-                return Some(lhs.clone());
-            }
+        if let (Some(n), Some(dim)) = (lhs.vector_size(), matrix_dim(rhs))
+            && dim == n
+        {
+            return Some(lhs.clone());
         }
     }
     None

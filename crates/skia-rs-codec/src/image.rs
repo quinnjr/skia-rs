@@ -310,7 +310,7 @@ impl Image {
         ];
         skia_rs_core::premultiply_in_place(&mut rgba);
 
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&rgba);
         }
 
@@ -1877,9 +1877,9 @@ mod tests {
         ] {
             let scaled = image.make_scaled_with(4, 2, sampling).unwrap();
             assert_eq!(scaled.dimensions(), (4, 2));
-            for px in scaled.peek_pixels().unwrap().chunks_exact(8) {
+            for px in scaled.peek_pixels().unwrap().as_chunks::<8>().0 {
                 assert!(
-                    px == a || px == b,
+                    *px == a || *px == b,
                     "{sampling:?} produced a blended pixel {px:?}"
                 );
             }
@@ -1897,8 +1897,8 @@ mod tests {
         let scaled = image
             .make_scaled_with(4, 1, SamplingOptions::Linear)
             .unwrap();
-        for px in scaled.peek_pixels().unwrap().chunks_exact(2) {
-            assert!(px == red || px == green_blue, "blended pixel {px:?}");
+        for px in scaled.peek_pixels().unwrap().as_chunks::<2>().0 {
+            assert!(*px == red || *px == green_blue, "blended pixel {px:?}");
         }
     }
 

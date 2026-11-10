@@ -194,7 +194,7 @@ impl PdfImage {
         let mut rgb = Vec::with_capacity(pixels * 3);
         let mut alpha = Vec::with_capacity(pixels);
 
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[..3]);
             alpha.push(chunk[3]);
         }
@@ -555,13 +555,13 @@ impl PdfImageManager {
 
     /// Get number of images.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.images.len()
     }
 
     /// Check if empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.images.is_empty()
     }
 }

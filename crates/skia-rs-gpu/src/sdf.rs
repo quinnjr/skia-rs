@@ -601,13 +601,13 @@ impl SdfTextBatch {
 
     /// Check if empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
 
     /// Get instance count.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.instances.len()
     }
 

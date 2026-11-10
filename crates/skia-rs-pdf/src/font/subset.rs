@@ -459,13 +459,11 @@ fn rebuild_glyf_and_loca(
 
     for gid in 0..num_glyphs {
         let kept = u16::try_from(gid).is_ok_and(|g| keep.contains(&g));
-        if kept {
-            if let Some(range) = glyph_range(glyf, offsets, gid) {
-                if new_glyf.len() + range.len() > max_len {
-                    return Err(TOO_LARGE);
-                }
-                new_glyf.extend_from_slice(&glyf[range]);
+        if kept && let Some(range) = glyph_range(glyf, offsets, gid) {
+            if new_glyf.len() + range.len() > max_len {
+                return Err(TOO_LARGE);
             }
+            new_glyf.extend_from_slice(&glyf[range]);
         }
         // If short loca is in effect, offsets must be 2-byte aligned — pad
         // with a zero byte when the running offset is odd.
@@ -876,7 +874,7 @@ mod tests {
             glyf.extend_from_slice(&((c + 1) * 2).to_be_bytes());
             glyf.extend_from_slice(&[0, 0]);
         }
-        while glyf.len() % 4 != 0 {
+        while !glyf.len().is_multiple_of(4) {
             glyf.push(0);
         }
         let whole = u32::try_from(glyf.len()).unwrap();

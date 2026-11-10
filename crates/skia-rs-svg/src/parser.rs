@@ -711,10 +711,10 @@ fn ns_to_prefix(ns: &str) -> &'static str {
 fn collect_text(node: roxmltree::Node) -> String {
     let mut out = String::new();
     for desc in node.descendants() {
-        if desc.is_text() {
-            if let Some(t) = desc.text() {
-                out.push_str(t);
-            }
+        if desc.is_text()
+            && let Some(t) = desc.text()
+        {
+            out.push_str(t);
         }
     }
     out
@@ -736,10 +736,8 @@ fn collect_rendered_text(node: roxmltree::Node) -> String {
             .ancestors()
             .take_while(|a| *a != node)
             .any(|a| is_descriptive(&a));
-        if !hidden {
-            if let Some(t) = desc.text() {
-                out.push_str(t);
-            }
+        if !hidden && let Some(t) = desc.text() {
+            out.push_str(t);
         }
     }
     out
@@ -984,11 +982,10 @@ fn build_node(
     if matches!(
         node.kind,
         SvgNodeKind::LinearGradient(_) | SvgNodeKind::RadialGradient(_)
-    ) {
-        if let Some(href) = attrs.get("href").or_else(|| attrs.get("xlink:href")) {
-            node.attributes
-                .insert(GRADIENT_HREF_ATTR.to_string(), href.clone());
-        }
+    ) && let Some(href) = attrs.get("href").or_else(|| attrs.get("xlink:href"))
+    {
+        node.attributes
+            .insert(GRADIENT_HREF_ATTR.to_string(), href.clone());
     }
 
     // `<use x y>` applies an additional translate after the element's own
@@ -1399,7 +1396,9 @@ fn parse_viewbox(s: &str) -> Option<Rect> {
 /// are an error; the list is truncated at the first one.
 fn parse_points(s: &str) -> Vec<Point> {
     let nums = parse_number_list(s);
-    nums.chunks_exact(2)
+    nums.as_chunks::<2>()
+        .0
+        .iter()
         .take_while(|c| c[0].is_finite() && c[1].is_finite())
         .map(|c| Point::new(c[0], c[1]))
         .collect()

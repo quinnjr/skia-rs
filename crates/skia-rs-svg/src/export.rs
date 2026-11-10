@@ -496,14 +496,14 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                 output.push('>');
                 output.push_str(newline);
 
-                if let Some(css) = text_content {
-                    if !css.is_empty() {
-                        if options.pretty_print {
-                            output.push_str(&options.indent.repeat(depth + 1));
-                        }
-                        output.push_str(&escape_xml(css));
-                        output.push_str(newline);
+                if let Some(css) = text_content
+                    && !css.is_empty()
+                {
+                    if options.pretty_print {
+                        output.push_str(&options.indent.repeat(depth + 1));
                     }
+                    output.push_str(&escape_xml(css));
+                    output.push_str(newline);
                 }
 
                 for child in &node.children {

@@ -714,17 +714,15 @@ impl<'a> Canvas<'a> {
                 scalar_from_i32(self.width),
                 scalar_from_i32(self.height),
             );
-            if let crate::clip::ClipState::Rect(r) = self.clip_stack.current() {
-                if r.left <= full.left
-                    && r.top <= full.top
-                    && r.right >= full.right
-                    && r.bottom >= full.bottom
-                {
-                    if let Backing::Raster(buffer) = &mut self.backing {
-                        buffer.clear(color);
-                        return;
-                    }
-                }
+            if let crate::clip::ClipState::Rect(r) = self.clip_stack.current()
+                && r.left <= full.left
+                && r.top <= full.top
+                && r.right >= full.right
+                && r.bottom >= full.bottom
+                && let Backing::Raster(buffer) = &mut self.backing
+            {
+                buffer.clear(color);
+                return;
             }
         }
 
@@ -803,7 +801,7 @@ impl<'a> Canvas<'a> {
             }
             PointMode::Lines => {
                 // Consecutive pairs form lines
-                for chunk in points.chunks_exact(2) {
+                for chunk in points.as_chunks::<2>().0 {
                     self.draw_line(chunk[0], chunk[1], paint);
                 }
             }
@@ -1481,12 +1479,12 @@ impl<'a> Canvas<'a> {
                     let glyph_x = pen_x + g.x_offset;
                     let glyph_y = pen_y + g.y_offset;
                     let at = Point::new(glyph_x, glyph_y);
-                    if !self.draw_color_glyph(g.glyph_id.0, at, font, paint) {
-                        if let Some(path) = font.glyph_path(g.glyph_id.0) {
-                            let m = skia_rs_core::Matrix::translate(glyph_x, glyph_y);
-                            let transformed = path.transformed(&m);
-                            self.draw_path(&transformed, paint);
-                        }
+                    if !self.draw_color_glyph(g.glyph_id.0, at, font, paint)
+                        && let Some(path) = font.glyph_path(g.glyph_id.0)
+                    {
+                        let m = skia_rs_core::Matrix::translate(glyph_x, glyph_y);
+                        let transformed = path.transformed(&m);
+                        self.draw_path(&transformed, paint);
                     }
                     pen_x += g.x_advance;
                     pen_y += g.y_advance;
@@ -1501,12 +1499,12 @@ impl<'a> Canvas<'a> {
         for c in text.chars() {
             let glyph = font.char_to_glyph(c);
             let at = Point::new(pen_x, y);
-            if !self.draw_color_glyph(glyph, at, font, paint) {
-                if let Some(path) = font.glyph_path(glyph) {
-                    let m = skia_rs_core::Matrix::translate(pen_x, y);
-                    let transformed = path.transformed(&m);
-                    self.draw_path(&transformed, paint);
-                }
+            if !self.draw_color_glyph(glyph, at, font, paint)
+                && let Some(path) = font.glyph_path(glyph)
+            {
+                let m = skia_rs_core::Matrix::translate(pen_x, y);
+                let transformed = path.transformed(&m);
+                self.draw_path(&transformed, paint);
             }
             pen_x += font.glyph_advance(glyph);
         }
@@ -1578,15 +1576,15 @@ impl<'a> Canvas<'a> {
         outline = outline.transformed(&place);
 
         // Clip the outline by clip_glyph's outline if set.
-        if let Some(clip_id) = layer.clip_glyph {
-            if let Some(clip_path) = font.glyph_path(clip_id) {
-                let clip = clip_path.transformed(&layer.transform).transformed(&place);
-                self.save();
-                self.clip_path(&clip, ClipOp::Intersect, base_paint.is_anti_alias());
-                self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
-                self.restore();
-                return;
-            }
+        if let Some(clip_id) = layer.clip_glyph
+            && let Some(clip_path) = font.glyph_path(clip_id)
+        {
+            let clip = clip_path.transformed(&layer.transform).transformed(&place);
+            self.save();
+            self.clip_path(&clip, ClipOp::Intersect, base_paint.is_anti_alias());
+            self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
+            self.restore();
+            return;
         }
 
         self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
@@ -3714,7 +3712,13 @@ mod tests {
             );
         }
         // Exactly the 4x4 sprite was drawn.
-        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        let drawn = buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] != 0)
+            .count();
         assert_eq!(drawn, 16);
     }
 

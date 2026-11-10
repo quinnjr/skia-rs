@@ -2052,7 +2052,7 @@ impl CanvasState {
 
     /// The save count in upstream `SkCanvas::getSaveCount` terms: 1 for a
     /// state with no open saves, plus one per open save.
-    fn save_count(&self) -> usize {
+    const fn save_count(&self) -> usize {
         self.stack.len().saturating_add(1)
     }
 
@@ -6014,7 +6014,7 @@ mod tests {
                 sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
                 buf.len()
             );
-            for chunk in buf.chunks_exact(4) {
+            for chunk in buf.as_chunks::<4>().0 {
                 assert_eq!(chunk, &[0, 0, 255, 255], "expected BGRA-ordered red");
             }
 

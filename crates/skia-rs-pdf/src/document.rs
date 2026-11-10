@@ -281,7 +281,7 @@ impl PdfDocument {
 
     /// Get the number of pages.
     #[must_use]
-    pub fn page_count(&self) -> usize {
+    pub const fn page_count(&self) -> usize {
         self.pages.len()
     }
 
@@ -327,10 +327,10 @@ impl PdfDocument {
     /// Update the stored PDF/A validation model (and with it the XMP
     /// metadata that gets written) from the document's current state.
     fn sync_pdfa_model(&mut self) {
-        if let Some(model) = self.pdfa.as_ref().map(|s| self.synced_pdfa_model(s)) {
-            if let Some(state) = self.pdfa.as_mut() {
-                state.doc = model;
-            }
+        if let Some(model) = self.pdfa.as_ref().map(|s| self.synced_pdfa_model(s))
+            && let Some(state) = self.pdfa.as_mut()
+        {
+            state.doc = model;
         }
     }
 

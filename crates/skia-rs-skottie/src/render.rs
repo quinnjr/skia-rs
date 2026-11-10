@@ -1051,7 +1051,7 @@ fn dash_period(path: &Path, intervals: &[Scalar]) -> Option<Scalar> {
 
     // An odd interval count repeats only after two passes (on/off roles
     // swap on the second pass).
-    Some(if intervals.len() % 2 == 0 {
+    Some(if intervals.len().is_multiple_of(2) {
         sum
     } else {
         sum * 2.0

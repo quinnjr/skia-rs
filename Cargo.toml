@@ -54,7 +54,7 @@ repository = "https://github.com/quinnjr/skia-rs"
 homepage = "https://github.com/quinnjr/skia-rs"
 documentation = "https://docs.rs/skia-rs-safe"
 authors = ["Joseph R. Quinn"]
-rust-version = "1.85"
+rust-version = "1.88"
 keywords = ["graphics", "2d", "skia", "rendering", "canvas"]
 categories = ["graphics", "rendering::graphics-api", "multimedia::images"]
 
@@ -70,7 +70,9 @@ skia-rs-codec = { version = "0.4.0", path = "crates/skia-rs-codec" }
 skia-rs-svg = { version = "0.4.0", path = "crates/skia-rs-svg" }
 skia-rs-pdf = { version = "0.4.0", path = "crates/skia-rs-pdf" }
 skia-rs-ffi = { version = "0.4.0", path = "crates/skia-rs-ffi" }
-skia-rs-safe = { version = "0.4.0", path = "crates/skia-rs-safe" }
+# default-features off: the `skia-rs` facade (its only consumer) forwards every
+# skia-rs-safe feature explicitly, so its own `default-features = false` works.
+skia-rs-safe = { version = "0.4.0", path = "crates/skia-rs-safe", default-features = false }
 skia-rs-skottie = { version = "0.4.0", path = "crates/skia-rs-skottie" }
 
 # Serialization
@@ -142,10 +144,12 @@ rand_xorshift = "0.3"
 # Git hooks
 cargo-husky = { version = "1.5", default-features = false, features = ["user-hooks"] }
 
+# NOTE: do not set `panic = "abort"` here. skia-rs-ffi (and the Node/Python
+# bindings) rely on unwinding so a Rust panic is caught at the language
+# boundary and reported as an error instead of killing the host process.
 [profile.release]
 lto = true
 codegen-units = 1
-panic = "abort"
 
 [profile.dev]
 opt-level = 1

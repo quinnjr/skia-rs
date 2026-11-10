@@ -594,7 +594,7 @@ impl Bitmap {
     /// Returns true if the bitmap has no pixels.
     #[inline]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.pixels.is_empty()
     }
 
@@ -899,17 +899,20 @@ fn convert_row(
 
         // Gray8 -> RGBA8888
         (Gray8, Rgba8888) => {
-            for (&gray, out) in src.iter().zip(dst.chunks_exact_mut(4)).take(width) {
-                out[0] = gray;
-                out[1] = gray;
-                out[2] = gray;
-                out[3] = 255;
+            for (&gray, out) in src.iter().zip(dst.as_chunks_mut::<4>().0).take(width) {
+                *out = [gray, gray, gray, 255];
             }
         }
 
         // RGBA8888 -> Gray8 (luminance)
         (Rgba8888, Gray8) => {
-            for (chunk, out) in src.chunks_exact(4).zip(dst.iter_mut()).take(width) {
+            for (chunk, out) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.iter_mut())
+                .take(width)
+            {
                 let r = f32::from(chunk[0]);
                 let g = f32::from(chunk[1]);
                 let b = f32::from(chunk[2]);
@@ -922,11 +925,8 @@ fn convert_row(
         // Alpha8 -> RGBA8888: black with alpha, matching Skia's `load_a8`
         // stage (r = g = b = 0). White would be an invalid premul pixel.
         (Alpha8, Rgba8888) => {
-            for (&alpha, out) in src.iter().zip(dst.chunks_exact_mut(4)).take(width) {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = alpha;
+            for (&alpha, out) in src.iter().zip(dst.as_chunks_mut::<4>().0).take(width) {
+                *out = [0, 0, 0, alpha];
             }
         }
 
@@ -1454,7 +1454,7 @@ fn unpremultiply_in_place_f32(row: &mut [u8], width: usize) {
 /// RGBA and BGRA formats.
 #[inline]
 pub fn swizzle_rb_in_place(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
     }
 }
@@ -1464,7 +1464,7 @@ pub fn swizzle_rb_in_place(pixels: &mut [u8]) {
 /// Uses Skia's rounded `SkUnPreMultiply::ApplyScale` semantics (round to
 /// nearest), matching the rounding already used by `premultiply_in_place`.
 pub fn unpremultiply_in_place(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = chunk[3];
         if a == 0 {
             chunk[0] = 0;
@@ -1484,7 +1484,7 @@ pub fn unpremultiply_in_place(pixels: &mut [u8]) {
 /// Uses Skia's rounded `SkMulDiv255Round` semantics (round to nearest), so
 /// e.g. `r=3, a=128` yields 2, not 1.
 pub fn premultiply_in_place(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(chunk[3]);
         if a == 0 {
             chunk[0] = 0;

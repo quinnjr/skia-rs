@@ -179,10 +179,10 @@ impl PresentationState {
                 _ => StrokeJoin::Miter,
             };
         }
-        if let Some(v) = node.attributes.get("stroke-dasharray") {
-            if v.trim() != "inherit" {
-                s.dash_array = parse_dash_array(v);
-            }
+        if let Some(v) = node.attributes.get("stroke-dasharray")
+            && v.trim() != "inherit"
+        {
+            s.dash_array = parse_dash_array(v);
         }
         if let Some(v) = node.attributes.get("stroke-dashoffset") {
             // Unparseable or non-finite offsets are ignored.
@@ -519,7 +519,7 @@ fn dom_has_inline_styles(node: &SvgNode, depth: usize) -> bool {
 /// True when a node draws a single atomic shape and has no descendants —
 /// the condition under which `opacity` can be applied as paint alpha rather
 /// than an offscreen layer (`SkSVGRenderContext::applyOpacity`, kLeaf).
-fn is_leaf_shape(node: &SvgNode) -> bool {
+const fn is_leaf_shape(node: &SvgNode) -> bool {
     node.children.is_empty()
         && matches!(
             node.kind,
@@ -1010,10 +1010,10 @@ fn add_node_geometry(
     }
 
     if let SvgNodeKind::Use(href) = &node.kind {
-        if use_depth < MAX_CLIP_USE_DEPTH {
-            if let Some(referenced) = ctx.lookup(href) {
-                add_node_geometry(referenced, builder, &m, ctx, depth + 1, use_depth + 1);
-            }
+        if use_depth < MAX_CLIP_USE_DEPTH
+            && let Some(referenced) = ctx.lookup(href)
+        {
+            add_node_geometry(referenced, builder, &m, ctx, depth + 1, use_depth + 1);
         }
         return;
     }

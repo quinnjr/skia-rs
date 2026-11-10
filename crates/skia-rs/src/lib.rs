@@ -72,13 +72,13 @@
 //! - [`safe`] - High-level ergonomic API (recommended for most users)
 //!
 //! Optional modules (enabled via features):
-//! - [`text`] - Typography: font loading, text shaping, layout
-//! - [`codec`] - Image I/O: PNG, JPEG, GIF, WebP, AVIF
-//! - [`svg`] - SVG parsing and rendering
-//! - [`pdf`] - PDF document generation
-//! - [`gpu`] - GPU rendering backends
-//! - [`skottie`] - Lottie/Skottie animation
-//! - [`ffi`] - C FFI bindings
+//! - `text` - Typography: font loading, text shaping, layout
+//! - `codec` - Image I/O: PNG, JPEG, GIF, WebP, AVIF
+//! - `svg` - SVG parsing and rendering
+//! - `pdf` - PDF document generation
+//! - `gpu` - GPU rendering backends
+//! - `skottie` - Lottie/Skottie animation
+//! - `ffi` - C FFI bindings
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]

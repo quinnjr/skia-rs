@@ -105,7 +105,7 @@ impl PixelBuffer {
 
         // Create a 4-byte pattern and fill using chunks
         let pattern = [r, g, b, a];
-        for chunk in self.pixels.chunks_exact_mut(4) {
+        for chunk in self.pixels.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&pattern);
         }
     }
@@ -2085,11 +2085,12 @@ impl ActiveEdgeTable {
 
                     if !was_inside && is_inside {
                         span_start = Some(edge.x);
-                    } else if was_inside && !is_inside {
-                        if let Some(start) = span_start {
-                            spans.push((start, edge.x));
-                            span_start = None;
-                        }
+                    } else if was_inside
+                        && !is_inside
+                        && let Some(start) = span_start
+                    {
+                        spans.push((start, edge.x));
+                        span_start = None;
                     }
                 }
             }
@@ -2114,7 +2115,7 @@ impl ActiveEdgeTable {
     }
 
     /// Check if the AET is empty.
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.edges.is_empty()
     }
 }
@@ -3052,7 +3053,13 @@ mod tests {
             );
             assert_eq!(buffer.get_pixel(32, 32).unwrap().alpha(), 255);
             assert_eq!(buffer.get_pixel(32 + x1, 32 + y1).unwrap().alpha(), 255);
-            let count = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+            let count = buffer
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] != 0)
+                .count();
             assert_eq!(
                 count,
                 usize::try_from(x1.abs().max(y1.abs()) + 1).unwrap(),
@@ -3298,7 +3305,13 @@ mod tests {
         assert_eq!(buffer.get_pixel(24, 24).unwrap().red(), 255);
         assert_eq!(buffer.get_pixel(14, 20).unwrap().alpha(), 0);
         assert_eq!(buffer.get_pixel(25, 20).unwrap().alpha(), 0);
-        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        let drawn = buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] != 0)
+            .count();
         assert_eq!(drawn, 100);
 
         // Round cap: a radius-5 circle (the square's corner stays empty).
@@ -3313,7 +3326,13 @@ mod tests {
         let mut buffer = PixelBuffer::new(40, 40);
         paint.set_stroke_width(0.0);
         Rasterizer::new(&mut buffer).draw_point(Point::new(20.0, 20.0), &paint);
-        let drawn = buffer.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+        let drawn = buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] != 0)
+            .count();
         assert_eq!(drawn, 1);
     }
 
@@ -3382,7 +3401,7 @@ mod tests {
         for &(x, y) in &[(30, 50), (30, 10), (50, 30), (10, 30)] {
             assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 128, "({x}, {y})");
         }
-        for px in buffer.pixels.chunks_exact(4) {
+        for px in buffer.pixels.as_chunks::<4>().0 {
             assert!(px[3] == 0 || px[3] == 128, "double-blended alpha {}", px[3]);
         }
 

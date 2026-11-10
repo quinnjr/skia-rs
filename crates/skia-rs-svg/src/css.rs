@@ -728,10 +728,10 @@ pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
             }
         }
         "font-size" => {
-            if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind {
-                if let Some(size) = crate::parser::try_parse_length(value) {
-                    text.font_size = size;
-                }
+            if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind
+                && let Some(size) = crate::parser::try_parse_length(value)
+            {
+                text.font_size = size;
             }
         }
         "font-weight" => {
@@ -794,13 +794,12 @@ pub fn extract_stylesheets(dom: &SvgDom) -> Stylesheet {
 
 fn extract_stylesheets_from_node(node: &SvgNode, stylesheet: &mut Stylesheet) {
     // Check for style element content
-    if let crate::dom::SvgNodeKind::Unknown(tag) = &node.kind {
-        if tag == "style" {
-            if let Some(content) = node.attributes.get("__text_content") {
-                let parsed = Stylesheet::parse(content);
-                stylesheet.rules.extend(parsed.rules);
-            }
-        }
+    if let crate::dom::SvgNodeKind::Unknown(tag) = &node.kind
+        && tag == "style"
+        && let Some(content) = node.attributes.get("__text_content")
+    {
+        let parsed = Stylesheet::parse(content);
+        stylesheet.rules.extend(parsed.rules);
     }
 
     for child in &node.children {

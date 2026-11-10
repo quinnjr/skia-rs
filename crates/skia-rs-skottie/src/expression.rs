@@ -577,10 +577,10 @@ impl ExpressionEvaluator {
                 pos: 0,
                 ctx,
             };
-            if let Some(value) = parser.parse_binary(0, 0) {
-                if parser.pos == tokens.len() {
-                    return value;
-                }
+            if let Some(value) = parser.parse_binary(0, 0)
+                && parser.pos == tokens.len()
+            {
+                return value;
             }
         }
 

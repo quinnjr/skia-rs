@@ -13,6 +13,11 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[lib]
+# `cdylib` is what wasm-pack packages (see scripts/build-wasm.sh and
+# src/wasm.rs); `rlib` keeps the crate usable as an ordinary dependency.
+crate-type = ["cdylib", "rlib"]
+
 [features]
 default = ["std", "codec", "svg"]
 

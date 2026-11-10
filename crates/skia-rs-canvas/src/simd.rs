@@ -205,7 +205,7 @@ pub fn fill_span_solid(dst: &mut [u8], color: Color) {
 #[inline]
 fn fill_span_opaque(dst: &mut [u8], color: Color) {
     let pattern = [color.red(), color.green(), color.blue(), color.alpha()];
-    for chunk in dst.chunks_exact_mut(4) {
+    for chunk in dst.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&pattern);
     }
 }
@@ -221,7 +221,7 @@ fn fill_span_blend_scalar(dst: &mut [u8], src: Color) {
     let sb = u32::from(src.blue());
     let inv_sa = 255 - sa;
 
-    for chunk in dst.chunks_exact_mut(4) {
+    for chunk in dst.as_chunks_mut::<4>().0 {
         chunk[0] = (sr + u32::from(mul_div_255_round(u32::from(chunk[0]), inv_sa))).min(255) as u8;
         chunk[1] = (sg + u32::from(mul_div_255_round(u32::from(chunk[1]), inv_sa))).min(255) as u8;
         chunk[2] = (sb + u32::from(mul_div_255_round(u32::from(chunk[2]), inv_sa))).min(255) as u8;
@@ -424,7 +424,12 @@ pub fn blend_pixels_src_over(dst: &mut [u8], src: &[u8]) {
 
 /// Scalar fallback for pixel blending.
 fn blend_pixels_src_over_scalar(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.chunks_exact(4))
+    {
         let sa = u32::from(s[3]);
         if sa == 0 {
             continue; // Fully transparent source
@@ -449,7 +454,7 @@ fn blend_pixels_src_over_scalar(dst: &mut [u8], src: &[u8]) {
 /// Premultiply alpha for a span of pixels (in-place).
 #[inline]
 pub fn premultiply_span(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(chunk[3]);
         if a == 255 {
             continue; // Already effectively premultiplied
@@ -469,7 +474,7 @@ pub fn premultiply_span(pixels: &mut [u8]) {
 /// Unpremultiply alpha for a span of pixels (in-place).
 #[inline]
 pub fn unpremultiply_span(pixels: &mut [u8]) {
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(chunk[3]);
         if a == 0 || a == 255 {
             continue;
@@ -503,7 +508,7 @@ mod tests {
         fill_span_solid(&mut dst, color);
 
         // Check all pixels are filled correctly
-        for chunk in dst.chunks_exact(4) {
+        for chunk in dst.as_chunks::<4>().0 {
             assert_eq!(chunk[0], 255); // R
             assert_eq!(chunk[1], 128); // G
             assert_eq!(chunk[2], 64); // B
@@ -535,7 +540,7 @@ mod tests {
         // Premul SrcOver: out = src + round(dst * (255 - 128)).
         // Red: 128 + round(128*127/255)=128+64=192 (increase).
         // Green/Blue: 0 + round(128*127/255)=64 (decrease from 128).
-        for chunk in dst.chunks_exact(4) {
+        for chunk in dst.as_chunks::<4>().0 {
             assert_eq!(chunk[0], 192, "Red premul SrcOver");
             assert_eq!(chunk[1], 64, "Green premul SrcOver");
             assert_eq!(chunk[2], 64, "Blue premul SrcOver");
@@ -550,7 +555,7 @@ mod tests {
         blend_pixels_src_over(&mut dst, &src);
 
         // With alpha=200, result should be mostly source
-        for chunk in dst.chunks_exact(4) {
+        for chunk in dst.as_chunks::<4>().0 {
             assert!(chunk[0] > 150); // Should be close to 200
         }
     }
@@ -603,7 +608,7 @@ mod tests {
             fill_span_solid(&mut dst, color);
 
             // Verify all pixels are blended correctly
-            for (i, chunk) in dst.chunks_exact(4).enumerate() {
+            for (i, chunk) in dst.as_chunks::<4>().0.iter().enumerate() {
                 assert!(
                     chunk[0] > 50 && chunk[0] < 200,
                     "Pixel {} R incorrect: {}",
@@ -628,7 +633,7 @@ mod tests {
         fill_span_blend_scalar(&mut dst_scalar, src);
         fill_span_solid(&mut dst_simd, src);
 
-        for chunk in dst_scalar.chunks_exact(4) {
+        for chunk in dst_scalar.as_chunks::<4>().0 {
             assert_eq!(chunk, &[128, 128, 128, 128], "premul SrcOver over black");
         }
         assert_eq!(dst_scalar, dst_simd, "SIMD and scalar must be bit-exact");
@@ -670,7 +675,7 @@ mod tests {
                 assert_eq!(simd, scalar, "SIMD vs scalar, src {src:?}, len {len}");
 
                 // And against blend_colors used by the per-pixel path.
-                for (i, chunk) in base.chunks_exact(4).enumerate() {
+                for (i, chunk) in base.as_chunks::<4>().0.iter().enumerate() {
                     let dst = Color::from_argb(chunk[3], chunk[0], chunk[1], chunk[2]);
                     let expect = crate::raster::blend_colors_for_test(src, dst, BlendMode::SrcOver);
                     let off = i * 4;

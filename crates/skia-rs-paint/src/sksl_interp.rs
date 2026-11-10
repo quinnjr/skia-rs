@@ -520,10 +520,10 @@ impl Interp<'_> {
 
         let mut outs = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
-            if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
-                if let Some(v) = self.scopes.first().and_then(|s| s.get(&param.name)) {
-                    outs.push((i, v.clone()));
-                }
+            if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut)
+                && let Some(v) = self.scopes.first().and_then(|s| s.get(&param.name))
+            {
+                outs.push((i, v.clone()));
             }
         }
         self.scopes = saved;
@@ -746,13 +746,13 @@ impl Interp<'_> {
             Expr::Index { expr, index } => {
                 // Index a (uniform) array in place: evaluating the base as a
                 // value would copy the whole array for every element read.
-                if let Expr::Var(name) = expr.as_ref() {
-                    if matches!(self.lookup_ref(name), Some(Value::Array(_))) {
-                        let idx = self.compute_expr(index).as_i32();
-                        return self
-                            .lookup_ref(name)
-                            .map_or(Value::Void, |array| index_value(array, idx));
-                    }
+                if let Expr::Var(name) = expr.as_ref()
+                    && matches!(self.lookup_ref(name), Some(Value::Array(_)))
+                {
+                    let idx = self.compute_expr(index).as_i32();
+                    return self
+                        .lookup_ref(name)
+                        .map_or(Value::Void, |array| index_value(array, idx));
                 }
                 let base = self.compute_expr(expr);
                 let idx = self.compute_expr(index).as_i32();
@@ -1113,10 +1113,10 @@ fn apply_binary(op: BinaryOp, l: &Value, r: &Value) -> Value {
         };
     }
 
-    if matches!(op, BinaryOp::Mul) {
-        if let Some(v) = mat_mul(l, r) {
-            return v;
-        }
+    if matches!(op, BinaryOp::Mul)
+        && let Some(v) = mat_mul(l, r)
+    {
+        return v;
     }
 
     // Matrix element-wise ops: mat±mat, mat·scalar, scalar·mat, mat/scalar…

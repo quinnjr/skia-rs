@@ -96,7 +96,7 @@ fn ftyp_declares_avif(data: &[u8]) -> bool {
     let box_len =
         dim_from_u32(u32::from_be_bytes([data[0], data[1], data[2], data[3]])).min(data.len());
     data.get(16..box_len)
-        .is_some_and(|brands| brands.chunks_exact(4).any(is_avif))
+        .is_some_and(|brands| brands.as_chunks::<4>().0.iter().any(|brand| is_avif(brand)))
 }
 
 /// Detected image format.
@@ -178,10 +178,10 @@ impl ImageFormat {
             if let (Some(width), Some(height)) = (
                 read_wbmp_int(data, &mut offset),
                 read_wbmp_int(data, &mut offset),
-            ) {
-                if width > 0 && height > 0 {
-                    return Self::Wbmp;
-                }
+            ) && width > 0
+                && height > 0
+            {
+                return Self::Wbmp;
             }
         }
 
@@ -363,7 +363,7 @@ fn encode_source(image: &Image) -> CodecResult<EncodeSource> {
     // An opaque image's alpha bytes are "don't care" (e.g. `Rgb888x`
     // padding); make them explicit so encoders that keep alpha write 255.
     if image.is_opaque() || !image.color_type().has_alpha() {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -610,7 +610,7 @@ impl ImageDecoder for JpegDecoder {
         let pixel_count = width_usize * height_usize;
         let mut rgba = Vec::with_capacity(rgba_size);
         if pixels.len() == pixel_count * 3 {
-            for chunk in pixels.chunks_exact(3) {
+            for chunk in pixels.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
         } else if pixels.len() == pixel_count {
@@ -693,7 +693,7 @@ impl ImageEncoder for JpegEncoder {
         // `encode_source` has already converted to straight-alpha RGBA.
         let source = encode_source(image)?;
         let mut rgb = Vec::with_capacity(source.width * source.height * 3);
-        for chunk in source.rgba.chunks_exact(4) {
+        for chunk in source.rgba.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[..3]);
         }
 
@@ -1186,7 +1186,7 @@ impl ImageEncoder for BmpEncoder {
         let mut line = Vec::with_capacity(source.width * 4);
         for row in source.rgba.chunks_exact(source.width * 4).rev() {
             line.clear();
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 line.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
             writer.write_all(&line)?;
@@ -1965,7 +1965,7 @@ fn encode_wbmp<W: Write>(image: &Image, writer: &mut W) -> CodecResult<()> {
     for row in source.rgba.chunks_exact(source.width * 4) {
         row_data.fill(0);
 
-        for (x, px) in row.chunks_exact(4).enumerate() {
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
             // Calculate luminance
             let r = u32::from(px[0]);
             let g = u32::from(px[1]);
@@ -3232,7 +3232,7 @@ mod tests {
         let decoded = JpegDecoder::new().decode_bytes(&encoded).unwrap();
         assert_eq!(decoded.dimensions(), (16, 16));
         assert!(decoded.is_opaque());
-        for px in decoded.peek_pixels().unwrap().chunks_exact(4) {
+        for px in decoded.peek_pixels().unwrap().as_chunks::<4>().0 {
             assert!(px[0].abs_diff(200) <= 8, "red {}", px[0]);
             assert!(px[1].abs_diff(100) <= 8, "green {}", px[1]);
             assert!(px[2].abs_diff(50) <= 8, "blue {}", px[2]);
@@ -3296,7 +3296,7 @@ mod tests {
         let raw = vec![0xFFFFu16; 4 * 4];
         let rgb = demosaic_bayer_rggb(&raw, 4, 4);
         assert_eq!(rgb.len(), 4 * 4 * 3);
-        for (i, chunk) in rgb.chunks_exact(3).enumerate() {
+        for (i, chunk) in rgb.as_chunks::<3>().0.iter().enumerate() {
             assert!(chunk[0] > 200, "r too dim at pixel {}: {}", i, chunk[0]);
             assert!(chunk[1] > 200, "g too dim at pixel {}: {}", i, chunk[1]);
             assert!(chunk[2] > 200, "b too dim at pixel {}: {}", i, chunk[2]);
@@ -4375,7 +4375,9 @@ mod tests {
         let bits: Vec<u8> = decoded
             .peek_pixels()
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[0])
             .collect();
         assert_eq!(bits, [0, 255, 0, 255], "threshold at luma 128");
@@ -4469,7 +4471,7 @@ mod tests {
         ];
         // Same pixels with 4 bytes of garbage after each row.
         let mut padded = Vec::new();
-        for row in tight.chunks_exact(12) {
+        for row in tight.as_chunks::<12>().0 {
             padded.extend_from_slice(row);
             padded.extend_from_slice(&[0xEE, 0x77, 0xEE, 0x77]);
         }
@@ -4491,7 +4493,9 @@ mod tests {
         let bits: Vec<u8> = decoded
             .peek_pixels()
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[0])
             .collect();
         // white, black, red(black) / black, white, blue(black)

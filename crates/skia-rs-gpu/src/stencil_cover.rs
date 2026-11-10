@@ -301,10 +301,10 @@ fn tessellate_path_for_stencil(path: &Path, tolerance: Scalar) -> TessMesh {
     // must contribute to the stencil winding count.
     let close_contour =
         |mesh: &mut TessMesh, prev: &mut Option<TessIndex>, start: &mut Option<TessIndex>| {
-            if let (Some(last), Some(first)) = (*prev, *start) {
-                if last != first {
-                    mesh.add_triangle(origin_idx, last, first);
-                }
+            if let (Some(last), Some(first)) = (*prev, *start)
+                && last != first
+            {
+                mesh.add_triangle(origin_idx, last, first);
             }
             *prev = None;
             *start = None;

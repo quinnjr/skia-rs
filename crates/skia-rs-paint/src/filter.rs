@@ -554,7 +554,7 @@ impl ImageFilter for DropShadowImageFilter {
             return;
         };
         // 1. Extract alpha channel into shadow buffer
-        let mut shadow: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+        let mut shadow: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
         // 2. Blur the shadow. The source is transparent outside its bounds,
         //    so the blur uses decal edges.
         let window_x = gaussian_box_window(self.sigma_x);
@@ -940,7 +940,7 @@ impl ImageFilter for ColorFilterImageFilter {
         // Apply the color filter per pixel. The buffer holds premultiplied
         // RGBA8; SkColorFilters::Matrix runs in unpremul space by default
         // (unpremul -> matrix -> clamp -> premul).
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let a = f32::from(px[3]) / 255.0;
             let unpremul = if a > 0.0 {
                 Color4f {
@@ -1275,7 +1275,7 @@ impl ImageFilter for LightingImageFilter {
         let lr = (self.light_color.r * 255.0).clamp(0.0, 255.0);
         let lg = (self.light_color.g * 255.0).clamp(0.0, 255.0);
         let lb = (self.light_color.b * 255.0).clamp(0.0, 255.0);
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[0] = f32_to_u8_trunc(f32::from(px[0]) * factor * lr / 255.0);
             px[1] = f32_to_u8_trunc(f32::from(px[1]) * factor * lg / 255.0);
             px[2] = f32_to_u8_trunc(f32::from(px[2]) * factor * lb / 255.0);
@@ -3253,7 +3253,7 @@ mod tests {
             let mut pixels = vec![0u8; width * 4];
             pixels[(width / 2) * 4..].fill(255);
             BlurImageFilter::new(sigma, 0.0, TileMode::Clamp).apply(&mut pixels, width, 1);
-            let alpha: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+            let alpha: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
             let measured = edge_response_sigma(&alpha);
             assert!(
                 (measured / sigma - 1.0).abs() < 0.15,
@@ -3328,7 +3328,7 @@ mod tests {
         let filter =
             DropShadowImageFilter::new(-2.0, 0.0, 0.0, 0.0, Color4f::new(0.0, 0.0, 0.0, 1.0), true);
         filter.apply(&mut pixels, 6, 1);
-        let alpha: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+        let alpha: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
         assert_eq!(alpha, [0, 0, 0, 255, 0, 0]);
     }
 
@@ -3588,10 +3588,10 @@ mod tests {
             pixels.extend_from_slice(&[0, u8::try_from(x * 10).unwrap(), 128, 255]);
         }
         filter.apply(&mut pixels, width, 1);
-        let green: Vec<u8> = pixels.chunks_exact(4).map(|px| px[1]).collect();
+        let green: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|px| px[1]).collect();
         assert_eq!(green, [20, 30, 40, 50, 60, 70, 80, 80, 80]);
         assert!(
-            pixels.chunks_exact(4).all(|px| px[0] == 0),
+            pixels.as_chunks::<4>().0.iter().all(|px| px[0] == 0),
             "colors come from the source, not from the displacement map"
         );
     }
