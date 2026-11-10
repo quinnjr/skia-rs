@@ -16,9 +16,11 @@
 //!   drifted, so `cargo test -p skia-rs-ffi` catches a stale header without
 //!   needing this env var.
 //!
-//! Set `SKIA_RS_FFI_SKIP_CBINDGEN=1` to skip generation entirely (useful for
-//! building on systems where the cbindgen crate cannot build, or for
-//! `cargo publish` which runs in an isolated environment).
+//! Set `SKIA_RS_FFI_SKIP_CBINDGEN=1` to skip running the generator (useful
+//! where header generation itself is unwanted or fails, e.g. `cargo publish`
+//! verification in an isolated environment). `cbindgen` is an unconditional
+//! build-dependency, so it is still compiled; the variable only stops this
+//! script from invoking it, and no `$OUT_DIR/skia_rs.h` is produced.
 
 use std::env;
 use std::path::{Path, PathBuf};

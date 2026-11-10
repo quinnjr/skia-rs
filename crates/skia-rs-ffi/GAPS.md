@@ -51,7 +51,7 @@ reflects the current state:
 Resolved in Phase 7I (`feat(ffi): expand API surface ...`):
 
 - ✅ **Clip API on sk_canvas_t**: `sk_canvas_clip_rect(rect, op, anti_alias)`, `sk_canvas_clip_path(path, op, anti_alias)`, `sk_canvas_get_clip_ibounds(out)` — AA flag propagated to the clip stack; both Intersect and Difference ops supported.
-- ✅ **Canvas save_layer**: `sk_canvas_save_layer(bounds, paint)` — both args nullable; returns the new save count.
+- ✅ **Canvas save_layer**: `sk_canvas_save_layer(bounds, paint)` — both args nullable; always pushes a save and returns the save count before it (Skia convention).
 - ✅ **Matrix44 basics**: opaque `sk_matrix44_t` (column-major `[f32; 16]`) plus `sk_matrix44_new / _from_array / _map_point / _invert / _is_identity / _determinant / _concat`.
 - ✅ **ColorSpace basics**: `sk_colorspace_t` (RefCounted) with `sk_colorspace_new_srgb / _srgb_linear / _display_p3 / _from_icc / _is_srgb / _is_linear / _ref / _unref`. ICC parsing routes through `skia_rs_core::IccProfile::from_bytes`.
 - ✅ **TextBlob basic**: `sk_textblob_t` + `sk_textblob_make_from_text(text, len, font)`, `sk_textblob_get_bounds`, `sk_canvas_draw_text_blob(blob, x, y, paint)`, `sk_textblob_ref / _unref`.

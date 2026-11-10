@@ -720,10 +720,13 @@ struct sk_canvas_t *sk_surface_lock_canvas(sk_surface_t *surface);
 // the surface is unlocked and the canvas's reference on it is dropped
 // (freeing the surface if the caller already dropped theirs).
 //
-// # Panics
-// Panics (caught by `catch_panic_void`, see the crate-level docs) if the
-// internal locked-surfaces mutex is poisoned by another thread panicking
-// while holding it.
+// The unlock and the unref happen even if flushing the open layers panics
+// (the panic is caught, see the crate-level docs): the canvas handle is
+// always consumed and the surface is never left locked.
+//
+// # Safety
+// `canvas` must be null or a handle returned by [`sk_surface_lock_canvas`]
+// that has not been released yet; it must not be used after this call.
 void sk_canvas_release(struct sk_canvas_t *canvas);
 
 // Get the width of the canvas.
@@ -734,9 +737,13 @@ int32_t sk_canvas_get_height(const struct sk_canvas_t *canvas);
 
 // Save the current transformation matrix and clip stack.
 //
-// Returns the new save count (1 for the first save), or 0 if `canvas` is
-// null. Passing the returned value to [`sk_canvas_restore_to_count`] undoes
-// this save and everything saved after it.
+// Returns the save count **before** the save, exactly like upstream
+// `SkCanvas::save` (1 for the first save on a fresh canvas): passing the
+// returned value to [`sk_canvas_restore_to_count`] undoes this save and
+// everything saved after it. Returns 0 if `canvas` is null.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 int32_t sk_canvas_save(struct sk_canvas_t *canvas);
 
 // Save the current matrix and clip and open an offscreen layer.
@@ -748,6 +755,11 @@ int32_t sk_canvas_save(struct sk_canvas_t *canvas);
 // this call, applying `paint`'s **alpha, blend mode and color filter** to
 // the layer as a whole. This is what gives group opacity: overlapping draws
 // inside the layer do not blend with each other at the layer alpha.
+//
+// Inside the layer the clip restarts at the layer's bounds: clips set
+// before this call are applied once, when the layer is composited, and
+// clips set inside the layer limit the draws into it (and are popped by the
+// restore).
 //
 // - `bounds` (optional, may be null): a hint, in the current local
 //   coordinate system, of the area the layer needs to cover. The layer is
@@ -761,10 +773,23 @@ int32_t sk_canvas_save(struct sk_canvas_t *canvas);
 // Layers nest. A layer left open when the canvas is released is composited
 // by [`sk_canvas_release`].
 //
-// Returns the new save count (note: as `uint32_t`, whereas
-// [`sk_canvas_save`] returns `int32_t`), or 0 on failure (null canvas, or
-// the layer buffer could not be allocated — in which case nothing is saved
-// and no matching restore must be issued).
+// Like upstream `SkCanvas::saveLayer`, this cannot fail on a valid canvas:
+// a save is **always** pushed, so the matching [`sk_canvas_restore`] must
+// always be issued. If the layer's pixel buffer cannot be allocated (or the
+// layer is empty because `bounds` misses the surface), the layer simply has
+// no pixels: draws made until the matching restore are dropped and that
+// restore composites nothing, but matrix and clip are saved and restored as
+// usual.
+//
+// Returns the save count **before** the save, like [`sk_canvas_save`]
+// (note: as `uint32_t`, whereas [`sk_canvas_save`] returns `int32_t`); it
+// is always at least 1 for a valid canvas. Returns 0 only if `canvas` is
+// null, in which case nothing is saved.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
+// `bounds` must be null or point to a readable [`sk_rect_t`]; `paint` must
+// be null or a live paint handle.
 uint32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
                               const struct sk_rect_t *bounds,
                               const sk_paint_t *paint);
@@ -774,21 +799,36 @@ uint32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
 // If the save being undone was a [`sk_canvas_save_layer`], its offscreen
 // layer is composited onto the target below using the layer's paint. A
 // restore with no matching save is a no-op.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 void sk_canvas_restore(struct sk_canvas_t *canvas);
 
-// Get the number of saves currently open on the canvas (0 for a freshly
-// locked canvas). Returns 0 if `canvas` is null.
+// Get the canvas's save count, exactly like upstream `SkCanvas::getSaveCount`.
+//
+// It is 1 for a freshly locked canvas, plus one for every save
+// ([`sk_canvas_save`] / [`sk_canvas_save_layer`]) that has not been
+// restored yet. Returns 0 if `canvas` is null.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 int32_t sk_canvas_get_save_count(const struct sk_canvas_t *canvas);
 
-// Restore until the save that returned `save_count` (and every save made
-// after it) has been undone.
+// Restore until the save count is back to `save_count`, exactly like
+// upstream `SkCanvas::restoreToCount`.
 //
-// `save_count` is a value previously returned by [`sk_canvas_save`] or
-// [`sk_canvas_save_layer`]; afterwards [`sk_canvas_get_save_count`] is
-// `save_count - 1`. Layers opened in between are composited in order,
-// innermost first, exactly as individual [`sk_canvas_restore`] calls would.
-// Values of 1 or less restore everything; a value greater than the current
-// save count is a no-op.
+// `save_count` is a value previously returned by [`sk_canvas_save`],
+// [`sk_canvas_save_layer`] or [`sk_canvas_get_save_count`]; the save that
+// returned it and every save made after it are undone, and afterwards
+// [`sk_canvas_get_save_count`] is `save_count`. In particular
+// `sk_canvas_restore_to_count(c, sk_canvas_get_save_count(c))` is a no-op.
+// Layers opened in between are composited in order, innermost first,
+// exactly as individual [`sk_canvas_restore`] calls would. Values of 1 or
+// less restore everything; a value greater than the current save count is
+// a no-op.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 void sk_canvas_restore_to_count(struct sk_canvas_t *canvas,
                                 int32_t save_count);
 
@@ -855,8 +895,15 @@ bool sk_canvas_clip_path(struct sk_canvas_t *canvas,
 
 // Fill `out` with the device-space integer clip bounds of this canvas.
 //
-// Returns true on success. If the clip is empty or the canvas has no clips,
-// `out` is filled with `[0, 0, width, height]`.
+// Returns true on success, false if `canvas` or `out` is null. A canvas
+// with no clips reports `[0, 0, width, height]`; an empty clip (nothing can
+// be drawn) reports an empty rectangle (`right <= left` or
+// `bottom <= top`). The answer does not depend on whether an offscreen
+// layer is currently open.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
+// `out` must be null or point to a writable [`sk_irect_t`].
 bool sk_canvas_get_clip_ibounds(struct sk_canvas_t *canvas,
                                 struct sk_irect_t *out);
 
@@ -1148,6 +1195,14 @@ void sk_recording_canvas_release(struct sk_recording_canvas_t *canvas);
 sk_picture_t *sk_picture_recorder_finish_recording(struct sk_picture_recorder_t *r);
 
 // Push a save onto the recording canvas's state.
+//
+// Returns the save count **before** the save, like [`sk_canvas_save`] and
+// upstream `SkCanvas::save` (1 for the first save of a recording), or 0 if
+// `canvas` is null or its recorder is gone or no longer recording.
+//
+// # Safety
+// `canvas` must be null or a live handle from
+// [`sk_picture_recorder_begin_recording`].
 int32_t sk_recording_canvas_save(struct sk_recording_canvas_t *canvas);
 
 // Pop a save on the recording canvas's state.
