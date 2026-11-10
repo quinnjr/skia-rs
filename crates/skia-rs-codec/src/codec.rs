@@ -37,6 +37,67 @@ const MAX_DIM: usize = 1 << 24;
 /// yet still multiply out to tens of gigabytes, so this bounds the
 /// product as well.
 const MAX_CANVAS_BYTES: usize = 1 << 28; // 256 MiB
+/// Largest cumulative decoded size accepted for all frames of one animated
+/// image. Every frame is individually bounded by [`MAX_CANVAS_BYTES`], but
+/// an animation keeps all of its frames alive at once, so the running total
+/// needs its own ceiling.
+#[cfg(feature = "gif")]
+const MAX_ANIMATION_BYTES: usize = MAX_CANVAS_BYTES * 4; // 1 GiB
+
+/// Validate header-declared dimensions against the shared decode budget and
+/// return the size in bytes of the RGBA8888 canvas they describe.
+///
+/// Every decoder calls this *before* allocating anything sized from
+/// untrusted header fields, so a few hostile header bytes cannot request a
+/// multi-gigabyte allocation (which aborts the process rather than
+/// returning an error).
+fn check_decode_budget(format: &str, width: usize, height: usize) -> CodecResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(CodecError::InvalidData(format!(
+            "{format} image has zero width or height"
+        )));
+    }
+    if width > MAX_DIM || height > MAX_DIM {
+        return Err(CodecError::InvalidData(format!(
+            "{format} dimensions {width}x{height} exceed the decode limit"
+        )));
+    }
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= MAX_CANVAS_BYTES)
+        .ok_or_else(|| {
+            CodecError::InvalidData(format!(
+                "{format} image {width}x{height} exceeds the decode byte budget"
+            ))
+        })
+}
+
+/// Widen a header-declared `u32` dimension to `usize`, saturating so an
+/// unrepresentable value is rejected by [`check_decode_budget`].
+fn dim_from_u32(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// Returns true if an ISO-BMFF `ftyp` box (already verified to be at least
+/// 12 bytes with the `ftyp` tag at offset 4) declares an AVIF brand, either
+/// as its major brand or among its compatible brands.
+///
+/// `mif1` on its own is the generic HEIF brand — it is also the major brand
+/// of HEIC files — so it only counts as AVIF when `avif`/`avis` is listed as
+/// a compatible brand.
+fn ftyp_declares_avif(data: &[u8]) -> bool {
+    fn is_avif(brand: &[u8]) -> bool {
+        brand == b"avif" || brand == b"avis"
+    }
+    if is_avif(&data[8..12]) {
+        return true;
+    }
+    let box_len =
+        dim_from_u32(u32::from_be_bytes([data[0], data[1], data[2], data[3]])).min(data.len());
+    data.get(16..box_len)
+        .is_some_and(|brands| brands.chunks_exact(4).any(is_avif))
+}
 
 /// Detected image format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,11 +164,8 @@ impl ImageFormat {
 
         // AVIF: ftyp box with 'avif' or 'avis' brand
         // HEIF/AVIF files start with ftyp box: size (4 bytes) + "ftyp" + brand
-        if data.len() >= 12 && &data[4..8] == b"ftyp" {
-            // Check for AVIF brands
-            if &data[8..12] == b"avif" || &data[8..12] == b"avis" || &data[8..12] == b"mif1" {
-                return Self::Avif;
-            }
+        if data.len() >= 12 && &data[4..8] == b"ftyp" && ftyp_declares_avif(data) {
+            return Self::Avif;
         }
 
         // WBMP: Type 0, FixHeaderField 0, followed by width/height encoded
@@ -248,21 +306,73 @@ impl Default for EncoderQuality {
     }
 }
 
-/// Unpremultiply an interleaved 8-bit-per-channel buffer in place when the
-/// source image carries premultiplied pixels.
+/// A tightly packed, straight-alpha RGBA8888 copy of an image, ready to be
+/// handed to an encoder.
+struct EncodeSource {
+    /// `width * height * 4` bytes, row-major, no row padding.
+    rgba: Vec<u8>,
+    /// Width in pixels (always non-zero).
+    width: usize,
+    /// Height in pixels (always non-zero).
+    height: usize,
+}
+
+/// Build the [`EncodeSource`] for `image`.
 ///
-/// Image encoders must store **straight** (unpremultiplied) alpha: the PNG
-/// spec (11.2.3), BMP V3+ alpha, and WebP all define pixel samples as
-/// non-premultiplied, and JPEG discards alpha entirely so its RGB must be the
-/// unpremultiplied color. Canvas-backed images now report
-/// [`skia_rs_core::AlphaType::Premul`], so encoders call this before writing.
-///
-/// Alpha lives at byte index 3 of every 4-byte pixel in both RGBA and BGRA
-/// layouts, so this is safe to run on either ordering.
-fn unpremultiply_for_encode(image: &Image, buf: &mut [u8]) {
-    if image.alpha_type() == skia_rs_core::AlphaType::Premul {
-        skia_rs_core::unpremultiply_in_place(buf);
+/// Encoders must not interpret [`Image::peek_pixels`] directly: the image
+/// may be BGRA, a non-32-bit color type (`Gray8`, `Alpha8`, `Rgb565`, F16,
+/// ...), premultiplied, or carry padded rows (`row_bytes > width * bpp`).
+/// Routing through [`Image::read_pixels`] normalizes all of that in one
+/// place. Image formats store **straight** alpha (PNG 11.2.3, BMP V4 alpha
+/// masks, WebP, AVIF) and JPEG discards alpha entirely, so premultiplied
+/// sources are unpremultiplied here.
+fn encode_source(image: &Image) -> CodecResult<EncodeSource> {
+    let too_large = || CodecError::EncodingError("image too large to encode".into());
+    let width = usize::try_from(image.width()).unwrap_or(0);
+    let height = usize::try_from(image.height()).unwrap_or(0);
+    if width == 0 || height == 0 {
+        return Err(CodecError::EncodingError("image is empty".into()));
     }
+    let row_bytes = width.checked_mul(4).ok_or_else(too_large)?;
+    let size = row_bytes.checked_mul(height).ok_or_else(too_large)?;
+
+    // Only Premul -> Unpremul needs an alpha conversion; every other alpha
+    // type is passed through so only the color type is converted.
+    let alpha_type = if image.alpha_type() == skia_rs_core::AlphaType::Premul {
+        skia_rs_core::AlphaType::Unpremul
+    } else {
+        image.alpha_type()
+    };
+    let info = crate::ImageInfo::new(
+        image.width(),
+        image.height(),
+        skia_rs_core::ColorType::Rgba8888,
+        alpha_type,
+    );
+
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(size).map_err(|_| too_large())?;
+    rgba.resize(size, 0);
+    if !image.read_pixels(&info, &mut rgba, row_bytes, 0, 0) {
+        return Err(CodecError::Unsupported(format!(
+            "color type {:?} cannot be converted to RGBA8888 for encoding",
+            image.color_type()
+        )));
+    }
+
+    // An opaque image's alpha bytes are "don't care" (e.g. `Rgb888x`
+    // padding); make them explicit so encoders that keep alpha write 255.
+    if image.is_opaque() || !image.color_type().has_alpha() {
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+
+    Ok(EncodeSource {
+        rgba,
+        width,
+        height,
+    })
 }
 
 // =============================================================================
@@ -310,6 +420,15 @@ impl ImageDecoder for PngDecoder {
             .and_then(|bytes| skia_rs_core::IccProfile::from_bytes(bytes))
             .map(|profile| profile.color_space().clone());
 
+        // Bound the header-declared size before allocating the output
+        // buffer: IHDR width/height are attacker-controlled 31-bit fields.
+        let (header_width, header_height) = png_reader.info().size();
+        check_decode_budget(
+            "PNG",
+            dim_from_u32(header_width),
+            dim_from_u32(header_height),
+        )?;
+
         let mut buf = vec![0; png_reader.output_buffer_size()];
         let info = png_reader
             .next_frame(&mut buf)
@@ -321,6 +440,14 @@ impl ImageDecoder for PngDecoder {
             .map_err(|_| CodecError::InvalidData("PNG height exceeds i32 range".into()))?;
         let width_usize = usize::try_from(info.width).unwrap_or(0);
         let height_usize = usize::try_from(info.height).unwrap_or(0);
+
+        // Color types without an alpha channel (after EXPAND has folded any
+        // tRNS chunk into one) decode to fully opaque pixels; report that so
+        // `Image::is_opaque` is accurate, as SkPngCodec does.
+        let alpha_type = match info.color_type {
+            png::ColorType::Rgb | png::ColorType::Grayscale => skia_rs_core::AlphaType::Opaque,
+            _ => skia_rs_core::AlphaType::Unpremul,
+        };
 
         // Convert to RGBA if necessary
         let pixels = match info.color_type {
@@ -363,12 +490,8 @@ impl ImageDecoder for PngDecoder {
             }
         };
 
-        let mut info = crate::ImageInfo::new(
-            width,
-            height,
-            skia_rs_core::ColorType::Rgba8888,
-            skia_rs_core::AlphaType::Unpremul,
-        );
+        let mut info =
+            crate::ImageInfo::new(width, height, skia_rs_core::ColorType::Rgba8888, alpha_type);
         info.color_space = icc_color_space;
 
         Image::from_raster_data_owned(info, pixels, width_usize * 4)
@@ -402,10 +525,12 @@ impl PngEncoder {
 impl ImageEncoder for PngEncoder {
     #[cfg(feature = "png")]
     fn encode<W: Write>(&self, image: &Image, writer: W) -> CodecResult<()> {
+        let source = encode_source(image)?;
+        let too_large = || CodecError::EncodingError("image too large for PNG".into());
         let mut encoder = png::Encoder::new(
             writer,
-            u32::try_from(image.width()).unwrap_or(0),
-            u32::try_from(image.height()).unwrap_or(0),
+            u32::try_from(source.width).map_err(|_| too_large())?,
+            u32::try_from(source.height).map_err(|_| too_large())?,
         );
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -414,35 +539,8 @@ impl ImageEncoder for PngEncoder {
             .write_header()
             .map_err(|e| CodecError::EncodingError(e.to_string()))?;
 
-        let pixels = image
-            .peek_pixels()
-            .ok_or_else(|| CodecError::EncodingError("Cannot access pixels".into()))?;
-
-        // Convert to RGBA if necessary based on color type
-        let mut rgba_data = match image.color_type() {
-            skia_rs_core::ColorType::Rgba8888 => pixels.to_vec(),
-            skia_rs_core::ColorType::Bgra8888 => {
-                let mut rgba = Vec::with_capacity(pixels.len());
-                for chunk in pixels.chunks(4) {
-                    rgba.push(chunk[2]); // R
-                    rgba.push(chunk[1]); // G
-                    rgba.push(chunk[0]); // B
-                    rgba.push(chunk[3]); // A
-                }
-                rgba
-            }
-            _ => {
-                return Err(CodecError::Unsupported(
-                    "Unsupported color type for PNG encoding".into(),
-                ));
-            }
-        };
-
-        // PNG stores straight alpha; unpremultiply premultiplied input.
-        unpremultiply_for_encode(image, &mut rgba_data);
-
         png_writer
-            .write_image_data(&rgba_data)
+            .write_image_data(&source.rgba)
             .map_err(|e| CodecError::EncodingError(e.to_string()))?;
 
         Ok(())
@@ -478,14 +576,25 @@ impl JpegDecoder {
 
 impl ImageDecoder for JpegDecoder {
     #[cfg(feature = "jpeg")]
-    fn decode<R: Read>(&self, reader: R) -> CodecResult<Image> {
-        let mut decoder = jpeg_decoder::Decoder::new(reader);
+    fn decode<R: Read>(&self, mut reader: R) -> CodecResult<Image> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).map_err(CodecError::Io)?;
+
+        // Bound the SOF-declared size before the decoder allocates its
+        // planes / progressive coefficient buffers from it (up to ~25 GB
+        // for a 65535x65535 header). The dimensions come from our own
+        // marker scan rather than `Decoder::info`, which panics on frames
+        // with an unusual component count.
+        let (header_width, header_height) = get_jpeg_dimensions(&data)?;
+        let width_usize = usize::try_from(header_width).unwrap_or(0);
+        let height_usize = usize::try_from(header_height).unwrap_or(0);
+        let rgba_size = check_decode_budget("JPEG", width_usize, height_usize)?;
+
+        let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(&data));
+        decoder.set_max_decoding_buffer_size(MAX_CANVAS_BYTES);
         let pixels = decoder
             .decode()
             .map_err(|e| CodecError::DecodingError(e.to_string()))?;
-        let info = decoder
-            .info()
-            .ok_or_else(|| CodecError::DecodingError("No image info".into()))?;
 
         // JPEG ICC profiles arrive via APP2 markers; jpeg-decoder
         // re-assembles them and exposes a single contiguous byte slice.
@@ -495,43 +604,28 @@ impl ImageDecoder for JpegDecoder {
             .and_then(|bytes| skia_rs_core::IccProfile::from_bytes(&bytes))
             .map(|profile| profile.color_space().clone());
 
-        let width = i32::from(info.width);
-        let height = i32::from(info.height);
-        let width_usize = usize::from(info.width);
-        let height_usize = usize::from(info.height);
-
-        // Convert to RGBA
-        let rgba = match info.pixel_format {
-            jpeg_decoder::PixelFormat::RGB24 => {
-                let mut rgba = Vec::with_capacity(width_usize * height_usize * 4);
-                for chunk in pixels.chunks(3) {
-                    rgba.push(chunk[0]);
-                    rgba.push(chunk[1]);
-                    rgba.push(chunk[2]);
-                    rgba.push(255);
-                }
-                rgba
+        // Derive the sample layout from the decoded buffer itself: 3 bytes
+        // per pixel is RGB24, 1 is L8. Anything else (L16, CMYK32) is not
+        // supported, and a length that does not match the header is corrupt.
+        let pixel_count = width_usize * height_usize;
+        let mut rgba = Vec::with_capacity(rgba_size);
+        if pixels.len() == pixel_count * 3 {
+            for chunk in pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
-            jpeg_decoder::PixelFormat::L8 => {
-                let mut rgba = Vec::with_capacity(width_usize * height_usize * 4);
-                for &g in &pixels {
-                    rgba.push(g);
-                    rgba.push(g);
-                    rgba.push(g);
-                    rgba.push(255);
-                }
-                rgba
+        } else if pixels.len() == pixel_count {
+            for &g in &pixels {
+                rgba.extend_from_slice(&[g, g, g, 255]);
             }
-            _ => {
-                return Err(CodecError::Unsupported(
-                    "Unsupported JPEG pixel format".into(),
-                ));
-            }
-        };
+        } else {
+            return Err(CodecError::Unsupported(
+                "Unsupported JPEG pixel format".into(),
+            ));
+        }
 
         let mut img_info = crate::ImageInfo::new(
-            width,
-            height,
+            header_width,
+            header_height,
             skia_rs_core::ColorType::Rgba8888,
             skia_rs_core::AlphaType::Opaque,
         );
@@ -590,49 +684,19 @@ impl Default for JpegEncoder {
 impl ImageEncoder for JpegEncoder {
     #[cfg(feature = "jpeg")]
     fn encode<W: Write>(&self, image: &Image, mut writer: W) -> CodecResult<()> {
-        let pixels = image
-            .peek_pixels()
-            .ok_or_else(|| CodecError::EncodingError("Cannot access pixels".into()))?;
-
-        // JPEG discards alpha, so we must emit the *unpremultiplied* color.
-        // Build an RGBA buffer, unpremultiply if the source is premul, then
-        // drop the alpha channel.
-        let mut rgba = match image.color_type() {
-            skia_rs_core::ColorType::Rgba8888 => pixels.to_vec(),
-            skia_rs_core::ColorType::Bgra8888 => {
-                let mut rgba = Vec::with_capacity(pixels.len());
-                for chunk in pixels.chunks(4) {
-                    rgba.push(chunk[2]); // R
-                    rgba.push(chunk[1]); // G
-                    rgba.push(chunk[0]); // B
-                    rgba.push(chunk[3]); // A
-                }
-                rgba
-            }
-            _ => {
-                return Err(CodecError::Unsupported(
-                    "Unsupported color type for JPEG encoding".into(),
-                ));
-            }
-        };
-        unpremultiply_for_encode(image, &mut rgba);
-        let width_usize = usize::try_from(image.width()).unwrap_or(0);
-        let height_usize = usize::try_from(image.height()).unwrap_or(0);
-        let rgb_capacity = width_usize
-            .checked_mul(height_usize)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| CodecError::EncodingError("image dimensions overflow".into()))?;
-        let mut rgb = Vec::with_capacity(rgb_capacity);
-        for chunk in rgba.chunks_exact(4) {
-            rgb.push(chunk[0]);
-            rgb.push(chunk[1]);
-            rgb.push(chunk[2]);
-        }
-
         let jpeg_width = u16::try_from(image.width())
             .map_err(|_| CodecError::EncodingError("image width exceeds JPEG limit".into()))?;
         let jpeg_height = u16::try_from(image.height())
             .map_err(|_| CodecError::EncodingError("image height exceeds JPEG limit".into()))?;
+
+        // JPEG discards alpha, so emit the *unpremultiplied* color:
+        // `encode_source` has already converted to straight-alpha RGBA.
+        let source = encode_source(image)?;
+        let mut rgb = Vec::with_capacity(source.width * source.height * 3);
+        for chunk in source.rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&chunk[..3]);
+        }
+
         let encoder = jpeg_encoder::Encoder::new(&mut writer, self.quality.value());
         encoder
             .encode(&rgb, jpeg_width, jpeg_height, jpeg_encoder::ColorType::Rgb)
@@ -694,6 +758,16 @@ impl GifDecoder {
     /// frames, or a frame image cannot be built.
     #[cfg(feature = "gif")]
     pub fn decode_animated(&self, data: &[u8]) -> CodecResult<crate::AnimatedImage> {
+        Self::decode_animated_with_budget(data, MAX_ANIMATION_BYTES)
+    }
+
+    /// [`GifDecoder::decode_animated`] with an explicit ceiling on the
+    /// cumulative decoded size of all frames, in bytes.
+    #[cfg(feature = "gif")]
+    fn decode_animated_with_budget(
+        data: &[u8],
+        max_total_bytes: usize,
+    ) -> CodecResult<crate::AnimatedImage> {
         let mut options = gif::DecodeOptions::new();
         options.set_color_output(gif::ColorOutput::RGBA);
         let mut decoder = options
@@ -705,11 +779,27 @@ impl GifDecoder {
         let canvas_width = i32::from(decoder.width());
         let canvas_height = i32::from(decoder.height());
 
+        // Every decoded frame stays alive in the returned animation, so
+        // bound the running total as well as each frame: highly
+        // compressible LZW data lets a small file declare an arbitrary
+        // number of large frames.
+        let mut total_bytes = 0usize;
         let mut frames = Vec::new();
         while let Some(frame) = decoder
             .read_next_frame()
             .map_err(|e| CodecError::DecodingError(e.to_string()))?
         {
+            let frame_bytes = check_decode_budget(
+                "GIF frame",
+                usize::from(frame.width),
+                usize::from(frame.height),
+            )?;
+            total_bytes = total_bytes.saturating_add(frame_bytes);
+            if total_bytes > max_total_bytes {
+                return Err(CodecError::InvalidData(
+                    "GIF animation exceeds the decode byte budget".into(),
+                ));
+            }
             let width = i32::from(frame.width);
             let height = i32::from(frame.height);
             let info = crate::ImageInfo::new(
@@ -775,24 +865,9 @@ impl ImageDecoder for GifDecoder {
         // buffer. The GIF header's width/height are attacker-controlled u16
         // fields (max 65535 each), so a tiny malicious file can otherwise
         // request a ~17GB allocation, aborting the process instead of
-        // returning an error. `MAX_DIM` matches SkCodec's per-dimension
-        // guard; `MAX_CANVAS_BYTES` additionally bounds the total
-        // allocation, since GIF's u16 dimensions never individually exceed
-        // `MAX_DIM` but can still multiply out to tens of gigabytes.
-        if canvas_width > MAX_DIM || canvas_height > MAX_DIM {
-            return Err(CodecError::InvalidData(
-                "GIF logical screen dimensions too large".into(),
-            ));
-        }
-        let canvas_stride = canvas_width
-            .checked_mul(4)
-            .ok_or_else(|| CodecError::InvalidData("GIF canvas row too large".into()))?;
-        let canvas_size = canvas_stride
-            .checked_mul(canvas_height)
-            .ok_or_else(|| CodecError::InvalidData("GIF canvas too large".into()))?;
-        if canvas_size > MAX_CANVAS_BYTES {
-            return Err(CodecError::InvalidData("GIF canvas too large".into()));
-        }
+        // returning an error.
+        let canvas_size = check_decode_budget("GIF", canvas_width, canvas_height)?;
+        let canvas_stride = canvas_width * 4;
 
         let first_frame = decoder
             .read_next_frame()
@@ -866,6 +941,15 @@ impl ImageDecoder for WebpDecoder {
     fn decode<R: Read>(&self, mut reader: R) -> CodecResult<Image> {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).map_err(CodecError::Io)?;
+
+        // Bound the container-declared size before libwebp allocates the
+        // output buffer from it.
+        let (header_width, header_height) = get_webp_dimensions(&data)?;
+        check_decode_budget(
+            "WebP",
+            usize::try_from(header_width).unwrap_or(0),
+            usize::try_from(header_height).unwrap_or(0),
+        )?;
 
         let decoder = webp::Decoder::new(&data);
         let webp_image = decoder
@@ -970,34 +1054,13 @@ impl Default for WebpEncoder {
 impl ImageEncoder for WebpEncoder {
     #[cfg(feature = "webp")]
     fn encode<W: Write>(&self, image: &Image, mut writer: W) -> CodecResult<()> {
-        let pixels = image
-            .peek_pixels()
-            .ok_or_else(|| CodecError::EncodingError("Cannot access pixels".into()))?;
-        let width = u32::try_from(image.width()).unwrap_or(0);
-        let height = u32::try_from(image.height()).unwrap_or(0);
-
-        // Convert to RGBA if needed
-        let mut rgba = match image.color_type() {
-            skia_rs_core::ColorType::Rgba8888 => pixels.to_vec(),
-            skia_rs_core::ColorType::Bgra8888 => {
-                let mut rgba = Vec::with_capacity(pixels.len());
-                for chunk in pixels.chunks(4) {
-                    rgba.push(chunk[2]);
-                    rgba.push(chunk[1]);
-                    rgba.push(chunk[0]);
-                    rgba.push(chunk[3]);
-                }
-                rgba
-            }
-            _ => {
-                return Err(CodecError::Unsupported(
-                    "Unsupported color type for WebP encoding".into(),
-                ));
-            }
-        };
-
-        // WebP stores straight alpha; unpremultiply premultiplied input.
-        unpremultiply_for_encode(image, &mut rgba);
+        // WebP stores straight alpha; `encode_source` normalizes color
+        // type, row padding and premultiplication.
+        let source = encode_source(image)?;
+        let too_large = || CodecError::EncodingError("image too large for WebP".into());
+        let width = u32::try_from(source.width).map_err(|_| too_large())?;
+        let height = u32::try_from(source.height).map_err(|_| too_large())?;
+        let rgba = source.rgba;
 
         let webp_encoder = webp::Encoder::from_rgba(&rgba, width, height);
         let webp_bytes = if self.lossless {
@@ -1064,63 +1127,69 @@ impl BmpEncoder {
 
 impl ImageEncoder for BmpEncoder {
     fn encode<W: Write>(&self, image: &Image, mut writer: W) -> CodecResult<()> {
-        let raw_pixels = image
-            .peek_pixels()
-            .ok_or_else(|| CodecError::EncodingError("Cannot access pixels".into()))?;
+        /// BITMAPFILEHEADER size.
+        const FILE_HEADER_SIZE: u32 = 14;
+        /// BITMAPV4HEADER size.
+        const V4_HEADER_SIZE: u32 = 108;
+        /// `BI_BITFIELDS`: pixel layout is described by the channel masks.
+        const BI_BITFIELDS: u32 = 3;
+        /// `LCS_sRGB` color-space tag (`'sRGB'`).
+        const LCS_SRGB: u32 = 0x7352_4742;
 
-        // BMP V3+ alpha is straight (unpremultiplied); unpremultiply if the
-        // source image carries premultiplied pixels. This assumes an
-        // RGBA/BGRA 8888 layout (the encoder always writes 32-bit BGRA).
-        let mut pixels = raw_pixels.to_vec();
-        unpremultiply_for_encode(image, &mut pixels);
-        let pixels = &pixels[..];
+        // Straight-alpha RGBA, tightly packed, whatever the source layout.
+        let source = encode_source(image)?;
+        let too_large = || CodecError::EncodingError("image too large for BMP".into());
+        let width = i32::try_from(source.width).map_err(|_| too_large())?;
+        let height = i32::try_from(source.height).map_err(|_| too_large())?;
 
-        let width = u32::try_from(image.width()).unwrap_or(0);
-        let height = u32::try_from(image.height()).unwrap_or(0);
-        let width_i32 = image.width();
-        let height_i32 = image.height();
-
-        // Calculate row padding (each row must be aligned to 4 bytes)
-        let row_size = (width * 4 + 3) & !3; // 32-bit BGRA, aligned
-        let pixel_data_size = row_size * height;
-        let file_size = 14 + 40 + pixel_data_size; // header + DIB header + pixels
+        // 32-bit rows are already 4-byte aligned, so there is no row
+        // padding. The BMP size fields are u32: reject images whose pixel
+        // array or file size cannot be represented instead of wrapping.
+        let pixel_data_size = u32::try_from(source.rgba.len()).map_err(|_| too_large())?;
+        let pixel_offset = FILE_HEADER_SIZE + V4_HEADER_SIZE;
+        let file_size = pixel_data_size
+            .checked_add(pixel_offset)
+            .ok_or_else(too_large)?;
 
         // BITMAPFILEHEADER (14 bytes)
         writer.write_all(b"BM")?; // Signature
         writer.write_all(&file_size.to_le_bytes())?; // File size
         writer.write_all(&[0u8; 4])?; // Reserved
-        writer.write_all(&(14u32 + 40).to_le_bytes())?; // Pixel data offset
+        writer.write_all(&pixel_offset.to_le_bytes())?; // Pixel data offset
 
-        // BITMAPINFOHEADER (40 bytes)
-        writer.write_all(&40u32.to_le_bytes())?; // Header size
-        writer.write_all(&width_i32.to_le_bytes())?; // Width
-        writer.write_all(&height_i32.to_le_bytes())?; // Height (positive = bottom-up)
+        // BITMAPV4HEADER (108 bytes). A plain 40-byte BITMAPINFOHEADER with
+        // BI_RGB defines the fourth byte of a 32-bit pixel as padding, so
+        // readers (including `decode_bmp` and SkBmpCodec) treat it as
+        // opaque and alpha is lost. V4 + BI_BITFIELDS carries an explicit
+        // alpha mask, which is what makes the alpha channel round-trip.
+        writer.write_all(&V4_HEADER_SIZE.to_le_bytes())?; // Header size
+        writer.write_all(&width.to_le_bytes())?; // Width
+        writer.write_all(&height.to_le_bytes())?; // Height (positive = bottom-up)
         writer.write_all(&1u16.to_le_bytes())?; // Planes
-        writer.write_all(&32u16.to_le_bytes())?; // Bits per pixel (32-bit BGRA)
-        writer.write_all(&0u32.to_le_bytes())?; // Compression (BI_RGB = none)
+        writer.write_all(&32u16.to_le_bytes())?; // Bits per pixel
+        writer.write_all(&BI_BITFIELDS.to_le_bytes())?; // Compression
         writer.write_all(&pixel_data_size.to_le_bytes())?; // Image size
         writer.write_all(&2835u32.to_le_bytes())?; // X pixels per meter (~72 DPI)
         writer.write_all(&2835u32.to_le_bytes())?; // Y pixels per meter
         writer.write_all(&0u32.to_le_bytes())?; // Colors used
         writer.write_all(&0u32.to_le_bytes())?; // Important colors
+        writer.write_all(&0x00FF_0000_u32.to_le_bytes())?; // Red mask
+        writer.write_all(&0x0000_FF00_u32.to_le_bytes())?; // Green mask
+        writer.write_all(&0x0000_00FF_u32.to_le_bytes())?; // Blue mask
+        writer.write_all(&0xFF00_0000_u32.to_le_bytes())?; // Alpha mask
+        writer.write_all(&LCS_SRGB.to_le_bytes())?; // Color space type
+        writer.write_all(&[0u8; 36])?; // CIEXYZTRIPLE endpoints (unused for sRGB)
+        writer.write_all(&[0u8; 12])?; // Gamma red/green/blue (unused for sRGB)
 
-        // Pixel data (bottom-to-top, BGRA)
-        let stride = usize::try_from(width).unwrap_or(0) * 4;
-        let row_padding = usize::try_from(row_size).unwrap_or(0) - stride;
-        let padding = vec![0u8; row_padding];
-
-        for y in (0..usize::try_from(height).unwrap_or(0)).rev() {
-            let row_start = y * stride;
-            let row = &pixels[row_start..row_start + stride];
-
-            // Convert RGBA to BGRA
-            for chunk in row.chunks(4) {
-                writer.write_all(&[chunk[2], chunk[1], chunk[0], chunk[3]])?; // BGRA
+        // Pixel data: bottom-to-top rows of little-endian 0xAARRGGBB, i.e.
+        // B, G, R, A byte order.
+        let mut line = Vec::with_capacity(source.width * 4);
+        for row in source.rgba.chunks_exact(source.width * 4).rev() {
+            line.clear();
+            for px in row.chunks_exact(4) {
+                line.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
-
-            if row_padding > 0 {
-                writer.write_all(&padding)?;
-            }
+            writer.write_all(&line)?;
         }
 
         Ok(())
@@ -1143,15 +1212,23 @@ struct BitfieldMasks {
 impl BitfieldMasks {
     /// Extract `mask`'s channel out of `value` and scale it to a full 8-bit
     /// range (`round(raw * 255 / channel_max)`), matching `SkMasks`.
+    ///
+    /// `channel_max` is the mask shifted down to bit 0 — the largest value
+    /// the extracted field can hold. For an ordinary contiguous mask that
+    /// is `2^bits - 1`; deriving it from the mask itself (instead of
+    /// `1 << count_ones`) keeps this total for hostile masks: a full-width
+    /// `0xFFFF_FFFF` mask (where `1u32 << 32` overflows and the old divisor
+    /// became zero) and non-contiguous masks both stay in range. The math is
+    /// done in `u64` because `raw * 255` overflows `u32` for masks wider
+    /// than 24 bits.
     fn sample(value: u32, mask: u32) -> u8 {
         if mask == 0 {
             return 0;
         }
         let shift = mask.trailing_zeros();
-        let bits = (mask >> shift).count_ones();
-        let raw = (value & mask) >> shift;
-        let max = (1u32 << bits) - 1;
-        // `raw <= max` by construction, so `(raw * 255 + max/2) / max` is
+        let max = u64::from(mask >> shift);
+        let raw = u64::from((value & mask) >> shift);
+        // `raw <= max` and `max >= 1` by construction, so the quotient is
         // always in `0..=255`; `unwrap_or(255)` is an unreachable fallback.
         u8::try_from((raw * 255 + max / 2) / max).unwrap_or(255)
     }
@@ -1201,9 +1278,7 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
     } else {
         (usize::try_from(height).unwrap_or(0), true)
     };
-    if width > MAX_DIM || height > MAX_DIM || width.checked_mul(height).is_none() {
-        return Err(CodecError::InvalidData("BMP dimensions too large".into()));
-    }
+    let rgba_size = check_decode_budget("BMP", width, height)?;
 
     // Only support uncompressed (BI_RGB) and BI_BITFIELDS.
     if compression != 0 && compression != 3 {
@@ -1267,7 +1342,7 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
         None
     };
 
-    let mut rgba = vec![0u8; width * height * 4];
+    let mut rgba = vec![0u8; rgba_size];
 
     match bits_per_pixel {
         24 => {
@@ -1558,9 +1633,7 @@ fn decode_ico_bmp(data: &[u8]) -> CodecResult<Image> {
     }
     let width = usize::try_from(width).unwrap_or(0);
     let height = usize::try_from(height).unwrap_or(0) / 2; // Height includes the mask
-    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
-        return Err(CodecError::InvalidData("Invalid ICO BMP dimensions".into()));
-    }
+    let rgba_size = check_decode_budget("ICO BMP", width, height)?;
     let bits_per_pixel = u16::from_le_bytes([data[14], data[15]]);
 
     let pixel_offset = header_size;
@@ -1590,7 +1663,7 @@ fn decode_ico_bmp(data: &[u8]) -> CodecResult<Image> {
         ));
     }
 
-    let mut rgba = vec![0u8; width * height * 4];
+    let mut rgba = vec![0u8; rgba_size];
 
     match bits_per_pixel {
         32 => {
@@ -1798,13 +1871,10 @@ fn decode_wbmp(data: &[u8]) -> CodecResult<Image> {
     let height = read_wbmp_int(data, &mut offset)
         .ok_or_else(|| CodecError::InvalidData("Invalid WBMP height".into()))?;
 
-    if width == 0 || height == 0 || width > 10000 || height > 10000 {
-        return Err(CodecError::InvalidData("Invalid WBMP dimensions".into()));
-    }
-
     // Calculate row size (bits rounded up to bytes)
-    let width_usize = usize::try_from(width).unwrap_or(0);
-    let height_usize = usize::try_from(height).unwrap_or(0);
+    let width_usize = dim_from_u32(width);
+    let height_usize = dim_from_u32(height);
+    let rgba_size = check_decode_budget("WBMP", width_usize, height_usize)?;
     let row_bytes = width_usize.div_ceil(8);
     let expected_size = offset + row_bytes * height_usize;
 
@@ -1813,7 +1883,7 @@ fn decode_wbmp(data: &[u8]) -> CodecResult<Image> {
     }
 
     // Decode pixels (1 = white, 0 = black)
-    let mut rgba = vec![0u8; width_usize * height_usize * 4];
+    let mut rgba = vec![0u8; rgba_size];
 
     for y in 0..height_usize {
         let row_start = offset + y * row_bytes;
@@ -1844,13 +1914,11 @@ fn decode_wbmp(data: &[u8]) -> CodecResult<Image> {
 
 /// Encode an image as WBMP.
 fn encode_wbmp<W: Write>(image: &Image, writer: &mut W) -> CodecResult<()> {
-    let width = u32::try_from(image.width()).unwrap_or(0);
-    let height = u32::try_from(image.height()).unwrap_or(0);
-    let width_usize = usize::try_from(width).unwrap_or(0);
-    let height_usize = usize::try_from(height).unwrap_or(0);
-    let pixels = image
-        .peek_pixels()
-        .ok_or_else(|| CodecError::EncodingError("Cannot access pixels".into()))?;
+    // Straight-alpha RGBA, tightly packed, whatever the source layout.
+    let source = encode_source(image)?;
+    let too_large = || CodecError::EncodingError("image too large for WBMP".into());
+    let width = u32::try_from(source.width).map_err(|_| too_large())?;
+    let height = u32::try_from(source.height).map_err(|_| too_large())?;
 
     // Write type (0)
     write_wbmp_int(writer, 0)?;
@@ -1865,25 +1933,22 @@ fn encode_wbmp<W: Write>(image: &Image, writer: &mut W) -> CodecResult<()> {
     write_wbmp_int(writer, height)?;
 
     // Convert to 1-bit (use luminance threshold of 128)
-    let row_bytes = width_usize.div_ceil(8);
+    let row_bytes = source.width.div_ceil(8);
+    let mut row_data = vec![0u8; row_bytes];
 
-    for y in 0..height_usize {
-        let mut row_data = vec![0u8; row_bytes];
+    for row in source.rgba.chunks_exact(source.width * 4) {
+        row_data.fill(0);
 
-        for x in 0..width_usize {
-            let pixel_idx = (y * width_usize + x) * 4;
-
+        for (x, px) in row.chunks_exact(4).enumerate() {
             // Calculate luminance
-            let r = u32::from(pixels[pixel_idx]);
-            let g = u32::from(pixels[pixel_idx + 1]);
-            let b = u32::from(pixels[pixel_idx + 2]);
+            let r = u32::from(px[0]);
+            let g = u32::from(px[1]);
+            let b = u32::from(px[2]);
             let luminance = (r * 299 + g * 587 + b * 114) / 1000;
 
             // Set bit if luminance > 128 (white)
             if luminance > 128 {
-                let byte_idx = x / 8;
-                let bit_idx = 7 - (x % 8);
-                row_data[byte_idx] |= 1 << bit_idx;
+                row_data[x / 8] |= 1 << (7 - (x % 8));
             }
         }
 
@@ -1952,6 +2017,15 @@ impl ImageDecoder for AvifDecoder {
         reader
             .read_to_end(&mut data)
             .map_err(|e| CodecError::Io(e))?;
+
+        // `Decoder::from_avif` already runs the AV1 decode, so the
+        // container-declared size must be bounded before it is called.
+        let (header_width, header_height) = get_avif_header_dimensions(&data)?;
+        check_decode_budget(
+            "AVIF",
+            dim_from_u32(header_width),
+            dim_from_u32(header_height),
+        )?;
 
         let decoder = Decoder::from_avif(&data)
             .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {:?}", e)))?;
@@ -2095,15 +2169,15 @@ impl ImageEncoder for AvifEncoder {
         use ravif::RGBA8;
         use ravif::{Encoder, Img};
 
-        let width = image.width() as usize;
-        let height = image.height() as usize;
-
-        let pixels = image
-            .peek_pixels()
-            .ok_or_else(|| CodecError::EncodingError("Failed to access pixels".into()))?;
+        // AVIF stores straight alpha; `encode_source` normalizes color
+        // type, row padding and premultiplication.
+        let source = encode_source(image)?;
+        let width = source.width;
+        let height = source.height;
 
         // Convert to RGBA pixels for ravif
-        let rgba_pixels: Vec<RGBA8> = pixels
+        let rgba_pixels: Vec<RGBA8> = source
+            .rgba
             .chunks_exact(4)
             .map(|c| RGBA8::new(c[0], c[1], c[2], c[3]))
             .collect();
@@ -2135,6 +2209,38 @@ impl ImageEncoder for AvifEncoder {
     fn format(&self) -> ImageFormat {
         ImageFormat::Avif
     }
+}
+
+/// Largest `ispe` (image spatial extents) declared anywhere in an AVIF
+/// container, as `(width, height)`.
+///
+/// Every AVIF image item must carry an `ispe` property
+/// (`size(4) "ispe" version+flags(4) width(4) height(4)`, big-endian). The
+/// box is located by scanning for its tag rather than walking the full
+/// `meta/iprp/ipco` hierarchy, and the largest extents found are returned,
+/// so the result is a conservative upper bound suitable for the pre-decode
+/// budget check.
+///
+/// # Errors
+/// Returns [`CodecError::InvalidData`] if no complete `ispe` box is present.
+#[cfg_attr(not(any(feature = "avif", test)), allow(dead_code))]
+fn get_avif_header_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    for (pos, tag) in data.windows(4).enumerate() {
+        if tag != b"ispe" {
+            continue;
+        }
+        let Some(fields) = data.get(pos + 8..pos + 16) else {
+            continue;
+        };
+        let width = u32::from_be_bytes([fields[0], fields[1], fields[2], fields[3]]);
+        let height = u32::from_be_bytes([fields[4], fields[5], fields[6], fields[7]]);
+        let area = u64::from(width) * u64::from(height);
+        if best.is_none_or(|(bw, bh)| area > u64::from(bw) * u64::from(bh)) {
+            best = Some((width, height));
+        }
+    }
+    best.ok_or_else(|| CodecError::InvalidData("AVIF has no image extents (ispe) box".into()))
 }
 
 /// Get AVIF dimensions from data.
@@ -2376,6 +2482,10 @@ impl ImageDecoder for RawDecoder {
         let mut cursor = Cursor::new(&data);
         let raw_image = rawloader::decode(&mut cursor)
             .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
+
+        // Bound the sensor dimensions before the demosaic stage allocates
+        // its normalized / RGB / RGBA buffers from them.
+        check_decode_budget("RAW", raw_image.width, raw_image.height)?;
 
         // Get dimensions
         let width = raw_image.width as i32;
@@ -2658,15 +2768,83 @@ pub fn get_image_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
     match format {
         ImageFormat::Png => get_png_dimensions(data),
         ImageFormat::Jpeg => get_jpeg_dimensions(data),
+        ImageFormat::Gif => get_gif_dimensions(data),
+        ImageFormat::WebP => get_webp_dimensions(data),
         ImageFormat::Bmp => get_bmp_dimensions(data),
         ImageFormat::Ico => get_ico_dimensions(data),
         ImageFormat::Wbmp => get_wbmp_dimensions(data),
         ImageFormat::Avif => get_avif_dimensions(data),
         ImageFormat::Raw => get_raw_dimensions(data),
-        _ => Err(CodecError::Unsupported(format!(
+        ImageFormat::Unknown => Err(CodecError::Unsupported(format!(
             "Format {format:?} not supported"
         ))),
     }
+}
+
+/// Read the logical-screen size from a GIF header (`"GIF8?a"` followed by
+/// little-endian u16 width and height).
+fn get_gif_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
+    let Some(header) = data.get(6..10) else {
+        return Err(CodecError::InvalidData("GIF too short".into()));
+    };
+    let width = u16::from_le_bytes([header[0], header[1]]);
+    let height = u16::from_le_bytes([header[2], header[3]]);
+    Ok((i32::from(width), i32::from(height)))
+}
+
+/// Read the canvas size from a WebP container without decoding.
+///
+/// Handles the three first-chunk layouts of a RIFF/WEBP file:
+/// - `VP8X` (extended): 24-bit `canvas width - 1` / `canvas height - 1`.
+/// - `VP8L` (lossless): signature byte `0x2F`, then 14-bit `width - 1` and
+///   14-bit `height - 1` packed little-endian.
+/// - `VP8 ` (lossy): 3-byte frame tag, start code `9D 01 2A`, then 14-bit
+///   width and 14-bit height (the top two bits of each u16 are scale bits).
+fn get_webp_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
+    let truncated = || CodecError::InvalidData("WebP header truncated".into());
+    if data.len() < 16 || !data.starts_with(b"RIFF") || &data[8..12] != b"WEBP" {
+        return Err(CodecError::InvalidData("Invalid WebP signature".into()));
+    }
+    let (width, height) = match &data[12..16] {
+        b"VP8X" => {
+            let b = data.get(24..30).ok_or_else(truncated)?;
+            (
+                u32::from_le_bytes([b[0], b[1], b[2], 0]) + 1,
+                u32::from_le_bytes([b[3], b[4], b[5], 0]) + 1,
+            )
+        }
+        b"VP8L" => {
+            let b = data.get(20..25).ok_or_else(truncated)?;
+            if b[0] != 0x2F {
+                return Err(CodecError::InvalidData(
+                    "Invalid WebP lossless signature".into(),
+                ));
+            }
+            let bits = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+            ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        }
+        b"VP8 " => {
+            let b = data.get(23..30).ok_or_else(truncated)?;
+            if b[..3] != [0x9D, 0x01, 0x2A] {
+                return Err(CodecError::InvalidData(
+                    "Invalid WebP lossy start code".into(),
+                ));
+            }
+            (
+                u32::from(u16::from_le_bytes([b[3], b[4]]) & 0x3FFF),
+                u32::from(u16::from_le_bytes([b[5], b[6]]) & 0x3FFF),
+            )
+        }
+        _ => {
+            return Err(CodecError::InvalidData(
+                "Unrecognized WebP bitstream chunk".into(),
+            ));
+        }
+    };
+    Ok((
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+    ))
 }
 
 fn get_png_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
@@ -2864,35 +3042,26 @@ mod tests {
 
     #[test]
     fn test_bmp_encode_decode_roundtrip() {
-        // Create a simple 2x2 image
-        let info = crate::ImageInfo::new(
-            2,
-            2,
-            skia_rs_core::ColorType::Rgba8888,
-            skia_rs_core::AlphaType::Unpremul,
-        );
+        // 2x2 with a distinct color per pixel, so channel order, row order
+        // (BMP is bottom-up) and stride mistakes all change the result.
         let pixels = vec![
             255, 0, 0, 255, // Red
             0, 255, 0, 255, // Green
             0, 0, 255, 255, // Blue
             255, 255, 0, 255, // Yellow
         ];
-        let image = Image::from_raster_data_owned(info, pixels, 8).unwrap();
+        let image = rgba_image(2, 2, pixels.clone(), skia_rs_core::AlphaType::Unpremul);
 
-        // Encode to BMP
-        let encoder = BmpEncoder::new();
-        let bmp_bytes = encoder.encode_bytes(&image).unwrap();
-
-        // Verify format detection
+        let bmp_bytes = BmpEncoder::new().encode_bytes(&image).unwrap();
         assert_eq!(ImageFormat::from_magic(&bmp_bytes), ImageFormat::Bmp);
 
-        // Decode back
-        let decoder = BmpDecoder::new();
-        let round_tripped = decoder.decode_bytes(&bmp_bytes).unwrap();
+        // The declared file size must match what was written.
+        let declared = u32::from_le_bytes([bmp_bytes[2], bmp_bytes[3], bmp_bytes[4], bmp_bytes[5]]);
+        assert_eq!(usize::try_from(declared).unwrap(), bmp_bytes.len());
 
-        // Verify dimensions
-        assert_eq!(round_tripped.width(), 2);
-        assert_eq!(round_tripped.height(), 2);
+        let round_tripped = BmpDecoder::new().decode_bytes(&bmp_bytes).unwrap();
+        assert_eq!(round_tripped.dimensions(), (2, 2));
+        assert_eq!(round_tripped.peek_pixels().unwrap(), &pixels[..]);
     }
 
     #[test]
@@ -2965,15 +3134,26 @@ mod tests {
     #[cfg(feature = "jpeg")]
     #[test]
     fn test_jpeg_encode_decode_roundtrip() {
-        // JPEG is lossy, but round-trip should preserve dimensions and
-        // yield a reasonable approximation. Use a larger, smoother source
-        // so quantization noise stays bounded.
-        let image = test_checkerboard(16, 16);
+        // JPEG is lossy, so use a solid color (no high-frequency content)
+        // and require every decoded pixel to land close to it. This catches
+        // channel-order and stride bugs that a dimensions-only check misses.
+        let mut pixels = Vec::new();
+        for _ in 0..16 * 16 {
+            pixels.extend_from_slice(&[200, 100, 50, 255]);
+        }
+        let image = rgba_image(16, 16, pixels, skia_rs_core::AlphaType::Opaque);
         let encoded = JpegEncoder::new().encode_bytes(&image).unwrap();
         assert_eq!(ImageFormat::from_magic(&encoded), ImageFormat::Jpeg);
 
         let decoded = JpegDecoder::new().decode_bytes(&encoded).unwrap();
         assert_eq!(decoded.dimensions(), (16, 16));
+        assert!(decoded.is_opaque());
+        for px in decoded.peek_pixels().unwrap().chunks_exact(4) {
+            assert!(px[0].abs_diff(200) <= 8, "red {}", px[0]);
+            assert!(px[1].abs_diff(100) <= 8, "green {}", px[1]);
+            assert!(px[2].abs_diff(50) <= 8, "blue {}", px[2]);
+            assert_eq!(px[3], 255);
+        }
     }
 
     #[cfg(feature = "webp")]
@@ -2982,9 +3162,12 @@ mod tests {
         let image = test_checkerboard(8, 8);
         let encoded = WebpEncoder::lossless().encode_bytes(&image).unwrap();
         assert_eq!(ImageFormat::from_magic(&encoded), ImageFormat::WebP);
+        assert_eq!(get_image_dimensions(&encoded).unwrap(), (8, 8));
 
         let decoded = WebpDecoder::new().decode_bytes(&encoded).unwrap();
         assert_eq!(decoded.dimensions(), (8, 8));
+        // Lossless: pixel values must survive exactly.
+        assert_eq!(decoded.peek_pixels().unwrap(), image.peek_pixels().unwrap());
     }
 
     #[cfg(feature = "webp")]
@@ -3000,12 +3183,26 @@ mod tests {
 
     #[test]
     fn test_wbmp_encode_decode_roundtrip() {
-        // WBMP only supports 1-bit monochrome; feed a black/white pattern.
-        let image = test_checkerboard(4, 4);
+        // WBMP is 1-bit: the checkerboard's red texels (luma 76) threshold
+        // to black and its green texels (luma 149) to white. A 5-wide image
+        // also exercises the partial final byte of each bit row.
+        let image = test_checkerboard(5, 3);
         let mut buf = Vec::new();
         WbmpEncoder::new().encode(&image, &mut buf).unwrap();
         let decoded = WbmpDecoder::new().decode_bytes(&buf).unwrap();
-        assert_eq!(decoded.dimensions(), (4, 4));
+        assert_eq!(decoded.dimensions(), (5, 3));
+        let px = decoded.peek_pixels().unwrap();
+        for y in 0..3usize {
+            for x in 0..5usize {
+                let expected = if (x + y) & 1 == 0 { 0 } else { 255 };
+                let off = (y * 5 + x) * 4;
+                assert_eq!(
+                    &px[off..off + 4],
+                    &[expected, expected, expected, 255],
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3075,7 +3272,7 @@ mod tests {
         // rather than panicking.
         let raw = vec![0u16; 10];
         let rgb = demosaic_bayer_rggb(&raw, 4, 4);
-        assert!(rgb.is_empty());
+        assert_eq!(rgb, [] as [u8; 0]);
     }
 
     #[cfg(feature = "gif")]
@@ -3578,5 +3775,524 @@ mod tests {
             result.is_err(),
             "oversized GIF canvas must be rejected, not allocated"
         );
+    }
+
+    // ---- Shared test helpers --------------------------------------------
+
+    /// Build an RGBA8888 image from tightly packed pixels.
+    fn rgba_image(w: i32, h: i32, pixels: Vec<u8>, alpha: skia_rs_core::AlphaType) -> Image {
+        let info = crate::ImageInfo::new(w, h, skia_rs_core::ColorType::Rgba8888, alpha);
+        let row_bytes = usize::try_from(w).unwrap() * 4;
+        Image::from_raster_data_owned(info, pixels, row_bytes).unwrap()
+    }
+
+    /// Bitwise CRC-32 (IEEE), as required by PNG chunks.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A PNG consisting of only the signature, an 8-bit RGBA IHDR chunk
+    /// declaring `width` x `height`, and an empty IDAT chunk — no pixel
+    /// data at all.
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut chunk = b"IHDR".to_vec();
+        chunk.extend_from_slice(&width.to_be_bytes());
+        chunk.extend_from_slice(&height.to_be_bytes());
+        chunk.extend_from_slice(&[8, 6, 0, 0, 0]); // depth, RGBA, deflate, filter, no interlace
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&chunk);
+        png.extend_from_slice(&crc32(&chunk).to_be_bytes());
+        // Empty IDAT: the decoder's header pass ends at the first IDAT.
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+        png
+    }
+
+    // ---- Shared decode budget -------------------------------------------
+
+    #[test]
+    fn test_decode_budget_limits() {
+        assert_eq!(check_decode_budget("T", 2, 3).unwrap(), 24);
+        assert!(check_decode_budget("T", 0, 3).is_err(), "zero width");
+        assert!(check_decode_budget("T", 3, 0).is_err(), "zero height");
+        assert!(
+            check_decode_budget("T", MAX_DIM + 1, 1).is_err(),
+            "per-dimension cap"
+        );
+        // 8192 x 8192 x 4 is exactly the byte budget; one more row is over.
+        assert_eq!(
+            check_decode_budget("T", 8192, 8192).unwrap(),
+            MAX_CANVAS_BYTES
+        );
+        assert!(check_decode_budget("T", 8192, 8193).is_err(), "byte budget");
+        assert!(
+            check_decode_budget("T", usize::MAX, usize::MAX).is_err(),
+            "overflowing product"
+        );
+    }
+
+    /// A header-only PNG declaring a huge image must be rejected by the
+    /// budget check (`InvalidData`) *before* the output buffer is allocated,
+    /// not by a later "unexpected end of data" after a multi-GB allocation.
+    #[cfg(feature = "png")]
+    #[test]
+    fn test_png_oversized_header_rejected_before_alloc() {
+        for (w, h) in [(20_000, 20_000), (16_000, 2_000_000_000)] {
+            let err = PngDecoder::new()
+                .decode_bytes(&png_header_only(w, h))
+                .unwrap_err();
+            assert!(
+                matches!(err, CodecError::InvalidData(_)),
+                "{w}x{h}: expected budget rejection, got {err}"
+            );
+        }
+    }
+
+    /// A JPEG whose SOF header declares 65535x65535 must be rejected by the
+    /// budget check before the decoder allocates coefficient planes for it.
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn test_jpeg_oversized_header_rejected_before_alloc() {
+        let data = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC2, // SOF2 (progressive)
+            0x00, 0x11, // length = 17
+            0x08, // precision
+            0xFF, 0xFF, // height = 65535
+            0xFF, 0xFF, // width = 65535
+            0x03, // three components
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, //
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        ];
+        let err = JpegDecoder::new().decode_bytes(&data).unwrap_err();
+        assert!(
+            matches!(err, CodecError::InvalidData(_)),
+            "expected budget rejection, got {err}"
+        );
+    }
+
+    /// The cumulative size of an animation's frames is bounded, not just
+    /// each frame: two 2x2 RGBA frames need 32 bytes in total.
+    #[cfg(feature = "gif")]
+    #[test]
+    fn test_gif_animated_enforces_cumulative_budget() {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            use gif::{Encoder, Frame};
+            let palette = [0, 0, 0, 255, 255, 255];
+            let mut encoder = Encoder::new(&mut buf, 2, 2, &palette).unwrap();
+            for index in [0u8, 1u8] {
+                let frame = Frame {
+                    width: 2,
+                    height: 2,
+                    buffer: std::borrow::Cow::Owned(vec![index; 4]),
+                    ..Frame::default()
+                };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+
+        let ok = GifDecoder::decode_animated_with_budget(&buf, 32).unwrap();
+        assert_eq!(ok.frame_count(), 2);
+        // Second frame is white: the frames really were decoded.
+        assert_eq!(
+            &ok.frames[1].image.peek_pixels().unwrap()[0..4],
+            &[255, 255, 255, 255]
+        );
+
+        let err = GifDecoder::decode_animated_with_budget(&buf, 31).unwrap_err();
+        assert!(
+            matches!(err, CodecError::InvalidData(_)),
+            "expected budget rejection, got {err}"
+        );
+        // The public entry point applies the default budget and succeeds.
+        assert_eq!(
+            GifDecoder::new()
+                .decode_animated(&buf)
+                .unwrap()
+                .frame_count(),
+            2
+        );
+    }
+
+    /// `get_avif_header_dimensions` reports the largest `ispe` extents so
+    /// the AVIF decoder can apply the budget before running the AV1 decode.
+    #[test]
+    fn test_avif_header_dimensions_from_ispe() {
+        let mut data = b"\x00\x00\x00\x1Cftypavif\x00\x00\x00\x00avifmif1miaf".to_vec();
+        for (w, h) in [(64u32, 48u32), (70_000, 70_000), (8, 8)] {
+            data.extend_from_slice(&20u32.to_be_bytes());
+            data.extend_from_slice(b"ispe");
+            data.extend_from_slice(&[0, 0, 0, 0]); // version + flags
+            data.extend_from_slice(&w.to_be_bytes());
+            data.extend_from_slice(&h.to_be_bytes());
+        }
+        let (w, h) = get_avif_header_dimensions(&data).unwrap();
+        assert_eq!((w, h), (70_000, 70_000));
+        assert!(check_decode_budget("AVIF", dim_from_u32(w), dim_from_u32(h)).is_err());
+
+        // No ispe box, or one cut off mid-field, is invalid.
+        assert!(get_avif_header_dimensions(b"\x00\x00\x00\x1Cftypavif").is_err());
+        assert!(get_avif_header_dimensions(b"....ispe\x00\x00\x00\x00\x00\x00").is_err());
+    }
+
+    /// An AVIF whose `ispe` box declares a huge image is rejected by the
+    /// budget before the AV1 decoder runs.
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_oversized_header_rejected_before_decode() {
+        let mut data = b"\x00\x00\x00\x1Cftypavif\x00\x00\x00\x00avifmif1miaf".to_vec();
+        data.extend_from_slice(&20u32.to_be_bytes());
+        data.extend_from_slice(b"ispe");
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&70_000u32.to_be_bytes());
+        data.extend_from_slice(&70_000u32.to_be_bytes());
+        let err = AvifDecoder::new().decode_bytes(&data).unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)), "got {err}");
+    }
+
+    /// A WebP whose container declares the format maximum (16384x16384,
+    /// 1 GiB of RGBA) is rejected by the budget before libwebp allocates.
+    #[cfg(feature = "webp")]
+    #[test]
+    fn test_webp_oversized_header_rejected_before_alloc() {
+        let data = webp_vp8x_header(16_384, 16_384);
+        let err = WebpDecoder::new().decode_bytes(&data).unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)), "got {err}");
+    }
+
+    // ---- Dimension probes -----------------------------------------------
+
+    /// Minimal RIFF/WEBP container whose first chunk is an extended (`VP8X`)
+    /// header declaring the given canvas size.
+    fn webp_vp8x_header(width: u32, height: u32) -> Vec<u8> {
+        let mut data = b"RIFF\x16\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00".to_vec();
+        data.extend_from_slice(&[0, 0, 0, 0]); // flags + reserved
+        data.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        data.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        data
+    }
+
+    #[test]
+    fn test_webp_dimensions_all_chunk_layouts() {
+        // Extended.
+        let extended = webp_vp8x_header(300, 200);
+        assert_eq!(ImageFormat::from_magic(&extended), ImageFormat::WebP);
+        assert_eq!(get_image_dimensions(&extended).unwrap(), (300, 200));
+
+        // Lossless: 0x2F, then 14-bit (w-1 = 0x12B) and 14-bit (h-1 = 0xC7),
+        // little-endian.
+        let mut lossless = b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2F".to_vec();
+        lossless.extend_from_slice(&(0x012B_u32 | (0x00C7_u32 << 14)).to_le_bytes());
+        assert_eq!(get_image_dimensions(&lossless).unwrap(), (300, 200));
+
+        // Lossy: 3-byte frame tag, start code, then 14-bit width (0x12C) /
+        // height (0xC8); the scale bits are set to prove they are masked.
+        let mut lossy = b"RIFF\x16\x00\x00\x00WEBPVP8 \x0A\x00\x00\x00".to_vec();
+        lossy.extend_from_slice(&[0, 0, 0, 0x9D, 0x01, 0x2A]);
+        lossy.extend_from_slice(&(0x012C_u16 | 0x4000).to_le_bytes());
+        lossy.extend_from_slice(&(0x00C8_u16 | 0x8000).to_le_bytes());
+        assert_eq!(get_image_dimensions(&lossy).unwrap(), (300, 200));
+
+        // Truncated and malformed headers error instead of panicking.
+        assert!(get_image_dimensions(&extended[..26]).is_err());
+        assert!(get_image_dimensions(&lossy[..28]).is_err());
+        lossy[24] = 0; // corrupt the start code
+        assert!(get_image_dimensions(&lossy).is_err());
+    }
+
+    #[test]
+    fn test_gif_dimensions_from_header() {
+        // "GIF89a", then little-endian logical-screen width 6 / height 5.
+        let gif = b"GIF89a\x06\x00\x05\x00\x00\x00\x00";
+        assert_eq!(ImageFormat::from_magic(gif), ImageFormat::Gif);
+        assert_eq!(get_image_dimensions(gif).unwrap(), (6, 5));
+        // 8 bytes is enough to sniff but not to hold both dimensions.
+        assert!(get_image_dimensions(b"GIF89a\x06\x00").is_err());
+    }
+
+    /// `mif1` is the generic HEIF major brand (HEIC uses it too); it only
+    /// identifies AVIF when `avif`/`avis` is among the compatible brands.
+    #[test]
+    fn test_ftyp_mif1_is_avif_only_with_avif_compatible_brand() {
+        let heic = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic";
+        assert_eq!(ImageFormat::from_magic(heic), ImageFormat::Unknown);
+
+        let avif_compat = b"\x00\x00\x00\x1Cftypmif1\x00\x00\x00\x00mif1avifmiaf";
+        assert_eq!(ImageFormat::from_magic(avif_compat), ImageFormat::Avif);
+
+        // The compatible-brand list is bounded by the declared box length:
+        // an "avif" tag that lies outside the ftyp box does not count.
+        let outside = b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00heicavif";
+        assert_eq!(ImageFormat::from_magic(outside), ImageFormat::Unknown);
+
+        let still_major = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1";
+        assert_eq!(ImageFormat::from_magic(still_major), ImageFormat::Avif);
+        let sequence_major = b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00mif1";
+        assert_eq!(ImageFormat::from_magic(sequence_major), ImageFormat::Avif);
+    }
+
+    /// PNG color types without an alpha channel decode as `Opaque`; ones
+    /// with alpha stay `Unpremul`.
+    #[cfg(feature = "png")]
+    #[test]
+    fn test_png_alpha_type_reflects_color_type() {
+        let encode = |color: png::ColorType, data: &[u8]| {
+            let mut out: Vec<u8> = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut out, 1, 1);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut w = encoder.write_header().unwrap();
+                w.write_image_data(data).unwrap();
+            }
+            PngDecoder::new().decode_bytes(&out).unwrap()
+        };
+
+        let rgb = encode(png::ColorType::Rgb, &[1, 2, 3]);
+        assert_eq!(rgb.alpha_type(), skia_rs_core::AlphaType::Opaque);
+        assert!(rgb.is_opaque());
+        assert_eq!(rgb.peek_pixels().unwrap(), &[1, 2, 3, 255]);
+
+        let gray = encode(png::ColorType::Grayscale, &[9]);
+        assert_eq!(gray.alpha_type(), skia_rs_core::AlphaType::Opaque);
+
+        let rgba = encode(png::ColorType::Rgba, &[1, 2, 3, 4]);
+        assert_eq!(rgba.alpha_type(), skia_rs_core::AlphaType::Unpremul);
+        let gray_alpha = encode(png::ColorType::GrayscaleAlpha, &[9, 4]);
+        assert_eq!(gray_alpha.alpha_type(), skia_rs_core::AlphaType::Unpremul);
+    }
+
+    // ---- BMP bitfield masks ---------------------------------------------
+
+    /// A full-width `0xFFFF_FFFF` channel mask used to make the scale
+    /// divisor zero (`(1 << 32) - 1` wraps), panicking on a hostile file.
+    #[test]
+    fn test_bmp_bitfields_full_width_mask_does_not_panic() {
+        for bpp in [32u16, 16u16] {
+            let mut bmp = build_bmp_header_ex(1, 1, bpp, 3, 56);
+            bmp.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes()); // red mask
+            bmp.extend_from_slice(&0u32.to_le_bytes()); // green mask
+            bmp.extend_from_slice(&0u32.to_le_bytes()); // blue mask
+            bmp.extend_from_slice(&0u32.to_le_bytes()); // alpha mask
+            // One pixel (padded to a 4-byte row): top bit set.
+            bmp.extend_from_slice(&[0x00, 0x80, 0x00, 0x80]);
+            let decoded = decode_bmp(&bmp).unwrap();
+            let px = decoded.peek_pixels().unwrap();
+            assert_eq!(px[3], 255, "{bpp}bpp: no alpha mask -> opaque");
+            assert_eq!(&px[1..3], &[0, 0], "{bpp}bpp: empty masks read zero");
+            if bpp == 32 {
+                // 0x8000_8000 / 0xFFFF_FFFF scales to 128.
+                assert_eq!(px[0], 128);
+            }
+        }
+    }
+
+    #[test]
+    fn test_bitfield_sample_scaling() {
+        // Ordinary contiguous masks scale to the full 8-bit range.
+        assert_eq!(BitfieldMasks::sample(0x7C00, 0x7C00), 255);
+        assert_eq!(BitfieldMasks::sample(0x0000, 0x7C00), 0);
+        assert_eq!(BitfieldMasks::sample(0x4000, 0x7C00), 132); // 16/31
+        // Wider than 24 bits: `raw * 255` no longer overflows.
+        assert_eq!(BitfieldMasks::sample(0xFFFF_FFFF, 0xFFFF_FFFE), 255);
+        assert_eq!(BitfieldMasks::sample(0xFFFF_FFFF, 0xFFFF_FFFF), 255);
+        // Non-contiguous masks stay in range.
+        assert_eq!(BitfieldMasks::sample(0b101, 0b101), 255);
+        assert_eq!(BitfieldMasks::sample(0xAB, 0), 0);
+    }
+
+    // ---- Encoders: color type, stride, alpha ----------------------------
+
+    /// BMP must round-trip the alpha channel (V4 header + alpha mask); the
+    /// old 40-byte `BI_RGB` header made every reader treat it as opaque.
+    #[test]
+    fn test_bmp_roundtrips_alpha() {
+        let pixels = vec![
+            255, 0, 0, 128, // half-transparent red
+            0, 0, 255, 0, // fully transparent blue
+            10, 20, 30, 255, // opaque
+        ];
+        let image = rgba_image(3, 1, pixels.clone(), skia_rs_core::AlphaType::Unpremul);
+        let bmp = BmpEncoder::new().encode_bytes(&image).unwrap();
+        let decoded = decode_bmp(&bmp).unwrap();
+        assert_eq!(decoded.peek_pixels().unwrap(), &pixels[..]);
+        assert_eq!(get_image_dimensions(&bmp).unwrap(), (3, 1));
+
+        // A premultiplied source is stored as straight alpha.
+        let premul = rgba_image(1, 1, vec![128, 0, 0, 128], skia_rs_core::AlphaType::Premul);
+        let bmp = BmpEncoder::new().encode_bytes(&premul).unwrap();
+        let decoded = decode_bmp(&bmp).unwrap();
+        let px = decoded.peek_pixels().unwrap();
+        assert!(
+            px[0] >= 253,
+            "R unpremultiplies back to ~255, got {}",
+            px[0]
+        );
+        assert_eq!(&px[1..4], &[0, 0, 128]);
+    }
+
+    /// Encoders must not index a non-32-bit image as if it were RGBA: a
+    /// 2x2 `Gray8` image has 4 bytes of pixels, not 16.
+    #[test]
+    fn test_encoders_convert_gray8_and_alpha8() {
+        let info = crate::ImageInfo::new(
+            2,
+            2,
+            skia_rs_core::ColorType::Gray8,
+            skia_rs_core::AlphaType::Opaque,
+        );
+        let gray = Image::from_raster_data_owned(info, vec![0, 255, 64, 200], 2).unwrap();
+        let expected: Vec<u8> = [0u8, 255, 64, 200]
+            .iter()
+            .flat_map(|&g| [g, g, g, 255])
+            .collect();
+
+        let bmp = BmpEncoder::new().encode_bytes(&gray).unwrap();
+        assert_eq!(
+            decode_bmp(&bmp).unwrap().peek_pixels().unwrap(),
+            &expected[..]
+        );
+
+        let mut wbmp = Vec::new();
+        WbmpEncoder::new().encode(&gray, &mut wbmp).unwrap();
+        let decoded = decode_wbmp(&wbmp).unwrap();
+        let bits: Vec<u8> = decoded
+            .peek_pixels()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|px| px[0])
+            .collect();
+        assert_eq!(bits, [0, 255, 0, 255], "threshold at luma 128");
+
+        #[cfg(feature = "png")]
+        {
+            let png = PngEncoder::new().encode_bytes(&gray).unwrap();
+            let decoded = PngDecoder::new().decode_bytes(&png).unwrap();
+            assert_eq!(decoded.peek_pixels().unwrap(), &expected[..]);
+        }
+        #[cfg(feature = "jpeg")]
+        {
+            let jpeg = JpegEncoder::new().encode_bytes(&gray).unwrap();
+            assert_eq!(
+                JpegDecoder::new().decode_bytes(&jpeg).unwrap().dimensions(),
+                (2, 2)
+            );
+        }
+
+        // Alpha8 converts to black with the coverage as alpha.
+        let info = crate::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::ColorType::Alpha8,
+            skia_rs_core::AlphaType::Unpremul,
+        );
+        let alpha = Image::from_raster_data_owned(info, vec![255, 77], 2).unwrap();
+        let bmp = BmpEncoder::new().encode_bytes(&alpha).unwrap();
+        assert_eq!(
+            decode_bmp(&bmp).unwrap().peek_pixels().unwrap(),
+            &[0, 0, 0, 255, 0, 0, 0, 77]
+        );
+    }
+
+    /// A BGRA source must come out with red and blue the right way round.
+    #[test]
+    fn test_encoders_convert_bgra() {
+        let info = crate::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::ColorType::Bgra8888,
+            skia_rs_core::AlphaType::Unpremul,
+        );
+        // Stored B, G, R, A: pure red, then pure blue at half alpha.
+        let bgra =
+            Image::from_raster_data_owned(info, vec![0, 0, 255, 255, 255, 0, 0, 128], 8).unwrap();
+        let expected = [255, 0, 0, 255, 0, 0, 255, 128];
+
+        let bmp = BmpEncoder::new().encode_bytes(&bgra).unwrap();
+        assert_eq!(decode_bmp(&bmp).unwrap().peek_pixels().unwrap(), &expected);
+
+        #[cfg(feature = "png")]
+        {
+            let png = PngEncoder::new().encode_bytes(&bgra).unwrap();
+            let decoded = PngDecoder::new().decode_bytes(&png).unwrap();
+            assert_eq!(decoded.peek_pixels().unwrap(), &expected);
+        }
+
+        // WBMP thresholds luma, so pick a color whose luma crosses the
+        // threshold only when red and blue are read the right way round.
+        let info = crate::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::ColorType::Bgra8888,
+            skia_rs_core::AlphaType::Opaque,
+        );
+        // B, G, R, A: orange-red (R=255, G=110, B=0) has luma 140 -> white;
+        // with R/B swapped its luma is 93 -> black.
+        let bgra =
+            Image::from_raster_data_owned(info, vec![0, 110, 255, 255, 0, 0, 0, 255], 8).unwrap();
+        let mut wbmp = Vec::new();
+        WbmpEncoder::new().encode(&bgra, &mut wbmp).unwrap();
+        let decoded = decode_wbmp(&wbmp).unwrap();
+        let px = decoded.peek_pixels().unwrap();
+        assert_eq!((px[0], px[4]), (255, 0));
+    }
+
+    /// Images whose rows are padded (`row_bytes > width * 4`) must encode
+    /// the pixels, not the padding.
+    #[test]
+    fn test_encoders_honor_padded_row_bytes() {
+        let info = crate::ImageInfo::new(
+            3,
+            2,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Unpremul,
+        );
+        let tight: Vec<u8> = vec![
+            255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, // row 0
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, // row 1
+        ];
+        // Same pixels with 4 bytes of garbage after each row.
+        let mut padded = Vec::new();
+        for row in tight.chunks_exact(12) {
+            padded.extend_from_slice(row);
+            padded.extend_from_slice(&[0xEE, 0x77, 0xEE, 0x77]);
+        }
+        let image = Image::from_raster_data_owned(info, padded, 16).unwrap();
+
+        let bmp = BmpEncoder::new().encode_bytes(&image).unwrap();
+        assert_eq!(decode_bmp(&bmp).unwrap().peek_pixels().unwrap(), &tight[..]);
+
+        #[cfg(feature = "png")]
+        {
+            let png = PngEncoder::new().encode_bytes(&image).unwrap();
+            let decoded = PngDecoder::new().decode_bytes(&png).unwrap();
+            assert_eq!(decoded.peek_pixels().unwrap(), &tight[..]);
+        }
+
+        let mut wbmp = Vec::new();
+        WbmpEncoder::new().encode(&image, &mut wbmp).unwrap();
+        let decoded = decode_wbmp(&wbmp).unwrap();
+        let bits: Vec<u8> = decoded
+            .peek_pixels()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|px| px[0])
+            .collect();
+        // white, black, red(black) / black, white, blue(black)
+        assert_eq!(bits, [255, 0, 0, 0, 255, 0]);
     }
 }

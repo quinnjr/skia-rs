@@ -251,10 +251,21 @@ impl LazyImage {
     /// Returns the generator's error if pixel generation fails (including
     /// the cached failure from a previous call).
     pub fn ensure_pixels_generated(&self) -> GeneratorResult<()> {
+        self.lock_generated().map(drop)
+    }
+
+    /// Ensure pixels are generated and return the state lock **still
+    /// held**, with `state == Generated` and `cached` populated.
+    ///
+    /// Readers use this instead of `ensure_pixels_generated()` followed by a
+    /// second `lock()`: releasing the lock in between would let another
+    /// clone's `discard_pixels()` empty the cache, making a read fail even
+    /// though generation succeeded.
+    fn lock_generated(&self) -> GeneratorResult<parking_lot::MutexGuard<'_, GenState>> {
         let mut guard = self.inner.gen_state.lock();
         loop {
             match guard.state {
-                LazyImageState::Generated => return Ok(()),
+                LazyImageState::Generated => return Ok(guard),
                 LazyImageState::Failed => {
                     return Err(GeneratorError::GenerateFailed(
                         "Previous generation failed".into(),
@@ -272,20 +283,17 @@ impl LazyImage {
                     guard.state = LazyImageState::Generating;
                     drop(guard);
 
-                    let info = self.inner.generator.info();
-                    let row_bytes = info.min_row_bytes();
-                    let size = info.compute_byte_size(row_bytes);
-                    let mut pixels = vec![0u8; size];
-
-                    // If the generator panics we must not leave the state at
-                    // `Generating` — parking_lot mutexes do not poison, so
-                    // condvar waiters would block forever. Catch the unwind,
-                    // publish `Failed` + notify, then resume the panic.
+                    // Everything between claiming the slot and publishing
+                    // the result runs under `catch_unwind` — including the
+                    // generator's `info()` and the buffer allocation, not
+                    // just `get_pixels`. parking_lot mutexes do not poison,
+                    // so a panic that escaped with the state still at
+                    // `Generating` would leave condvar waiters blocked
+                    // forever. Catch the unwind, publish `Failed` + notify,
+                    // then resume the panic.
                     let result =
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.inner
-                                .generator
-                                .get_pixels(info, &mut pixels, row_bytes)
+                            self.generate_pixels()
                         })) {
                             Ok(result) => result,
                             Err(payload) => {
@@ -297,25 +305,44 @@ impl LazyImage {
                             }
                         };
 
-                    let mut guard = self.inner.gen_state.lock();
-                    let ret = match result {
-                        Ok(()) => {
-                            guard.cached = Some(CachedPixels { pixels, row_bytes });
+                    guard = self.inner.gen_state.lock();
+                    match result {
+                        Ok(cached) => {
+                            guard.cached = Some(cached);
                             guard.state = LazyImageState::Generated;
-                            Ok(())
+                            // Wake every waiter so they observe Generated.
+                            self.inner.cv.notify_all();
+                            return Ok(guard);
                         }
                         Err(e) => {
                             guard.state = LazyImageState::Failed;
-                            Err(e)
+                            drop(guard);
+                            // Wake every waiter so they observe Failed.
+                            self.inner.cv.notify_all();
+                            return Err(e);
                         }
-                    };
-                    drop(guard);
-                    // Wake every waiter so they observe Generated/Failed.
-                    self.inner.cv.notify_all();
-                    return ret;
+                    }
                 }
             }
         }
+    }
+
+    /// Run the generator into a freshly allocated buffer.
+    ///
+    /// The allocation is fallible: a generator advertising absurd
+    /// dimensions yields an error rather than a capacity-overflow panic or
+    /// an allocator abort.
+    fn generate_pixels(&self) -> GeneratorResult<CachedPixels> {
+        let info = self.inner.generator.info();
+        let row_bytes = info.min_row_bytes();
+        let size = info.compute_byte_size(row_bytes);
+        let mut pixels = crate::image::try_zeroed_vec(size).ok_or_else(|| {
+            GeneratorError::GenerateFailed(format!("cannot allocate {size} bytes of pixels"))
+        })?;
+        self.inner
+            .generator
+            .get_pixels(info, &mut pixels, row_bytes)?;
+        Ok(CachedPixels { pixels, row_bytes })
     }
 
     /// Discard cached pixels to free memory.
@@ -366,12 +393,11 @@ impl LazyImage {
     /// Returns `false` (copying nothing) if generation fails or if the
     /// destination is too small to hold every row — no silent partial copy.
     pub fn read_pixels(&self, dst: &mut [u8], dst_row_bytes: usize) -> bool {
-        // Ensure generated
-        if self.ensure_pixels_generated().is_err() {
+        // Ensure generated, keeping the lock so a concurrent
+        // `discard_pixels` cannot empty the cache before we read it.
+        let Ok(guard) = self.lock_generated() else {
             return false;
-        }
-
-        let guard = self.inner.gen_state.lock();
+        };
         let Some(ref cached) = guard.cached else {
             return false;
         };
@@ -421,10 +447,9 @@ impl LazyImage {
     /// This generates pixels if needed and creates a copy.
     #[must_use]
     pub fn to_image(&self) -> Option<Image> {
-        // Ensure pixels are generated
-        self.ensure_pixels_generated().ok()?;
-
-        let guard = self.inner.gen_state.lock();
+        // Ensure pixels are generated, keeping the lock so a concurrent
+        // `discard_pixels` cannot empty the cache before we copy it.
+        let guard = self.lock_generated().ok()?;
         let image = guard.cached.as_ref().and_then(|cached| {
             Image::from_raster_data(self.info(), &cached.pixels, cached.row_bytes)
         });
@@ -491,11 +516,18 @@ impl std::ops::Deref for PeekedPixels<'_> {
 /// A generator that wraps an existing raster image.
 struct RasterImageGenerator {
     image: Image,
+    /// Drawn from the *generator* ID counter. The wrapped image's own ID
+    /// comes from a separate counter that also starts at 1, so reusing it
+    /// here would collide with other generators' IDs.
+    unique_id: u32,
 }
 
 impl RasterImageGenerator {
-    const fn new(image: Image) -> Self {
-        Self { image }
+    fn new(image: Image) -> Self {
+        Self {
+            image,
+            unique_id: crate::next_generator_id(),
+        }
     }
 }
 
@@ -505,7 +537,7 @@ impl ImageGenerator for RasterImageGenerator {
     }
 
     fn unique_id(&self) -> u32 {
-        u32::try_from(self.image.unique_id()).unwrap_or(u32::MAX)
+        self.unique_id
     }
 
     fn on_get_pixels(&self, pixels: &mut [u8], row_bytes: usize) -> GeneratorResult<()> {
@@ -810,5 +842,120 @@ mod tests {
 
         let mut dst = vec![0u8; 4 * 4 * 4];
         assert!(!lazy.read_pixels(&mut dst, usize::MAX - 1));
+    }
+
+    /// A generator advertising an unallocatable size must produce an error
+    /// and leave the image in `Failed` — not panic out of the generation
+    /// slot with the state stuck at `Generating`, which blocked every later
+    /// caller on the condvar forever.
+    #[test]
+    fn test_unallocatable_generator_fails_instead_of_hanging() {
+        let generator = SolidColorGenerator::new(i32::MAX, i32::MAX, [1, 2, 3, 255]);
+        let lazy = LazyImage::from_generator(Box::new(generator));
+
+        assert!(lazy.ensure_pixels_generated().is_err());
+        assert_eq!(lazy.state(), LazyImageState::Failed);
+        // Later callers return promptly with the cached failure.
+        assert!(lazy.ensure_pixels_generated().is_err());
+        assert!(lazy.to_image().is_none());
+        let mut dst = [0u8; 4];
+        assert!(!lazy.read_pixels(&mut dst, 4));
+    }
+
+    /// A generator whose `info()` panics once generation has been claimed.
+    struct PanickingInfoGenerator {
+        info: ImageInfo,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ImageGenerator for PanickingInfoGenerator {
+        fn info(&self) -> &ImageInfo {
+            assert!(
+                !self.armed.load(std::sync::atomic::Ordering::SeqCst),
+                "info blew up"
+            );
+            &self.info
+        }
+        fn on_get_pixels(&self, _pixels: &mut [u8], _row_bytes: usize) -> GeneratorResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A panic anywhere inside the generation slot — here in `info()`,
+    /// before `get_pixels` is reached — must still publish `Failed`.
+    #[test]
+    fn test_panic_before_get_pixels_does_not_strand_generating_state() {
+        let lazy = Arc::new(LazyImage::from_generator(Box::new(
+            PanickingInfoGenerator {
+                info: ImageInfo::new(2, 2, ColorType::Rgba8888, AlphaType::Premul),
+                armed: std::sync::atomic::AtomicBool::new(true),
+            },
+        )));
+
+        let l1 = Arc::clone(&lazy);
+        let panicker = std::thread::spawn(move || {
+            let _ = l1.ensure_pixels_generated();
+        });
+        assert!(panicker.join().is_err(), "generator panic propagates");
+
+        // Not stuck at `Generating`: this returns instead of blocking.
+        assert_eq!(lazy.inner.gen_state.lock().state, LazyImageState::Failed);
+    }
+
+    /// Lazy images wrapping a raster image draw their ID from the generator
+    /// counter. Reusing the wrapped image's own ID (a different counter,
+    /// also starting at 1) aliased unrelated lazy images.
+    #[test]
+    fn test_from_image_unique_id_uses_generator_counter() {
+        let info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul);
+        let image = Image::from_raster_data(&info, &[0, 0, 0, 255], 4).unwrap();
+
+        let a = LazyImage::from_image(image.clone());
+        let b = LazyImage::from_image(image);
+        let solid =
+            LazyImage::from_generator(Box::new(SolidColorGenerator::new(1, 1, [0, 0, 0, 255])));
+
+        // Stable per lazy image, distinct across lazy images.
+        assert_eq!(a.unique_id(), a.unique_id());
+        assert_ne!(a.unique_id(), b.unique_id());
+        assert_ne!(a.unique_id(), solid.unique_id());
+        assert_ne!(b.unique_id(), solid.unique_id());
+    }
+
+    /// `to_image` / `read_pixels` must not observe the cache being emptied
+    /// by a concurrent `discard_pixels` between "ensure generated" and the
+    /// read: they hold the lock across both steps.
+    #[test]
+    fn test_readers_survive_concurrent_discard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        let generator = SolidColorGenerator::new(2, 2, [4, 5, 6, 255]);
+        let lazy = LazyImage::from_generator(Box::new(generator));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let discarder = {
+            let lazy = lazy.clone();
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    lazy.discard_pixels();
+                }
+            })
+        };
+
+        let mut dst = [0u8; 16];
+        for _ in 0..20_000 {
+            let image = lazy.to_image().expect("to_image must not lose the cache");
+            assert_eq!(&image.peek_pixels().unwrap()[0..4], &[4, 5, 6, 255]);
+            assert!(
+                lazy.read_pixels(&mut dst, 8),
+                "read_pixels must not lose the cache"
+            );
+            assert_eq!(&dst[0..4], &[4, 5, 6, 255]);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        discarder.join().unwrap();
     }
 }

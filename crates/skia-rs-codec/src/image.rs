@@ -144,10 +144,13 @@ impl ImageInfo {
         let Ok(width) = usize::try_from(self.width) else {
             return 0;
         };
-        width * self.bytes_per_pixel()
+        width.saturating_mul(self.bytes_per_pixel())
     }
 
     /// Compute byte size for given row bytes.
+    ///
+    /// Saturates to `usize::MAX` instead of overflowing, so a size that
+    /// cannot be represented never passes a `buffer.len() >= size` check.
     #[inline]
     #[must_use]
     pub fn compute_byte_size(&self, row_bytes: usize) -> usize {
@@ -158,9 +161,47 @@ impl ImageInfo {
             return 0;
         }
         let last_row = self.min_row_bytes();
-        let other_rows = row_bytes * (height - 1);
-        other_rows + last_row
+        let other_rows = row_bytes.saturating_mul(height - 1);
+        other_rows.saturating_add(last_row)
     }
+
+    /// Copy of this info with new dimensions, keeping the color type, alpha
+    /// type and color space. Used by the derived-image constructors
+    /// (subset, scale) so a tagged color space is not silently dropped.
+    #[must_use]
+    pub fn with_dimensions(&self, width: i32, height: i32) -> Self {
+        Self {
+            width,
+            height,
+            color_type: self.color_type,
+            alpha_type: self.alpha_type,
+            color_space: self.color_space.clone(),
+        }
+    }
+}
+
+/// Allocate a zero-filled buffer, returning `None` instead of aborting the
+/// process when the allocation cannot be satisfied.
+pub(crate) fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).ok()?;
+    v.resize(len, 0);
+    Some(v)
+}
+
+/// Shared validation for the raster constructors: non-empty dimensions, a
+/// row stride that can hold a full row, and a buffer long enough for every
+/// row. Returns the required byte size.
+pub(crate) fn validate_raster_layout(
+    info: &ImageInfo,
+    pixels_len: usize,
+    row_bytes: usize,
+) -> Option<usize> {
+    if info.is_empty() || row_bytes < info.min_row_bytes() {
+        return None;
+    }
+    let expected_size = info.compute_byte_size(row_bytes);
+    (pixels_len >= expected_size).then_some(expected_size)
 }
 
 /// An immutable image.
@@ -212,14 +253,7 @@ impl Image {
     /// The pixels are copied into the image.
     #[must_use]
     pub fn from_raster_data(info: &ImageInfo, pixels: &[u8], row_bytes: usize) -> Option<Self> {
-        if info.is_empty() {
-            return None;
-        }
-
-        let expected_size = info.compute_byte_size(row_bytes);
-        if pixels.len() < expected_size {
-            return None;
-        }
+        let expected_size = validate_raster_layout(info, pixels.len(), row_bytes)?;
 
         Some(Self {
             inner: Arc::new(ImageData {
@@ -238,14 +272,7 @@ impl Image {
         pixels: Vec<u8>,
         row_bytes: usize,
     ) -> Option<Self> {
-        if info.is_empty() {
-            return None;
-        }
-
-        let expected_size = info.compute_byte_size(row_bytes);
-        if pixels.len() < expected_size {
-            return None;
-        }
+        validate_raster_layout(&info, pixels.len(), row_bytes)?;
 
         Some(Self {
             inner: Arc::new(ImageData {
@@ -267,23 +294,24 @@ impl Image {
         let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
         let width_usize = usize::try_from(width).ok()?;
         let height_usize = usize::try_from(height).ok()?;
-        let row_bytes = width_usize * 4;
-        let mut pixels = vec![0u8; height_usize * row_bytes];
+        // Checked size + fallible allocation: an absurd width/height must
+        // yield `None`, not an arithmetic overflow or an allocator abort.
+        let row_bytes = width_usize.checked_mul(4)?;
+        let mut pixels = try_zeroed_vec(height_usize.checked_mul(row_bytes)?)?;
 
-        // Split color into RGBA bytes
-        let r = u8::try_from((color >> 16) & 0xFF).unwrap_or(0);
-        let g = u8::try_from((color >> 8) & 0xFF).unwrap_or(0);
-        let b = u8::try_from(color & 0xFF).unwrap_or(0);
-        let a = u8::try_from((color >> 24) & 0xFF).unwrap_or(0);
+        // Split the (unpremultiplied, ARGB) color into RGBA bytes, then
+        // premultiply so the stored pixel matches the `Premul` alpha type
+        // this image advertises.
+        let mut rgba = [
+            u8::try_from((color >> 16) & 0xFF).unwrap_or(0),
+            u8::try_from((color >> 8) & 0xFF).unwrap_or(0),
+            u8::try_from(color & 0xFF).unwrap_or(0),
+            u8::try_from((color >> 24) & 0xFF).unwrap_or(0),
+        ];
+        skia_rs_core::premultiply_in_place(&mut rgba);
 
-        for y in 0..height_usize {
-            for x in 0..width_usize {
-                let offset = y * row_bytes + x * 4;
-                pixels[offset] = r;
-                pixels[offset + 1] = g;
-                pixels[offset + 2] = b;
-                pixels[offset + 3] = a;
-            }
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
         }
 
         Self::from_raster_data_owned(info, pixels, row_bytes)
@@ -389,10 +417,22 @@ impl Image {
         if src_x < 0 || src_y < 0 || dst_info.is_empty() {
             return false;
         }
-        if src_x + dst_info.width() > self.width() {
+        // Checked adds: `src_x + width` can exceed `i32::MAX` for hostile
+        // arguments, and a wrapped sum would slip past the bounds test.
+        if src_x
+            .checked_add(dst_info.width())
+            .is_none_or(|right| right > self.width())
+        {
             return false;
         }
-        if src_y + dst_info.height() > self.height() {
+        if src_y
+            .checked_add(dst_info.height())
+            .is_none_or(|bottom| bottom > self.height())
+        {
+            return false;
+        }
+        // A destination stride narrower than a row would make rows overlap.
+        if dst_row_bytes < dst_info.min_row_bytes() {
             return false;
         }
         let (Ok(src_x), Ok(src_y)) = (usize::try_from(src_x), usize::try_from(src_y)) else {
@@ -529,7 +569,11 @@ impl Image {
         if x < 0 || y < 0 || w <= 0 || h <= 0 {
             return None;
         }
-        if x + w > self.width() || y + h > self.height() {
+        // Checked adds: the saturated coordinates can sum past `i32::MAX`
+        // (huge or NaN rects), and a wrapped sum would pass the test.
+        if x.checked_add(w).is_none_or(|right| right > self.width())
+            || y.checked_add(h).is_none_or(|bottom| bottom > self.height())
+        {
             return None;
         }
         let (Ok(x), Ok(y), Ok(w_usize), Ok(h_usize)) = (
@@ -541,10 +585,10 @@ impl Image {
             return None;
         };
 
-        let new_info = ImageInfo::new(w, h, self.color_type(), self.alpha_type());
+        let new_info = self.inner.info.with_dimensions(w, h);
         let bytes_per_pixel = self.color_type().bytes_per_pixel();
         let new_row_bytes = w_usize * bytes_per_pixel;
-        let mut new_pixels = vec![0u8; h_usize * new_row_bytes];
+        let mut new_pixels = try_zeroed_vec(h_usize * new_row_bytes)?;
 
         for row in 0..h_usize {
             let src_offset = (y + row) * self.inner.row_bytes + x * bytes_per_pixel;
@@ -601,12 +645,23 @@ impl Image {
             return None;
         }
 
-        let new_info = ImageInfo::new(width, height, self.color_type(), self.alpha_type());
+        let new_info = self.inner.info.with_dimensions(width, height);
         let bytes_per_pixel = self.color_type().bytes_per_pixel();
-        let new_row_bytes = width_usize * bytes_per_pixel;
-        let mut new_pixels = vec![0u8; height_usize * new_row_bytes];
+        let new_row_bytes = width_usize.checked_mul(bytes_per_pixel)?;
+        let mut new_pixels = try_zeroed_vec(height_usize.checked_mul(new_row_bytes)?)?;
 
-        let src_row_bytes = self.inner.row_bytes;
+        // The filtering resamplers blend each *byte* independently, which is
+        // only meaningful when every byte is one 8-bit channel. Packed
+        // (`Rgb565`, `Argb4444`, 10-10-10-2), 16-bit and float formats
+        // would interpolate bit-fields / half-floats into garbage (and the
+        // 4-channel accumulators cannot even hold an 8- or 16-byte pixel),
+        // so those formats are resampled with nearest-neighbor, which
+        // copies whole pixels and is valid for every layout.
+        let sampling = if is_byte_per_channel(self.color_type()) {
+            sampling
+        } else {
+            SamplingOptions::Nearest
+        };
 
         // Filtered resampling (Linear / cubic / Lanczos) blends neighboring
         // pixels, which is only correct in *premultiplied* space — otherwise
@@ -621,13 +676,21 @@ impl Image {
             && self.alpha_type() == AlphaType::Unpremul
             && matches!(self.color_type(), ColorType::Rgba8888 | ColorType::Bgra8888);
         let premul_storage;
-        let src_pixels: &[u8] = if needs_premul {
-            let mut v = self.inner.pixels.clone();
+        let (src_pixels, src_row_bytes): (&[u8], usize) = if needs_premul {
+            // Build a tightly packed copy: `premultiply_in_place` walks the
+            // buffer in 4-byte steps, which would fall out of phase with the
+            // pixels on any row whose padding is not a multiple of 4.
+            let tight_row_bytes = src_w * 4;
+            let mut v = Vec::with_capacity(src_h * tight_row_bytes);
+            for row in 0..src_h {
+                let start = row * self.inner.row_bytes;
+                v.extend_from_slice(&self.inner.pixels[start..start + tight_row_bytes]);
+            }
             skia_rs_core::premultiply_in_place(&mut v);
             premul_storage = v;
-            &premul_storage
+            (&premul_storage, tight_row_bytes)
         } else {
-            &self.inner.pixels
+            (&self.inner.pixels, self.inner.row_bytes)
         };
 
         match sampling {
@@ -709,9 +772,12 @@ impl Image {
         };
 
         // Build a fresh RGBA8 Premul buffer, converting if necessary.
-        let rgba_row_bytes = width_usize * 4;
-        let mut rgba = vec![0u8; height_usize * rgba_row_bytes];
-        let dst_info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+        let rgba_row_bytes = width_usize.checked_mul(4)?;
+        let mut rgba = try_zeroed_vec(height_usize.checked_mul(rgba_row_bytes)?)?;
+        let mut dst_info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+        dst_info
+            .color_space
+            .clone_from(&self.inner.info.color_space);
         if !self.read_pixels(&dst_info, &mut rgba, rgba_row_bytes, 0, 0) {
             return None;
         }
@@ -721,6 +787,23 @@ impl Image {
 
         Self::from_raster_data_owned(dst_info, rgba, rgba_row_bytes)
     }
+}
+
+/// Returns true if every byte of a pixel of `color_type` is one independent
+/// 8-bit channel, i.e. the format can be filtered byte-by-byte.
+const fn is_byte_per_channel(color_type: ColorType) -> bool {
+    matches!(
+        color_type,
+        ColorType::Alpha8
+            | ColorType::Gray8
+            | ColorType::R8Unorm
+            | ColorType::R8Unorm2
+            | ColorType::Rgb888
+            | ColorType::Rgba8888
+            | ColorType::Rgb888x
+            | ColorType::Bgra8888
+            | ColorType::Srgba8888
+    )
 }
 
 // =============================================================================
@@ -944,7 +1027,7 @@ fn resample_linear(
 
                 let top = c00.mul_add(1.0 - tx, c01 * tx);
                 let bot = c10.mul_add(1.0 - tx, c11 * tx);
-                let v = top * (1.0 - ty) + bot * ty;
+                let v = bot.mul_add(ty, top * (1.0 - ty));
 
                 new_pixels[dst_offset + i] = skia_rs_core::cast::f32_to_u8_sat(v);
             }
@@ -1360,5 +1443,199 @@ mod tests {
         assert_eq!(px[1], 0, "no green bleed from transparent texel");
         assert_eq!(px[2], 0, "blue stays zero");
         assert!(px[0] > 200, "red survives, got {}", px[0]);
+    }
+
+    // ---- Layout validation ----------------------------------------------
+
+    /// A row stride narrower than one row makes rows alias each other;
+    /// Skia rejects it and so must the raster constructors.
+    #[test]
+    fn test_from_raster_rejects_row_bytes_below_minimum() {
+        let info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        let pixels = vec![0u8; 4 * 4 * 4];
+        assert!(Image::from_raster_data(&info, &pixels, 15).is_none());
+        assert!(Image::from_raster_data(&info, &pixels, 0).is_none());
+        assert!(Image::from_raster_data_owned(info.clone(), pixels.clone(), 15).is_none());
+        assert!(Image::from_raster_data(&info, &pixels, 16).is_some());
+    }
+
+    /// A hostile row stride must not overflow the size computation and
+    /// thereby pass the buffer-length check.
+    #[test]
+    fn test_compute_byte_size_saturates() {
+        let info = ImageInfo::new(4, 3, ColorType::Rgba8888, AlphaType::Premul);
+        assert_eq!(info.compute_byte_size(16), 48);
+        assert_eq!(info.compute_byte_size(usize::MAX), usize::MAX);
+        assert_eq!(info.compute_byte_size(usize::MAX / 2 + 1), usize::MAX);
+        assert!(Image::from_raster_data(&info, &[0u8; 48], usize::MAX).is_none());
+        assert!(Image::from_raster_data(&info, &[0u8; 48], usize::MAX / 2 + 1).is_none());
+
+        let huge = ImageInfo::new(i32::MAX, i32::MAX, ColorType::RgbaF32, AlphaType::Premul);
+        assert_eq!(huge.compute_byte_size(huge.min_row_bytes()), usize::MAX);
+    }
+
+    /// `from_color` with dimensions whose byte size cannot be represented
+    /// or allocated returns `None` rather than overflowing or aborting.
+    #[test]
+    fn test_from_color_huge_dimensions_returns_none() {
+        assert!(Image::from_color(i32::MAX, i32::MAX, 0xFF_FF0000).is_none());
+        assert!(Image::from_color(i32::MAX, 1 << 30, 0xFF_FF0000).is_none());
+        assert!(Image::from_color(0, 10, 0xFF_FF0000).is_none());
+    }
+
+    /// `from_color` advertises `Premul`, so a translucent color must be
+    /// stored premultiplied (r <= a), not as raw unpremultiplied bytes.
+    #[test]
+    fn test_from_color_premultiplies() {
+        let image = Image::from_color(2, 1, 0x80_FF0000).unwrap();
+        assert_eq!(image.alpha_type(), AlphaType::Premul);
+        assert_eq!(
+            image.peek_pixels().unwrap(),
+            &[128, 0, 0, 128, 128, 0, 0, 128]
+        );
+
+        // Opaque colors are unchanged: ARGB 0xFF112233 -> R, G, B, A bytes.
+        let opaque = Image::from_color(1, 1, 0xFF_112233).unwrap();
+        assert_eq!(opaque.peek_pixels().unwrap(), &[0x11, 0x22, 0x33, 0xFF]);
+    }
+
+    // ---- Overflowing coordinates ----------------------------------------
+
+    #[test]
+    fn test_read_pixels_rejects_overflowing_offsets() {
+        let image = Image::from_color(4, 4, 0xFF_FF0000).unwrap();
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for dst_type in [ColorType::Rgba8888, ColorType::Bgra8888] {
+            let dst_info = ImageInfo::new(1, 1, dst_type, AlphaType::Premul);
+            assert!(!image.read_pixels(&dst_info, &mut dst, 4, i32::MAX, 0));
+            assert!(!image.read_pixels(&dst_info, &mut dst, 4, 0, i32::MAX));
+            let wide = ImageInfo::new(i32::MAX, 1, dst_type, AlphaType::Premul);
+            assert!(!image.read_pixels(&wide, &mut dst, 4, 1, 0));
+        }
+        assert!(dst.iter().all(|&b| b == 0), "nothing written on failure");
+    }
+
+    #[test]
+    fn test_make_subset_rejects_overflowing_rect() {
+        let image = Image::from_color(300, 4, 0xFF_FF0000).unwrap();
+        // x = 200, w saturates near i32::MAX: x + w overflows i32.
+        assert!(
+            image
+                .make_subset(&Rect::from_xywh(200.0, 0.0, 3.0e9, 1.0))
+                .is_none()
+        );
+        assert!(
+            image
+                .make_subset(&Rect::from_xywh(0.0, 200.0, 1.0, 3.0e9))
+                .is_none()
+        );
+        assert!(
+            image
+                .make_subset(&Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN))
+                .is_none()
+        );
+        // An in-range subset still works and copies the right pixels.
+        let ok = image
+            .make_subset(&Rect::from_xywh(298.0, 2.0, 2.0, 2.0))
+            .unwrap();
+        assert_eq!(ok.dimensions(), (2, 2));
+        assert_eq!(&ok.peek_pixels().unwrap()[0..4], &[255, 0, 0, 255]);
+    }
+
+    // ---- Color space propagation ----------------------------------------
+
+    /// Derived images keep the source's color space instead of silently
+    /// becoming untagged.
+    #[test]
+    fn test_derived_images_keep_color_space() {
+        let mut info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        info.color_space = Some(ColorSpace::display_p3());
+        let image = Image::from_raster_data_owned(info, vec![255u8; 64], 16).unwrap();
+        let expected = image.color_space().cloned();
+        assert!(expected.is_some());
+
+        let subset = image
+            .make_subset(&Rect::from_xywh(1.0, 1.0, 2.0, 2.0))
+            .unwrap();
+        assert_eq!(subset.color_space().cloned(), expected);
+
+        for sampling in [SamplingOptions::Nearest, SamplingOptions::Linear] {
+            let scaled = image.make_scaled_with(2, 2, sampling).unwrap();
+            assert_eq!(scaled.color_space().cloned(), expected);
+        }
+
+        let filter = skia_rs_paint::OffsetImageFilter::new(0.0, 0.0, None);
+        let filtered = image.make_with_filter(&filter).unwrap();
+        assert_eq!(filtered.color_space().cloned(), expected);
+    }
+
+    // ---- Filtered scaling of non-byte-per-channel formats ---------------
+
+    /// The cubic resampler's 4-channel accumulator cannot hold an 8-byte
+    /// `RgbaF16` pixel (it used to index out of bounds); such formats fall
+    /// back to nearest-neighbor, which copies whole pixels intact.
+    #[test]
+    fn test_scaled_f16_does_not_panic_and_keeps_pixels_whole() {
+        let info = ImageInfo::new(2, 1, ColorType::RgbaF16, AlphaType::Premul);
+        let a = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let b = [11u8, 12, 13, 14, 15, 16, 17, 18];
+        let mut pixels = a.to_vec();
+        pixels.extend_from_slice(&b);
+        let image = Image::from_raster_data_owned(info, pixels, 16).unwrap();
+
+        for sampling in [
+            SamplingOptions::Linear,
+            SamplingOptions::Mitchell,
+            SamplingOptions::CatmullRom,
+            SamplingOptions::Lanczos3,
+        ] {
+            let scaled = image.make_scaled_with(4, 2, sampling).unwrap();
+            assert_eq!(scaled.dimensions(), (4, 2));
+            for px in scaled.peek_pixels().unwrap().chunks_exact(8) {
+                assert!(
+                    px == a || px == b,
+                    "{sampling:?} produced a blended pixel {px:?}"
+                );
+            }
+        }
+    }
+
+    /// Packed 16-bit pixels must never be blended byte-wise: every output
+    /// pixel of a filtered `Rgb565` scale is one of the source pixels.
+    #[test]
+    fn test_scaled_rgb565_is_not_blended_bytewise() {
+        let info = ImageInfo::new(2, 1, ColorType::Rgb565, AlphaType::Opaque);
+        let red = [0x00u8, 0xF8];
+        let green_blue = [0xFFu8, 0x07];
+        let image = Image::from_raster_data_owned(info, vec![0x00, 0xF8, 0xFF, 0x07], 4).unwrap();
+        let scaled = image
+            .make_scaled_with(4, 1, SamplingOptions::Linear)
+            .unwrap();
+        for px in scaled.peek_pixels().unwrap().chunks_exact(2) {
+            assert!(px == red || px == green_blue, "blended pixel {px:?}");
+        }
+    }
+
+    /// Premultiplying the working copy for a filtered scale must respect
+    /// the row stride: with padded rows the 4-byte premultiply walk used to
+    /// fall out of phase, leaving later rows unpremultiplied (and then
+    /// "unpremultiplied" a second time on the way out).
+    #[test]
+    fn test_linear_scale_honors_padded_row_bytes() {
+        let info = ImageInfo::new(1, 2, ColorType::Rgba8888, AlphaType::Unpremul);
+        // row_bytes = 6: two bytes of padding after each 4-byte pixel.
+        let pixels = vec![
+            255, 0, 0, 255, 9, 9, // row 0: opaque red + padding
+            0, 100, 0, 128, 9, 9, // row 1: half-transparent green + padding
+        ];
+        let image = Image::from_raster_data_owned(info, pixels, 6).unwrap();
+        // Identity-size linear scale: output must match the source pixels.
+        let scaled = image
+            .make_scaled_with(1, 2, SamplingOptions::Linear)
+            .unwrap();
+        let px = scaled.peek_pixels().unwrap();
+        assert_eq!(&px[0..4], &[255, 0, 0, 255]);
+        assert!(px[5].abs_diff(100) <= 2, "green stays ~100, got {}", px[5]);
+        assert_eq!(px[7], 128);
     }
 }

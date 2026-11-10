@@ -67,6 +67,8 @@ impl GpuTextureFormat {
         match color_type {
             ColorType::Rgba8888 => Some(Self::Rgba8Unorm),
             ColorType::Bgra8888 => Some(Self::Bgra8Unorm),
+            ColorType::Rgba1010102 => Some(Self::Rgb10a2Unorm),
+            ColorType::RgbaF16 | ColorType::RgbaF16Norm => Some(Self::Rgba16Float),
             _ => None,
         }
     }
@@ -256,14 +258,7 @@ impl GpuImage {
     /// The pixels are stored for later upload to GPU.
     #[must_use]
     pub fn from_raster_data(info: &ImageInfo, pixels: &[u8], row_bytes: usize) -> Option<Self> {
-        if info.is_empty() {
-            return None;
-        }
-
-        let expected_size = info.compute_byte_size(row_bytes);
-        if pixels.len() < expected_size {
-            return None;
-        }
+        let expected_size = crate::image::validate_raster_layout(info, pixels.len(), row_bytes)?;
 
         let texture_format = GpuTextureFormat::from_color_type(info.color_type).unwrap_or_default();
 
@@ -290,14 +285,7 @@ impl GpuImage {
         pixels: Vec<u8>,
         row_bytes: usize,
     ) -> Option<Self> {
-        if info.is_empty() {
-            return None;
-        }
-
-        let expected_size = info.compute_byte_size(row_bytes);
-        if pixels.len() < expected_size {
-            return None;
-        }
+        crate::image::validate_raster_layout(&info, pixels.len(), row_bytes)?;
 
         let texture_format = GpuTextureFormat::from_color_type(info.color_type).unwrap_or_default();
 
@@ -450,8 +438,26 @@ impl GpuImage {
     }
 
     /// Set the texture handle (called by GPU backend after upload).
+    ///
+    /// If a *different* handle was already set, it is released through the
+    /// installed backend (when there is one) so the texture it names is not
+    /// leaked. Re-setting the same handle is a no-op.
     pub fn set_texture_handle(&self, handle: GpuTextureHandle) {
-        *self.inner.texture_handle.write() = Some(handle);
+        self.replace_texture_handle(handle);
+    }
+
+    /// Store `handle`, releasing whatever distinct handle it replaces.
+    fn replace_texture_handle(&self, handle: GpuTextureHandle) {
+        let (id, kind) = (handle.id, handle.backend);
+        let previous = self.inner.texture_handle.write().replace(handle);
+        if let Some(previous) = previous {
+            if previous.id != id || previous.backend != kind {
+                let backend = self.inner.backend.read().clone();
+                if let Some(backend) = backend {
+                    backend.release(&previous);
+                }
+            }
+        }
     }
 
     /// Clear the texture handle, calling the backend's `release` if a
@@ -506,8 +512,13 @@ impl GpuImage {
     ///
     /// # Errors
     /// Returns [`GpuImageError::BackendUnavailable`] if no backend is
-    /// installed or there is no cached raster data to upload, and
+    /// installed or there is no cached raster data to upload,
+    /// [`GpuImageError::UnsupportedFormat`] if the image's color type has
+    /// no matching texture format (the raster bytes would be misread), and
     /// propagates any backend-reported upload failure.
+    ///
+    /// Uploading again replaces the texture: the previous handle is
+    /// released through the backend rather than leaked.
     pub fn upload(&self) -> Result<(), GpuImageError> {
         let backend = self
             .inner
@@ -515,6 +526,16 @@ impl GpuImage {
             .read()
             .clone()
             .ok_or_else(|| GpuImageError::BackendUnavailable("no backend set".into()))?;
+
+        // `texture_format` falls back to `Rgba8Unorm` for color types with
+        // no exact texture format (Gray8, Alpha8, Rgb565, ...). Handing the
+        // backend those bytes labelled as 4-byte RGBA would upload garbage
+        // or read past the buffer, so refuse instead.
+        if GpuTextureFormat::from_color_type(self.inner.info.color_type)
+            != Some(self.inner.texture_format)
+        {
+            return Err(GpuImageError::UnsupportedFormat(self.inner.texture_format));
+        }
 
         let cache = self.inner.raster_cache.read();
         let cached = cache
@@ -528,7 +549,7 @@ impl GpuImage {
             self.inner.row_bytes,
         )?;
         drop(cache);
-        *self.inner.texture_handle.write() = Some(handle);
+        self.replace_texture_handle(handle);
         Ok(())
     }
 
@@ -589,10 +610,17 @@ impl GpuImage {
             // Validate the destination can hold every row before copying, so
             // a too-small buffer reports failure instead of a partially
             // filled result.
+            // `dst_row_bytes` is caller-supplied and may be a hostile
+            // near-`usize::MAX` value; checked arithmetic keeps a wrapping
+            // multiply from slipping a too-small destination past this.
             if height > 0 {
-                let last_dst = (height - 1) * dst_row_bytes + copy_len;
-                let last_src = (height - 1) * src_row_bytes + copy_len;
-                if last_dst > dst.len() || last_src > cached.len() {
+                let fits = |row_bytes: usize, len: usize| {
+                    (height - 1)
+                        .checked_mul(row_bytes)
+                        .and_then(|v| v.checked_add(copy_len))
+                        .is_some_and(|last| last <= len)
+                };
+                if !fits(dst_row_bytes, dst.len()) || !fits(src_row_bytes, cached.len()) {
                     return false;
                 }
             }
@@ -612,6 +640,16 @@ impl GpuImage {
     }
 
     /// Store raster data read back from GPU.
+    ///
+    /// The buffer is expected to use this image's [`row_bytes`] layout. Its
+    /// length is not validated here; every reader ([`read_pixels`],
+    /// [`to_raster`], [`make_subset`]) bounds-checks the cache and reports
+    /// failure for a buffer that is too short.
+    ///
+    /// [`row_bytes`]: GpuImage::row_bytes
+    /// [`read_pixels`]: GpuImage::read_pixels
+    /// [`to_raster`]: GpuImage::to_raster
+    /// [`make_subset`]: GpuImage::make_subset
     pub fn cache_raster_pixels(&self, pixels: Vec<u8>) {
         *self.inner.raster_cache.write() = Some(pixels);
     }
@@ -645,7 +683,11 @@ impl GpuImage {
         if x < 0 || y < 0 || w <= 0 || h <= 0 {
             return None;
         }
-        if x + w > self.width() || y + h > self.height() {
+        // Checked adds: the saturated coordinates can sum past `i32::MAX`
+        // (huge or NaN rects), and a wrapped sum would pass the test.
+        if x.checked_add(w).is_none_or(|right| right > self.width())
+            || y.checked_add(h).is_none_or(|bottom| bottom > self.height())
+        {
             return None;
         }
 
@@ -660,18 +702,20 @@ impl GpuImage {
 
         let cache = self.inner.raster_cache.read();
         cache.as_ref().and_then(|cached| {
-            let new_info = ImageInfo::new(w, h, self.color_type(), self.alpha_type());
+            let new_info = self.inner.info.with_dimensions(w, h);
             let bytes_per_pixel = self.color_type().bytes_per_pixel();
             let src_row_bytes = self.inner.row_bytes;
             let new_row_bytes = w_usize * bytes_per_pixel;
-            let mut new_pixels = vec![0u8; h_usize * new_row_bytes];
+            let mut new_pixels = crate::image::try_zeroed_vec(h_usize * new_row_bytes)?;
 
             for row in 0..h_usize {
                 let src_offset = (y + row) * src_row_bytes + x * bytes_per_pixel;
                 let dst_offset = row * new_row_bytes;
 
-                new_pixels[dst_offset..dst_offset + new_row_bytes]
-                    .copy_from_slice(&cached[src_offset..src_offset + new_row_bytes]);
+                // `cache_raster_pixels` accepts a buffer of any length, so
+                // the cache may be shorter than the image; fail, don't panic.
+                let src_row = cached.get(src_offset..src_offset + new_row_bytes)?;
+                new_pixels[dst_offset..dst_offset + new_row_bytes].copy_from_slice(src_row);
             }
 
             Self::from_raster_data_owned(new_info, new_pixels, new_row_bytes)
@@ -933,5 +977,137 @@ mod tests {
         let mut dst = vec![0u8; 4];
         assert!(image.read_pixels(&mut dst, 4));
         assert_eq!(dst, pixels);
+    }
+
+    #[test]
+    fn test_from_raster_rejects_row_bytes_below_minimum() {
+        let info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        let pixels = vec![0u8; 64];
+        assert!(GpuImage::from_raster_data(&info, &pixels, 15).is_none());
+        assert!(GpuImage::from_raster_data_owned(info.clone(), pixels.clone(), 0).is_none());
+        assert!(GpuImage::from_raster_data(&info, &pixels, usize::MAX).is_none());
+        assert!(GpuImage::from_raster_data(&info, &pixels, 16).is_some());
+    }
+
+    /// `cache_raster_pixels` accepts any length; a too-short cache must make
+    /// `make_subset` fail cleanly instead of slicing out of bounds.
+    #[test]
+    fn test_make_subset_with_short_cache_returns_none() {
+        let info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        let image = GpuImage::from_raster_data(&info, &[7u8; 64], 16).unwrap();
+        let rect = Rect::from_xywh(1.0, 1.0, 2.0, 2.0);
+        assert_eq!(image.make_subset(&rect).unwrap().dimensions(), (2, 2));
+
+        image.cache_raster_pixels(Vec::new());
+        assert!(image.make_subset(&rect).is_none());
+        image.cache_raster_pixels(vec![0u8; 20]);
+        assert!(image.make_subset(&rect).is_none());
+        assert!(image.to_raster().is_none());
+    }
+
+    #[test]
+    fn test_make_subset_rejects_overflowing_rect() {
+        let info = ImageInfo::new(300, 2, ColorType::Rgba8888, AlphaType::Premul);
+        let image = GpuImage::from_raster_data(&info, &vec![1u8; 300 * 2 * 4], 1200).unwrap();
+        assert!(
+            image
+                .make_subset(&Rect::from_xywh(200.0, 0.0, 3.0e9, 1.0))
+                .is_none()
+        );
+        assert!(
+            image
+                .make_subset(&Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN))
+                .is_none()
+        );
+    }
+
+    /// A hostile near-`usize::MAX` destination stride must not wrap the
+    /// fits-check; `read_pixels` returns `false` instead of panicking.
+    #[test]
+    fn test_read_pixels_rejects_overflowing_row_bytes() {
+        let info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        let image = GpuImage::from_raster_data(&info, &[5u8; 64], 16).unwrap();
+        let mut dst = vec![0u8; 64];
+        assert!(!image.read_pixels(&mut dst, usize::MAX));
+        assert!(!image.read_pixels(&mut dst, usize::MAX - 1));
+        assert!(!image.read_pixels(&mut dst, usize::MAX / 3 + 1));
+        assert!(dst.iter().all(|&b| b == 0), "nothing written on failure");
+        assert!(image.read_pixels(&mut dst, 16));
+    }
+
+    /// Uploading twice must release the texture the second upload replaces;
+    /// previously the first handle was overwritten and leaked.
+    #[test]
+    fn test_reupload_releases_previous_texture() {
+        let info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul);
+        let backend: Arc<MockBackend> = Arc::new(MockBackend::new());
+        {
+            let image = GpuImage::from_raster_data(&info, &[1, 2, 3, 4], 4).unwrap();
+            image.set_backend(backend.clone() as Arc<dyn GpuImageBackend>);
+            image.upload().unwrap();
+            let first = image.texture_handle().unwrap();
+            image.upload().unwrap();
+            let second = image.texture_handle().unwrap();
+            assert_ne!(first.id, second.id);
+            assert_eq!(backend.release_count(), 1, "first texture released");
+            assert!(!backend.store.lock().contains_key(&first.id));
+            assert!(backend.store.lock().contains_key(&second.id));
+
+            // Re-setting the live handle must not release it.
+            image.set_texture_handle(second.clone());
+            assert_eq!(backend.release_count(), 1);
+            assert!(backend.store.lock().contains_key(&second.id));
+        }
+        assert_eq!(backend.release_count(), 2, "second released on drop");
+        assert!(backend.store.lock().is_empty(), "no texture leaked");
+    }
+
+    /// Color types without an exact texture format must not be uploaded
+    /// labelled as `Rgba8Unorm`.
+    #[test]
+    fn test_upload_rejects_unmappable_color_type() {
+        let info = ImageInfo::new(2, 2, ColorType::Gray8, AlphaType::Opaque);
+        let image = GpuImage::from_raster_data(&info, &[1, 2, 3, 4], 2).unwrap();
+        let backend: Arc<MockBackend> = Arc::new(MockBackend::new());
+        image.set_backend(backend.clone() as Arc<dyn GpuImageBackend>);
+        let err = image.upload().expect_err("Gray8 has no texture format");
+        assert!(matches!(err, GpuImageError::UnsupportedFormat(_)));
+        assert!(!image.has_texture());
+        assert!(backend.store.lock().is_empty());
+        // The raster path is unaffected.
+        let mut dst = [0u8; 4];
+        assert!(image.read_pixels(&mut dst, 2));
+        assert_eq!(dst, [1, 2, 3, 4]);
+    }
+
+    /// Float and 10-bit color types map to their real texture formats, so
+    /// the backend is told the true bytes-per-pixel.
+    #[test]
+    fn test_texture_format_for_f16_and_1010102() {
+        assert_eq!(
+            GpuTextureFormat::from_color_type(ColorType::RgbaF16),
+            Some(GpuTextureFormat::Rgba16Float)
+        );
+        assert_eq!(
+            GpuTextureFormat::from_color_type(ColorType::Rgba1010102),
+            Some(GpuTextureFormat::Rgb10a2Unorm)
+        );
+        assert_eq!(GpuTextureFormat::from_color_type(ColorType::Gray8), None);
+
+        let info = ImageInfo::new(1, 1, ColorType::RgbaF16, AlphaType::Premul);
+        let image = GpuImage::from_raster_data(&info, &[0u8; 8], 8).unwrap();
+        assert_eq!(image.texture_format(), GpuTextureFormat::Rgba16Float);
+        assert_eq!(image.texture_format().bytes_per_pixel(), 8);
+    }
+
+    #[test]
+    fn test_subset_keeps_color_space() {
+        let mut info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Premul);
+        info.color_space = Some(skia_rs_core::ColorSpace::display_p3());
+        let image = GpuImage::from_raster_data(&info, &[0u8; 64], 16).unwrap();
+        let subset = image
+            .make_subset(&Rect::from_xywh(0.0, 0.0, 2.0, 2.0))
+            .unwrap();
+        assert_eq!(subset.info().color_space, info.color_space);
     }
 }
