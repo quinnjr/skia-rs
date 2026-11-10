@@ -7,8 +7,9 @@
 //! - Selectors: element, class, ID, descendant, multiple
 //! - Cascading and specificity
 
-use crate::dom::{SvgDom, SvgNode, SvgPaint};
+use crate::dom::{MAX_NESTING_DEPTH, SvgDom, SvgNode, SvgPaint};
 use skia_rs_core::{Matrix, Scalar};
+use std::sync::Arc;
 
 /// A CSS stylesheet containing multiple rules.
 #[derive(Debug, Clone, Default)]
@@ -26,87 +27,70 @@ impl Stylesheet {
 
     /// Parse a CSS stylesheet from a string.
     ///
-    /// # Panics
-    ///
-    /// Never panics in practice: the internal `unwrap()` only fires on a
-    /// character just confirmed present via `peek()`.
+    /// Comments are stripped before parsing, at-rules (`@import`, `@media`,
+    /// …) are skipped, and all selectors of a comma-separated selector list
+    /// share a single copy of the rule's declarations. Selectors with more
+    /// than [`MAX_SELECTOR_COMPOUNDS`] compound parts are dropped.
     #[must_use]
     pub fn parse(css: &str) -> Self {
         let mut stylesheet = Self::new();
-        let css = css.trim();
+        let css = strip_css_comments(css);
+        let mut rest = css.trim();
 
-        // Simple CSS parser
-        let mut chars = css.chars().peekable();
+        while !rest.is_empty() {
+            let brace = rest.find('{');
 
-        while chars.peek().is_some() {
-            // Skip whitespace
-            while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                chars.next();
-            }
-
-            if chars.peek().is_none() {
-                break;
-            }
-
-            // Skip comments
-            if chars.peek() == Some(&'/') {
-                chars.next();
-                if chars.peek() == Some(&'*') {
-                    chars.next();
-                    // Skip until */
-                    loop {
-                        match chars.next() {
-                            Some('*') if chars.peek() == Some(&'/') => {
-                                chars.next();
-                                break;
-                            }
-                            None => break,
-                            _ => {}
-                        }
+            // Statement at-rules (`@import url(x);`) end at the first `;`
+            // that precedes any block.
+            if rest.starts_with('@') {
+                if let Some(semi) = rest.find(';') {
+                    if brace.is_none_or(|b| semi < b) {
+                        rest = rest[semi + 1..].trim_start();
+                        continue;
                     }
-                    continue;
                 }
             }
 
-            // Read selector until {
-            let mut selector = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == '{' {
-                    chars.next();
-                    break;
-                }
-                selector.push(chars.next().unwrap());
-            }
-
-            let selector = selector.trim().to_string();
-            if selector.is_empty() {
+            let Some(open) = brace else {
                 break;
-            }
+            };
+            let selector = rest[..open].trim();
+            let body_start = open + 1;
 
-            // Read declarations until }
-            let mut declarations_str = String::new();
-            let mut brace_depth = 1;
-            for c in chars.by_ref() {
+            // Find the matching close brace (blocks may nest in at-rules).
+            let mut depth: usize = 1;
+            let mut end = None;
+            for (i, c) in rest[body_start..].char_indices() {
                 if c == '{' {
-                    brace_depth += 1;
+                    depth += 1;
                 } else if c == '}' {
-                    brace_depth -= 1;
-                    if brace_depth == 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(body_start + i);
                         break;
                     }
                 }
-                declarations_str.push(c);
+            }
+            let (body, next) = end.map_or((&rest[body_start..], ""), |e| {
+                (&rest[body_start..e], &rest[e + 1..])
+            });
+            rest = next.trim_start();
+
+            if selector.is_empty() || selector.starts_with('@') {
+                continue;
             }
 
-            // Parse declarations
-            let declarations = parse_declarations(&declarations_str);
+            // Parsed once; clones below share the same allocation.
+            let declarations = parse_declarations(body);
 
-            // Parse selector into multiple selectors (comma-separated)
             for sel in selector.split(',') {
                 let sel = sel.trim();
-                if !sel.is_empty() {
+                if sel.is_empty() {
+                    continue;
+                }
+                if let Some(selector) = CssSelector::parse_checked(sel) {
                     stylesheet.rules.push(CssRule {
-                        selector: CssSelector::parse(sel),
+                        selector,
                         declarations: declarations.clone(),
                     });
                 }
@@ -153,67 +137,59 @@ pub enum CssSelector {
 impl CssSelector {
     /// Parse a selector string.
     ///
-    /// # Panics
-    ///
-    /// Never panics in practice: the internal `expect()` only fires when
-    /// exactly one simple selector was collected, in which case `pop()`
-    /// always succeeds.
+    /// Combinators are parsed iteratively into a left-nested tree, so
+    /// `a > b c` is `Descendant(Child(a, b), c)`. Whitespace around `>` is
+    /// optional. A selector with more than [`MAX_SELECTOR_COMPOUNDS`]
+    /// compound parts yields a selector that matches nothing.
     #[must_use]
     pub fn parse(s: &str) -> Self {
+        // Class names never contain whitespace, so this matches no node.
+        Self::parse_checked(s).unwrap_or_else(|| Self::Class(" ".to_string()))
+    }
+
+    /// Like [`CssSelector::parse`] but returns `None` for selectors with
+    /// more than [`MAX_SELECTOR_COMPOUNDS`] compound parts.
+    pub(crate) fn parse_checked(s: &str) -> Option<Self> {
         let s = s.trim();
 
-        // Check for descendant/child selectors
-        if s.contains(" > ") {
-            let parts: Vec<&str> = s.splitn(2, " > ").collect();
-            if parts.len() == 2 {
-                return Self::Child(
-                    Box::new(Self::parse(parts[0])),
-                    Box::new(Self::parse(parts[1])),
-                );
-            }
-        }
-
-        if s.contains(' ') {
-            let parts: Vec<&str> = s.splitn(2, ' ').collect();
-            if parts.len() == 2 && !parts[1].is_empty() {
-                return Self::Descendant(
-                    Box::new(Self::parse(parts[0])),
-                    Box::new(Self::parse(parts[1])),
-                );
-            }
-        }
-
-        // Check for combined selectors (e.g., rect.classname#id)
-        let mut selectors = Vec::new();
-        let mut current = String::new();
-        let chars = s.chars();
-
-        for c in chars {
-            match c {
-                '.' | '#' => {
-                    if !current.is_empty() {
-                        selectors.push(parse_simple_selector(&current));
-                        current.clear();
+        // Split into compound selectors, remembering for each whether it
+        // was introduced by a child combinator (`>`).
+        let mut parts: Vec<(bool, &str)> = Vec::new();
+        let mut child = false;
+        let mut start: Option<usize> = None;
+        for (i, c) in s.char_indices() {
+            if c.is_whitespace() || c == '>' {
+                if let Some(st) = start.take() {
+                    parts.push((child, &s[st..i]));
+                    child = false;
+                    if parts.len() > MAX_SELECTOR_COMPOUNDS {
+                        return None;
                     }
-                    current.push(c);
                 }
-                _ => current.push(c),
+                if c == '>' {
+                    child = true;
+                }
+            } else if start.is_none() {
+                start = Some(i);
             }
         }
-
-        if !current.is_empty() {
-            selectors.push(parse_simple_selector(&current));
+        if let Some(st) = start {
+            parts.push((child, &s[st..]));
+        }
+        if parts.len() > MAX_SELECTOR_COMPOUNDS {
+            return None;
         }
 
-        if selectors.len() == 1 {
-            selectors
-                .pop()
-                .expect("selectors.len() == 1 guarantees element")
-        } else if selectors.is_empty() {
-            Self::Universal
-        } else {
-            Self::And(selectors)
+        let mut acc: Option<Self> = None;
+        for (is_child, text) in parts {
+            let compound = parse_compound_selector(text);
+            acc = Some(match acc {
+                None => compound,
+                Some(left) if is_child => Self::Child(Box::new(left), Box::new(compound)),
+                Some(left) => Self::Descendant(Box::new(left), Box::new(compound)),
+            });
         }
+        Some(acc.unwrap_or(Self::Universal))
     }
 
     /// Calculate specificity (ID, class, element counts).
@@ -245,6 +221,9 @@ impl CssSelector {
     }
 
     /// Check if this selector matches a node.
+    ///
+    /// `ancestors` is the chain of ancestors from the root down to the
+    /// node's parent.
     #[must_use]
     pub fn matches(&self, node: &SvgNode, ancestors: &[&SvgNode]) -> bool {
         match self {
@@ -252,30 +231,97 @@ impl CssSelector {
             Self::Element(tag) => node_tag_name(node) == tag,
             Self::Class(class) => node.classes.contains(class),
             Self::Id(id) => node.id.as_deref() == Some(id.as_str()),
-            Self::Descendant(ancestor_sel, child_sel) => {
-                if !child_sel.matches(node, ancestors) {
-                    return false;
-                }
-                // Check if any ancestor matches
-                for ancestor in ancestors {
-                    if ancestor_sel.matches(ancestor, &[]) {
-                        return true;
-                    }
-                }
-                false
-            }
-            Self::Child(parent_sel, child_sel) => {
-                if !child_sel.matches(node, ancestors) {
-                    return false;
-                }
-                // Check immediate parent
-                ancestors.last().is_some_and(|parent| {
-                    parent_sel.matches(parent, &ancestors[..ancestors.len().saturating_sub(1)])
-                })
-            }
             Self::And(selectors) => selectors.iter().all(|s| s.matches(node, ancestors)),
+            Self::Descendant(..) | Self::Child(..) => {
+                let mut chain: Vec<&SvgNode> = Vec::with_capacity(ancestors.len() + 1);
+                chain.extend_from_slice(ancestors);
+                chain.push(node);
+                self.match_chain(&chain).last().copied().unwrap_or(false)
+            }
         }
     }
+
+    /// For every element of `chain` (root first), whether this selector
+    /// matches it with the preceding elements as its ancestors. Evaluating
+    /// the whole chain at once keeps combinator matching linear in the chain
+    /// length instead of backtracking.
+    fn match_chain(&self, chain: &[&SvgNode]) -> Vec<bool> {
+        match self {
+            Self::Descendant(ancestor_sel, subject_sel) => {
+                let left = ancestor_sel.match_chain(chain);
+                let right = subject_sel.match_chain(chain);
+                let mut seen = false;
+                left.into_iter()
+                    .zip(right)
+                    .map(|(l, r)| {
+                        let matched = seen && r;
+                        seen |= l;
+                        matched
+                    })
+                    .collect()
+            }
+            Self::Child(parent_sel, subject_sel) => {
+                let left = parent_sel.match_chain(chain);
+                let right = subject_sel.match_chain(chain);
+                (0..chain.len())
+                    .map(|j| j > 0 && left[j - 1] && right[j])
+                    .collect()
+            }
+            _ => (0..chain.len())
+                .map(|j| self.matches(chain[j], &chain[..j]))
+                .collect(),
+        }
+    }
+}
+
+/// Maximum number of compound selectors (parts separated by combinators) in
+/// one selector. Longer selectors are dropped; this bounds the depth of the
+/// parsed selector tree.
+pub const MAX_SELECTOR_COMPOUNDS: usize = 32;
+
+/// Parse a compound selector such as `rect.classname#id`.
+fn parse_compound_selector(s: &str) -> CssSelector {
+    let mut selectors = Vec::new();
+    let mut current = String::new();
+
+    for c in s.chars() {
+        match c {
+            '.' | '#' => {
+                if !current.is_empty() {
+                    selectors.push(parse_simple_selector(&current));
+                    current.clear();
+                }
+                current.push(c);
+            }
+            _ => current.push(c),
+        }
+    }
+
+    if !current.is_empty() {
+        selectors.push(parse_simple_selector(&current));
+    }
+
+    match selectors.len() {
+        0 => CssSelector::Universal,
+        1 => selectors.swap_remove(0),
+        _ => CssSelector::And(selectors),
+    }
+}
+
+/// Remove `/* ... */` comments, replacing each with a single space. An
+/// unterminated comment swallows the rest of the input.
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        out.push(' ');
+        rest = rest[start + 2..]
+            .find("*/")
+            .map_or("", |end| &rest[start + 2 + end + 2..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_simple_selector(s: &str) -> CssSelector {
@@ -322,29 +368,36 @@ fn node_tag_name(node: &SvgNode) -> &str {
 /// updates in place so "last wins" holds without duplicating entries.
 #[derive(Debug, Clone, Default)]
 pub struct StyleDeclarations {
-    decls: Vec<(String, String)>,
+    /// Shared so that the rules produced by a comma-separated selector list
+    /// do not each hold a deep copy. `None` is the empty list.
+    decls: Option<Arc<Vec<(String, String)>>>,
 }
 
 impl StyleDeclarations {
     /// Create an empty declaration list.
     #[must_use]
     pub const fn new() -> Self {
-        Self { decls: Vec::new() }
+        Self { decls: None }
+    }
+
+    fn as_slice(&self) -> &[(String, String)] {
+        self.decls.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Insert or overwrite a property, preserving first-seen order.
     pub fn insert(&mut self, property: String, value: String) {
-        if let Some(entry) = self.decls.iter_mut().find(|(p, _)| *p == property) {
+        let decls = Arc::make_mut(self.decls.get_or_insert_with(Arc::default));
+        if let Some(entry) = decls.iter_mut().find(|(p, _)| *p == property) {
             entry.1 = value;
         } else {
-            self.decls.push((property, value));
+            decls.push((property, value));
         }
     }
 
     /// Look up a property's value.
     #[must_use]
     pub fn get(&self, property: &str) -> Option<&String> {
-        self.decls
+        self.as_slice()
             .iter()
             .find(|(p, _)| p == property)
             .map(|(_, v)| v)
@@ -352,26 +405,37 @@ impl StyleDeclarations {
 
     /// Iterate declarations in document order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.decls.iter().map(|(p, v)| (p, v))
+        self.as_slice().iter().map(|(p, v)| (p, v))
     }
 
     /// Number of declarations.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.decls.len()
+        self.as_slice().len()
     }
 
     /// Whether there are no declarations.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.decls.is_empty()
+        self.as_slice().is_empty()
     }
 }
 
 /// Parse CSS declarations from a string, preserving document order.
+///
+/// Comments are ignored and a trailing `!important` is stripped from values
+/// (importance itself is not modelled).
 #[must_use]
 pub fn parse_declarations(s: &str) -> StyleDeclarations {
     let mut declarations = StyleDeclarations::new();
+
+    let stripped;
+    let s = if s.contains("/*") {
+        stripped = strip_css_comments(s);
+        stripped.as_str()
+    } else {
+        s
+    };
 
     for decl in s.split(';') {
         let decl = decl.trim();
@@ -381,7 +445,11 @@ pub fn parse_declarations(s: &str) -> StyleDeclarations {
 
         if let Some((property, value)) = decl.split_once(':') {
             let property = property.trim().to_string();
-            let value = value.trim().to_string();
+            let value = value.trim();
+            let value = value
+                .strip_suffix("!important")
+                .map_or(value, str::trim_end)
+                .to_string();
             declarations.insert(property, value);
         }
     }
@@ -423,16 +491,24 @@ fn apply_stylesheet_to_node(node: &mut SvgNode, stylesheet: &Stylesheet, ancesto
         apply_declarations_to_node(node, &inline_decls);
     }
 
-    // Recursively apply to children
-    // We need to create a new ancestors list that includes this node
-    let node_ptr = std::ptr::from_ref::<SvgNode>(node);
-    let mut new_ancestors: Vec<&SvgNode> = ancestors.to_vec();
-    // Safety: we're not modifying ancestors while iterating
-    new_ancestors.push(unsafe { &*node_ptr });
-
-    for child in &mut node.children {
-        apply_stylesheet_to_node(child, stylesheet, &new_ancestors);
+    // Bound the recursion for programmatically built, very deep DOMs.
+    if ancestors.len() >= MAX_NESTING_DEPTH {
+        return;
     }
+
+    // Detach the children so they can be mutated while this node is
+    // borrowed (shared) as their ancestor. Selector matching never looks at
+    // an ancestor's children.
+    let mut children = std::mem::take(&mut node.children);
+    {
+        let mut chain: Vec<&SvgNode> = Vec::with_capacity(ancestors.len() + 1);
+        chain.extend_from_slice(ancestors);
+        chain.push(&*node);
+        for child in &mut children {
+            apply_stylesheet_to_node(child, stylesheet, &chain);
+        }
+    }
+    node.children = children;
 }
 
 fn apply_declarations_to_node(node: &mut SvgNode, declarations: &StyleDeclarations) {
@@ -442,41 +518,68 @@ fn apply_declarations_to_node(node: &mut SvgNode, declarations: &StyleDeclaratio
 }
 
 /// Apply a single style property to a node.
+///
+/// A value that fails to parse is ignored (the node keeps its previous
+/// value), per CSS error handling. `inherit` resets an inherited property to
+/// "unspecified" so it flows from the parent.
 pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
+    let value = value.trim();
+    let inherit = value.eq_ignore_ascii_case("inherit");
     match property {
         "fill" => {
-            node.fill = parse_css_paint(value);
+            if inherit {
+                node.fill = None;
+            } else if let Some(paint) = parse_css_paint(value) {
+                node.fill = Some(paint);
+            }
         }
         "stroke" => {
-            node.stroke = parse_css_paint(value);
+            if inherit {
+                node.stroke = None;
+            } else if let Some(paint) = parse_css_paint(value) {
+                node.stroke = Some(paint);
+            }
         }
         "stroke-width" => {
-            node.stroke_width = Some(parse_css_length(value));
+            if inherit {
+                node.stroke_width = None;
+            } else if let Some(width) = crate::parser::try_parse_length(value) {
+                node.stroke_width = Some(width);
+            }
         }
         "color" => {
-            if !value.trim().eq_ignore_ascii_case("inherit") {
-                node.color = crate::parser::parse_color(value);
+            if inherit {
+                node.color = None;
+            } else if let Some(color) = crate::parser::parse_color(value) {
+                node.color = Some(color);
             }
         }
         "opacity" => {
-            node.opacity = parse_opacity_value(value).unwrap_or(1.0);
+            if let Some(opacity) = parse_opacity_value(value) {
+                node.opacity = opacity;
+            }
         }
         "fill-opacity" => {
             // Fill opacity is an independent inherited property that
             // multiplies into the fill paint alpha at render time — it does
             // not mutate the fill color.
-            node.fill_opacity = parse_opacity_value(value);
+            if inherit {
+                node.fill_opacity = None;
+            } else if let Some(opacity) = parse_opacity_value(value) {
+                node.fill_opacity = Some(opacity);
+            }
         }
         "stroke-opacity" => {
-            node.stroke_opacity = parse_opacity_value(value);
-        }
-        "visibility" => {
-            node.visible = value != "hidden";
+            if inherit {
+                node.stroke_opacity = None;
+            } else if let Some(opacity) = parse_opacity_value(value) {
+                node.stroke_opacity = Some(opacity);
+            }
         }
         "display" => {
-            if value == "none" {
-                node.visible = false;
-            }
+            // `SvgNode::visible` models `display`: `none` removes the
+            // element and its subtree from rendering.
+            node.visible = value != "none";
         }
         "transform" => {
             node.transform = parse_css_transform(value);
@@ -488,7 +591,9 @@ pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
         }
         "font-size" => {
             if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind {
-                text.font_size = parse_css_length(value);
+                if let Some(size) = crate::parser::try_parse_length(value) {
+                    text.font_size = size;
+                }
             }
         }
         "font-weight" => {
@@ -511,13 +616,10 @@ pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
                 };
             }
         }
-        "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "stroke-dashoffset" => {
-            // Store in attributes for later use
-            node.attributes
-                .insert(property.to_string(), value.to_string());
-        }
         _ => {
-            // Store unknown properties in attributes
+            // Everything else (including the inherited `visibility`,
+            // `fill-rule` and the `stroke-*` geometry properties, which the
+            // renderer reads from here) is stored in attributes.
             node.attributes
                 .insert(property.to_string(), value.to_string());
         }
@@ -536,35 +638,7 @@ fn parse_css_paint(s: &str) -> Option<SvgPaint> {
 
 /// Parse an `<opacity-value>` (number or percentage) clamped to `[0, 1]`.
 fn parse_opacity_value(s: &str) -> Option<Scalar> {
-    let s = s.trim();
-    let v = if let Some(pct) = s.strip_suffix('%') {
-        pct.trim().parse::<Scalar>().ok()? / 100.0
-    } else {
-        s.parse::<Scalar>().ok()?
-    };
-    Some(v.clamp(0.0, 1.0))
-}
-
-#[allow(
-    clippy::option_if_let_else,
-    reason = "five-way unit suffix dispatch reads far more clearly as an if/else-if chain than nested map_or_else calls"
-)]
-fn parse_css_length(s: &str) -> Scalar {
-    let s = s.trim();
-    if let Some(stripped) = s.strip_suffix("px") {
-        stripped.parse().unwrap_or(0.0)
-    } else if let Some(stripped) = s.strip_suffix("pt") {
-        stripped.parse::<Scalar>().unwrap_or(0.0) * 1.333
-    } else if let Some(stripped) = s.strip_suffix("rem") {
-        stripped.parse::<Scalar>().unwrap_or(0.0) * 16.0
-    } else if let Some(stripped) = s.strip_suffix("em") {
-        stripped.parse::<Scalar>().unwrap_or(0.0) * 16.0
-    } else if let Some(stripped) = s.strip_suffix('%') {
-        // Percentage - context dependent, return as fraction
-        stripped.parse::<Scalar>().unwrap_or(0.0) / 100.0
-    } else {
-        s.parse().unwrap_or(0.0)
-    }
+    crate::parser::parse_opacity(s)
 }
 
 fn parse_css_transform(s: &str) -> Matrix {
@@ -763,5 +837,220 @@ mod tests {
             styled.fill,
             Some(SvgPaint::Color(c)) if c == Color::from_rgb(0, 128, 0)
         ));
+    }
+
+    /// Build `<g id="outer"><g class="inner"><rect/></g><circle/></g>` under
+    /// the DOM root.
+    fn nested_dom() -> SvgDom {
+        use crate::dom::{SvgCircle, SvgNodeKind, SvgRect};
+        let mut dom = SvgDom::new();
+        let mut outer = SvgNode::new(SvgNodeKind::Group);
+        outer.id = Some("outer".to_string());
+        let mut inner = SvgNode::new(SvgNodeKind::Group);
+        inner.classes.push("inner".to_string());
+        inner.add_child(SvgNode::new(SvgNodeKind::Rect(SvgRect::default())));
+        outer.add_child(inner);
+        outer.add_child(SvgNode::new(SvgNodeKind::Circle(SvgCircle::default())));
+        dom.root.add_child(outer);
+        dom
+    }
+
+    fn fill_of(node: &SvgNode) -> Option<Color> {
+        match node.fill {
+            Some(SvgPaint::Color(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_apply_stylesheet_nested_descendant_and_child() {
+        // Combinator selectors are matched against the ancestor chain while
+        // the tree is being mutated (formerly done through an aliasing
+        // `unsafe` reference).
+        let mut dom = nested_dom();
+        let sheet = Stylesheet::parse(
+            "#outer rect { fill: red } #outer > rect { fill: blue } \
+             g > g > rect { stroke: lime } #outer > circle { fill: green }",
+        );
+        apply_stylesheet(&mut dom, &sheet);
+
+        let outer = &dom.root.children[0];
+        assert_eq!(outer.children.len(), 2, "children restored after the walk");
+        let rect = &outer.children[0].children[0];
+        // Descendant matches; the child selector must NOT (rect's parent is
+        // the inner group, not #outer).
+        assert_eq!(fill_of(rect), Some(Color::from_rgb(255, 0, 0)));
+        assert!(matches!(
+            rect.stroke,
+            Some(SvgPaint::Color(c)) if c == Color::from_rgb(0, 255, 0)
+        ));
+        assert_eq!(
+            fill_of(&outer.children[1]),
+            Some(Color::from_rgb(0, 128, 0))
+        );
+    }
+
+    #[test]
+    fn test_selector_long_chain_is_dropped_not_recursed() {
+        // 100k compound selectors used to recurse once per token.
+        let selector = "a ".repeat(100_000);
+        assert!(CssSelector::parse_checked(&selector).is_none());
+        let parsed = CssSelector::parse(&selector);
+        let node = SvgNode::new(crate::dom::SvgNodeKind::Unknown("a".to_string()));
+        assert!(
+            !parsed.matches(&node, &[]),
+            "over-long selector matches nothing"
+        );
+
+        let sheet = Stylesheet::parse(&format!("{selector}{{fill:red}} rect{{fill:blue}}"));
+        assert_eq!(sheet.rules.len(), 1, "only the sane rule survives");
+
+        // At the cap it still parses.
+        let ok = "a ".repeat(MAX_SELECTOR_COMPOUNDS);
+        assert!(CssSelector::parse_checked(&ok).is_some());
+    }
+
+    #[test]
+    fn test_comma_selectors_share_declarations() {
+        let sheet = Stylesheet::parse("a, b, c { fill: red; stroke: blue }");
+        assert_eq!(sheet.rules.len(), 3);
+        let first = sheet.rules[0].declarations.decls.as_ref().unwrap();
+        for rule in &sheet.rules[1..] {
+            assert!(
+                Arc::ptr_eq(first, rule.declarations.decls.as_ref().unwrap()),
+                "declarations must be shared, not deep-copied per selector"
+            );
+            assert_eq!(rule.declarations.get("fill"), Some(&"red".to_string()));
+        }
+
+        // Mutating one copy must not affect the others (copy-on-write).
+        let mut copy = sheet.rules[0].declarations.clone();
+        copy.insert("fill".to_string(), "green".to_string());
+        assert_eq!(
+            sheet.rules[1].declarations.get("fill"),
+            Some(&"red".to_string())
+        );
+    }
+
+    #[test]
+    fn test_css_comments_stripped() {
+        let sheet = Stylesheet::parse(
+            "/* head { } */ rect { /* brand; } */ fill: red; /* x */ stroke: blue } \
+             circle /* c */ { fill: green }",
+        );
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations.len(), 2);
+        assert_eq!(
+            sheet.rules[0].declarations.get("fill"),
+            Some(&"red".to_string())
+        );
+        assert_eq!(
+            sheet.rules[0].declarations.get("stroke"),
+            Some(&"blue".to_string())
+        );
+        assert!(matches!(&sheet.rules[1].selector, CssSelector::Element(t) if t == "circle"));
+
+        let inline = parse_inline_style("/* a */ fill: red");
+        assert_eq!(inline.get("fill"), Some(&"red".to_string()));
+    }
+
+    #[test]
+    fn test_at_rules_skipped() {
+        let sheet = Stylesheet::parse(
+            "@import url(x.css); @media print { rect { fill: red } } circle { fill: blue }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert!(matches!(&sheet.rules[0].selector, CssSelector::Element(t) if t == "circle"));
+    }
+
+    #[test]
+    fn test_invalid_value_does_not_clobber() {
+        use crate::dom::{SvgNodeKind, SvgRect};
+        let mut node = SvgNode::new(SvgNodeKind::Rect(SvgRect::default()));
+        apply_style_property(&mut node, "fill", "red");
+        apply_style_property(&mut node, "stroke", "blue");
+        apply_style_property(&mut node, "stroke-width", "3");
+        apply_style_property(&mut node, "opacity", "0.5");
+        apply_style_property(&mut node, "fill-opacity", "0.25");
+
+        apply_style_property(&mut node, "fill", "var(--brand)");
+        apply_style_property(&mut node, "stroke", "not-a-color");
+        apply_style_property(&mut node, "stroke-width", "wide");
+        apply_style_property(&mut node, "opacity", "opaque");
+        apply_style_property(&mut node, "fill-opacity", "lots");
+
+        assert_eq!(fill_of(&node), Some(Color::from_rgb(255, 0, 0)));
+        assert!(matches!(
+            node.stroke,
+            Some(SvgPaint::Color(c)) if c == Color::from_rgb(0, 0, 255)
+        ));
+        assert_eq!(node.stroke_width, Some(3.0));
+        assert!((node.opacity - 0.5).abs() < 0.001);
+        assert_eq!(node.fill_opacity, Some(0.25));
+
+        // `inherit` resets to "unspecified".
+        apply_style_property(&mut node, "fill", "inherit");
+        apply_style_property(&mut node, "stroke-width", "inherit");
+        assert!(node.fill.is_none());
+        assert!(node.stroke_width.is_none());
+    }
+
+    #[test]
+    fn test_important_is_stripped() {
+        let decls = parse_declarations("fill: red !important; stroke: blue!important");
+        assert_eq!(decls.get("fill"), Some(&"red".to_string()));
+        assert_eq!(decls.get("stroke"), Some(&"blue".to_string()));
+    }
+
+    #[test]
+    fn test_child_combinator_without_spaces() {
+        let sel = CssSelector::parse("g>rect");
+        let CssSelector::Child(parent, subject) = &sel else {
+            panic!("expected child selector, got {sel:?}");
+        };
+        assert!(matches!(&**parent, CssSelector::Element(t) if t == "g"));
+        assert!(matches!(&**subject, CssSelector::Element(t) if t == "rect"));
+    }
+
+    #[test]
+    fn test_child_then_descendant_structure_and_matching() {
+        // `g > g rect`: rect is a descendant of a g whose parent is a g.
+        let sel = CssSelector::parse("g > g rect");
+        let CssSelector::Descendant(left, subject) = &sel else {
+            panic!("expected descendant at the top, got {sel:?}");
+        };
+        assert!(matches!(&**left, CssSelector::Child(..)));
+        assert!(matches!(&**subject, CssSelector::Element(t) if t == "rect"));
+
+        let dom = nested_dom();
+        let outer = &dom.root.children[0];
+        let inner = &outer.children[0];
+        let rect = &inner.children[0];
+        assert!(sel.matches(rect, &[&dom.root, outer, inner]));
+        // The circle is not a rect. `#outer > g rect` needs a g that is a
+        // child of #outer (the inner group); `#outer > rect` needs the rect
+        // itself to be that child, which it is not.
+        assert!(!sel.matches(&outer.children[1], &[&dom.root, outer]));
+        assert!(CssSelector::parse("#outer > g rect").matches(rect, &[&dom.root, outer, inner]));
+        assert!(!CssSelector::parse("#outer > rect").matches(rect, &[&dom.root, outer, inner]));
+        // Ancestor order matters: `.inner #outer rect` must not match.
+        assert!(
+            !CssSelector::parse(".inner #outer rect").matches(rect, &[&dom.root, outer, inner])
+        );
+    }
+
+    #[test]
+    fn test_visibility_does_not_override_display_none() {
+        use crate::dom::{SvgNodeKind, SvgRect};
+        let mut node = SvgNode::new(SvgNodeKind::Rect(SvgRect::default()));
+        apply_style_property(&mut node, "display", "none");
+        apply_style_property(&mut node, "visibility", "visible");
+        assert!(!node.visible, "visibility must not un-hide display:none");
+        assert_eq!(
+            node.attributes.get("visibility").map(String::as_str),
+            Some("visible")
+        );
+        apply_style_property(&mut node, "display", "inline");
+        assert!(node.visible);
     }
 }

@@ -4,8 +4,10 @@
 //! enabling round-trip editing and programmatic SVG generation.
 
 use crate::dom::{
-    GradientStop, GradientUnits, SpreadMethod, SvgDom, SvgNode, SvgNodeKind, SvgPaint, TextAnchor,
+    AlignX, AlignY, GradientStop, GradientUnits, MAX_NESTING_DEPTH, MeetOrSlice,
+    PreserveAspectRatio, SpreadMethod, SvgDom, SvgNode, SvgNodeKind, SvgPaint, TextAnchor,
 };
+use crate::parser::{ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
 use skia_rs_core::{Color, Matrix, Scalar};
 use std::fmt::Write;
 
@@ -65,12 +67,18 @@ pub fn export_svg_with_options(dom: &SvgDom, options: &SvgExportOptions) -> Stri
         output.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     }
 
-    // Start SVG element
+    // Start SVG element. A percentage root size is re-emitted verbatim.
+    let root_dimension = |key: &str, value: Scalar| {
+        dom.root.attributes.get(key).map_or_else(
+            || format_scalar(value, options.precision),
+            |v| escape_xml(v),
+        )
+    };
     write!(
         output,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\"",
-        format_scalar(dom.width, options.precision),
-        format_scalar(dom.height, options.precision)
+        root_dimension(ROOT_WIDTH_PERCENT_ATTR, dom.width),
+        root_dimension(ROOT_HEIGHT_PERCENT_ATTR, dom.height)
     )
     .unwrap();
 
@@ -85,6 +93,19 @@ pub fn export_svg_with_options(dom: &SvgDom, options: &SvgExportOptions) -> Stri
         )
         .unwrap();
     }
+
+    if dom.preserve_aspect_ratio != PreserveAspectRatio::default() {
+        write!(
+            output,
+            " preserveAspectRatio=\"{}\"",
+            format_preserve_aspect_ratio(dom.preserve_aspect_ratio)
+        )
+        .unwrap();
+    }
+
+    // Presentation attributes on the root are inherited by the whole
+    // document, so they must survive the round trip.
+    export_common_attrs(&mut output, &dom.root, options);
 
     output.push('>');
 
@@ -111,6 +132,11 @@ pub fn export_svg_with_options(dom: &SvgDom, options: &SvgExportOptions) -> Stri
     reason = "one match arm per SVG element kind; splitting would scatter closely related serialization logic and harm readability"
 )]
 fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, depth: usize) {
+    // `visible == false` is `display: none`. Nodes nested beyond the depth
+    // limit could not be parsed back, so they are dropped.
+    if depth > MAX_NESTING_DEPTH {
+        return;
+    }
     if !node.visible && !options.include_defaults {
         return;
     }
@@ -124,15 +150,16 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
     let newline = if options.pretty_print { "\n" } else { "" };
 
     match &node.kind {
-        SvgNodeKind::Svg => {
-            // Already handled at top level
-            for child in &node.children {
-                export_node(output, child, options, depth);
-            }
-        }
-        SvgNodeKind::Group => {
+        SvgNodeKind::Svg | SvgNodeKind::Group => {
+            // The root <svg> is written by `export_svg_with_options`; a
+            // nested one is a container like <g>.
+            let tag = if matches!(node.kind, SvgNodeKind::Svg) {
+                "svg"
+            } else {
+                "g"
+            };
             output.push_str(&indent);
-            output.push_str("<g");
+            write!(output, "<{tag}").unwrap();
             export_common_attrs(output, node, options);
 
             if node.children.is_empty() {
@@ -146,7 +173,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                 }
 
                 output.push_str(&indent);
-                output.push_str("</g>");
+                write!(output, "</{tag}>").unwrap();
             }
             output.push_str(newline);
         }
@@ -334,7 +361,9 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
         }
         SvgNodeKind::Defs => {
             output.push_str(&indent);
-            output.push_str("<defs>");
+            output.push_str("<defs");
+            export_common_attrs(output, node, options);
+            output.push('>');
             output.push_str(newline);
 
             for child in &node.children {
@@ -426,7 +455,10 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
         }
         SvgNodeKind::ClipPath(id) => {
             output.push_str(&indent);
-            write!(output, "<clipPath id=\"{}\">", escape_xml(id)).unwrap();
+            let id = node.id.as_deref().unwrap_or(id);
+            write!(output, "<clipPath id=\"{}\"", escape_xml(id)).unwrap();
+            export_presentation_attrs(output, node, options);
+            output.push('>');
             output.push_str(newline);
 
             for child in &node.children {
@@ -438,14 +470,19 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             output.push_str(newline);
         }
         SvgNodeKind::Unknown(tag) => {
+            // A tag that is not a valid XML name cannot be written safely.
+            if !is_xml_name(tag) {
+                return;
+            }
             output.push_str(&indent);
             write!(output, "<{tag}").unwrap();
             export_common_attrs(output, node, options);
 
             // `<style>` nodes carry their CSS source in the
             // `__text_content` attribute (populated by the parser).
-            // Emit it inside a CDATA block so downstream consumers see
-            // the same CSS we originally parsed.
+            // Emit it as escaped character data (a CDATA section could be
+            // terminated early by a `]]>` in the content) so a re-parse
+            // yields the same CSS we originally parsed.
             let text_content = node.attributes.get("__text_content");
 
             if node.children.is_empty() && text_content.is_none() {
@@ -459,7 +496,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                         if options.pretty_print {
                             output.push_str(&options.indent.repeat(depth + 1));
                         }
-                        write!(output, "<![CDATA[{css}]]>").unwrap();
+                        output.push_str(&escape_xml(css));
                         output.push_str(newline);
                     }
                 }
@@ -476,20 +513,24 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
     }
 }
 
+/// Write `id` followed by the class/transform/presentation attributes.
 fn export_common_attrs(output: &mut String, node: &SvgNode, options: &SvgExportOptions) {
-    // ID (but not for gradients, which handle it specially)
     if let Some(ref id) = node.id {
-        if !matches!(
-            node.kind,
-            SvgNodeKind::LinearGradient(_) | SvgNodeKind::RadialGradient(_)
-        ) {
-            write!(output, " id=\"{}\"", escape_xml(id)).unwrap();
-        }
+        write!(output, " id=\"{}\"", escape_xml(id)).unwrap();
     }
+    export_presentation_attrs(output, node, options);
+}
 
+/// Write the class, transform and presentation attributes of a node. Every
+/// value is XML-escaped; attribute names are validated.
+///
+/// Inherited properties are written whenever the node specifies them (even
+/// when equal to the initial value), because an explicit value overrides
+/// whatever an ancestor set.
+fn export_presentation_attrs(output: &mut String, node: &SvgNode, options: &SvgExportOptions) {
     // Classes
     if !node.classes.is_empty() {
-        write!(output, " class=\"{}\"", node.classes.join(" ")).unwrap();
+        write!(output, " class=\"{}\"", escape_xml(&node.classes.join(" "))).unwrap();
     }
 
     // Transform
@@ -500,37 +541,40 @@ fn export_common_attrs(output: &mut String, node: &SvgNode, options: &SvgExportO
     // Fill. `None` means the property is unspecified (inherited), so emit
     // nothing; an explicit `SvgPaint::None` serializes as `fill="none"`.
     if let Some(ref fill) = node.fill {
-        let fill_str = format_paint(fill);
-        if fill_str != "black" || options.include_defaults {
-            write!(output, " fill=\"{fill_str}\"").unwrap();
-        }
+        write!(output, " fill=\"{}\"", escape_xml(&format_paint(fill))).unwrap();
     }
-
-    // Stroke
     if let Some(ref stroke) = node.stroke {
-        write!(output, " stroke=\"{}\"", format_paint(stroke)).unwrap();
-
-        match node.stroke_width {
-            #[allow(
-                clippy::float_cmp,
-                reason = "exact match against the SVG default stroke-width of 1.0, not an approximate comparison"
-            )]
-            Some(sw) if sw != 1.0 || options.include_defaults => {
-                write!(
-                    output,
-                    " stroke-width=\"{}\"",
-                    format_scalar(sw, options.precision)
-                )
-                .unwrap();
-            }
-            None if options.include_defaults => {
-                output.push_str(" stroke-width=\"1\"");
-            }
-            _ => {}
-        }
+        write!(output, " stroke=\"{}\"", escape_xml(&format_paint(stroke))).unwrap();
+    }
+    if let Some(sw) = node.stroke_width {
+        write!(
+            output,
+            " stroke-width=\"{}\"",
+            format_scalar(sw, options.precision)
+        )
+        .unwrap();
+    }
+    if let Some(color) = node.color {
+        write!(output, " color=\"{}\"", format_color(color)).unwrap();
+    }
+    if let Some(fo) = node.fill_opacity {
+        write!(
+            output,
+            " fill-opacity=\"{}\"",
+            format_scalar(fo, options.precision)
+        )
+        .unwrap();
+    }
+    if let Some(so) = node.stroke_opacity {
+        write!(
+            output,
+            " stroke-opacity=\"{}\"",
+            format_scalar(so, options.precision)
+        )
+        .unwrap();
     }
 
-    // Opacity
+    // Opacity (not inherited, so the initial value can be omitted).
     if (node.opacity - 1.0).abs() > 0.001 {
         write!(
             output,
@@ -540,19 +584,26 @@ fn export_common_attrs(output: &mut String, node: &SvgNode, options: &SvgExportO
         .unwrap();
     }
 
-    // Visibility
+    // `visible == false` models `display: none`.
     if !node.visible {
-        output.push_str(" visibility=\"hidden\"");
+        output.push_str(" display=\"none\"");
     }
 
-    // Custom attributes (except internal ones)
-    for (key, value) in &node.attributes {
-        if !key.starts_with("__") && !is_standard_attr(key) {
-            write!(output, " {}=\"{}\"", key, escape_xml(value)).unwrap();
-        }
+    // Custom attributes (except internal ones), in a deterministic order.
+    let mut keys: Vec<&String> = node
+        .attributes
+        .keys()
+        .filter(|key| !key.starts_with("__") && !is_standard_attr(key) && is_xml_name(key))
+        .collect();
+    keys.sort();
+    for key in keys {
+        write!(output, " {}=\"{}\"", key, escape_xml(&node.attributes[key])).unwrap();
     }
 }
 
+/// Attribute names the exporter writes itself from typed DOM fields; an
+/// entry of the same name in `SvgNode::attributes` must not be written
+/// again (a duplicate attribute is not well-formed XML).
 fn is_standard_attr(key: &str) -> bool {
     matches!(
         key,
@@ -561,9 +612,65 @@ fn is_standard_attr(key: &str) -> bool {
             | "fill"
             | "stroke"
             | "stroke-width"
+            | "color"
+            | "fill-opacity"
+            | "stroke-opacity"
             | "opacity"
-            | "visibility"
+            | "display"
+            | "xmlns"
+            | "viewBox"
+            | "preserveAspectRatio"
+            | "x"
+            | "y"
+            | "width"
+            | "height"
+            | "rx"
+            | "ry"
+            | "cx"
+            | "cy"
+            | "r"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+            | "points"
+            | "d"
+            | "href"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "text-anchor"
     )
+}
+
+/// Whether `name` is safe to write as an XML element or attribute name: a
+/// letter or `_` followed by letters, digits, `-`, `_`, `.` or `:`.
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+/// Serialize a `preserveAspectRatio` value.
+fn format_preserve_aspect_ratio(par: PreserveAspectRatio) -> String {
+    let Some((ax, ay)) = par.align else {
+        return "none".to_string();
+    };
+    let x = match ax {
+        AlignX::Min => "xMin",
+        AlignX::Mid => "xMid",
+        AlignX::Max => "xMax",
+    };
+    let y = match ay {
+        AlignY::Min => "YMin",
+        AlignY::Mid => "YMid",
+        AlignY::Max => "YMax",
+    };
+    let suffix = match par.meet_or_slice {
+        MeetOrSlice::Meet => "",
+        MeetOrSlice::Slice => " slice",
+    };
+    format!("{x}{y}{suffix}")
 }
 
 /// Emit a gradient transform attribute (`gradientTransform=...`) — same
@@ -892,13 +999,21 @@ fn format_color(color: Color) -> String {
 }
 
 fn format_scalar(value: Scalar, precision: usize) -> String {
+    // NaN/infinity are not SVG numbers.
+    if !value.is_finite() {
+        return "0".to_string();
+    }
     let formatted = format!("{value:.precision$}");
-    // Remove trailing zeros and decimal point if unnecessary
-    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() {
-        "0".to_string()
+    // Remove trailing zeros of the fraction (never of the integer part) and
+    // the decimal point if unnecessary.
+    let trimmed = if formatted.contains('.') {
+        formatted.trim_end_matches('0').trim_end_matches('.')
     } else {
-        trimmed.to_string()
+        formatted.as_str()
+    };
+    match trimmed {
+        "" | "-" | "-0" => "0".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -1093,5 +1208,256 @@ mod tests {
             1,
             "exported style element should survive a re-parse"
         );
+    }
+
+    /// All element tag names in an exported document, via an independent
+    /// XML parse.
+    fn element_names(xml: &str) -> Vec<String> {
+        let doc = roxmltree::Document::parse(xml).expect("export must be well-formed XML");
+        doc.descendants()
+            .filter(roxmltree::Node::is_element)
+            .map(|n| n.tag_name().name().to_string())
+            .collect()
+    }
+
+    /// Attributes (name, value) of the first element named `tag`.
+    fn attrs_of_first(xml: &str, tag: &str) -> Vec<(String, String)> {
+        let doc = roxmltree::Document::parse(xml).expect("export must be well-formed XML");
+        let node = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == tag)
+            .unwrap_or_else(|| panic!("no <{tag}> in:\n{xml}"));
+        node.attributes()
+            .map(|a| (a.name().to_string(), a.value().to_string()))
+            .collect()
+    }
+
+    fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn test_export_escapes_class() {
+        use crate::parser::parse_svg;
+        let svg_in = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect class="a&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt; b" width="1" height="1"/></svg>"#;
+        let dom = parse_svg(svg_in).unwrap();
+        let exported = export_svg(&dom);
+        assert_eq!(element_names(&exported), vec!["svg", "rect"]);
+        let attrs = attrs_of_first(&exported, "rect");
+        assert_eq!(
+            attr(&attrs, "class"),
+            Some(r#"a"><script>alert(1)</script> b"#)
+        );
+    }
+
+    #[test]
+    fn test_export_escapes_paint_url() {
+        use crate::parser::parse_svg;
+        let svg_in = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" fill="url(#a&quot; onload=&quot;alert`1`)" stroke="url(#b&quot; onclick=&quot;x) red"/></svg>"#;
+        let dom = parse_svg(svg_in).unwrap();
+        let exported = export_svg(&dom);
+        let attrs = attrs_of_first(&exported, "rect");
+        assert!(attr(&attrs, "onload").is_none(), "injected: {exported}");
+        assert!(attr(&attrs, "onclick").is_none(), "injected: {exported}");
+        assert_eq!(attr(&attrs, "fill"), Some(r#"url(#a" onload="alert`1`)"#));
+        assert_eq!(
+            attr(&attrs, "stroke"),
+            Some(r#"url(#b" onclick="x) #ff0000"#)
+        );
+    }
+
+    #[test]
+    fn test_export_style_text_cannot_break_out() {
+        use crate::parser::parse_svg;
+        let css = "rect { fill: red; } /* ]]><script>alert(1)</script> & <b> */";
+        let svg_in = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{}</style><rect width="1" height="1"/></svg>"#,
+            escape_xml(css)
+        );
+        let dom = parse_svg(&svg_in).unwrap();
+        let exported = export_svg(&dom);
+        assert_eq!(element_names(&exported), vec!["svg", "style", "rect"]);
+
+        // The CSS text itself survives byte-for-byte.
+        let reparsed = parse_svg(&exported).unwrap();
+        assert_eq!(reparsed.stylesheet.rules.len(), 1);
+        let style = &reparsed.root.children[0];
+        assert_eq!(
+            style.attributes.get("__text_content").map(|s| s.trim()),
+            Some(css)
+        );
+    }
+
+    #[test]
+    fn test_export_validates_names_and_is_deterministic() {
+        let mut dom = SvgDom::new();
+        dom.width = 10.0;
+        dom.height = 10.0;
+        let mut rect = SvgNode::new(SvgNodeKind::Rect(SvgRect {
+            width: 5.0,
+            height: 5.0,
+            ..SvgRect::default()
+        }));
+        // Hostile / colliding keys, as CSS property names can produce after
+        // `apply_stylesheet`.
+        crate::css::apply_style_property(&mut rect, r#"a="1" onload="x" b"#, "v");
+        crate::css::apply_style_property(&mut rect, "x", "99");
+        crate::css::apply_style_property(&mut rect, "zeta", "1");
+        crate::css::apply_style_property(&mut rect, "stroke-linecap", "round");
+        crate::css::apply_style_property(&mut rect, "alpha", "<2>");
+        crate::css::apply_style_property(&mut rect, "fill-rule", "evenodd");
+        dom.root.add_child(rect);
+        // An element whose tag is not an XML name is dropped.
+        dom.root.add_child(SvgNode::new(SvgNodeKind::Unknown(
+            "a onload='x'".to_string(),
+        )));
+
+        let exported = export_svg(&dom);
+        assert_eq!(element_names(&exported), vec!["svg", "rect"]);
+        let attrs = attrs_of_first(&exported, "rect");
+        assert!(attr(&attrs, "onload").is_none());
+        assert_eq!(attr(&attrs, "x"), Some("0"), "typed x wins, no duplicate");
+        assert_eq!(attr(&attrs, "alpha"), Some("<2>"));
+
+        // Custom attributes come out sorted, identically on every export.
+        let custom: Vec<&str> = attrs
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| ["alpha", "fill-rule", "stroke-linecap", "zeta"].contains(n))
+            .collect();
+        assert_eq!(custom, vec!["alpha", "fill-rule", "stroke-linecap", "zeta"]);
+        for _ in 0..8 {
+            assert_eq!(export_svg(&dom.clone()), exported);
+        }
+    }
+
+    #[test]
+    fn test_export_round_trips_presentation_state() {
+        use crate::parser::parse_svg;
+        let svg_in = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50" viewBox="0 0 20 10" preserveAspectRatio="xMaxYMin slice" fill="red" color="#00ff00" id="root" class="top">
+            <defs id="d"><clipPath id="c"><rect width="5" height="5"/></clipPath></defs>
+            <g stroke-width="5" stroke-opacity="0.25" visibility="hidden">
+                <rect width="10" height="10" rx="2" fill="black" fill-opacity="0.5" stroke="currentColor" stroke-width="1" visibility="visible" clip-path="url(#c)"/>
+            </g>
+            <svg id="nested" fill="blue"><circle r="3"/></svg>
+        </svg>"##;
+        let dom = parse_svg(svg_in).unwrap();
+        let exported = export_svg(&dom);
+        let back = parse_svg(&exported).unwrap_or_else(|e| panic!("{e}:\n{exported}"));
+
+        // Root state.
+        assert!(
+            (back.width - 20.0).abs() < 0.001,
+            "100% of the viewBox width"
+        );
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "svg"), "width"),
+            Some("100%")
+        );
+        assert_eq!(back.preserve_aspect_ratio, dom.preserve_aspect_ratio);
+        assert!(matches!(
+            back.root.fill,
+            Some(SvgPaint::Color(c)) if c == Color::from_rgb(255, 0, 0)
+        ));
+        assert_eq!(back.root.color, Some(Color::from_rgb(0, 255, 0)));
+        assert_eq!(back.root.id.as_deref(), Some("root"));
+        assert_eq!(back.root.classes, vec!["top".to_string()]);
+
+        assert_eq!(back.root.children.len(), 3);
+        assert_eq!(back.root.children[0].id.as_deref(), Some("d"));
+        assert!(back.root.find_by_id("c").is_some());
+
+        // Group: stroke-width without stroke, stroke-opacity, visibility.
+        let group = &back.root.children[1];
+        assert_eq!(group.stroke_width, Some(5.0));
+        assert_eq!(group.stroke_opacity, Some(0.25));
+        assert!(group.visible);
+        assert_eq!(
+            group.attributes.get("visibility").map(String::as_str),
+            Some("hidden")
+        );
+
+        // Rect: explicit black fill and stroke-width 1 override the
+        // inherited values, so they must be written even though they equal
+        // the initial values.
+        let rect = &group.children[0];
+        assert!(matches!(
+            rect.fill,
+            Some(SvgPaint::Color(c)) if c == Color::BLACK
+        ));
+        assert_eq!(rect.fill_opacity, Some(0.5));
+        assert!(matches!(rect.stroke, Some(SvgPaint::CurrentColor)));
+        assert_eq!(rect.stroke_width, Some(1.0));
+        assert_eq!(
+            rect.attributes.get("visibility").map(String::as_str),
+            Some("visible")
+        );
+        assert_eq!(
+            rect.attributes.get("clip-path").map(String::as_str),
+            Some("url(#c)")
+        );
+        assert!(matches!(&rect.kind, SvgNodeKind::Rect(r) if (r.ry - 2.0).abs() < 0.001));
+
+        // Nested <svg> keeps its own attributes.
+        let nested = &back.root.children[2];
+        assert!(matches!(nested.kind, SvgNodeKind::Svg));
+        assert_eq!(nested.id.as_deref(), Some("nested"));
+        assert!(matches!(
+            nested.fill,
+            Some(SvgPaint::Color(c)) if c == Color::from_rgb(0, 0, 255)
+        ));
+    }
+
+    #[test]
+    fn test_export_display_none_round_trips() {
+        use crate::parser::parse_svg;
+        let dom = parse_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect display="none" width="1" height="1"/></svg>"#,
+        )
+        .unwrap();
+        // Dropped by default…
+        assert_eq!(element_names(&export_svg(&dom)), vec!["svg"]);
+        // …and kept as display="none" (not visibility) with defaults on.
+        let options = SvgExportOptions {
+            include_defaults: true,
+            ..SvgExportOptions::default()
+        };
+        let exported = export_svg_with_options(&dom, &options);
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "rect"), "display"),
+            Some("none")
+        );
+        assert!(!parse_svg(&exported).unwrap().root.children[0].visible);
+    }
+
+    #[test]
+    fn test_format_scalar_integers_and_non_finite() {
+        // Trailing zeros of an integer are significant.
+        assert_eq!(format_scalar(100.0, 0), "100");
+        assert_eq!(format_scalar(10.0, 0), "10");
+        assert_eq!(format_scalar(0.0, 0), "0");
+        assert_eq!(format_scalar(100.0, 3), "100");
+        assert_eq!(format_scalar(-0.0001, 3), "0");
+        assert_eq!(format_scalar(-2.50, 2), "-2.5");
+        // NaN / infinity are not SVG numbers.
+        assert_eq!(format_scalar(Scalar::NAN, 3), "0");
+        assert_eq!(format_scalar(Scalar::INFINITY, 3), "0");
+        assert_eq!(format_scalar(Scalar::NEG_INFINITY, 0), "0");
+
+        // End to end with precision 0.
+        let mut dom = SvgDom::new();
+        dom.width = 100.0;
+        dom.height = 250.0;
+        let options = SvgExportOptions {
+            precision: 0,
+            ..SvgExportOptions::default()
+        };
+        let exported = export_svg_with_options(&dom, &options);
+        let attrs = attrs_of_first(&exported, "svg");
+        assert_eq!(attr(&attrs, "width"), Some("100"));
+        assert_eq!(attr(&attrs, "height"), Some("250"));
     }
 }

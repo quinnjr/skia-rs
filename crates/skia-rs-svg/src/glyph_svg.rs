@@ -29,7 +29,7 @@
 
 use crate::dom::SvgDom;
 use crate::parser::parse_svg;
-use crate::render::render_svg_in_container;
+use crate::render::render_svg_element_in_container;
 use flate2::read::GzDecoder;
 use skia_rs_canvas::Canvas;
 use skia_rs_core::Point;
@@ -45,6 +45,11 @@ const DEFAULT_UPEM: f32 = 1000.0;
 /// stream (RFC 1952 section 2.3.1).
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+/// Maximum size, in bytes, of a decompressed glyph SVG document. Glyph
+/// documents are small; a larger payload is treated as a decompression bomb
+/// and rejected.
+pub const MAX_GLYPH_SVG_BYTES: usize = 16 * 1024 * 1024;
+
 /// Decode an SVG-in-OpenType glyph document into an [`SvgDom`].
 ///
 /// `raw` is the byte payload returned by
@@ -55,8 +60,9 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 ///
 /// Returns `None` if:
 /// - the bytes aren't valid UTF-8 after decompression, or
-/// - gzip decompression fails, or
-/// - the resulting text isn't parseable SVG.
+/// - gzip decompression fails or exceeds [`MAX_GLYPH_SVG_BYTES`], or
+/// - the resulting text isn't parseable SVG (including a root element
+///   other than `<svg>`).
 ///
 /// The returned [`SvgDom`] can be fed straight into the regular SVG
 /// rendering pipeline (`skia_rs_svg::render_svg_to_canvas` or similar)
@@ -105,7 +111,10 @@ pub fn draw_glyph_svg(canvas: &mut Canvas<'_>, font: &Font, glyph: u16, origin: 
     canvas.save();
     canvas.translate(origin.x, origin.y);
     canvas.scale(scale, scale);
-    render_svg_in_container(&dom, canvas, upem, upem);
+    // One document may describe several glyphs; draw only the element for
+    // this one (id `glyph<ID>`, as SkSVGOpenTypeSVGDecoder::render does),
+    // falling back to the whole document when there is no such element.
+    render_svg_element_in_container(&dom, canvas, upem, upem, &format!("glyph{glyph}"));
     canvas.restore();
     true
 }
@@ -117,13 +126,20 @@ pub fn draw_glyph_svg(canvas: &mut Canvas<'_>, font: &Font, glyph: u16, origin: 
 /// This is exposed separately from [`glyph_svg_to_dom`] for callers
 /// that want to route the decompressed SVG through a different parser
 /// (e.g. `usvg`) or hand the decompressed text to disk. Returns
-/// `None` if gzip decompression fails.
+/// `None` if gzip decompression fails or the decompressed document exceeds
+/// [`MAX_GLYPH_SVG_BYTES`].
 #[must_use]
 pub fn decode_glyph_svg_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() >= 2 && raw[..2] == GZIP_MAGIC {
-        let mut decoder = GzDecoder::new(raw);
-        let mut out = Vec::with_capacity(raw.len() * 4);
+        let limit = u64::try_from(MAX_GLYPH_SVG_BYTES).unwrap_or(u64::MAX);
+        // Read at most one byte past the limit so an oversized stream is
+        // detected without inflating all of it.
+        let mut decoder = GzDecoder::new(raw).take(limit.saturating_add(1));
+        let mut out = Vec::with_capacity(raw.len().saturating_mul(4).min(MAX_GLYPH_SVG_BYTES));
         decoder.read_to_end(&mut out).ok()?;
+        if out.len() > MAX_GLYPH_SVG_BYTES {
+            return None;
+        }
         Some(out)
     } else {
         Some(raw.to_vec())
@@ -222,18 +238,25 @@ mod tests {
 
     #[test]
     fn glyph_svg_to_dom_rejects_non_svg_text() {
-        let not_svg = b"<html><body>not svg</body></html>";
-        // roxmltree will parse this, but it has no <svg> root — the
-        // resulting DOM either fails parsing or comes back with no
-        // meaningful size. Our parser currently returns Ok in this
-        // case (root is Svg kind but width/height default); assert we
-        // at least don't panic and that an obviously-garbage input
-        // produces a zero-sized DOM.
-        let dom = glyph_svg_to_dom(not_svg);
-        if let Some(dom) = dom {
-            // If it parsed, it should have the default width/height
-            // from the parser's fallback (100 per the parser source).
-            assert!(dom.width >= 0.0);
-        }
+        // Well-formed XML whose root is not <svg> is not a glyph document.
+        assert!(glyph_svg_to_dom(b"<html><body>not svg</body></html>").is_none());
+        assert!(glyph_svg_to_dom(b"plain text").is_none());
+    }
+
+    #[test]
+    fn decode_rejects_decompression_bomb() {
+        // Highly compressible payload just over the cap: must be refused
+        // rather than inflated without bound.
+        let bomb = gzip(&vec![b' '; MAX_GLYPH_SVG_BYTES + 1]);
+        assert!(bomb.len() < MAX_GLYPH_SVG_BYTES / 100);
+        assert!(decode_glyph_svg_bytes(&bomb).is_none());
+        assert!(glyph_svg_to_dom(&bomb).is_none());
+
+        // Exactly at the cap is still accepted.
+        let at_cap = gzip(&vec![b' '; MAX_GLYPH_SVG_BYTES]);
+        assert_eq!(
+            decode_glyph_svg_bytes(&at_cap).map(|v| v.len()),
+            Some(MAX_GLYPH_SVG_BYTES)
+        );
     }
 }

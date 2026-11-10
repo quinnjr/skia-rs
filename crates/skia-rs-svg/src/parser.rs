@@ -5,9 +5,10 @@
 
 use crate::css::Stylesheet;
 use crate::dom::{
-    AlignX, AlignY, GradientStop, GradientUnits, MeetOrSlice, PreserveAspectRatio, SpreadMethod,
-    SvgCircle, SvgDom, SvgEllipse, SvgImage, SvgLine, SvgLinearGradient, SvgNode, SvgNodeKind,
-    SvgPaint, SvgRadialGradient, SvgRect, SvgText, TextAnchor,
+    AlignX, AlignY, GradientStop, GradientUnits, MAX_NESTING_DEPTH, MeetOrSlice,
+    PreserveAspectRatio, SpreadMethod, SvgCircle, SvgDom, SvgEllipse, SvgImage, SvgLine,
+    SvgLinearGradient, SvgNode, SvgNodeKind, SvgPaint, SvgRadialGradient, SvgRect, SvgText,
+    TextAnchor,
 };
 use skia_rs_core::{Color, Matrix, Point, Rect, Scalar};
 use skia_rs_path::parse_svg_path;
@@ -37,21 +38,55 @@ pub enum SvgError {
 /// `<style>` elements are parsed into `dom.stylesheet` for later
 /// application during rendering.
 ///
+/// A `<!DOCTYPE ...>` declaration is accepted (it is standard in SVG 1.1
+/// files); `roxmltree` bounds entity expansion, and the document is limited
+/// to [`MAX_XML_NODES`] nodes and [`MAX_NESTING_DEPTH`] levels of element
+/// nesting.
+///
+/// A percentage root `width`/`height` has no intrinsic size: `dom.width` /
+/// `dom.height` then hold that percentage of the `viewBox` size (or of the
+/// 100-unit default), and the renderer maps the document 1:1 onto the canvas
+/// when there is no `viewBox`.
+///
 /// # Errors
 ///
-/// Returns [`SvgError::XmlError`] if `svg` is not well-formed XML.
+/// Returns [`SvgError::XmlError`] if `svg` is not well-formed XML or exceeds
+/// the node limit, and [`SvgError::Unsupported`] if the root element is not
+/// `<svg>` or elements are nested deeper than [`MAX_NESTING_DEPTH`].
 pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
-    let doc = roxmltree::Document::parse(svg).map_err(|e| SvgError::XmlError(e.to_string()))?;
+    // `roxmltree` parses nested elements recursively, so the nesting depth
+    // has to be bounded before handing it the text.
+    if exceeds_nesting_limit(svg, MAX_NESTING_DEPTH + 1) {
+        return Err(nesting_error());
+    }
+
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: MAX_XML_NODES,
+    };
+    let doc = roxmltree::Document::parse_with_options(svg, options)
+        .map_err(|e| SvgError::XmlError(e.to_string()))?;
 
     let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err(SvgError::Unsupported(format!(
+            "root element is <{}>, expected <svg>",
+            root.tag_name().name()
+        )));
+    }
     let mut dom = SvgDom::new();
 
     // Parse the root <svg> element's own attributes.
-    dom.width = parse_length(root.attribute("width").unwrap_or("100"));
-    dom.height = parse_length(root.attribute("height").unwrap_or("100"));
     if let Some(vb) = root.attribute("viewBox") {
         dom.view_box = parse_viewbox(vb);
     }
+    let usable_view_box = dom
+        .view_box
+        .filter(|vb| vb.width() > 0.0 && vb.height() > 0.0);
+    let width_attr = root.attribute("width");
+    let height_attr = root.attribute("height");
+    dom.width = root_dimension(width_attr, usable_view_box.map(|vb| vb.width()));
+    dom.height = root_dimension(height_attr, usable_view_box.map(|vb| vb.height()));
     if let Some(par) = root.attribute("preserveAspectRatio") {
         dom.preserve_aspect_ratio = parse_preserve_aspect_ratio(par);
     }
@@ -77,14 +112,183 @@ pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
     let mut root_node = SvgNode::new(SvgNodeKind::Svg);
     apply_common_attrs(&mut root_node, &attrs_of(root));
 
+    // Remember percentage root dimensions (internal `__` attributes are not
+    // exported as-is) so the renderer and exporter can honour them.
+    for (key, attr) in [
+        (ROOT_WIDTH_PERCENT_ATTR, width_attr),
+        (ROOT_HEIGHT_PERCENT_ATTR, height_attr),
+    ] {
+        if let Some(value) = attr.map(str::trim).filter(|v| v.ends_with('%')) {
+            root_node
+                .attributes
+                .insert(key.to_string(), value.to_string());
+        }
+    }
+
     for child in root.children() {
-        if let Some(node) = build_node(child, &mut dom.stylesheet, lctx)? {
+        if let Some(node) = build_node(child, &mut dom.stylesheet, lctx, 1)? {
             root_node.add_child(node);
         }
     }
 
     dom.root = root_node;
     Ok(dom)
+}
+
+/// Maximum number of XML nodes (elements, text, comments, …) accepted by
+/// [`parse_svg`].
+pub const MAX_XML_NODES: u32 = 1_000_000;
+
+/// Maximum number of element start tags allowed inside entity values of a
+/// DOCTYPE's internal subset. Entity values are parsed as content when
+/// referenced, so markup hidden there adds to the element nesting.
+const MAX_DTD_MARKUP: usize = 32;
+
+fn nesting_error() -> SvgError {
+    SvgError::Unsupported(format!(
+        "elements nested deeper than {MAX_NESTING_DEPTH} levels"
+    ))
+}
+
+/// Byte offset of the first occurrence of `pat` in `bytes` at or after
+/// `from`.
+fn find_bytes(bytes: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|p| p + from)
+}
+
+/// Cheap pre-scan of raw XML text: `true` if elements are nested deeper
+/// than `limit` (the root element is depth 1), if a DOCTYPE hides more than
+/// [`MAX_DTD_MARKUP`] start tags in entity values, or if a DOCTYPE is
+/// unterminated.
+///
+/// This does not validate the document (the XML parser does that); it only
+/// tokenizes enough — comments, CDATA, processing instructions, quoted
+/// attribute values — to count open elements the way the parser will.
+fn exceeds_nesting_limit(xml: &str, limit: usize) -> bool {
+    let b = xml.as_bytes();
+    let len = b.len();
+    let mut depth = 0usize;
+    let mut dtd_markup = 0usize;
+    let mut i = 0usize;
+
+    while let Some(lt) = find_bytes(b, i, b"<") {
+        let rest = &b[lt..];
+        if rest.starts_with(b"<!--") {
+            i = find_bytes(b, lt + 4, b"-->").map_or(len, |p| p + 3);
+        } else if rest.starts_with(b"<![CDATA[") {
+            i = find_bytes(b, lt + 9, b"]]>").map_or(len, |p| p + 3);
+        } else if rest.starts_with(b"<?") {
+            i = find_bytes(b, lt + 2, b"?>").map_or(len, |p| p + 2);
+        } else if rest.starts_with(b"<!") {
+            // DOCTYPE: runs to the `>` outside quotes and outside the
+            // `[...]` internal subset.
+            let mut j = lt + 2;
+            let mut brackets = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut closed = false;
+            while j < len {
+                let c = b[j];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    } else if c == b'<'
+                        && b.get(j + 1)
+                            .is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, b'_' | b':'))
+                    {
+                        dtd_markup += 1;
+                        if dtd_markup > MAX_DTD_MARKUP {
+                            return true;
+                        }
+                    }
+                } else if b[j..].starts_with(b"<!--") {
+                    j = find_bytes(b, j + 4, b"-->").map_or(len, |p| p + 3);
+                    continue;
+                } else {
+                    match c {
+                        b'"' | b'\'' => quote = Some(c),
+                        b'[' => brackets += 1,
+                        b']' => brackets = brackets.saturating_sub(1),
+                        b'>' if brackets == 0 => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if !closed {
+                return true;
+            }
+            i = j + 1;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i = find_bytes(b, lt + 2, b">").map_or(len, |p| p + 1);
+        } else {
+            // Start tag: runs to the first `>` outside a quoted value.
+            let mut j = lt + 1;
+            let mut quote: Option<u8> = None;
+            let mut end = None;
+            while j < len {
+                let c = b[j];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let Some(end) = end else {
+                // Unterminated tag: the XML parser stops here too.
+                break;
+            };
+            if b[end - 1] != b'/' {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            i = end + 1;
+        }
+    }
+    false
+}
+
+/// Internal root-node attribute holding a percentage root `width` verbatim.
+pub(crate) const ROOT_WIDTH_PERCENT_ATTR: &str = "__width";
+/// Internal root-node attribute holding a percentage root `height` verbatim.
+pub(crate) const ROOT_HEIGHT_PERCENT_ATTR: &str = "__height";
+
+/// Resolve a root `width`/`height` attribute. Absent → 100 (the historical
+/// default); a percentage resolves against the viewBox dimension when there
+/// is one, else against that same 100-unit default.
+fn root_dimension(attr: Option<&str>, view_box_dim: Option<Scalar>) -> Scalar {
+    const DEFAULT: Scalar = 100.0;
+    let Some(value) = attr else {
+        return DEFAULT;
+    };
+    value.trim().strip_suffix('%').map_or_else(
+        || parse_length(value),
+        |pct| {
+            let fraction = pct
+                .trim()
+                .parse::<Scalar>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                / 100.0;
+            fraction * view_box_dim.unwrap_or(DEFAULT)
+        },
+    )
 }
 
 /// Collect all attributes of a roxmltree node into a `HashMap`.
@@ -146,9 +350,13 @@ fn build_node(
     xml_node: roxmltree::Node,
     stylesheet: &mut Stylesheet,
     lctx: LengthContext,
+    depth: usize,
 ) -> Result<Option<SvgNode>, SvgError> {
     if !xml_node.is_element() {
         return Ok(None);
+    }
+    if depth > MAX_NESTING_DEPTH {
+        return Err(nesting_error());
     }
 
     let tag = xml_node.tag_name().name();
@@ -190,14 +398,34 @@ fn build_node(
     let mut node = match tag {
         "svg" => SvgNode::new(SvgNodeKind::Svg),
         "g" => SvgNode::new(SvgNodeKind::Group),
-        "rect" => SvgNode::new(SvgNodeKind::Rect(SvgRect {
-            x: hlen("x", "0"),
-            y: vlen("y", "0"),
-            width: hlen("width", "0"),
-            height: vlen("height", "0"),
-            rx: hlen("rx", "0"),
-            ry: vlen("ry", "0"),
-        })),
+        "rect" => {
+            // `rx`/`ry` auto-resolution (SVG 1.1 §9.2): when only one is
+            // specified the other takes the same value. Negative values are
+            // an error and treated as unspecified.
+            let radius = |k: &str, t: LengthType| {
+                attrs
+                    .get(k)
+                    .filter(|v| v.trim() != "auto")
+                    .map(|v| lctx.resolve(v, t))
+                    .filter(|v| *v >= 0.0)
+            };
+            let (rx, ry) = match (
+                radius("rx", LengthType::Horizontal),
+                radius("ry", LengthType::Vertical),
+            ) {
+                (Some(rx), None) => (rx, rx),
+                (None, Some(ry)) => (ry, ry),
+                (rx, ry) => (rx.unwrap_or(0.0), ry.unwrap_or(0.0)),
+            };
+            SvgNode::new(SvgNodeKind::Rect(SvgRect {
+                x: hlen("x", "0"),
+                y: vlen("y", "0"),
+                width: hlen("width", "0"),
+                height: vlen("height", "0"),
+                rx,
+                ry,
+            }))
+        }
         "circle" => SvgNode::new(SvgNodeKind::Circle(SvgCircle {
             cx: hlen("cx", "0"),
             cy: vlen("cy", "0"),
@@ -229,7 +457,15 @@ fn build_node(
             SvgNode::new(SvgNodeKind::Path(Box::new(path)))
         }
         "text" => {
-            let content = collect_text(xml_node);
+            // Default XML whitespace handling: collapse runs of whitespace
+            // (including the newlines/indentation of pretty-printed source)
+            // to single spaces and trim, unless `xml:space="preserve"`.
+            let raw = collect_text(xml_node);
+            let content = if attrs.get("xml:space").is_some_and(|v| v == "preserve") {
+                raw
+            } else {
+                raw.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
             SvgNode::new(SvgNodeKind::Text(SvgText {
                 x: hlen("x", "0"),
                 y: vlen("y", "0"),
@@ -267,14 +503,18 @@ fn build_node(
             SvgNode::new(SvgNodeKind::ClipPath(id))
         }
         "linearGradient" => {
+            let units = parse_gradient_units(attrs.get("gradientUnits").map(String::as_str));
+            let glen = |k: &str, dflt: &str, t: LengthType| {
+                gradient_length(attrs.get(k).map_or(dflt, String::as_str), units, lctx, t)
+            };
             let gradient = SvgLinearGradient {
-                x1: parse_length(attrs.get("x1").map_or("0", String::as_str)),
-                y1: parse_length(attrs.get("y1").map_or("0", String::as_str)),
-                x2: parse_length(attrs.get("x2").map_or("100%", String::as_str)),
-                y2: parse_length(attrs.get("y2").map_or("0", String::as_str)),
+                x1: glen("x1", "0", LengthType::Horizontal),
+                y1: glen("y1", "0", LengthType::Vertical),
+                x2: glen("x2", "100%", LengthType::Horizontal),
+                y2: glen("y2", "0", LengthType::Vertical),
                 stops: collect_stops(xml_node),
                 spread: parse_spread(attrs.get("spreadMethod").map(String::as_str)),
-                units: parse_gradient_units(attrs.get("gradientUnits").map(String::as_str)),
+                units,
                 transform: attrs
                     .get("gradientTransform")
                     .map_or(Matrix::IDENTITY, |s| parse_transform_str(s)),
@@ -282,19 +522,25 @@ fn build_node(
             SvgNode::new(SvgNodeKind::LinearGradient(gradient))
         }
         "radialGradient" => {
-            let cx = parse_length(attrs.get("cx").map_or("50%", String::as_str));
-            let cy = parse_length(attrs.get("cy").map_or("50%", String::as_str));
-            let focal_x_str = attrs.get("fx").cloned();
-            let focal_y_str = attrs.get("fy").cloned();
+            let units = parse_gradient_units(attrs.get("gradientUnits").map(String::as_str));
+            let glen = |k: &str, dflt: &str, t: LengthType| {
+                gradient_length(attrs.get(k).map_or(dflt, String::as_str), units, lctx, t)
+            };
+            let cx = glen("cx", "50%", LengthType::Horizontal);
+            let cy = glen("cy", "50%", LengthType::Vertical);
             let gradient = SvgRadialGradient {
                 cx,
                 cy,
-                r: parse_length(attrs.get("r").map_or("50%", String::as_str)),
-                fx: focal_x_str.map_or(cx, |s| parse_length(&s)),
-                fy: focal_y_str.map_or(cy, |s| parse_length(&s)),
+                r: glen("r", "50%", LengthType::Other),
+                fx: attrs.get("fx").map_or(cx, |s| {
+                    gradient_length(s, units, lctx, LengthType::Horizontal)
+                }),
+                fy: attrs.get("fy").map_or(cy, |s| {
+                    gradient_length(s, units, lctx, LengthType::Vertical)
+                }),
                 stops: collect_stops(xml_node),
                 spread: parse_spread(attrs.get("spreadMethod").map(String::as_str)),
-                units: parse_gradient_units(attrs.get("gradientUnits").map(String::as_str)),
+                units,
                 transform: attrs
                     .get("gradientTransform")
                     .map_or(Matrix::IDENTITY, |s| parse_transform_str(s)),
@@ -329,7 +575,7 @@ fn build_node(
 
     // Recurse into children.
     for child in xml_node.children() {
-        if let Some(child_node) = build_node(child, stylesheet, lctx)? {
+        if let Some(child_node) = build_node(child, stylesheet, lctx, depth + 1)? {
             node.add_child(child_node);
         }
     }
@@ -360,8 +606,10 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         node.stroke = parse_paint(stroke);
     }
 
-    if let Some(sw) = attrs.get("stroke-width") {
-        node.stroke_width = Some(parse_length(sw));
+    // An unparseable value (including `inherit`) leaves the property unset
+    // so it flows from the parent.
+    if let Some(sw) = attrs.get("stroke-width").and_then(|v| try_parse_length(v)) {
+        node.stroke_width = Some(sw);
     }
 
     if let Some(color) = attrs.get("color") {
@@ -380,18 +628,15 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         node.stroke_opacity = parse_opacity(so);
     }
 
-    if let Some(opacity) = attrs.get("opacity") {
-        node.opacity = parse_opacity(opacity).unwrap_or(1.0);
+    if let Some(opacity) = attrs.get("opacity").and_then(|v| parse_opacity(v)) {
+        node.opacity = opacity;
     }
 
-    if let Some(visibility) = attrs.get("visibility") {
-        node.visible = visibility != "hidden";
-    }
-
+    // `SvgNode::visible` models `display` (not inherited; `none` removes the
+    // whole subtree). The inherited `visibility` property is preserved in
+    // `attributes` below and resolved by the renderer.
     if let Some(display) = attrs.get("display") {
-        if display == "none" {
-            node.visible = false;
-        }
+        node.visible = display.trim() != "none";
     }
 
     // Preserve `style="..."` so css::apply_stylesheet can reapply inline
@@ -411,6 +656,7 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         "stroke-dashoffset",
         "fill-rule",
         "clip-path",
+        "visibility",
     ] {
         if let Some(v) = attrs.get(key) {
             node.attributes.insert(key.to_string(), v.clone());
@@ -446,11 +692,20 @@ fn collect_stops(gradient: roxmltree::Node) -> Vec<GradientStop> {
     stops
 }
 
+/// Resolve a gradient coordinate. `objectBoundingBox` coordinates are
+/// fractions of the bounding box (a percentage is that fraction);
+/// `userSpaceOnUse` coordinates are user-space lengths whose percentages
+/// resolve against the viewport.
+fn gradient_length(s: &str, units: GradientUnits, lctx: LengthContext, t: LengthType) -> Scalar {
+    match units {
+        GradientUnits::ObjectBoundingBox => parse_length(s),
+        GradientUnits::UserSpaceOnUse => lctx.resolve(s, t),
+    }
+}
+
 fn resolve_stop_style(attrs: &HashMap<String, String>) -> (Option<Color>, Option<Scalar>) {
     let mut color = attrs.get("stop-color").and_then(|s| parse_color(s));
-    let mut opacity = attrs
-        .get("stop-opacity")
-        .and_then(|s| s.parse::<Scalar>().ok());
+    let mut opacity = attrs.get("stop-opacity").and_then(|s| parse_opacity(s));
 
     if let Some(style) = attrs.get("style") {
         for decl in style.split(';') {
@@ -458,12 +713,14 @@ fn resolve_stop_style(attrs: &HashMap<String, String>) -> (Option<Color>, Option
             if let Some((prop, val)) = decl.split_once(':') {
                 let prop = prop.trim();
                 let val = val.trim();
+                // Style declarations override presentation attributes;
+                // an unparseable value keeps the attribute's.
                 match prop {
-                    "stop-color" if color.is_none() => {
-                        color = parse_color(val);
+                    "stop-color" => {
+                        color = parse_color(val).or(color);
                     }
-                    "stop-opacity" if opacity.is_none() => {
-                        opacity = val.parse().ok();
+                    "stop-opacity" => {
+                        opacity = parse_opacity(val).or(opacity);
                     }
                     _ => {}
                 }
@@ -501,6 +758,13 @@ fn parse_gradient_units(s: Option<&str>) -> GradientUnits {
 /// 96dpi.
 #[must_use]
 pub fn parse_length(s: &str) -> Scalar {
+    try_parse_length(s).unwrap_or(0.0)
+}
+
+/// Fallible form of [`parse_length`]: `None` for empty, unparseable or
+/// non-finite input (Rust's float parser accepts `NaN`/`inf`, which are not
+/// SVG numbers).
+pub(crate) fn try_parse_length(s: &str) -> Option<Scalar> {
     // Strip optional trailing unit; anything else is treated as a plain
     // number in user units. Ordered longest-first so that `1rem` matches
     // `rem` before falling through to `em`.
@@ -508,20 +772,22 @@ pub fn parse_length(s: &str) -> Scalar {
         "vmin", "vmax", "rem", "px", "pt", "pc", "em", "ex", "ch", "vw", "vh", "cm", "mm", "in",
     ];
 
+    let finite = |v: Scalar| v.is_finite().then_some(v);
+
     let s = s.trim();
     if s.is_empty() {
-        return 0.0;
+        return None;
     }
 
     // Percentage is a different beast: return as a fraction in [0,1].
     if let Some(stripped) = s.strip_suffix('%') {
-        return stripped.parse::<Scalar>().unwrap_or(0.0) / 100.0;
+        return finite(stripped.trim().parse::<Scalar>().ok()? / 100.0);
     }
 
     for unit in UNITS {
         if let Some(num) = s.strip_suffix(unit) {
-            let n: Scalar = num.parse().unwrap_or(0.0);
-            return match *unit {
+            let n: Scalar = num.trim().parse().ok()?;
+            return finite(match *unit {
                 "pt" => n * 96.0 / 72.0,
                 "pc" | "em" | "rem" => n * 16.0, // 1pc = 12pt = 16px
                 "ex" | "ch" => n * 8.0,          // rough x-height/0-character-width approximation
@@ -530,22 +796,25 @@ pub fn parse_length(s: &str) -> Scalar {
                 "mm" => n * 96.0 / 25.4,
                 "in" => n * 96.0,
                 _ => n, // "px" and unrecognized units pass through as-is
-            };
+            });
         }
     }
 
-    s.parse().unwrap_or(0.0)
+    finite(s.parse().ok()?)
 }
 
 /// Parse an `<opacity-value>` (CSS Color 3 §3.2): a number or a percentage,
-/// clamped to `[0, 1]`. Returns `None` for unparseable input.
-fn parse_opacity(s: &str) -> Option<Scalar> {
+/// clamped to `[0, 1]`. Returns `None` for unparseable or NaN input.
+pub(crate) fn parse_opacity(s: &str) -> Option<Scalar> {
     let s = s.trim();
     let v = if let Some(pct) = s.strip_suffix('%') {
         pct.trim().parse::<Scalar>().ok()? / 100.0
     } else {
         s.parse::<Scalar>().ok()?
     };
+    if v.is_nan() {
+        return None;
+    }
     Some(v.clamp(0.0, 1.0))
 }
 
@@ -588,7 +857,13 @@ impl LengthContext {
     pub(crate) fn resolve(self, s: &str, t: LengthType) -> Scalar {
         let s = s.trim();
         if let Some(stripped) = s.strip_suffix('%') {
-            let pct = stripped.trim().parse::<Scalar>().unwrap_or(0.0) / 100.0;
+            let pct = stripped
+                .trim()
+                .parse::<Scalar>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                / 100.0;
             return pct * self.size_for_type(t);
         }
         parse_length(s)
@@ -628,37 +903,77 @@ fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
     }
 }
 
-/// Parse a viewBox attribute.
-fn parse_viewbox(s: &str) -> Option<Rect> {
-    let parts: Vec<Scalar> = s
-        .split_whitespace()
-        .flat_map(|p| p.split(','))
-        .filter_map(|p| p.parse().ok())
-        .collect();
+/// Scan a list of SVG numbers separated by whitespace and/or commas.
+///
+/// Follows the SVG number grammar, so adjacent numbers need no separator
+/// when unambiguous (`10-5` is `10`, `-5`; `.5.5` is `.5`, `.5`). Bytes that
+/// cannot start a number are skipped. Values that overflow `f32` are
+/// returned as infinities for the caller to reject.
+fn parse_number_list(s: &str) -> Vec<Scalar> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let start = i;
+        if matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut digits = 0usize;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+        if i < len && bytes[i] == b'.' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            // Not a number here; skip one byte and rescan.
+            i = start + 1;
+            continue;
+        }
+        if i < len && matches!(bytes[i], b'e' | b'E') {
+            let mut j = i + 1;
+            if j < len && matches!(bytes[j], b'+' | b'-') {
+                j += 1;
+            }
+            if j < len && bytes[j].is_ascii_digit() {
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        // `start..i` spans ASCII bytes only, so both are char boundaries.
+        if let Ok(v) = s[start..i].parse::<Scalar>() {
+            out.push(v);
+        }
+    }
+    out
+}
 
-    if parts.len() == 4 {
+/// Parse a viewBox attribute. Returns `None` unless it is exactly four
+/// finite numbers.
+fn parse_viewbox(s: &str) -> Option<Rect> {
+    let parts = parse_number_list(s);
+    if parts.len() == 4 && parts.iter().all(|v| v.is_finite()) {
         Some(Rect::from_xywh(parts[0], parts[1], parts[2], parts[3]))
     } else {
         None
     }
 }
 
-/// Parse points attribute (for polyline/polygon).
+/// Parse points attribute (for polyline/polygon). Non-finite coordinates
+/// are an error; the list is truncated at the first one.
 fn parse_points(s: &str) -> Vec<Point> {
-    let nums: Vec<Scalar> = s
-        .split_whitespace()
-        .flat_map(|p| p.split(','))
-        .filter_map(|p| p.parse().ok())
-        .collect();
-
-    nums.chunks(2)
-        .filter_map(|c| {
-            if c.len() == 2 {
-                Some(Point::new(c[0], c[1]))
-            } else {
-                None
-            }
-        })
+    let nums = parse_number_list(s);
+    nums.chunks_exact(2)
+        .take_while(|c| c[0].is_finite() && c[1].is_finite())
+        .map(|c| Point::new(c[0], c[1]))
         .collect()
 }
 
@@ -711,85 +1026,87 @@ pub(crate) fn parse_color(s: &str) -> Option<Color> {
 
 /// Parse a transform string (public for CSS module).
 ///
-/// # Panics
-///
-/// Never panics in practice: the internal `unwrap()` only fires on a
-/// character just confirmed present via `peek()`.
+/// Accepts the SVG transform-list grammar: whitespace is allowed between a
+/// function name and its parenthesis, and arguments may be separated by
+/// whitespace, commas, or nothing where unambiguous (`translate(10-5)`).
+/// A function with non-finite arguments or an unknown name contributes the
+/// identity.
 #[must_use]
 pub fn parse_transform_str(s: &str) -> Matrix {
     let mut result = Matrix::IDENTITY;
-    let s = s.trim();
+    let mut rest = s;
 
-    let mut chars = s.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c.is_alphabetic() {
-            let mut name = String::from(c);
-            while let Some(&ch) = chars.peek() {
-                if ch == '(' {
-                    break;
-                }
-                name.push(chars.next().unwrap());
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let name_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        if name_len == 0 {
+            // Skip one character of garbage (or stop at the end).
+            let mut chars = rest.chars();
+            if chars.next().is_none() {
+                break;
             }
+            rest = chars.as_str();
+            continue;
+        }
+        let name = &rest[..name_len];
+        rest = rest[name_len..].trim_start();
+        let Some(after_paren) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let (args, tail) = after_paren.find(')').map_or((after_paren, ""), |i| {
+            (&after_paren[..i], &after_paren[i + 1..])
+        });
+        rest = tail;
 
-            if chars.peek() == Some(&'(') {
-                chars.next();
+        let nums = parse_number_list(args);
+        if nums.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+
+        let transform = match name {
+            "translate" => {
+                let dx = nums.first().copied().unwrap_or(0.0);
+                let dy = nums.get(1).copied().unwrap_or(0.0);
+                Matrix::translate(dx, dy)
             }
-
-            let mut args = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch == ')' {
-                    chars.next();
-                    break;
-                }
-                args.push(chars.next().unwrap());
+            "scale" => {
+                let sx = nums.first().copied().unwrap_or(1.0);
+                let sy = nums.get(1).copied().unwrap_or(sx);
+                Matrix::scale(sx, sy)
             }
+            "rotate" => {
+                let angle = nums.first().copied().unwrap_or(0.0);
+                let radians = angle.to_radians();
+                if nums.len() >= 3 {
+                    let cx = nums[1];
+                    let cy = nums[2];
+                    Matrix::translate(cx, cy)
+                        .concat(&Matrix::rotate(radians))
+                        .concat(&Matrix::translate(-cx, -cy))
+                } else {
+                    Matrix::rotate(radians)
+                }
+            }
+            "skewX" => {
+                let angle = nums.first().copied().unwrap_or(0.0);
+                Matrix::skew(angle.to_radians().tan(), 0.0)
+            }
+            "skewY" => {
+                let angle = nums.first().copied().unwrap_or(0.0);
+                Matrix::skew(0.0, angle.to_radians().tan())
+            }
+            "matrix" if nums.len() >= 6 => Matrix {
+                values: [
+                    nums[0], nums[2], nums[4], nums[1], nums[3], nums[5], 0.0, 0.0, 1.0,
+                ],
+            },
+            _ => Matrix::IDENTITY,
+        };
 
-            let nums: Vec<Scalar> = args
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter_map(|p| p.parse().ok())
-                .collect();
-
-            let transform = match name.as_str() {
-                "translate" => {
-                    let dx = nums.first().copied().unwrap_or(0.0);
-                    let dy = nums.get(1).copied().unwrap_or(0.0);
-                    Matrix::translate(dx, dy)
-                }
-                "scale" => {
-                    let sx = nums.first().copied().unwrap_or(1.0);
-                    let sy = nums.get(1).copied().unwrap_or(sx);
-                    Matrix::scale(sx, sy)
-                }
-                "rotate" => {
-                    let angle = nums.first().copied().unwrap_or(0.0);
-                    let radians = angle.to_radians();
-                    if nums.len() >= 3 {
-                        let cx = nums[1];
-                        let cy = nums[2];
-                        Matrix::translate(cx, cy)
-                            .concat(&Matrix::rotate(radians))
-                            .concat(&Matrix::translate(-cx, -cy))
-                    } else {
-                        Matrix::rotate(radians)
-                    }
-                }
-                "skewX" => {
-                    let angle = nums.first().copied().unwrap_or(0.0);
-                    Matrix::skew(angle.to_radians().tan(), 0.0)
-                }
-                "skewY" => {
-                    let angle = nums.first().copied().unwrap_or(0.0);
-                    Matrix::skew(0.0, angle.to_radians().tan())
-                }
-                "matrix" if nums.len() >= 6 => Matrix {
-                    values: [
-                        nums[0], nums[2], nums[4], nums[1], nums[3], nums[5], 0.0, 0.0, 1.0,
-                    ],
-                },
-                _ => Matrix::IDENTITY,
-            };
-
+        // e.g. `skewX(90)`: a non-invertible, non-finite result is dropped.
+        if transform.values.iter().all(|v| v.is_finite()) {
             result = result.concat(&transform);
         }
     }
@@ -1159,5 +1476,281 @@ mod tests {
         } else {
             panic!("expected radial gradient");
         }
+    }
+
+    #[test]
+    fn test_doctype_accepted() {
+        let svg = r#"<?xml version="1.0"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+        let dom = parse_svg(svg).expect("SVG 1.1 DOCTYPE must parse");
+        assert_eq!(dom.root.children.len(), 1);
+    }
+
+    #[test]
+    fn test_entity_bomb_rejected() {
+        // DTDs are allowed, so entity expansion must stay bounded.
+        let svg = r#"<!DOCTYPE svg [
+<!ENTITY a "aaaaaaaaaa">
+<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+<!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+<!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+<!ENTITY f "&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;">
+<!ENTITY g "&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;">
+<!ENTITY h "&g;&g;&g;&g;&g;&g;&g;&g;&g;&g;">
+]><svg xmlns="http://www.w3.org/2000/svg"><text>&h;</text></svg>"#;
+        assert!(matches!(parse_svg(svg), Err(SvgError::XmlError(_))));
+    }
+
+    #[test]
+    fn test_non_svg_root_rejected() {
+        assert!(matches!(
+            parse_svg("<html><body>not svg</body></html>"),
+            Err(SvgError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn test_deep_nesting_rejected() {
+        let nest = |n: usize| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\">{}<rect width=\"1\" height=\"1\"/>{}</svg>",
+                "<g>".repeat(n),
+                "</g>".repeat(n)
+            )
+        };
+        // Used to overflow the stack in `build_node`.
+        assert!(matches!(
+            parse_svg(&nest(20_000)),
+            Err(SvgError::Unsupported(_))
+        ));
+        // The rect sits at depth n + 1; the limit itself is accepted.
+        assert!(parse_svg(&nest(MAX_NESTING_DEPTH - 1)).is_ok());
+        assert!(parse_svg(&nest(MAX_NESTING_DEPTH)).is_err());
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact test assertions against literals parsed from fixed SVG attributes"
+    )]
+    fn test_root_percentage_size() {
+        // No viewBox: percentage of the 100-unit default, never the raw
+        // 0..1 fraction (which made the view box 1x1).
+        let dom =
+            parse_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%"/>"#)
+                .unwrap();
+        assert_eq!(dom.width, 100.0);
+        assert_eq!(dom.height, 50.0);
+        assert_eq!(
+            dom.root
+                .attributes
+                .get(ROOT_WIDTH_PERCENT_ATTR)
+                .map(String::as_str),
+            Some("100%")
+        );
+        // With a viewBox: percentage of the viewBox size.
+        let dom = parse_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 300 200"/>"#,
+        )
+        .unwrap();
+        assert_eq!(dom.width, 300.0);
+        assert_eq!(dom.height, 200.0);
+        // Absolute sizes carry no marker.
+        let dom = parse_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#)
+            .unwrap();
+        assert!(!dom.root.attributes.contains_key(ROOT_WIDTH_PERCENT_ATTR));
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact test assertions against literals parsed from fixed SVG attributes"
+    )]
+    fn test_rect_radius_auto_resolution() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <rect width="100" height="50" rx="10"/>
+            <rect width="100" height="50" ry="7"/>
+            <rect width="100" height="50" rx="3" ry="4"/>
+            <rect width="100" height="50"/>
+        </svg>"#;
+        let dom = parse_svg(svg).unwrap();
+        let radii: Vec<(Scalar, Scalar)> = dom
+            .root
+            .children
+            .iter()
+            .map(|n| match &n.kind {
+                SvgNodeKind::Rect(r) => (r.rx, r.ry),
+                other => panic!("expected rect, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            radii,
+            vec![(10.0, 10.0), (7.0, 7.0), (3.0, 4.0), (0.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn test_user_space_gradient_percentages_resolve_against_viewport() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+          <linearGradient id="u" gradientUnits="userSpaceOnUse"/>
+          <radialGradient id="r" gradientUnits="userSpaceOnUse"/>
+          <linearGradient id="o"/>
+        </svg>"#;
+        let dom = parse_svg(svg).unwrap();
+        match &dom.root.find_by_id("u").unwrap().kind {
+            SvgNodeKind::LinearGradient(g) => {
+                // Default x2="100%" spans the viewport, not 1 user unit.
+                assert!((g.x2 - 200.0).abs() < 0.01, "x2 = {}", g.x2);
+                assert!(g.x1.abs() < 0.01);
+            }
+            other => panic!("expected linear gradient, got {other:?}"),
+        }
+        match &dom.root.find_by_id("r").unwrap().kind {
+            SvgNodeKind::RadialGradient(g) => {
+                assert!((g.cx - 100.0).abs() < 0.01, "cx = {}", g.cx);
+                assert!((g.cy - 50.0).abs() < 0.01, "cy = {}", g.cy);
+                assert!((g.fx - 100.0).abs() < 0.01, "fx = {}", g.fx);
+                assert!(g.r > 50.0, "r = {}", g.r);
+            }
+            other => panic!("expected radial gradient, got {other:?}"),
+        }
+        // objectBoundingBox keeps unit-square fractions.
+        match &dom.root.find_by_id("o").unwrap().kind {
+            SvgNodeKind::LinearGradient(g) => assert!((g.x2 - 1.0).abs() < 0.001),
+            other => panic!("expected linear gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_text_whitespace_normalized() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\">
+            <text>
+                Hello,
+                world!
+            </text>
+            <text xml:space=\"preserve\">  two  spaces  </text>
+        </svg>";
+        let dom = parse_svg(svg).unwrap();
+        let contents: Vec<&str> = dom
+            .root
+            .children
+            .iter()
+            .map(|n| match &n.kind {
+                SvgNodeKind::Text(t) => t.content.as_str(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(contents, vec!["Hello, world!", "  two  spaces  "]);
+    }
+
+    #[test]
+    fn test_transform_grammar_whitespace_and_separators() {
+        let close = |m: Matrix, tx: Scalar, ty: Scalar| {
+            (m.values[2] - tx).abs() < 0.01 && (m.values[5] - ty).abs() < 0.01
+        };
+        // Whitespace before the parenthesis.
+        assert!(close(parse_transform_str("translate (10, 20)"), 10.0, 20.0));
+        // No separator before a sign.
+        assert!(close(parse_transform_str("translate(10-5)"), 10.0, -5.0));
+        // Exponents and bare decimals.
+        assert!(close(parse_transform_str("translate(1e1.5)"), 10.0, 0.5));
+        // Lists separated by commas, or by nothing at all.
+        assert!(close(
+            parse_transform_str("translate(1,2),translate(3 4)translate(5,6)"),
+            9.0,
+            12.0
+        ));
+        // Non-finite arguments contribute the identity.
+        assert!(parse_transform_str("translate(1e99, 0)").is_identity());
+        assert!(parse_transform_str("scale(NaN)").is_identity());
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact test assertions: rejected values fall back to literal 0.0"
+    )]
+    fn test_non_finite_values_rejected() {
+        assert_eq!(parse_length("NaN"), 0.0);
+        assert_eq!(parse_length("inf"), 0.0);
+        assert_eq!(parse_length("infinitypx"), 0.0);
+        assert_eq!(parse_length("1e99"), 0.0);
+        assert!(try_parse_length("inherit").is_none());
+        assert!(parse_viewbox("0 0 NaN 10").is_none());
+        assert!(parse_viewbox("0 0 1e99 10").is_none());
+        assert!(parse_viewbox("0,0,20,10").is_some());
+        assert!(parse_opacity("NaN").is_none());
+        assert_eq!(parse_points("1,2 3-4 5").len(), 2);
+
+        let dom = parse_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="inf" height="NaN"><rect opacity="NaN" stroke-width="inherit"/></svg>"#,
+        )
+        .unwrap();
+        assert_eq!(dom.width, 0.0);
+        assert_eq!(dom.height, 0.0);
+        assert_eq!(dom.root.children[0].opacity, 1.0);
+        assert!(dom.root.children[0].stroke_width.is_none());
+    }
+
+    #[test]
+    fn test_visibility_and_display_are_separate() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <g visibility="hidden"><rect visibility="visible"/></g>
+            <g display="none" visibility="visible"/>
+        </svg>"#;
+        let dom = parse_svg(svg).unwrap();
+        let hidden = &dom.root.children[0];
+        // `visibility` is inherited and overridable, so it must not remove
+        // the subtree the way `display: none` does.
+        assert!(hidden.visible);
+        assert_eq!(
+            hidden.attributes.get("visibility").map(String::as_str),
+            Some("hidden")
+        );
+        assert!(!dom.root.children[1].visible);
+    }
+
+    #[test]
+    fn test_stop_style_overrides_attribute_and_opacity_clamped() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+            <linearGradient id="g">
+              <stop offset="0" stop-color="red" stop-opacity="5" style="stop-color: blue"/>
+              <stop offset="1" stop-color="red" stop-opacity="50%" style="stop-color: bogus"/>
+            </linearGradient>
+        </svg>"#;
+        let dom = parse_svg(svg).unwrap();
+        let SvgNodeKind::LinearGradient(g) = &dom.root.find_by_id("g").unwrap().kind else {
+            panic!("expected linear gradient");
+        };
+        assert_eq!(g.stops[0].color, Color::from_rgb(0, 0, 255));
+        assert!((g.stops[0].opacity - 1.0).abs() < 0.001);
+        assert_eq!(g.stops[1].color, Color::from_rgb(255, 0, 0));
+        assert!((g.stops[1].opacity - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_nesting_prescan_tokenizes_like_the_parser() {
+        // Comments, CDATA, PIs and quoted `>` do not open elements.
+        let doc = "<a><b/><c x='>' y=\"/>\"></c><!-- <d><d> --><![CDATA[<e><e>]]><?p <f>?></a>";
+        assert!(!exceeds_nesting_limit(doc, 2));
+        assert!(exceeds_nesting_limit(doc, 1));
+        // A DOCTYPE with an internal subset (and an apostrophe in a
+        // comment) is skipped as a unit.
+        let doc = "<!DOCTYPE svg [<!-- don't --><!ENTITY a \"x > y\">]><svg><g/></svg>";
+        assert!(!exceeds_nesting_limit(doc, 1));
+        assert!(exceeds_nesting_limit("<!DOCTYPE svg [<!ENTITY a 'x'>", 100));
+    }
+
+    #[test]
+    fn test_entity_hidden_nesting_rejected() {
+        // Markup inside an entity value is parsed (recursively) when the
+        // entity is referenced; it must not bypass the nesting limit.
+        let svg = format!(
+            "<!DOCTYPE svg [<!ENTITY deep \"{}\">]><svg xmlns=\"http://www.w3.org/2000/svg\">&deep;</svg>",
+            "<g>".repeat(20_000)
+        );
+        assert!(matches!(parse_svg(&svg), Err(SvgError::Unsupported(_))));
     }
 }

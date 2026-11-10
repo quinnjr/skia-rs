@@ -1,7 +1,7 @@
 //! SVG parsing and rendering for skia-rs.
 //!
 //! This crate provides SVG support:
-//! - SVG parsing (via custom parser)
+//! - SVG parsing (XML via `roxmltree`, with bounded nesting and node count)
 //! - SVG rendering to canvas
 //! - SVG DOM manipulation
 //! - CSS styling support

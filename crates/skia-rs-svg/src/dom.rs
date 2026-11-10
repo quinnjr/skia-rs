@@ -5,6 +5,14 @@ use skia_rs_core::{Color, Matrix, Point, Rect, Scalar};
 use skia_rs_path::Path;
 use std::collections::HashMap;
 
+/// Maximum element nesting depth.
+///
+/// Accepted by the parser and walked by the renderer and stylesheet
+/// application. Deeper documents are rejected at parse time (and deeper
+/// programmatically built subtrees are ignored) so that the recursive DOM
+/// walks cannot overflow the stack.
+pub const MAX_NESTING_DEPTH: usize = 256;
+
 /// SVG document.
 #[derive(Debug, Clone, Default)]
 pub struct SvgDom {
@@ -179,7 +187,9 @@ pub struct SvgNode {
     pub stroke_opacity: Option<Scalar>,
     /// Element/group opacity (not inherited; default `1.0`).
     pub opacity: Scalar,
-    /// Visibility.
+    /// Whether the element is displayed. `false` models `display: none`:
+    /// the element and its whole subtree are not rendered. (The inherited
+    /// `visibility` property is kept in `attributes["visibility"]`.)
     pub visible: bool,
     /// Child nodes.
     pub children: Vec<Self>,
@@ -249,6 +259,8 @@ impl SvgNode {
                 l.y1.max(l.y2),
             ),
             SvgNodeKind::Path(p) => p.bounds(),
+            SvgNodeKind::Polyline(points) | SvgNodeKind::Polygon(points) => points_bounds(points),
+            SvgNodeKind::Text(t) => text_bounds(t),
             _ => {
                 // Calculate from children
                 let mut bounds = Rect::EMPTY;
@@ -260,6 +272,43 @@ impl SvgNode {
             }
         }
     }
+}
+
+/// Bounding box of a point list (`Rect::EMPTY` when there are no points).
+fn points_bounds(points: &[Point]) -> Rect {
+    let Some(first) = points.first() else {
+        return Rect::EMPTY;
+    };
+    let mut bounds = Rect::new(first.x, first.y, first.x, first.y);
+    for p in &points[1..] {
+        bounds.left = bounds.left.min(p.x);
+        bounds.top = bounds.top.min(p.y);
+        bounds.right = bounds.right.max(p.x);
+        bounds.bottom = bounds.bottom.max(p.y);
+    }
+    bounds
+}
+
+/// Approximate bounding box of a text run: the advance width of the content
+/// (honouring `text-anchor`) by one em, positioned with the baseline at `y`
+/// and a 0.8/0.2 ascent/descent split.
+fn text_bounds(text: &SvgText) -> Rect {
+    if text.content.is_empty() {
+        return Rect::EMPTY;
+    }
+    let size = text.font_size.max(1.0);
+    let width = skia_rs_text::Font::from_size(size).measure_text(&text.content);
+    let left = match text.text_anchor {
+        TextAnchor::Start => text.x,
+        TextAnchor::Middle => text.x - width / 2.0,
+        TextAnchor::End => text.x - width,
+    };
+    Rect::new(
+        left,
+        size.mul_add(-0.8, text.y),
+        left + width,
+        size.mul_add(0.2, text.y),
+    )
 }
 
 /// SVG paint (fill or stroke).
@@ -484,5 +533,41 @@ mod tests {
 
         assert_eq!(group.children.len(), 1);
         assert!(group.find_by_id("group1").is_some());
+    }
+
+    #[test]
+    fn test_bounds_for_point_shapes_and_text() {
+        let pts = vec![
+            Point::new(10.0, 5.0),
+            Point::new(110.0, 5.0),
+            Point::new(60.0, 85.0),
+        ];
+        for kind in [
+            SvgNodeKind::Polygon(pts.clone()),
+            SvgNodeKind::Polyline(pts),
+        ] {
+            let b = SvgNode::new(kind).bounds();
+            assert!((b.left - 10.0).abs() < 0.001 && (b.top - 5.0).abs() < 0.001);
+            assert!((b.width() - 100.0).abs() < 0.001 && (b.height() - 80.0).abs() < 0.001);
+        }
+        assert!(
+            SvgNode::new(SvgNodeKind::Polygon(Vec::new()))
+                .bounds()
+                .is_empty()
+        );
+
+        let text = SvgNode::new(SvgNodeKind::Text(SvgText {
+            x: 10.0,
+            y: 50.0,
+            content: "Hi".to_string(),
+            font_family: None,
+            font_size: 20.0,
+            font_weight: 400,
+            text_anchor: TextAnchor::Start,
+        }));
+        let b = text.bounds();
+        assert!((b.height() - 20.0).abs() < 0.001, "one em tall, got {b:?}");
+        assert!(b.top < 50.0 && b.bottom > 50.0, "straddles the baseline");
+        assert!(b.width() >= 0.0);
     }
 }
