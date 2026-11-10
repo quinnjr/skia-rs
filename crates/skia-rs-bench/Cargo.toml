@@ -9,6 +9,13 @@ authors.workspace = true
 rust-version.workspace = true
 publish = false
 
+# The library's own libtest harness must not run under `cargo bench`:
+# Criterion flags such as `--noplot`, `--save-baseline` or `--profile-time`
+# are passed to every bench target, and libtest rejects them as unrecognized
+# options before any real benchmark starts.
+[lib]
+bench = false
+
 [dependencies]
 skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
@@ -65,6 +72,25 @@ path = "examples/skia_comparison.rs"
 [[example]]
 name = "memory_profile"
 path = "examples/memory_profile.rs"
+
+# The repository-root examples. The workspace root is a virtual manifest, so
+# they have to be attached to a member package to be buildable; this crate is
+# `publish = false` and already depends on everything they use, which makes
+# `cargo run --example <name>` work from the repository root.
+# Named differently from skia-rs-safe's own `basic_drawing` example so that
+# `cargo run --example basic_drawing` from the repository root stays
+# unambiguous (it runs the skia-rs-safe one).
+[[example]]
+name = "basic_drawing_crates"
+path = "../../examples/basic_drawing.rs"
+
+[[example]]
+name = "animation"
+path = "../../examples/animation.rs"
+
+[[example]]
+name = "conformance_gen"
+path = "../../examples/conformance_gen.rs"
 
 [lints]
 workspace = true

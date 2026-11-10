@@ -4,16 +4,24 @@
 //!
 //! Usage:
 //!   cargo run --example `memory_profile` -p skia-rs-bench --release
+//!
+//! The example installs [`TrackingAllocator`] as the global allocator; that is
+//! what makes the numbers in the report real.
 #![allow(
     clippy::cast_precision_loss,
     reason = "loop indices are bounded by small fixed ranges (<=1000); precision loss cannot occur in practice"
 )]
 
-use skia_rs_bench::memory::{self, MemoryProfile};
+use skia_rs_bench::memory::{self, MemoryProfile, TrackingAllocator};
 use skia_rs_canvas::Surface;
 use skia_rs_core::{Color, Point, Rect};
 use skia_rs_paint::Paint;
 use skia_rs_path::PathBuilder;
+
+// Without this the counters in `skia_rs_bench::memory` never move and every
+// row of the report reads zero.
+#[global_allocator]
+static ALLOC: TrackingAllocator = TrackingAllocator::new();
 
 fn profile_surface_allocation(profile: &mut MemoryProfile) {
     println!("Profiling surface allocation...");

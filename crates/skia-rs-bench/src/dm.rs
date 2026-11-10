@@ -15,20 +15,28 @@
 //! # Example
 //!
 //! ```ignore
-//! use skia_rs_bench::dm::{DmRunner, GmSource, PngSink};
+//! use std::sync::Arc;
+//! use skia_rs_bench::dm::{DmRunner, PngSink, StandardGms};
 //!
 //! let mut runner = DmRunner::new();
-//! runner.add_source(GmSource::all());
-//! runner.add_sink(PngSink::new("output/"));
-//! runner.run();
+//! runner.add_sources(StandardGms::all());
+//! runner.add_sink(Arc::new(PngSink::new("output/")));
+//! let report = runner.run();
+//! assert!(report.all_passed());
 //! ```
+//!
+//! A sink that returns an error (an output that cannot be written, a
+//! reference image that is missing or does not match) turns the test's
+//! outcome into [`TestOutcome::Fail`], so it shows up in
+//! [`DmReport::all_passed`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use skia_rs_canvas::Surface;
-use skia_rs_core::{Color, Point, Rect};
+use skia_rs_codec::{Image, ImageDecoder, ImageEncoder, ImageInfo, PngDecoder, PngEncoder};
+use skia_rs_core::{AlphaType, Color, ColorType, Point, Rect};
 use skia_rs_paint::Paint;
 use skia_rs_path::PathBuilder;
 
@@ -62,7 +70,9 @@ pub trait Sink: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`SinkError`] if the sink fails to process the result (e.g. I/O failure).
+    /// Returns [`SinkError`] if the sink fails to process the result (e.g. I/O
+    /// failure) or rejects it (e.g. it does not match its reference image).
+    /// The runner records the error and marks the test as failed.
     fn process(&self, result: &TestResult) -> Result<(), SinkError>;
 }
 
@@ -95,7 +105,7 @@ pub struct TestResult {
     pub outcome: TestOutcome,
     /// Render duration
     pub duration: Duration,
-    /// Output pixels (RGBA)
+    /// Output pixels (premultiplied RGBA, 4 bytes per pixel, no row padding)
     pub pixels: Option<Vec<u8>>,
     /// Output dimensions
     pub width: i32,
@@ -308,10 +318,10 @@ impl StandardGms {
                     std::f32::consts::PI * 2.0 * i as f32 / 5.0 - std::f32::consts::PI / 2.0;
                 let angle_inner = angle_outer + std::f32::consts::PI / 5.0;
 
-                let px = cx + outer * angle_outer.cos();
-                let py = cy + outer * angle_outer.sin();
-                let ix = cx + inner * angle_inner.cos();
-                let iy = cy + inner * angle_inner.sin();
+                let px = f32::mul_add(outer, angle_outer.cos(), cx);
+                let py = f32::mul_add(outer, angle_outer.sin(), cy);
+                let ix = f32::mul_add(inner, angle_inner.cos(), cx);
+                let iy = f32::mul_add(inner, angle_inner.sin(), cy);
 
                 if i == 0 {
                     builder.move_to(px, py);
@@ -518,7 +528,48 @@ impl StandardGms {
 // Built-in Sinks
 // =============================================================================
 
+/// File name used for a test result by [`PngSink`] and [`ComparisonSink`].
+fn png_file_name(result: &TestResult) -> String {
+    format!("{}_{}.png", result.source, result.renderer)
+}
+
+/// Encode a result's premultiplied RGBA pixels as a PNG file.
+fn encode_result_png(result: &TestResult, pixels: &[u8]) -> Result<Vec<u8>, SinkError> {
+    let row_bytes = usize::try_from(result.width)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or_else(|| SinkError {
+            message: format!("{}: invalid width {}", result.source, result.width),
+        })?;
+
+    let info = ImageInfo::new(
+        result.width,
+        result.height,
+        ColorType::Rgba8888,
+        AlphaType::Premul,
+    );
+    let image = Image::from_raster_data(&info, pixels, row_bytes).ok_or_else(|| SinkError {
+        message: format!(
+            "{}: {} bytes of pixel data do not describe a {}x{} RGBA image",
+            result.source,
+            pixels.len(),
+            result.width,
+            result.height
+        ),
+    })?;
+
+    PngEncoder::new()
+        .encode_bytes(&image)
+        .map_err(|e| SinkError {
+            message: format!("{}: failed to encode PNG: {e}", result.source),
+        })
+}
+
 /// PNG file output sink
+///
+/// Writes each passing result to `<output_dir>/<source>_<renderer>.png` as a
+/// real PNG. Pointing it at a [`ComparisonSink`]'s reference directory is how
+/// reference images are (re)generated.
 pub struct PngSink {
     output_dir: PathBuf,
 }
@@ -546,17 +597,17 @@ impl Sink for PngSink {
             return Ok(());
         };
 
+        let png = encode_result_png(result, pixels)?;
+
         // Create output directory
         std::fs::create_dir_all(&self.output_dir).map_err(|e| SinkError {
             message: format!("Failed to create output directory: {e}"),
         })?;
 
-        let filename = format!("{}_{}.png", result.source, result.renderer);
-        let path = self.output_dir.join(&filename);
+        let path = self.output_dir.join(png_file_name(result));
 
-        // Write PNG (simplified - would use actual PNG encoder)
-        std::fs::write(&path, pixels).map_err(|e| SinkError {
-            message: format!("Failed to write PNG: {e}"),
+        std::fs::write(&path, png).map_err(|e| SinkError {
+            message: format!("Failed to write {}: {e}", path.display()),
         })?;
 
         Ok(())
@@ -564,10 +615,32 @@ impl Sink for PngSink {
 }
 
 /// Comparison sink that compares against reference images
+///
+/// For each passing result it loads `<reference_dir>/<source>_<renderer>.png`
+/// (the layout written by [`PngSink`]) and compares it with the rendered
+/// output. A missing or undecodable reference, a size mismatch, and a
+/// difference above the tolerance are all failures: [`Sink::process`] returns
+/// an error, which the runner turns into [`TestOutcome::Fail`].
 pub struct ComparisonSink {
     reference_dir: PathBuf,
     tolerance: f32,
+    channel_threshold: u8,
     results: std::sync::Mutex<Vec<ComparisonResult>>,
+}
+
+/// How a rendered image compared with its reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonStatus {
+    /// The images match within the tolerance.
+    Match,
+    /// The images have the same size but differ by more than the tolerance.
+    Mismatch,
+    /// The images have different dimensions or pixel formats.
+    SizeMismatch,
+    /// There is no reference image for this test.
+    MissingReference,
+    /// The reference image (or the rendered output) could not be decoded.
+    Unreadable,
 }
 
 /// Result of image comparison
@@ -575,22 +648,52 @@ pub struct ComparisonSink {
 pub struct ComparisonResult {
     /// Test name
     pub name: String,
-    /// Whether images match
+    /// Outcome of the comparison
+    pub status: ComparisonStatus,
+    /// Whether images match (`status == ComparisonStatus::Match`)
     pub matches: bool,
-    /// Difference percentage (0.0 to 1.0)
+    /// Fraction of channel bytes that differ (0.0 to 1.0); 1.0 when the
+    /// images could not be compared at all
     pub difference: f32,
-    /// Number of differing pixels
+    /// Number of differing channel bytes
     pub diff_pixels: u32,
+}
+
+impl ComparisonResult {
+    const fn not_comparable(name: String, status: ComparisonStatus) -> Self {
+        Self {
+            name,
+            status,
+            matches: false,
+            difference: 1.0,
+            diff_pixels: 0,
+        }
+    }
 }
 
 impl ComparisonSink {
     /// Create a new comparison sink
+    ///
+    /// `tolerance` is the largest fraction (0.0 to 1.0) of channel bytes that
+    /// may differ from the reference before the comparison fails; `0.0`
+    /// demands an exact match. Use
+    /// [`with_channel_threshold`](Self::with_channel_threshold) to also
+    /// ignore small per-channel differences.
     pub fn new(reference_dir: impl AsRef<Path>, tolerance: f32) -> Self {
         Self {
             reference_dir: reference_dir.as_ref().to_path_buf(),
             tolerance,
+            channel_threshold: 0,
             results: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Ignore per-channel differences of at most `threshold` (0-255) when
+    /// counting differing bytes. Defaults to 0.
+    #[must_use]
+    pub const fn with_channel_threshold(mut self, threshold: u8) -> Self {
+        self.channel_threshold = threshold;
+        self
     }
 
     /// Get comparison results
@@ -602,6 +705,70 @@ impl ComparisonSink {
     pub fn results(&self) -> Vec<ComparisonResult> {
         self.results.lock().unwrap().clone()
     }
+
+    /// Compare a rendered result against its reference image.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "byte counts are bounded by benchmark image sizes; precision loss is immaterial for a reported ratio"
+    )]
+    fn compare(&self, result: &TestResult, pixels: &[u8]) -> ComparisonResult {
+        let name = format!("{}_{}", result.source, result.renderer);
+        let ref_path = self.reference_dir.join(png_file_name(result));
+
+        let Ok(reference_png) = std::fs::read(&ref_path) else {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::MissingReference);
+        };
+
+        // Round-trip the rendered pixels through the same PNG encoder and
+        // decoder as the reference, so both sides are compared in the same
+        // pixel representation.
+        let decoder = PngDecoder::new();
+        let Ok(reference) = decoder.decode_bytes(&reference_png) else {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::Unreadable);
+        };
+        let Some(actual) = encode_result_png(result, pixels)
+            .ok()
+            .and_then(|png| decoder.decode_bytes(&png).ok())
+        else {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::Unreadable);
+        };
+
+        if reference.dimensions() != actual.dimensions()
+            || reference.color_type() != actual.color_type()
+            || reference.row_bytes() != actual.row_bytes()
+        {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::SizeMismatch);
+        }
+
+        let (Some(ref_pixels), Some(actual_pixels)) =
+            (reference.peek_pixels(), actual.peek_pixels())
+        else {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::Unreadable);
+        };
+        if ref_pixels.len() != actual_pixels.len() || ref_pixels.is_empty() {
+            return ComparisonResult::not_comparable(name, ComparisonStatus::SizeMismatch);
+        }
+
+        let diff_count = ref_pixels
+            .iter()
+            .zip(actual_pixels)
+            .filter(|&(&expected, &got)| expected.abs_diff(got) > self.channel_threshold)
+            .count();
+        let diff_ratio = diff_count as f32 / ref_pixels.len() as f32;
+        let matches = diff_ratio <= self.tolerance;
+
+        ComparisonResult {
+            name,
+            status: if matches {
+                ComparisonStatus::Match
+            } else {
+                ComparisonStatus::Mismatch
+            },
+            matches,
+            difference: diff_ratio,
+            diff_pixels: u32::try_from(diff_count).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 impl Sink for ComparisonSink {
@@ -611,11 +778,8 @@ impl Sink for ComparisonSink {
 
     /// # Errors
     ///
-    /// This sink never returns an error; the signature matches [`Sink::process`].
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "pixel diff counts are bounded by benchmark image sizes; precision loss is immaterial for a reported ratio"
-    )]
+    /// Returns [`SinkError`] if the result has no reference image, cannot be
+    /// compared with it, or differs from it by more than the tolerance.
     fn process(&self, result: &TestResult) -> Result<(), SinkError> {
         if result.outcome != TestOutcome::Pass {
             return Ok(());
@@ -625,47 +789,39 @@ impl Sink for ComparisonSink {
             return Ok(());
         };
 
-        let filename = format!("{}_{}.png", result.source, result.renderer);
-        let ref_path = self.reference_dir.join(&filename);
+        let comparison = self.compare(result, pixels);
 
-        // Load reference image
-        let reference = std::fs::read(&ref_path).ok();
-
-        let threshold = u32::from(skia_rs_core::cast::f32_to_u8_sat(self.tolerance * 255.0));
-
-        let comparison = reference.map_or_else(
-            || ComparisonResult {
-                // No reference - consider it a new test
-                name: format!("{}_{}", result.source, result.renderer),
-                matches: true, // New tests pass by default
-                difference: 0.0,
-                diff_pixels: 0,
-            },
-            |ref_pixels| {
-                // Compare pixels
-                let mut diff_count = 0u32;
-                let total = pixels.len().min(ref_pixels.len());
-
-                for i in 0..total {
-                    let diff = (i32::from(pixels[i]) - i32::from(ref_pixels[i])).unsigned_abs();
-                    if diff > threshold {
-                        diff_count += 1;
-                    }
-                }
-
-                let diff_ratio = diff_count as f32 / total as f32;
-
-                ComparisonResult {
-                    name: format!("{}_{}", result.source, result.renderer),
-                    matches: diff_ratio <= self.tolerance,
-                    difference: diff_ratio,
-                    diff_pixels: diff_count,
-                }
-            },
-        );
+        let verdict = match comparison.status {
+            ComparisonStatus::Match => Ok(()),
+            ComparisonStatus::Mismatch => Err(SinkError {
+                message: format!(
+                    "{}: differs from reference ({} channel bytes, {:.4}% > {:.4}% allowed)",
+                    comparison.name,
+                    comparison.diff_pixels,
+                    comparison.difference * 100.0,
+                    self.tolerance * 100.0
+                ),
+            }),
+            ComparisonStatus::SizeMismatch => Err(SinkError {
+                message: format!("{}: size or format differs from reference", comparison.name),
+            }),
+            ComparisonStatus::MissingReference => Err(SinkError {
+                message: format!(
+                    "{}: no reference image at {}",
+                    comparison.name,
+                    self.reference_dir.join(png_file_name(result)).display()
+                ),
+            }),
+            ComparisonStatus::Unreadable => Err(SinkError {
+                message: format!(
+                    "{}: reference or output image could not be decoded",
+                    comparison.name
+                ),
+            }),
+        };
 
         self.results.lock().unwrap().push(comparison);
-        Ok(())
+        verdict
     }
 }
 
@@ -679,7 +835,6 @@ pub struct DmRunner {
     renderers: Vec<Arc<dyn Renderer>>,
     sinks: Vec<Arc<dyn Sink>>,
     filter: Option<String>,
-    parallel: bool,
 }
 
 impl Default for DmRunner {
@@ -697,7 +852,6 @@ impl DmRunner {
             renderers: vec![Arc::new(RasterRenderer::new())],
             sinks: Vec::new(),
             filter: None,
-            parallel: false,
         }
     }
 
@@ -726,11 +880,6 @@ impl DmRunner {
         self.filter = Some(filter.to_string());
     }
 
-    /// Enable parallel execution
-    pub const fn set_parallel(&mut self, parallel: bool) {
-        self.parallel = parallel;
-    }
-
     /// Run all tests
     #[must_use]
     pub fn run(&self) -> DmReport {
@@ -739,20 +888,37 @@ impl DmRunner {
 
         for source in &self.sources {
             // Apply filter
-            if let Some(filter) = &self.filter {
-                if !source.name().contains(filter) {
-                    continue;
-                }
+            if let Some(filter) = &self.filter
+                && !source.name().contains(filter)
+            {
+                continue;
             }
 
             for renderer in &self.renderers {
-                let result = Self::run_single(source.as_ref(), renderer.as_ref());
+                let mut result = Self::run_single(source.as_ref(), renderer.as_ref());
 
-                // Process through sinks
-                for sink in &self.sinks {
-                    if let Err(e) = sink.process(&result) {
-                        eprintln!("Sink {} error: {}", sink.name(), e);
+                // Process through sinks. Every sink sees the result as
+                // rendered; a sink error (unwritable output, missing or
+                // mismatching reference) then fails the test so that it
+                // reaches the report instead of only being printed.
+                let sink_errors: Vec<String> = self
+                    .sinks
+                    .iter()
+                    .filter_map(|sink| {
+                        sink.process(&result)
+                            .err()
+                            .map(|e| format!("{}: {e}", sink.name()))
+                    })
+                    .collect();
+
+                if !sink_errors.is_empty() {
+                    for error in &sink_errors {
+                        eprintln!("Sink error: {error}");
                     }
+                    if result.outcome == TestOutcome::Pass {
+                        result.outcome = TestOutcome::Fail;
+                    }
+                    result.error = Some(sink_errors.join("; "));
                 }
 
                 report.add_result(result);
@@ -894,6 +1060,138 @@ mod tests {
         assert!(report.stats.passed > 0);
     }
 
+    /// A fresh, empty scratch directory unique to one test.
+    fn scratch_dir(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("skia-rs-bench-dm-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn solid_gm(name: &str, color: Color) -> Gm {
+        Gm::new(name, 32, 32, move |surface| {
+            let mut canvas = surface.canvas();
+            canvas.clear(color);
+        })
+    }
+
+    #[test]
+    fn test_png_sink_writes_real_pngs() {
+        let dir = scratch_dir("png-sink");
+
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(StandardGms::simple_rect()));
+        runner.add_sink(Arc::new(PngSink::new(&dir)));
+        let report = runner.run();
+        assert!(report.all_passed(), "{}", report.summary());
+
+        let bytes = std::fs::read(dir.join("simple_rect_raster.png")).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG signature");
+        let image = PngDecoder::new().decode_bytes(&bytes).unwrap();
+        assert_eq!(image.dimensions(), (200, 200));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_comparison_sink_passes_against_own_output() {
+        let dir = scratch_dir("comparison-match");
+
+        let mut writer = DmRunner::new();
+        writer.add_sources(StandardGms::all());
+        writer.add_sink(Arc::new(PngSink::new(&dir)));
+        assert!(writer.run().all_passed());
+
+        let comparison = Arc::new(ComparisonSink::new(&dir, 0.0));
+        let mut runner = DmRunner::new();
+        runner.add_sources(StandardGms::all());
+        runner.add_sink(comparison.clone());
+        let report = runner.run();
+
+        assert!(report.all_passed(), "{}", report.summary());
+        let results = comparison.results();
+        assert_eq!(results.len(), StandardGms::all().len());
+        assert!(results.iter().all(|r| r.status == ComparisonStatus::Match));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_comparison_sink_fails_on_missing_reference() {
+        let dir = scratch_dir("comparison-missing");
+
+        let comparison = Arc::new(ComparisonSink::new(&dir, 1.0));
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(StandardGms::simple_rect()));
+        runner.add_sink(comparison.clone());
+        let report = runner.run();
+
+        assert!(!report.all_passed());
+        assert_eq!(report.stats.failed, 1);
+        assert_eq!(report.results[0].outcome, TestOutcome::Fail);
+        assert!(
+            report.results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("no reference image")
+        );
+        assert_eq!(
+            comparison.results()[0].status,
+            ComparisonStatus::MissingReference
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_comparison_sink_fails_on_mismatch_and_size_change() {
+        let dir = scratch_dir("comparison-mismatch");
+
+        // References: a red 32x32 image named "solid".
+        let mut writer = DmRunner::new();
+        writer.add_source(Arc::new(solid_gm("solid", Color::RED)));
+        writer.add_sink(Arc::new(PngSink::new(&dir)));
+        assert!(writer.run().all_passed());
+
+        // Same name and size, different content.
+        let comparison = Arc::new(ComparisonSink::new(&dir, 0.01));
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(solid_gm("solid", Color::BLUE)));
+        runner.add_sink(comparison.clone());
+        let report = runner.run();
+        assert!(!report.all_passed());
+        assert_eq!(comparison.results()[0].status, ComparisonStatus::Mismatch);
+        assert!(comparison.results()[0].diff_pixels > 0);
+
+        // Same name, different size: must not pass by comparing a prefix.
+        let comparison = Arc::new(ComparisonSink::new(&dir, 1.0));
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(Gm::new("solid", 16, 16, |surface| {
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::RED);
+        })));
+        runner.add_sink(comparison.clone());
+        let report = runner.run();
+        assert!(!report.all_passed());
+        assert_eq!(
+            comparison.results()[0].status,
+            ComparisonStatus::SizeMismatch
+        );
+
+        // A reference that is not a PNG at all.
+        std::fs::write(dir.join("solid_raster.png"), b"not a png").unwrap();
+        let comparison = Arc::new(ComparisonSink::new(&dir, 1.0));
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(solid_gm("solid", Color::RED)));
+        runner.add_sink(comparison.clone());
+        assert!(!runner.run().all_passed());
+        assert_eq!(comparison.results()[0].status, ComparisonStatus::Unreadable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_standard_gms() {
         let gms = StandardGms::all();
@@ -902,7 +1200,7 @@ mod tests {
         for gm in gms {
             let (w, h) = gm.size();
             assert!(w > 0 && h > 0);
-            assert!(!gm.name().is_empty());
+            assert_ne!(gm.name(), "");
         }
     }
 
@@ -915,6 +1213,6 @@ mod tests {
         gm.draw(&mut surface);
 
         let pixels = surface.pixels();
-        assert!(!pixels.is_empty());
+        assert_eq!(pixels.len(), 200 * 200 * 4);
     }
 }

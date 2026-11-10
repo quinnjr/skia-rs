@@ -1,18 +1,40 @@
 //! Conformance test image generator.
 //!
-//! Generates reference images for cross-backend conformance testing.
+//! Renders a fixed set of drawing test cases with the software (raster)
+//! backend and writes each one as `<name>.png`. Raster is the only backend
+//! this generator drives; it does not render through any GPU backend.
+//!
+//! The images are meant to be diffed between two builds (for example before
+//! and after a change), e.g. with `ImageMagick`:
+//!
+//! ```text
+//! compare -metric RMSE before/solid_rect.png after/solid_rect.png null:
+//! ```
 //!
 //! Usage:
-//!   cargo run --example conformance_gen -- --backend raster --output-dir conformance_output
+//!   cargo run --example `conformance_gen` -- --output-dir `conformance_output`
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "demo drawing code converts small, non-negative loop indices and colour channels in 0..=255 between integer and float types; the values are far inside every type's exact range"
+)]
+#![allow(
+    clippy::suboptimal_flops,
+    reason = "demo geometry is written as plain `a + b * c` so the formulas read like the maths they illustrate; fused multiply-add precision is irrelevant here"
+)]
 
 use skia_rs_canvas::Surface;
-use skia_rs_core::{Color, Point, Rect};
+use skia_rs_codec::{Image, ImageEncoder, ImageInfo, PngEncoder};
+use skia_rs_core::{AlphaType, Color, ColorType, Point, Rect};
 use skia_rs_paint::{Paint, Style};
-use skia_rs_path::PathBuilder;
+use skia_rs_path::{FillType, PathBuilder};
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 /// Test case definition.
 struct TestCase {
@@ -22,172 +44,136 @@ struct TestCase {
     draw: fn(&mut Surface),
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
+const USAGE: &str = "usage: conformance_gen [--output-dir <dir>]";
 
-    let mut backend = "raster".to_string();
-    let mut output_dir = "conformance_output".to_string();
+/// Parse the command line. Unknown arguments are errors rather than being
+/// silently ignored.
+fn parse_args(args: &[String]) -> Result<PathBuf, String> {
+    let mut output_dir = PathBuf::from("conformance_output");
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--backend" => {
-                if i + 1 < args.len() {
-                    backend = args[i + 1].clone();
-                    i += 1;
-                }
-            }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
             "--output-dir" => {
-                if i + 1 < args.len() {
-                    output_dir = args[i + 1].clone();
-                    i += 1;
-                }
+                let Some(dir) = iter.next() else {
+                    return Err("--output-dir requires a value".to_string());
+                };
+                output_dir = PathBuf::from(dir);
             }
-            _ => {}
+            "--backend" => {
+                return Err(
+                    "--backend is not supported: this generator only renders with the raster backend"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!("unknown argument '{other}'"));
+            }
         }
-        i += 1;
     }
 
-    println!("Conformance Test Generator");
-    println!("Backend: {}", backend);
-    println!("Output: {}", output_dir);
+    Ok(output_dir)
+}
 
-    // Create output directory
-    fs::create_dir_all(&output_dir).expect("Failed to create output directory");
+/// Encode a surface's pixels as a PNG file at `path`.
+fn write_png(surface: &Surface, path: &Path) -> Result<(), String> {
+    let width = surface.width();
+    let height = surface.height();
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or_else(|| format!("invalid surface width {width}"))?;
 
-    // Define test cases
-    let test_cases = vec![
-        TestCase {
-            name: "solid_rect",
-            width: 200,
-            height: 200,
-            draw: draw_solid_rect,
-        },
-        TestCase {
-            name: "stroked_rect",
-            width: 200,
-            height: 200,
-            draw: draw_stroked_rect,
-        },
-        TestCase {
-            name: "circle_fill",
-            width: 200,
-            height: 200,
-            draw: draw_circle_fill,
-        },
-        TestCase {
-            name: "circle_stroke",
-            width: 200,
-            height: 200,
-            draw: draw_circle_stroke,
-        },
-        TestCase {
-            name: "oval",
-            width: 200,
-            height: 200,
-            draw: draw_oval,
-        },
-        TestCase {
-            name: "lines",
-            width: 200,
-            height: 200,
-            draw: draw_lines,
-        },
-        TestCase {
-            name: "path_triangle",
-            width: 200,
-            height: 200,
-            draw: draw_path_triangle,
-        },
-        TestCase {
-            name: "path_star",
-            width: 200,
-            height: 200,
-            draw: draw_path_star,
-        },
-        TestCase {
-            name: "path_bezier",
-            width: 200,
-            height: 200,
-            draw: draw_path_bezier,
-        },
-        TestCase {
-            name: "overlapping_shapes",
-            width: 200,
-            height: 200,
-            draw: draw_overlapping_shapes,
-        },
-        TestCase {
-            name: "antialiased_shapes",
-            width: 200,
-            height: 200,
-            draw: draw_antialiased_shapes,
-        },
-        TestCase {
-            name: "alpha_blending",
-            width: 200,
-            height: 200,
-            draw: draw_alpha_blending,
-        },
-        TestCase {
-            name: "stroke_widths",
-            width: 200,
-            height: 200,
-            draw: draw_stroke_widths,
-        },
-        TestCase {
-            name: "nested_paths",
-            width: 200,
-            height: 200,
-            draw: draw_nested_paths,
-        },
-        TestCase {
-            name: "rounded_rect",
-            width: 200,
-            height: 200,
-            draw: draw_rounded_rect,
-        },
-    ];
+    let info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);
+    let image = Image::from_raster_data(&info, surface.pixels(), row_bytes)
+        .ok_or_else(|| "surface pixels do not match its dimensions".to_string())?;
+    let png = PngEncoder::new()
+        .encode_bytes(&image)
+        .map_err(|e| format!("failed to encode PNG: {e}"))?;
 
-    // Generate test images
+    fs::write(path, png).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn test_cases() -> Vec<TestCase> {
+    let case = |name, draw| TestCase {
+        name,
+        width: 200,
+        height: 200,
+        draw,
+    };
+
+    vec![
+        case("solid_rect", draw_solid_rect as fn(&mut Surface)),
+        case("stroked_rect", draw_stroked_rect),
+        case("circle_fill", draw_circle_fill),
+        case("circle_stroke", draw_circle_stroke),
+        case("oval", draw_oval),
+        case("lines", draw_lines),
+        case("path_triangle", draw_path_triangle),
+        case("path_star", draw_path_star),
+        case("path_bezier", draw_path_bezier),
+        case("overlapping_shapes", draw_overlapping_shapes),
+        case("antialiased_shapes", draw_antialiased_shapes),
+        case("alpha_blending", draw_alpha_blending),
+        case("stroke_widths", draw_stroke_widths),
+        case("nested_paths", draw_nested_paths),
+        case("rounded_rect", draw_rounded_rect),
+    ]
+}
+
+fn run(output_dir: &Path) -> Result<usize, String> {
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("failed to create {}: {e}", output_dir.display()))?;
+
+    let test_cases = test_cases();
+
     for test in &test_cases {
-        print!("Generating {}... ", test.name);
-
         let mut surface = Surface::new_raster_n32_premul(test.width, test.height)
-            .expect("Failed to create surface");
+            .ok_or_else(|| format!("{}: failed to create surface", test.name))?;
 
         // Clear with white
         {
-            let mut canvas = surface.raster_canvas();
+            let mut canvas = surface.canvas();
             canvas.clear(Color::WHITE);
         }
 
         // Run the draw function
         (test.draw)(&mut surface);
 
-        // Save the image
-        let output_path = Path::new(&output_dir).join(format!(
-            "{}_{}.png",
-            backend, test.name
-        ));
+        let output_path = output_dir.join(format!("{}.png", test.name));
+        write_png(&surface, &output_path).map_err(|e| format!("{}: {e}", test.name))?;
 
-        // Write raw pixels (would need PNG encoder for actual use)
-        let pixels = surface.pixels();
-        let data_path = output_path.with_extension("raw");
-        fs::write(&data_path, pixels).expect("Failed to write raw pixels");
-
-        // Also write metadata
-        let meta_path = output_path.with_extension("json");
-        let metadata = format!(
-            r#"{{"name":"{}","backend":"{}","width":{},"height":{},"format":"rgba8"}}"#,
-            test.name, backend, test.width, test.height
-        );
-        fs::write(&meta_path, metadata).expect("Failed to write metadata");
-
-        println!("done");
+        println!("Generated {}", output_path.display());
     }
 
-    println!("\nGenerated {} test images", test_cases.len());
+    Ok(test_cases.len())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    let output_dir = match parse_args(&args) {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("error: {message}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!("Conformance Test Generator (raster backend)");
+    println!("Output: {}", output_dir.display());
+
+    match run(&output_dir) {
+        Ok(count) => {
+            println!("\nGenerated {count} test images");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 // =============================================================================
@@ -195,14 +181,14 @@ fn main() {
 // =============================================================================
 
 fn draw_solid_rect(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_color32(Color::from_rgb(255, 0, 0));
     canvas.draw_rect(&Rect::from_xywh(50.0, 50.0, 100.0, 100.0), &paint);
 }
 
 fn draw_stroked_rect(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_color32(Color::from_rgb(0, 0, 255));
     paint.set_style(Style::Stroke);
@@ -211,14 +197,14 @@ fn draw_stroked_rect(surface: &mut Surface) {
 }
 
 fn draw_circle_fill(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_color32(Color::from_rgb(0, 255, 0));
     canvas.draw_circle(Point::new(100.0, 100.0), 50.0, &paint);
 }
 
 fn draw_circle_stroke(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_color32(Color::from_rgb(255, 0, 255));
     paint.set_style(Style::Stroke);
@@ -227,14 +213,14 @@ fn draw_circle_stroke(surface: &mut Surface) {
 }
 
 fn draw_oval(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_color32(Color::from_rgb(255, 128, 0));
     canvas.draw_oval(&Rect::from_xywh(30.0, 60.0, 140.0, 80.0), &paint);
 }
 
 fn draw_lines(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_style(Style::Stroke);
     paint.set_stroke_width(2.0);
@@ -248,7 +234,7 @@ fn draw_lines(surface: &mut Surface) {
 }
 
 fn draw_path_triangle(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     let mut builder = PathBuilder::new();
     builder.move_to(100.0, 30.0);
@@ -263,7 +249,7 @@ fn draw_path_triangle(surface: &mut Surface) {
 }
 
 fn draw_path_star(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     let mut builder = PathBuilder::new();
     let cx = 100.0;
@@ -296,7 +282,7 @@ fn draw_path_star(surface: &mut Surface) {
 }
 
 fn draw_path_bezier(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     let mut builder = PathBuilder::new();
     builder.move_to(20.0, 100.0);
@@ -311,7 +297,7 @@ fn draw_path_bezier(surface: &mut Surface) {
 }
 
 fn draw_overlapping_shapes(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     let mut paint = Paint::new();
 
@@ -329,7 +315,7 @@ fn draw_overlapping_shapes(surface: &mut Surface) {
 }
 
 fn draw_antialiased_shapes(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_anti_alias(true);
     paint.set_color32(Color::from_rgb(50, 100, 150));
@@ -348,7 +334,7 @@ fn draw_antialiased_shapes(surface: &mut Surface) {
 }
 
 fn draw_alpha_blending(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
 
     // Background rectangle
@@ -365,7 +351,7 @@ fn draw_alpha_blending(surface: &mut Surface) {
 }
 
 fn draw_stroke_widths(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
     let mut paint = Paint::new();
     paint.set_style(Style::Stroke);
     paint.set_color32(Color::from_rgb(0, 0, 0));
@@ -380,10 +366,11 @@ fn draw_stroke_widths(surface: &mut Surface) {
 }
 
 fn draw_nested_paths(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     // Outer rectangle with hole (using even-odd fill)
     let mut builder = PathBuilder::new();
+    builder.fill_type(FillType::EvenOdd);
     builder.add_rect(&Rect::from_xywh(20.0, 20.0, 160.0, 160.0));
     builder.add_rect(&Rect::from_xywh(60.0, 60.0, 80.0, 80.0));
 
@@ -394,7 +381,7 @@ fn draw_nested_paths(surface: &mut Surface) {
 }
 
 fn draw_rounded_rect(surface: &mut Surface) {
-    let mut canvas = surface.raster_canvas();
+    let mut canvas = surface.canvas();
 
     let mut builder = PathBuilder::new();
     builder.add_round_rect(&Rect::from_xywh(30.0, 30.0, 140.0, 140.0), 20.0, 20.0);
