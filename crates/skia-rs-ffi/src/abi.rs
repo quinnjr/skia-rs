@@ -4,18 +4,17 @@
 //! POD types with no upstream indirect/ref-counted members (points, sizes,
 //! rects, matrices, colors) are laid out identically to their upstream
 //! `Sk*` counterparts and are safe to treat as binary-interchangeable with
-//! real Skia. Types that embed pointers to non-POD upstream state (e.g.
-//! [`SkImageInfoABI`]'s `color_space` field, which stands in for an
-//! `sk_sp<SkColorSpace>`) are **not** byte-for-byte compatible with
-//! upstream Skia's internal layout — see each type's own docs for the
-//! specifics.
+//! real Skia. Image info is deliberately **not** modeled here: upstream
+//! `SkImageInfo` embeds an `sk_sp<SkColorSpace>` and has no stable public
+//! layout, so the C API uses its own [`sk_imageinfo_t`](crate::sk_imageinfo_t)
+//! (whose size [`sk_sizeof_imageinfo`] reports) and takes color/alpha types
+//! as raw integers validated on the Rust side.
 //!
 //! # Guarantees
 //!
 //! The types in this module guarantee:
 //! - Stable size/layout for the plain POD types across skia-rs minor
-//!   version bumps (verified by `size_of`/`align_of` assertions, checked
-//!   per target pointer width where a type contains a pointer field)
+//!   version bumps (verified by `size_of`/`align_of` assertions)
 //! - Compatible `extern "C"` calling conventions for all FFI functions
 //!
 //! # Usage
@@ -26,8 +25,6 @@
 //! sk_rect_t rect = { 0.0f, 0.0f, 100.0f, 100.0f };
 //! sk_matrix_t identity = SK_MATRIX_IDENTITY;
 //! ```
-
-use std::ffi::c_void;
 
 // =============================================================================
 // ABI Version Information
@@ -177,11 +174,13 @@ impl SkMatrixABI {
     }
 }
 
-/// Binary-compatible 4x4 matrix (matches SkMatrix44/SkM44 exactly)
+/// Binary-compatible 4x4 matrix: 16 floats in **column-major** order
+/// (`values[col * 4 + row]`), the same storage order as upstream `SkM44`
+/// and as [`sk_matrix44_t`](crate::sk_matrix44_t).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SkMatrix44ABI {
-    /// Row-major 4x4 matrix values.
+    /// Column-major 4x4 matrix values.
     pub values: [f32; 16],
 }
 
@@ -230,61 +229,8 @@ const _: () = assert!(std::mem::size_of::<SkColor4fABI>() == 16);
 const _: () = assert!(std::mem::align_of::<SkColor4fABI>() == 4);
 
 // =============================================================================
-// Image Info - Binary Compatible
+// Image Info
 // =============================================================================
-
-/// Binary-compatible color type (matches `SkColorType` exactly)
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SkColorTypeABI {
-    /// Unknown color type.
-    #[default]
-    Unknown = 0,
-    /// 8-bit alpha only.
-    Alpha8 = 1,
-    /// 5-6-5 RGB, 16 bits per pixel.
-    Rgb565 = 2,
-    /// 4-4-4-4 ARGB, 16 bits per pixel.
-    Argb4444 = 3,
-    /// 8-8-8-8 RGBA, 32 bits per pixel.
-    Rgba8888 = 4,
-    /// 8-8-8-8 RGB (X unused), 32 bits per pixel.
-    Rgb888x = 5,
-    /// 8-8-8-8 BGRA, 32 bits per pixel.
-    Bgra8888 = 6,
-    /// 10-10-10-2 RGBA, 32 bits per pixel.
-    Rgba1010102 = 7,
-    /// 10-10-10-2 BGRA, 32 bits per pixel.
-    Bgra1010102 = 8,
-    /// 10-10-10-x RGB, 32 bits per pixel.
-    Rgb101010x = 9,
-    /// 10-10-10-x BGR, 32 bits per pixel.
-    Bgr101010x = 10,
-    /// 8-bit grayscale.
-    Gray8 = 11,
-    /// Half-float RGBA, normalized (0.0-1.0).
-    RgbaF16Norm = 12,
-    /// Half-float RGBA, linear space.
-    RgbaF16 = 13,
-    /// Full-float RGBA.
-    RgbaF32 = 14,
-    /// 8-8 two-channel unorm.
-    R8g8Unorm = 15,
-    /// 16-bit float alpha only.
-    A16Float = 16,
-    /// 16-16 two-channel float.
-    R16g16Float = 17,
-    /// 16-bit unorm alpha only.
-    A16Unorm = 18,
-    /// 16-16 two-channel unorm.
-    R16g16Unorm = 19,
-    /// 16-16-16-16 RGBA unorm.
-    R16g16b16a16Unorm = 20,
-    /// 8-8-8-8 sRGB-encoded RGBA.
-    Srgba8888 = 21,
-    /// 8-bit single-channel unorm.
-    R8Unorm = 22,
-}
 
 /// Binary-compatible alpha type (matches `SkAlphaType` exactly)
 #[repr(i32)]
@@ -299,53 +245,6 @@ pub enum SkAlphaTypeABI {
     Premul = 2,
     /// Alpha is not premultiplied into color channels.
     Unpremul = 3,
-}
-
-/// A simplified, C-ABI-friendly stand-in for `SkImageInfo`.
-///
-/// This does **not** claim byte-for-byte binary compatibility with upstream
-/// `SkImageInfo` (`include/core/SkImageInfo.h`): real `SkImageInfo` embeds
-/// an `SkColorInfo` holding an `sk_sp<SkColorSpace>` (a ref-counted smart
-/// pointer with its own control-block layout), not a raw pointer, and its
-/// field order/packing is an implementation detail not part of Skia's
-/// public ABI contract. This struct only guarantees a *stable layout for
-/// this crate's own C API* across skia-rs releases; treat `color_space` as
-/// an opaque `SkColorSpace*` handle, not a `sk_sp` you can memcpy into
-/// upstream Skia code.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SkImageInfoABI {
-    /// Pixel width.
-    pub width: i32,
-    /// Pixel height.
-    pub height: i32,
-    /// Pixel color type.
-    pub color_type: SkColorTypeABI,
-    /// Pixel alpha type.
-    pub alpha_type: SkAlphaTypeABI,
-    /// Opaque `SkColorSpace*` handle (see struct docs); may be null.
-    pub color_space: *const c_void,
-}
-
-// Size depends on the target's pointer width (`color_space` is a raw
-// pointer): 24 bytes on 64-bit targets (4 x i32 fields + 4 bytes padding +
-// an 8-byte pointer), 20 bytes on 32-bit targets (no padding needed before
-// a 4-byte-aligned pointer field).
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<SkImageInfoABI>() == 24);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<SkImageInfoABI>() == 20);
-
-impl Default for SkImageInfoABI {
-    fn default() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            color_type: SkColorTypeABI::Unknown,
-            alpha_type: SkAlphaTypeABI::Unknown,
-            color_space: std::ptr::null(),
-        }
-    }
 }
 
 // =============================================================================
@@ -550,10 +449,12 @@ pub const extern "C" fn sk_sizeof_matrix() -> usize {
     std::mem::size_of::<SkMatrixABI>()
 }
 
-/// Get size of `SkImageInfoABI` (for runtime verification)
+/// Get size of `sk_imageinfo_t` — the image-info struct the C API actually
+/// takes (e.g. in `sk_surface_new_raster_with_info`) — for runtime
+/// verification against the client's `sizeof(sk_imageinfo_t)`.
 #[unsafe(no_mangle)]
 pub const extern "C" fn sk_sizeof_imageinfo() -> usize {
-    std::mem::size_of::<SkImageInfoABI>()
+    std::mem::size_of::<crate::sk_imageinfo_t>()
 }
 
 /// Get size of `SkColor4fABI` (for runtime verification)
@@ -592,18 +493,36 @@ mod tests {
     }
 
     #[test]
-    fn test_imageinfo_abi_size_is_pointer_width_aware() {
-        // `SkImageInfoABI::color_space` is a raw pointer, so the struct's
-        // size depends on the target's pointer width; the compile-time
-        // assert next to the type definition already enforces this per
-        // `#[cfg(target_pointer_width = ...)]`, this test just documents
-        // the expected value for the size actually compiled in.
-        let expected = if cfg!(target_pointer_width = "64") {
-            24
-        } else {
-            20
-        };
-        assert_eq!(std::mem::size_of::<SkImageInfoABI>(), expected);
+    fn test_sizeof_imageinfo_reports_the_c_api_struct() {
+        // `sk_sizeof_imageinfo` must describe `sk_imageinfo_t`, the struct
+        // declared in the C header and consumed by the C API: four 32-bit
+        // fields, no pointer, so 16 bytes on every target.
+        assert_eq!(
+            sk_sizeof_imageinfo(),
+            std::mem::size_of::<crate::sk_imageinfo_t>()
+        );
+        assert_eq!(sk_sizeof_imageinfo(), 16);
+        assert_eq!(std::mem::align_of::<crate::sk_imageinfo_t>(), 4);
+    }
+
+    #[test]
+    fn test_sizeof_helpers_match_the_c_api_structs() {
+        // The `*ABI` mirror types must stay layout-identical to the
+        // `sk_*_t` structs the exported functions actually use.
+        assert_eq!(sk_sizeof_point(), std::mem::size_of::<crate::sk_point_t>());
+        assert_eq!(sk_sizeof_rect(), std::mem::size_of::<crate::sk_rect_t>());
+        assert_eq!(
+            sk_sizeof_matrix(),
+            std::mem::size_of::<crate::sk_matrix_t>()
+        );
+        assert_eq!(
+            sk_sizeof_color4f(),
+            std::mem::size_of::<crate::sk_color4f_t>()
+        );
+        assert_eq!(
+            std::mem::size_of::<SkMatrix44ABI>(),
+            std::mem::size_of::<crate::sk_matrix44_t>()
+        );
     }
 
     #[test]

@@ -92,7 +92,7 @@ Deferred (still larger, separate efforts):
 
 The crate exposes a C ABI at two levels:
 
-1. **`abi.rs`**: ABI-stable type declarations (`SkRectABI`, `SkMatrixABI`, `SkImageInfoABI`, etc.), versioning (`sk_abi_get_version`, `sk_abi_is_compatible`), and `sk_sizeof_*` introspection helpers.
+1. **`abi.rs`**: ABI-stable type declarations (`SkRectABI`, `SkMatrixABI`, etc.), versioning (`sk_abi_get_version`, `sk_abi_is_compatible`), and `sk_sizeof_*` introspection helpers.
 2. **`lib.rs`**: Actual exported functions on `sk_surface_t`, `sk_paint_t`, `sk_path_t`, `sk_pathbuilder_t`, plus matrix helpers and a few drawing shortcuts.
 
 Both files take reasonable design choices: `RefCounted<T>` is a proper atomic-ref-counted Box that starts with `AtomicU32` at offset 0 (so the generic `sk_refcnt_*` functions can cast through `void*` safely). Panic catching is infrastructure-complete (`LAST_PANIC`, `catch_panic`, `catch_panic_void`). The public doc comment is unusually thorough about thread-safety semantics.

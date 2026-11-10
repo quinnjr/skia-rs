@@ -13,8 +13,13 @@
 //! Every exported `sk_*` function wraps its body in `catch_panic` /
 //! `catch_panic_void` so that a Rust panic can never unwind into C. If a
 //! panic is caught the function returns a default value (null pointer, zero,
-//! `false`, identity matrix, etc.) and sets a thread-visible flag readable
-//! via [`sk_last_call_panicked`].
+//! `false`, identity matrix, etc.) and sets a **per-thread** flag readable
+//! via [`sk_last_call_panicked`] (query it on the same thread that made the
+//! call).
+//!
+//! This guarantee requires the crate to be compiled with `panic = "unwind"`.
+//! Building it with `panic = "abort"` is a compile error, because every
+//! Rust panic would then kill the host process instead of being caught.
 //!
 //! # Reference Counting
 //!
@@ -50,6 +55,16 @@
 
 pub mod abi;
 
+// `catch_unwind` cannot catch anything under `panic = "abort"`, which would
+// silently turn the documented "a Rust panic never unwinds into (or aborts)
+// the C host" guarantee into a process abort. Refuse to build that way.
+#[cfg(panic = "abort")]
+compile_error!(
+    "skia-rs-ffi must be built with `panic = \"unwind\"`: its panic-catching \
+     FFI boundary (`catch_panic`) cannot work under `panic = \"abort\"`"
+);
+
+use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
@@ -61,26 +76,40 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 // Panic Catching Infrastructure
 // =============================================================================
 
-/// Global flag indicating if the last FFI call panicked.
-///
-/// The flag is read-and-clear. Callers query it via [`sk_last_call_panicked`]
-/// immediately after an FFI call to detect panic recovery.
-static LAST_PANIC: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Per-thread flag indicating that an FFI call made on this thread
+    /// panicked since the flag was last read.
+    ///
+    /// The flag is read-and-clear. Callers query it via
+    /// [`sk_last_call_panicked`] immediately after an FFI call, on the same
+    /// thread, to detect panic recovery. It is thread-local so one thread's
+    /// query can never observe (or swallow) another thread's panic.
+    static LAST_PANIC: Cell<bool> = const { Cell::new(false) };
+}
 
-/// Check if the last FFI call panicked.
+/// Record that an FFI call on the current thread panicked.
+fn note_panic() {
+    // `try_with` so a panic during thread teardown cannot itself panic.
+    let _ = LAST_PANIC.try_with(|flag| flag.set(true));
+}
+
+/// Check if an FFI call made **on the calling thread** panicked since the
+/// last time this function was called on that thread.
 ///
 /// Returns true if a panic occurred, false otherwise.
 /// Reading this flag clears it.
 #[unsafe(no_mangle)]
 pub extern "C" fn sk_last_call_panicked() -> bool {
-    LAST_PANIC.swap(false, Ordering::SeqCst)
+    LAST_PANIC
+        .try_with(|flag| flag.replace(false))
+        .unwrap_or(false)
 }
 
 /// Catch panics and return a default value if one occurs.
 #[inline]
 fn catch_panic<T: Default, F: FnOnce() -> T>(f: F) -> T {
     panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        LAST_PANIC.store(true, Ordering::SeqCst);
+        note_panic();
         T::default()
     })
 }
@@ -89,8 +118,63 @@ fn catch_panic<T: Default, F: FnOnce() -> T>(f: F) -> T {
 #[inline]
 fn catch_panic_void<F: FnOnce()>(f: F) {
     if panic::catch_unwind(AssertUnwindSafe(f)).is_err() {
-        LAST_PANIC.store(true, Ordering::SeqCst);
+        note_panic();
     }
+}
+
+// =============================================================================
+// Input validation helpers
+// =============================================================================
+
+/// Borrow `len` elements starting at `ptr` as a slice, or `None` if the
+/// pointer/length pair can be rejected up front.
+///
+/// Every caller-supplied `(pointer, count)` pair in this crate goes through
+/// this helper instead of calling [`slice::from_raw_parts`] directly, so the
+/// cheap-to-detect misuse cases fail cleanly rather than being undefined
+/// behavior at slice construction:
+///
+/// - a null `ptr` (even with `len == 0`),
+/// - a `ptr` that is not aligned for `T`,
+/// - a `len` whose byte size exceeds `isize::MAX` (e.g. `(size_t)-1` from an
+///   unchecked error return, or a negative `int` converted to `size_t`).
+///
+/// # Safety
+/// If the checks above pass, `ptr` must point to `len` consecutive,
+/// initialized `T` values that stay valid and unmodified for `'a`.
+unsafe fn checked_slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return None;
+    }
+    let max_len = isize::MAX.unsigned_abs() / std::mem::size_of::<T>().max(1);
+    if len > max_len {
+        return None;
+    }
+    Some(slice::from_raw_parts(ptr, len))
+}
+
+/// Largest pixel-buffer byte size (`width * height * 4`) the FFI will ask
+/// the raster backend to allocate.
+///
+/// The limit is `i32::MAX` bytes (just under 2 GiB), mirroring the 32-bit
+/// byte-size limit upstream Skia applies to raster allocations. Requests
+/// above it return null instead of attempting an allocation whose failure
+/// would abort the host process.
+pub const SK_MAX_PIXEL_BYTES: usize = 0x7FFF_FFFF;
+
+/// Return true if a `width` x `height` 32-bit-per-pixel raster allocation is
+/// acceptable: both dimensions strictly positive and the total byte size
+/// (computed with checked arithmetic) no larger than [`SK_MAX_PIXEL_BYTES`].
+fn pixel_dimensions_ok(width: i32, height: i32) -> bool {
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return false;
+    };
+    if w == 0 || h == 0 {
+        return false;
+    }
+    w.checked_mul(4)
+        .and_then(|row| row.checked_mul(h))
+        .is_some_and(|bytes| bytes <= SK_MAX_PIXEL_BYTES)
 }
 
 // =============================================================================
@@ -147,20 +231,41 @@ impl<T> RefCounted<T> {
 
     /// Increment the reference count.
     ///
+    /// The count saturates at `u32::MAX` instead of wrapping to 0: an object
+    /// whose count reaches `u32::MAX` becomes immortal (further `ref`/`unref`
+    /// calls leave the count untouched), trading a leak for what would
+    /// otherwise be a premature free and use-after-free.
+    ///
     /// # Safety
-    /// Pointer must be valid and non-null.
+    /// Pointer must be null or point to a live `RefCounted<T>`.
     pub unsafe fn ref_ptr(ptr: *mut Self) {
         if let Some(rc) = ptr.as_ref() {
             debug_assert_eq!(rc.tag, REFCOUNT_TAG, "sk refcount tag corrupted");
-            rc.refcnt.fetch_add(1, Ordering::Relaxed);
+            // A plain compare-exchange loop (rather than `fetch_add`) so a
+            // saturated count is left untouched instead of wrapping.
+            let mut current = rc.refcnt.load(Ordering::Relaxed);
+            while let Some(next) = current.checked_add(1) {
+                match rc.refcnt.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
         }
     }
 
     /// Decrement the reference count and free if it reaches 0.
     ///
+    /// Returns true if the object was freed. A saturated count (see
+    /// [`ref_ptr`](Self::ref_ptr)) is left untouched and never frees.
+    ///
     /// # Safety
-    /// Pointer must be valid and non-null.
-    /// Returns true if the object was freed.
+    /// Pointer must be null or point to a live `RefCounted<T>`; the caller
+    /// must own one of its references.
     pub unsafe fn unref_ptr(ptr: *mut Self) -> bool {
         if ptr.is_null() {
             return false;
@@ -168,8 +273,24 @@ impl<T> RefCounted<T> {
 
         let rc = &*ptr;
         debug_assert_eq!(rc.tag, REFCOUNT_TAG, "sk refcount tag corrupted");
-        // Use AcqRel to ensure proper synchronization
-        if rc.refcnt.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // A saturated (immortal) count is never decremented; see `ref_ptr`.
+        // AcqRel on success ensures proper synchronization with the free.
+        let mut current = rc.refcnt.load(Ordering::Acquire);
+        loop {
+            if current == u32::MAX || current == 0 {
+                return false;
+            }
+            match rc.refcnt.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        if current == 1 {
             // Last reference, drop the box
             drop(Box::from_raw(ptr));
             true
@@ -654,17 +775,25 @@ pub type sk_surface_t = RefCounted<Surface>;
 
 /// Create a new raster surface.
 ///
-/// Returns a surface with refcount of 1, or null on failure.
+/// Returns a surface with refcount of 1, or null on failure. Fails (returns
+/// null) if either dimension is not strictly positive or if
+/// `width * height * 4` exceeds [`SK_MAX_PIXEL_BYTES`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_new_raster(width: i32, height: i32) -> *mut sk_surface_t {
     catch_panic(|| {
+        if !pixel_dimensions_ok(width, height) {
+            return ptr::null_mut();
+        }
         Surface::new_raster_n32_premul(width, height).map_or(ptr::null_mut(), RefCounted::new)
     })
 }
 
 /// Create a raster surface with specific image info.
 ///
-/// Returns a surface with refcount of 1, or null on failure.
+/// Returns a surface with refcount of 1, or null on failure. Fails (returns
+/// null) if `info` is null, the color/alpha type is unknown or unsupported,
+/// either dimension is not strictly positive, or `width * height * 4`
+/// exceeds [`SK_MAX_PIXEL_BYTES`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_new_raster_with_info(
     info: *const sk_imageinfo_t,
@@ -675,6 +804,9 @@ pub unsafe extern "C" fn sk_surface_new_raster_with_info(
         }
 
         let info = &*info;
+        if !pixel_dimensions_ok(info.width, info.height) {
+            return ptr::null_mut();
+        }
         let Some(color_type) = decode_color_type(info.color_type) else {
             return ptr::null_mut();
         };
@@ -697,23 +829,14 @@ pub unsafe extern "C" fn sk_surface_ref(surface: *mut sk_surface_t) {
 
 /// Decrement the reference count of a surface.
 ///
-/// Frees the surface when the count reaches 0.
-///
-/// # Panics
-/// Panics (caught by `catch_panic_void`, see the crate-level docs) if the
-/// internal locked-surfaces mutex is poisoned by another thread panicking
-/// while holding it.
+/// Frees the surface when the count reaches 0. A canvas acquired via
+/// [`sk_surface_lock_canvas`] holds its own reference on the surface, so
+/// unref'ing the surface while a canvas is still outstanding is safe: the
+/// surface stays alive until that canvas is released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_unref(surface: *mut sk_surface_t) {
     catch_panic_void(|| {
-        if RefCounted::unref_ptr(surface) {
-            // The surface was freed — drop any stale lock entry so its
-            // address can be safely reused by a future allocation.
-            locked_surfaces()
-                .lock()
-                .unwrap()
-                .remove(&(surface as usize));
-        }
+        RefCounted::unref_ptr(surface);
     });
 }
 
@@ -743,13 +866,14 @@ pub unsafe extern "C" fn sk_surface_get_height(surface: *const sk_surface_t) -> 
 
 /// Get the pixel data from a surface (unsynchronized borrow).
 ///
-/// The bytes are always **premultiplied**, regardless of the surface's
-/// declared alpha type — the underlying buffer physically stores premul
-/// pixels, and a borrowed pointer cannot be converted in place without
-/// mutating the surface's own storage. Surfaces created with
-/// `alpha_type = Unpremul` are rejected (returns `false`); use
-/// [`sk_surface_read_pixels`] instead, which copies out and unpremultiplies
-/// as needed.
+/// The underlying buffer physically stores **premultiplied** pixels in
+/// **RGBA byte order**, regardless of the surface's declared alpha/color
+/// type, and a borrowed pointer cannot be converted in place without
+/// mutating the surface's own storage. Surfaces whose declared format does
+/// not match that physical layout — `alpha_type = Unpremul` or
+/// `color_type = BGRA_8888` — are therefore rejected (returns `false`); use
+/// [`sk_surface_read_pixels`] instead, which copies out and converts as
+/// needed.
 ///
 /// **Lifetime:** the pointer returned via `out_pixels` is only valid for as
 /// long as `surface` remains allocated AND is not mutated. Any subsequent
@@ -768,9 +892,11 @@ pub unsafe extern "C" fn sk_surface_peek_pixels(
         }
 
         if let Some(s) = RefCounted::get_ref(surface) {
-            if s.info().alpha_type == AlphaType::Unpremul {
-                // The borrowed buffer is physically premultiplied; we
-                // cannot hand back unpremultiplied bytes without copying.
+            let info = s.info();
+            if info.alpha_type == AlphaType::Unpremul || info.color_type == ColorType::Bgra8888 {
+                // The borrowed buffer is physically premultiplied RGBA; we
+                // cannot hand back unpremultiplied or BGRA-ordered bytes
+                // without copying.
                 return false;
             }
             *out_pixels = s.pixels().as_ptr();
@@ -787,10 +913,12 @@ pub unsafe extern "C" fn sk_surface_peek_pixels(
 /// Safer than [`sk_surface_peek_pixels`] — the caller owns the destination
 /// buffer and does not need to track the surface's lifetime.
 ///
-/// The bytes are converted to match the surface's declared alpha type: for
+/// The bytes are converted to match the surface's declared format: for
 /// surfaces created with `alpha_type = Unpremul`, the copied pixels are
-/// unpremultiplied before being written to `dst`; otherwise the raw
-/// premultiplied bytes are copied as-is.
+/// unpremultiplied, and for surfaces created with `color_type = BGRA_8888`
+/// the red and blue channels are swapped into BGRA byte order, before being
+/// written to `dst`; otherwise the raw premultiplied RGBA bytes are copied
+/// as-is.
 ///
 /// Returns the number of bytes written, or 0 on failure (null surface,
 /// null/undersized destination buffer).
@@ -811,10 +939,22 @@ pub unsafe extern "C" fn sk_surface_read_pixels(
         if dst_len < src.len() {
             return 0;
         }
-        ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        if s.info().alpha_type == AlphaType::Unpremul {
-            let dst_slice = slice::from_raw_parts_mut(dst, src.len());
-            skia_rs_core::unpremultiply_in_place(dst_slice);
+        let info = s.info();
+        let unpremul = info.alpha_type == AlphaType::Unpremul;
+        let bgra = info.color_type == ColorType::Bgra8888;
+        if unpremul || bgra {
+            // Convert in an owned copy so no `&mut [u8]` is ever formed over
+            // the caller's (possibly uninitialized) destination buffer.
+            let mut converted = src.to_vec();
+            if unpremul {
+                skia_rs_core::unpremultiply_in_place(&mut converted);
+            }
+            if bgra {
+                skia_rs_core::swizzle_rb_in_place(&mut converted);
+            }
+            ptr::copy_nonoverlapping(converted.as_ptr(), dst, converted.len());
+        } else {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
         }
         src.len()
     })
@@ -903,16 +1043,27 @@ pub unsafe extern "C" fn sk_paint_get_color4f(paint: *const sk_paint_t) -> sk_co
     })
 }
 
+/// Decode a raw paint style value (upstream `SkPaint::Style`: 0 = `Fill`,
+/// 1 = `Stroke`, 2 = `StrokeAndFill`). Returns `None` for any out-of-range
+/// value.
+const fn decode_paint_style(v: u32) -> Option<Style> {
+    match v {
+        0 => Some(Style::Fill),
+        1 => Some(Style::Stroke),
+        2 => Some(Style::StrokeAndFill),
+        _ => None,
+    }
+}
+
 /// Set the paint style.
+///
+/// `style` follows upstream `SkPaint::Style`: 0 = `Fill`, 1 = `Stroke`,
+/// 2 = `StrokeAndFill`. An out-of-range value is rejected: the paint's style
+/// is left unchanged (it is never silently coerced to `Fill`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_paint_set_style(paint: *mut sk_paint_t, style: u32) {
     catch_panic_void(|| {
-        if let Some(p) = RefCounted::get_mut(paint) {
-            let style = match style {
-                1 => Style::Stroke,
-                2 => Style::StrokeAndFill,
-                _ => Style::Fill,
-            };
+        if let (Some(p), Some(style)) = (RefCounted::get_mut(paint), decode_paint_style(style)) {
             p.set_style(style);
         }
     });
@@ -1134,17 +1285,29 @@ pub unsafe extern "C" fn sk_path_get_filltype(path: *const sk_path_t) -> u32 {
     })
 }
 
+/// Decode a raw fill type value (upstream `SkPathFillType`: 0 = `Winding`,
+/// 1 = `EvenOdd`, 2 = `InverseWinding`, 3 = `InverseEvenOdd`). Returns `None`
+/// for any out-of-range value.
+const fn decode_fill_type(v: u32) -> Option<FillType> {
+    match v {
+        0 => Some(FillType::Winding),
+        1 => Some(FillType::EvenOdd),
+        2 => Some(FillType::InverseWinding),
+        3 => Some(FillType::InverseEvenOdd),
+        _ => None,
+    }
+}
+
 /// Set the fill type.
+///
+/// `fill_type` follows upstream `SkPathFillType`: 0 = `Winding`,
+/// 1 = `EvenOdd`, 2 = `InverseWinding`, 3 = `InverseEvenOdd`. An out-of-range
+/// value is rejected: the path's fill type is left unchanged (it is never
+/// silently coerced to `Winding`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_path_set_filltype(path: *mut sk_path_t, fill_type: u32) {
     catch_panic_void(|| {
-        if let Some(p) = RefCounted::get_mut(path) {
-            let ft = match fill_type {
-                1 => FillType::EvenOdd,
-                2 => FillType::InverseWinding,
-                3 => FillType::InverseEvenOdd,
-                _ => FillType::Winding,
-            };
+        if let (Some(p), Some(ft)) = (RefCounted::get_mut(path), decode_fill_type(fill_type)) {
             p.set_fill_type(ft);
         }
     });
@@ -1233,9 +1396,24 @@ pub unsafe extern "C" fn sk_path_iter_delete(iter: *mut sk_path_iter_t) {
 
 /// Advance the iterator.
 ///
-/// Fills up to four points in `out_points` (caller provides at least 4
-/// slots) and the conic weight (if applicable) in `out_weight`. Returns the
-/// verb code; `SK_PATH_VERB_DONE` indicates exhaustion.
+/// Writes the verb's **own** points to `out_points` and returns the verb
+/// code; `SK_PATH_VERB_DONE` indicates exhaustion. Unlike upstream
+/// `SkPath::Iter::next`, the segment's start point (the previous verb's
+/// last point) is **not** repeated in `out_points[0]` — callers that need
+/// it must track the current point themselves:
+///
+/// | verb  | points written                              |
+/// |-------|---------------------------------------------|
+/// | MOVE  | 1: the new contour start                    |
+/// | LINE  | 1: the end point                            |
+/// | QUAD  | 2: control point, end point                 |
+/// | CONIC | 2: control point, end point (+ `out_weight`) |
+/// | CUBIC | 3: control 1, control 2, end point          |
+/// | CLOSE | 0                                           |
+///
+/// At most 3 points are ever written; `out_points` must be null (nothing
+/// is written) or have room for at least 3 (4 slots is conventional).
+/// `out_weight` may be null; it is only written for CONIC verbs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_path_iter_next(
     iter: *mut sk_path_iter_t,
@@ -1762,48 +1940,74 @@ pub unsafe extern "C" fn sk_surface_draw_line(
 /// A canvas is an explicit raster drawing context borrowed from a surface.
 /// Call [`sk_surface_lock_canvas`] to acquire one, issue draw/transform/clip
 /// calls, then release with [`sk_canvas_release`]. The canvas retains
-/// exclusive mutable access to the backing pixel buffer while locked.
+/// exclusive mutable access to the backing pixel buffer while locked, and
+/// holds its own reference on the surface so the buffer cannot be freed
+/// underneath it.
 pub struct sk_canvas_t {
-    /// Non-null while locked; dropping this box releases the borrow.
+    /// Points into `surface`'s pixel buffer; valid for the canvas's whole
+    /// lifetime because the canvas owns a reference on `surface`.
     buffer: *mut PixelBuffer,
     width: i32,
     height: i32,
     state: CanvasState,
-    /// Identity (pointer address) of the [`sk_surface_t`] this canvas was
-    /// locked from, used to release the entry in [`LOCKED_SURFACES`] on
-    /// [`sk_canvas_release`]. 0 for canvases not tied to a surface lock.
-    locked_surface: usize,
+    /// The surface this canvas was locked from. The canvas owns one
+    /// reference on it (taken in [`sk_surface_lock_canvas`], dropped in
+    /// [`sk_canvas_release`]), which keeps `buffer` alive regardless of the
+    /// order in which the caller unrefs the surface and releases the
+    /// canvas. Its address is also the key of this canvas's entry in the
+    /// locked-surfaces registry.
+    surface: *mut sk_surface_t,
 }
 
 /// Clip entry retained across the FFI canvas's transient [`Canvas<'_>`] instances.
 ///
 /// The FFI canvas rebuilds a new [`skia_rs_canvas::Canvas`] for every draw call,
 /// so any clip state must be persisted here and replayed before each draw.
+///
+/// Every entry records the canvas transform (`matrix`) that was current
+/// **when the clip call was made**. A clip is fixed in device space at that
+/// moment (upstream `SkCanvas::clipRect`/`clipPath`), so the replay must map
+/// each clip's geometry through its own recorded matrix, not through
+/// whatever the transform happens to be at draw time.
 #[derive(Clone)]
 enum ClipEntry {
     Rect {
         rect: Rect,
+        matrix: Matrix,
         op: ClipOp,
         anti_alias: bool,
     },
     Path {
         path: Box<Path>,
+        matrix: Matrix,
         op: ClipOp,
         anti_alias: bool,
     },
 }
 
+/// An offscreen layer opened by [`sk_canvas_save_layer`].
+///
+/// While its save frame is on the stack every draw is redirected into
+/// `buffer`; the matching restore composites `buffer` onto the target below
+/// (the next open layer, or the surface) using `paint`.
+struct LayerFrame {
+    /// Offscreen pixels (premultiplied RGBA), initially transparent.
+    buffer: PixelBuffer,
+    /// Device-space position of `buffer`'s pixel (0, 0).
+    origin: (i32, i32),
+    /// Paint whose alpha, blend mode and color filter are applied when the
+    /// layer is composited back. `None` means plain opaque source-over.
+    paint: Option<Paint>,
+}
+
 /// Snapshot of a [`CanvasState`] pushed by [`sk_canvas_save`] or
 /// [`sk_canvas_save_layer`].
-///
-/// `save_layer` currently records the same state as a plain `save` because
-/// the FFI canvas reconstructs its underlying [`Canvas<'_>`] between calls —
-/// there's no persistent layer to pop. Layer bounds/paint will be added
-/// here when layer composition is wired through the transient canvas.
-#[derive(Clone)]
 struct CanvasSaveFrame {
     matrix: Matrix,
     clip_len: usize,
+    /// The offscreen layer this frame opened (`sk_canvas_save_layer`), or
+    /// `None` for a plain save.
+    layer: Option<LayerFrame>,
 }
 
 struct CanvasState {
@@ -1811,52 +2015,308 @@ struct CanvasState {
     matrix: Matrix,
     stack: Vec<CanvasSaveFrame>,
     /// Cumulative clip stack; new entries are pushed on clip calls and
-    /// truncated back to [`CanvasSaveFrame::clip_len`] on restore.
+    /// truncated back to [`CanvasSaveFrame::clip_len`] on restore. Every
+    /// entry's matrix maps to **device** space (the surface), independent of
+    /// any open layer.
     clips: Vec<ClipEntry>,
 }
 
-impl sk_canvas_t {
-    unsafe fn canvas(&mut self) -> skia_rs_canvas::Canvas<'_> {
-        let buf = &mut *self.buffer;
-        skia_rs_canvas::Canvas::new_raster(buf)
+impl CanvasState {
+    /// A fresh state: identity transform, no saves, no clips.
+    const fn new() -> Self {
+        Self {
+            save_count: 0,
+            matrix: Matrix::IDENTITY,
+            stack: Vec::new(),
+            clips: Vec::new(),
+        }
     }
 
-    /// Build a fresh [`Canvas<'_>`] with the FFI state's transform and clip
-    /// stack pre-applied. All draw functions go through this to ensure the
-    /// transient canvas sees the same clip/matrix the caller has configured.
+    /// Push a save frame capturing the current matrix and clip depth, and
+    /// return the new save count.
+    fn push_frame(&mut self, layer: Option<LayerFrame>) -> usize {
+        self.stack.push(CanvasSaveFrame {
+            matrix: self.matrix,
+            clip_len: self.clips.len(),
+            layer,
+        });
+        self.save_count += 1;
+        self.save_count
+    }
+
+    /// Pop the top save frame, restoring matrix and clip, and return it.
+    /// If the frame had opened a layer (`frame.layer`), the caller must
+    /// composite it. Returns `None` (and changes nothing) when there is
+    /// nothing to pop.
+    fn pop_frame(&mut self) -> Option<CanvasSaveFrame> {
+        let frame = self.stack.pop()?;
+        self.matrix = frame.matrix;
+        self.clips.truncate(frame.clip_len);
+        self.save_count = self.save_count.saturating_sub(1);
+        Some(frame)
+    }
+}
+
+/// The matrix that maps device space into a draw target whose pixel (0, 0)
+/// sits at device position `origin`.
+fn device_to_target(origin: (i32, i32)) -> Matrix {
+    use skia_rs_core::cast::scalar_from_i32;
+    Matrix::translate(-scalar_from_i32(origin.0), -scalar_from_i32(origin.1))
+}
+
+impl sk_canvas_t {
+    /// The buffer draws currently go to, and its device-space origin: the
+    /// innermost open layer, or the surface's own buffer at (0, 0).
     ///
-    /// The clip list is cloned because `self.canvas()` takes `&mut self`
-    /// and the transient `Canvas<'_>` returned borrows the pixel buffer
-    /// exclusively. Clip-rect entries are cheap; clip-path entries clone
-    /// the `Path` (which holds `Vec<Verb>` + `Vec<Point>`) — usually small.
+    /// # Safety
+    /// `self.buffer` must point to the live pixel buffer of the locked
+    /// surface, and no other reference to it may be live.
+    unsafe fn target(&mut self) -> (&mut PixelBuffer, (i32, i32)) {
+        let base = self.buffer;
+        let top_layer = self
+            .state
+            .stack
+            .iter_mut()
+            .rev()
+            .find_map(|frame| frame.layer.as_mut());
+        match top_layer {
+            Some(layer) => (&mut layer.buffer, layer.origin),
+            None => (&mut *base, (0, 0)),
+        }
+    }
+
+    /// Build a fresh [`Canvas<'_>`] over the current draw target with the
+    /// FFI state's transform and clip stack pre-applied. All draw functions
+    /// go through this to ensure the transient canvas sees the same
+    /// clip/matrix the caller has configured.
+    ///
+    /// The clip list is cloned because the transient `Canvas<'_>` returned
+    /// borrows `self` exclusively. Clip-rect entries are cheap; clip-path
+    /// entries clone the `Path` (which holds `Vec<Verb>` + `Vec<Point>`) —
+    /// usually small.
+    ///
+    /// Each clip is replayed under the transform that was current when it
+    /// was set (stored in its [`ClipEntry`]); only afterwards is the canvas
+    /// left at the caller's current transform for the draw itself. When the
+    /// target is an offscreen layer, every matrix is additionally shifted by
+    /// the layer's device origin so device coordinates land on the right
+    /// layer pixels.
+    ///
+    /// # Safety
+    /// Same contract as [`target`](Self::target).
     unsafe fn canvas_with_state(&mut self) -> skia_rs_canvas::Canvas<'_> {
         let transform = self.state.matrix;
         let clips = self.state.clips.clone();
-        let mut c = self.canvas();
-        c.concat(&transform);
+        let (buffer, origin) = self.target();
+        let to_target = device_to_target(origin);
+        let mut c = skia_rs_canvas::Canvas::new_raster(buffer);
         for entry in &clips {
             match entry {
                 ClipEntry::Rect {
                     rect,
+                    matrix,
                     op,
                     anti_alias,
-                } => c.clip_rect(rect, *op, *anti_alias),
+                } => {
+                    c.set_matrix(&to_target.concat(matrix));
+                    c.clip_rect(rect, *op, *anti_alias);
+                }
                 ClipEntry::Path {
                     path,
+                    matrix,
                     op,
                     anti_alias,
-                } => c.clip_path(path.as_ref(), *op, *anti_alias),
+                } => {
+                    c.set_matrix(&to_target.concat(matrix));
+                    c.clip_path(path.as_ref(), *op, *anti_alias);
+                }
             }
         }
+        c.set_matrix(&to_target.concat(&transform));
         c
+    }
+
+    /// The canvas's current clip as a device-space [`ClipStack`], rebuilt
+    /// from the recorded clip entries exactly the way
+    /// [`Canvas::clip_rect`](skia_rs_canvas::Canvas::clip_rect) /
+    /// [`Canvas::clip_path`](skia_rs_canvas::Canvas::clip_path) apply them.
+    fn device_clip(&self) -> skia_rs_canvas::ClipStack {
+        use skia_rs_core::cast::scalar_from_i32;
+
+        let device = IRect::new(0, 0, self.width, self.height);
+        let mut clip = skia_rs_canvas::ClipStack::new(&Rect::from_xywh(
+            0.0,
+            0.0,
+            scalar_from_i32(self.width),
+            scalar_from_i32(self.height),
+        ));
+        for entry in &self.state.clips {
+            match entry {
+                ClipEntry::Rect {
+                    rect,
+                    matrix,
+                    op,
+                    anti_alias,
+                } => {
+                    if matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 {
+                        clip.clip_rect_with_op(&matrix.map_rect(rect), *op, &device, *anti_alias);
+                    } else {
+                        let mut builder = PathBuilder::new();
+                        builder.add_rect(rect);
+                        let mut quad = builder.build();
+                        quad.transform(matrix);
+                        clip.clip_path_with_op(&quad, &device, *op, *anti_alias);
+                    }
+                }
+                ClipEntry::Path {
+                    path,
+                    matrix,
+                    op,
+                    anti_alias,
+                } => {
+                    let mut transformed = path.as_ref().clone();
+                    transformed.transform(matrix);
+                    clip.clip_path_with_op(&transformed, &device, *op, *anti_alias);
+                }
+            }
+        }
+        clip
+    }
+
+    /// Open an offscreen layer: allocate its buffer and push a save frame
+    /// that redirects draws into it. Returns the new save count, or `None`
+    /// if the layer buffer cannot be allocated (nothing is pushed).
+    ///
+    /// `bounds` is in the current local coordinate system; the layer covers
+    /// its device-space bounding box intersected with the surface. Without
+    /// bounds the layer covers the whole surface.
+    fn push_layer(&mut self, bounds: Option<Rect>, paint: Option<Paint>) -> Option<usize> {
+        use skia_rs_core::cast::{ceil_to_i32, floor_to_i32};
+
+        let (left, top, right, bottom) = bounds.map_or((0, 0, self.width, self.height), |b| {
+            let device = self.state.matrix.map_rect(&b);
+            (
+                floor_to_i32(device.left).max(0),
+                floor_to_i32(device.top).max(0),
+                ceil_to_i32(device.right).min(self.width),
+                ceil_to_i32(device.bottom).min(self.height),
+            )
+        });
+        // An empty layer (bounds entirely off-surface, or degenerate) still
+        // needs a frame so the matching restore balances: give it a single
+        // pixel parked just outside the surface, where no draw can reach it
+        // and from where nothing can be composited back.
+        let (origin, width, height) = if right > left && bottom > top {
+            ((left, top), right - left, bottom - top)
+        } else {
+            ((self.width, self.height), 1, 1)
+        };
+        let buffer = PixelBuffer::try_new(width, height)?;
+        Some(self.state.push_frame(Some(LayerFrame {
+            buffer,
+            origin,
+            paint,
+        })))
+    }
+
+    /// Pop the top save frame; if it had opened a layer, composite that
+    /// layer onto the target below. Returns false if there was no frame.
+    ///
+    /// # Safety
+    /// Same contract as [`target`](Self::target).
+    unsafe fn pop_and_composite(&mut self) -> bool {
+        let Some(frame) = self.state.pop_frame() else {
+            return false;
+        };
+        if let Some(layer) = frame.layer {
+            self.composite_layer(&layer);
+        }
+        true
+    }
+
+    /// Composite a popped layer onto the current draw target (the next open
+    /// layer below it, or the surface).
+    ///
+    /// Mirrors the raster canvas's own layer composite: each premultiplied
+    /// layer pixel is run through the layer paint's color filter, scaled by
+    /// the paint's alpha, and blended with the paint's blend mode **through
+    /// the clip that is current after the restore** (per-pixel coverage).
+    /// An image filter on the layer paint is not applied.
+    ///
+    /// # Safety
+    /// Same contract as [`target`](Self::target).
+    unsafe fn composite_layer(&mut self, layer: &LayerFrame) {
+        let default_paint = Paint::default();
+        let paint = layer.paint.as_ref().unwrap_or(&default_paint);
+        let blend_mode = paint.blend_mode();
+        let layer_alpha = paint.alpha().clamp(0.0, 1.0);
+        let color_filter = paint.color_filter().cloned();
+        let skip_transparent =
+            color_filter.is_none() && matches!(blend_mode, BlendMode::SrcOver | BlendMode::DstOver);
+        let clip = self.device_clip();
+        let (origin_x, origin_y) = layer.origin;
+        let scale = |v: u8| skia_rs_core::cast::f32_to_u8_sat(f32::from(v) * layer_alpha);
+
+        let src = &layer.buffer;
+        let (target, (target_x, target_y)) = self.target();
+        let row_len = usize::try_from(src.width).unwrap_or(0) * 4;
+        if row_len == 0 || src.stride < row_len {
+            return;
+        }
+        for (y, row) in (0..src.height).zip(src.pixels.chunks_exact(src.stride)) {
+            let device_y = origin_y + y;
+            for (x, px) in (0..src.width).zip(row[..row_len].chunks_exact(4)) {
+                if px[3] == 0 && skip_transparent {
+                    // Fully transparent pixels contribute nothing under
+                    // over-style blends.
+                    continue;
+                }
+                let device_x = origin_x + x;
+                let coverage = clip.get_coverage(device_x, device_y);
+                if coverage == 0 {
+                    continue;
+                }
+                // Layer pixels are premultiplied RGBA.
+                let mut color = Color::from_argb(px[3], px[0], px[1], px[2]);
+                // Color filters operate on unpremultiplied color.
+                if let Some(filter) = &color_filter {
+                    let unpremul = skia_rs_core::unpremultiply_color(color);
+                    let filtered = filter.filter_color(Color4f::from_color(unpremul));
+                    let clamped = Color4f::new(
+                        filtered.r.clamp(0.0, 1.0),
+                        filtered.g.clamp(0.0, 1.0),
+                        filtered.b.clamp(0.0, 1.0),
+                        filtered.a.clamp(0.0, 1.0),
+                    );
+                    color = skia_rs_core::premultiply_color(clamped.to_color());
+                }
+                // Paint alpha scales all four premultiplied channels.
+                let color = Color::from_argb(
+                    scale(color.alpha()),
+                    scale(color.red()),
+                    scale(color.green()),
+                    scale(color.blue()),
+                );
+                target.blend_pixel_cov(
+                    device_x - target_x,
+                    device_y - target_y,
+                    color,
+                    coverage,
+                    blend_mode,
+                );
+            }
+        }
     }
 }
 
 /// Acquire a canvas borrowed from the given surface.
 ///
-/// The returned canvas is valid until [`sk_canvas_release`] is called and
-/// must not outlive `surface`. Only one canvas may be held per surface at
-/// a time — attempting to lock twice returns null. While a surface is
+/// The returned canvas is valid until [`sk_canvas_release`] is called. It
+/// holds its own reference on `surface`, so the caller may unref the
+/// surface before releasing the canvas (in any order) — the surface and its
+/// pixels stay alive until the canvas is released. Only one canvas may be
+/// held per surface at a time — attempting to lock twice returns null.
+/// While a surface is
 /// locked, the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers
 /// (which bypass the locked canvas and draw directly on the surface) are
 /// rejected (no-op) to avoid two independent mutable views of the same
@@ -1884,22 +2344,26 @@ pub unsafe extern "C" fn sk_surface_lock_canvas(surface: *mut sk_surface_t) -> *
         let width = s.width();
         let height = s.height();
         let buffer: *mut PixelBuffer = s.pixel_buffer_mut();
+        // The canvas keeps the surface (and therefore `buffer`) alive until
+        // `sk_canvas_release`, whatever order the caller unrefs things in.
+        RefCounted::ref_ptr(surface);
         Box::into_raw(Box::new(sk_canvas_t {
             buffer,
             width,
             height,
-            state: CanvasState {
-                save_count: 0,
-                matrix: Matrix::identity(),
-                stack: Vec::new(),
-                clips: Vec::new(),
-            },
-            locked_surface: key,
+            state: CanvasState::new(),
+            surface,
         }))
     })
 }
 
 /// Release a canvas acquired via [`sk_surface_lock_canvas`].
+///
+/// Any saves still open are restored first, so layers opened with
+/// [`sk_canvas_save_layer`] and never restored are composited onto the
+/// surface rather than discarded (as when an `SkCanvas` is destroyed). Then
+/// the surface is unlocked and the canvas's reference on it is dropped
+/// (freeing the surface if the caller already dropped theirs).
 ///
 /// # Panics
 /// Panics (caught by `catch_panic_void`, see the crate-level docs) if the
@@ -1909,9 +2373,18 @@ pub unsafe extern "C" fn sk_surface_lock_canvas(surface: *mut sk_surface_t) -> *
 pub unsafe extern "C" fn sk_canvas_release(canvas: *mut sk_canvas_t) {
     catch_panic_void(|| {
         if !canvas.is_null() {
-            let c = Box::from_raw(canvas);
-            if c.locked_surface != 0 {
-                locked_surfaces().lock().unwrap().remove(&c.locked_surface);
+            let mut c = Box::from_raw(canvas);
+            while c.pop_and_composite() {}
+            let surface = c.surface;
+            drop(c);
+            if !surface.is_null() {
+                // Unlock first (the guard is dropped at the end of this
+                // statement), then drop the canvas's surface reference.
+                locked_surfaces()
+                    .lock()
+                    .unwrap()
+                    .remove(&(surface as usize));
+                RefCounted::unref_ptr(surface);
             }
         }
     });
@@ -1930,69 +2403,108 @@ pub unsafe extern "C" fn sk_canvas_get_height(canvas: *const sk_canvas_t) -> i32
 }
 
 /// Save the current transformation matrix and clip stack.
+///
+/// Returns the new save count (1 for the first save), or 0 if `canvas` is
+/// null. Passing the returned value to [`sk_canvas_restore_to_count`] undoes
+/// this save and everything saved after it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_save(canvas: *mut sk_canvas_t) -> i32 {
     catch_panic(|| {
         let Some(c) = canvas.as_mut() else {
             return 0;
         };
-        let frame = CanvasSaveFrame {
-            matrix: c.state.matrix,
-            clip_len: c.state.clips.len(),
-        };
-        c.state.stack.push(frame);
-        c.state.save_count += 1;
-        i32::try_from(c.state.save_count).unwrap_or(i32::MAX)
+        i32::try_from(c.state.push_frame(None)).unwrap_or(i32::MAX)
     })
 }
 
-/// Save a layer — pushes a save frame that records the layer bounds and
-/// paint for composition on restore.
+/// Save the current matrix and clip and open an offscreen layer.
 ///
-/// Both `bounds` and `paint` are optional (null is acceptable). The layer
-/// is allocated lazily (at the next draw) because draws go through the
-/// transient [`Canvas`](skia_rs_canvas::Canvas) layer machinery already. Returns the new save count,
-/// or 0 on failure (null canvas).
+/// Until the matching [`sk_canvas_restore`], every draw on this canvas goes
+/// into a transparent offscreen buffer instead of the surface. The matching
+/// restore composites that buffer onto whatever was being drawn to before
+/// (the surface, or an enclosing layer), through the clip in effect before
+/// this call, applying `paint`'s **alpha, blend mode and color filter** to
+/// the layer as a whole. This is what gives group opacity: overlapping draws
+/// inside the layer do not blend with each other at the layer alpha.
 ///
-/// **Pragmatic note:** because the FFI canvas reconstructs its underlying
-/// [`Canvas`](skia_rs_canvas::Canvas) between calls, the `layer_paint` / `layer_bounds` are tracked but
-/// composition is delegated to the transient canvas at the next draw — the
-/// effective behavior matches the recording-only semantics in
-/// [`skia_rs_canvas::Canvas::save_layer`].
+/// - `bounds` (optional, may be null): a hint, in the current local
+///   coordinate system, of the area the layer needs to cover. The layer is
+///   limited to its device-space bounding box, so draws outside it are
+///   dropped. Null means the whole surface.
+/// - `paint` (optional, may be null): null composites the layer as plain
+///   opaque source-over. Only the paint's alpha, blend mode and color filter
+///   are used; an image filter or mask filter on it is ignored. The paint is
+///   copied — later changes to it do not affect the open layer.
+///
+/// Layers nest. A layer left open when the canvas is released is composited
+/// by [`sk_canvas_release`].
+///
+/// Returns the new save count (note: as `uint32_t`, whereas
+/// [`sk_canvas_save`] returns `int32_t`), or 0 on failure (null canvas, or
+/// the layer buffer could not be allocated — in which case nothing is saved
+/// and no matching restore must be issued).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_save_layer(
     canvas: *mut sk_canvas_t,
-    _bounds: *const sk_rect_t,
-    _paint: *const sk_paint_t,
+    bounds: *const sk_rect_t,
+    paint: *const sk_paint_t,
 ) -> u32 {
-    // Currently behaves as a plain save() — see [`CanvasSaveFrame`] for why
-    // layer composition is deferred. The parameters are typed and accepted
-    // now so the C ABI doesn't need to break when layer support lands.
     catch_panic(|| {
         let Some(c) = canvas.as_mut() else {
             return 0;
         };
-        let frame = CanvasSaveFrame {
-            matrix: c.state.matrix,
-            clip_len: c.state.clips.len(),
-        };
-        c.state.stack.push(frame);
-        c.state.save_count += 1;
-        u32::try_from(c.state.save_count).unwrap_or(u32::MAX)
+        let bounds = bounds.as_ref().map(|b| Rect::from(*b));
+        let paint = RefCounted::get_ref(paint).cloned();
+        c.push_layer(bounds, paint)
+            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
     })
 }
 
 /// Restore the most recently saved matrix and clip.
+///
+/// If the save being undone was a [`sk_canvas_save_layer`], its offscreen
+/// layer is composited onto the target below using the layer's paint. A
+/// restore with no matching save is a no-op.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_restore(canvas: *mut sk_canvas_t) {
+    catch_panic_void(|| {
+        if let Some(c) = canvas.as_mut() {
+            c.pop_and_composite();
+        }
+    });
+}
+
+/// Get the number of saves currently open on the canvas (0 for a freshly
+/// locked canvas). Returns 0 if `canvas` is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sk_canvas_get_save_count(canvas: *const sk_canvas_t) -> i32 {
+    catch_panic(|| {
+        canvas
+            .as_ref()
+            .map_or(0, |c| i32::try_from(c.state.save_count).unwrap_or(i32::MAX))
+    })
+}
+
+/// Restore until the save that returned `save_count` (and every save made
+/// after it) has been undone.
+///
+/// `save_count` is a value previously returned by [`sk_canvas_save`] or
+/// [`sk_canvas_save_layer`]; afterwards [`sk_canvas_get_save_count`] is
+/// `save_count - 1`. Layers opened in between are composited in order,
+/// innermost first, exactly as individual [`sk_canvas_restore`] calls would.
+/// Values of 1 or less restore everything; a value greater than the current
+/// save count is a no-op.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sk_canvas_restore_to_count(canvas: *mut sk_canvas_t, save_count: i32) {
     catch_panic_void(|| {
         let Some(c) = canvas.as_mut() else {
             return;
         };
-        if let Some(frame) = c.state.stack.pop() {
-            c.state.matrix = frame.matrix;
-            c.state.clips.truncate(frame.clip_len);
-            c.state.save_count = c.state.save_count.saturating_sub(1);
+        let keep = usize::try_from(save_count.max(1) - 1).unwrap_or(0);
+        while c.state.save_count > keep {
+            if !c.pop_and_composite() {
+                break;
+            }
         }
     });
 }
@@ -2096,9 +2608,13 @@ pub unsafe extern "C" fn sk_canvas_draw_path(
 
 /// Intersect or subtract a rectangle from the clip.
 ///
+/// `rect` is interpreted in the canvas's **current** coordinate system; the
+/// resulting clip is fixed in device space and is unaffected by later
+/// transform changes (matching upstream `SkCanvas::clipRect`).
+///
 /// `op` follows upstream `SkClipOp`: 0 = Difference, 1 = Intersect (see
-/// `decode_clip_op`). Returns false if the canvas handle is null or `op`
-/// is out of range; otherwise true.
+/// `decode_clip_op`). Returns false if the canvas handle or `rect` is null
+/// or `op` is out of range; otherwise true.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_clip_rect(
     canvas: *mut sk_canvas_t,
@@ -2118,6 +2634,7 @@ pub unsafe extern "C" fn sk_canvas_clip_rect(
         };
         c.state.clips.push(ClipEntry::Rect {
             rect: Rect::from(*r),
+            matrix: c.state.matrix,
             op: clip_op,
             anti_alias,
         });
@@ -2127,8 +2644,12 @@ pub unsafe extern "C" fn sk_canvas_clip_rect(
 
 /// Intersect or subtract a path from the clip.
 ///
+/// `path` is interpreted in the canvas's **current** coordinate system; the
+/// resulting clip is fixed in device space and is unaffected by later
+/// transform changes (matching upstream `SkCanvas::clipPath`).
+///
 /// `op` follows upstream `SkClipOp`; see `decode_clip_op`. Returns false
-/// if `op` is out of range.
+/// if the canvas handle or `path` is null or `op` is out of range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_clip_path(
     canvas: *mut sk_canvas_t,
@@ -2148,6 +2669,7 @@ pub unsafe extern "C" fn sk_canvas_clip_path(
         };
         c.state.clips.push(ClipEntry::Path {
             path: Box::new(p.clone()),
+            matrix: c.state.matrix,
             op: clip_op,
             anti_alias,
         });
@@ -2171,8 +2693,9 @@ pub unsafe extern "C" fn sk_canvas_get_clip_ibounds(
         let Some(dst) = out.as_mut() else {
             return false;
         };
-        let inner = c.canvas_with_state();
-        let bounds = inner.clip_bounds();
+        // Queried from the device-space clip so the answer does not depend
+        // on whether (or where) an offscreen layer is currently open.
+        let bounds = c.device_clip().bounds();
         *dst = sk_irect_t {
             left: skia_rs_core::cast::floor_to_i32(bounds.left),
             top: skia_rs_core::cast::floor_to_i32(bounds.top),
@@ -2194,15 +2717,20 @@ pub type sk_image_t = RefCounted<skia_rs_codec::Image>;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_image_from_encoded(data: *const u8, len: usize) -> *mut sk_image_t {
     catch_panic(|| {
-        if data.is_null() || len == 0 {
+        if len == 0 {
             return ptr::null_mut();
         }
-        let bytes = slice::from_raw_parts(data, len);
+        let Some(bytes) = checked_slice(data, len) else {
+            return ptr::null_mut();
+        };
         skia_rs_codec::decode_image(bytes).map_or(ptr::null_mut(), RefCounted::new)
     })
 }
 
 /// Create an image filled with a single color.
+///
+/// Returns null if either dimension is not strictly positive or if
+/// `width * height * 4` exceeds [`SK_MAX_PIXEL_BYTES`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_image_from_color(
     width: i32,
@@ -2210,6 +2738,9 @@ pub unsafe extern "C" fn sk_image_from_color(
     color: sk_color_t,
 ) -> *mut sk_image_t {
     catch_panic(|| {
+        if !pixel_dimensions_ok(width, height) {
+            return ptr::null_mut();
+        }
         skia_rs_codec::Image::from_color(width, height, color)
             .map_or(ptr::null_mut(), RefCounted::new)
     })
@@ -2297,11 +2828,14 @@ pub unsafe extern "C" fn sk_typeface_default() -> *mut sk_typeface_t {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_typeface_from_data(data: *const u8, len: usize) -> *mut sk_typeface_t {
     catch_panic(|| {
-        if data.is_null() || len == 0 {
+        if len == 0 {
             return ptr::null_mut();
         }
-        let buf = slice::from_raw_parts(data, len).to_vec();
-        Typeface::from_data(buf).map_or(ptr::null_mut(), |t| RefCounted::new(Arc::new(t)))
+        let Some(bytes) = checked_slice(data, len) else {
+            return ptr::null_mut();
+        };
+        Typeface::from_data(bytes.to_vec())
+            .map_or(ptr::null_mut(), |t| RefCounted::new(Arc::new(t)))
     })
 }
 
@@ -2368,9 +2902,13 @@ pub unsafe extern "C" fn sk_font_get_size(font: *const sk_font_t) -> f32 {
     catch_panic(|| RefCounted::get_ref(font).map_or(0.0, skia_rs_text::Font::size))
 }
 
-/// Measure a UTF-8 text string at the font's current size. Returns the
-/// advance width in pixels; negative return indicates an invalid font or
-/// invalid UTF-8.
+/// Measure a UTF-8 text string at the font's current size.
+///
+/// `text` points to `text_len` bytes of UTF-8; it does not need to be
+/// NUL-terminated (the terminator, if any, must not be counted in
+/// `text_len`). Returns the advance width in pixels; a negative return
+/// indicates a null/invalid font, a null `text`, an impossible `text_len`
+/// or invalid UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_font_measure_text(
     font: *const sk_font_t,
@@ -2378,14 +2916,13 @@ pub unsafe extern "C" fn sk_font_measure_text(
     text_len: usize,
 ) -> f32 {
     catch_panic(|| {
-        if text.is_null() {
-            return -1.0;
-        }
         let Some(f) = RefCounted::get_ref(font) else {
             return -1.0;
         };
-        let slice = slice::from_raw_parts(text.cast::<u8>(), text_len);
-        let Ok(s) = std::str::from_utf8(slice) else {
+        let Some(bytes) = checked_slice(text.cast::<u8>(), text_len) else {
+            return -1.0;
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
             return -1.0;
         };
         f.measure_text(s)
@@ -2419,10 +2956,42 @@ pub unsafe extern "C" fn sk_shader_get_refcnt(shader: *const sk_shader_t) -> u32
     catch_panic(|| RefCounted::get_count(shader))
 }
 
+/// Copy a gradient's caller-supplied color stops (and optional positions)
+/// into owned vectors. Returns `None` if `count` is 0 or either array fails
+/// [`checked_slice`] validation (`positions` may be null, meaning "evenly
+/// spaced").
+///
+/// # Safety
+/// `colors` must point to `count` readable [`sk_color4f_t`] values, and
+/// `positions`, if non-null, to `count` readable `f32` values.
+unsafe fn gradient_stops(
+    colors: *const sk_color4f_t,
+    positions: *const f32,
+    count: usize,
+) -> Option<(Vec<Color4f>, Option<Vec<Scalar>>)> {
+    if count == 0 {
+        return None;
+    }
+    let colors_vec: Vec<Color4f> = checked_slice(colors, count)?
+        .iter()
+        .copied()
+        .map(Into::into)
+        .collect();
+    let positions_vec = if positions.is_null() {
+        None
+    } else {
+        Some(checked_slice(positions, count)?.to_vec())
+    };
+    Some((colors_vec, positions_vec))
+}
+
 /// Create a linear gradient shader.
 ///
-/// `colors_len` must equal `positions_len` (or `positions` may be null).
+/// `colors` must point to `count` entries. `positions` is either null
+/// (stops are evenly spaced) or points to `count` entries, one per color.
 /// `tile_mode` maps to [`TileMode`]: 0=Clamp, 1=Repeat, 2=Mirror, 3=Decal.
+/// Returns null if `colors` is null, `count` is 0 or `tile_mode` is out of
+/// range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_shader_new_linear_gradient(
     start: sk_point_t,
@@ -2433,15 +3002,8 @@ pub unsafe extern "C" fn sk_shader_new_linear_gradient(
     tile_mode: u32,
 ) -> *mut sk_shader_t {
     catch_panic(|| {
-        if colors.is_null() || count == 0 {
+        let Some((colors_vec, positions_vec)) = gradient_stops(colors, positions, count) else {
             return ptr::null_mut();
-        }
-        let colors_slice = slice::from_raw_parts(colors, count);
-        let colors_vec: Vec<Color4f> = colors_slice.iter().copied().map(Into::into).collect();
-        let positions_vec = if positions.is_null() {
-            None
-        } else {
-            Some(slice::from_raw_parts(positions, count).to_vec())
         };
         let Some(tile_mode) = decode_tile_mode(tile_mode) else {
             return ptr::null_mut();
@@ -2459,6 +3021,9 @@ pub unsafe extern "C" fn sk_shader_new_linear_gradient(
 }
 
 /// Create a radial gradient shader.
+///
+/// `colors`, `positions`, `count` and `tile_mode` follow the same contract
+/// as [`sk_shader_new_linear_gradient`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_shader_new_radial_gradient(
     center: sk_point_t,
@@ -2469,15 +3034,8 @@ pub unsafe extern "C" fn sk_shader_new_radial_gradient(
     tile_mode: u32,
 ) -> *mut sk_shader_t {
     catch_panic(|| {
-        if colors.is_null() || count == 0 {
+        let Some((colors_vec, positions_vec)) = gradient_stops(colors, positions, count) else {
             return ptr::null_mut();
-        }
-        let colors_slice = slice::from_raw_parts(colors, count);
-        let colors_vec: Vec<Color4f> = colors_slice.iter().copied().map(Into::into).collect();
-        let positions_vec = if positions.is_null() {
-            None
-        } else {
-            Some(slice::from_raw_parts(positions, count).to_vec())
         };
         let Some(tile_mode) = decode_tile_mode(tile_mode) else {
             return ptr::null_mut();
@@ -2488,7 +3046,10 @@ pub unsafe extern "C" fn sk_shader_new_radial_gradient(
     })
 }
 
-/// Create a sweep gradient shader.
+/// Create a sweep gradient shader (always clamped).
+///
+/// `colors`, `positions` and `count` follow the same contract as
+/// [`sk_shader_new_linear_gradient`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_shader_new_sweep_gradient(
     center: sk_point_t,
@@ -2499,15 +3060,8 @@ pub unsafe extern "C" fn sk_shader_new_sweep_gradient(
     count: usize,
 ) -> *mut sk_shader_t {
     catch_panic(|| {
-        if colors.is_null() || count == 0 {
+        let Some((colors_vec, positions_vec)) = gradient_stops(colors, positions, count) else {
             return ptr::null_mut();
-        }
-        let colors_slice = slice::from_raw_parts(colors, count);
-        let colors_vec: Vec<Color4f> = colors_slice.iter().copied().map(Into::into).collect();
-        let positions_vec = if positions.is_null() {
-            None
-        } else {
-            Some(slice::from_raw_parts(positions, count).to_vec())
         };
         let grad = SweepGradient::new(
             center.into(),
@@ -2599,14 +3153,17 @@ pub unsafe extern "C" fn sk_maskfilter_unref(f: *mut sk_maskfilter_t) {
 /// Create a blur mask filter with the given sigma (pixels).
 ///
 /// `style` follows [`BlurStyle`]: 0=Normal, 1=Solid, 2=Outer, 3=Inner.
+/// Returns null if `style` is out of range (it is never silently coerced to
+/// Normal).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_maskfilter_new_blur(style: u32, sigma: f32) -> *mut sk_maskfilter_t {
     catch_panic(|| {
         let s = match style {
+            0 => BlurStyle::Normal,
             1 => BlurStyle::Solid,
             2 => BlurStyle::Outer,
             3 => BlurStyle::Inner,
-            _ => BlurStyle::Normal,
+            _ => return ptr::null_mut(),
         };
         let mf: MaskFilterRef = Arc::new(BlurMaskFilter::new(s, sigma));
         RefCounted::new(mf)
@@ -2827,10 +3384,12 @@ pub unsafe extern "C" fn sk_colorspace_from_icc(
     len: usize,
 ) -> *mut sk_colorspace_t {
     catch_panic(|| {
-        if data.is_null() || len == 0 {
+        if len == 0 {
             return ptr::null_mut();
         }
-        let bytes = slice::from_raw_parts(data, len);
+        let Some(bytes) = checked_slice(data, len) else {
+            return ptr::null_mut();
+        };
         let Some(profile) = IccProfile::from_bytes(bytes) else {
             return ptr::null_mut();
         };
@@ -2871,8 +3430,11 @@ pub unsafe extern "C" fn sk_colorspace_unref(cs: *mut sk_colorspace_t) {
 /// Reference counted [`TextBlob`].
 pub type sk_textblob_t = RefCounted<TextBlob>;
 
-/// Build a text blob from a NUL-terminated UTF-8 string. `text` and `font`
-/// must be valid, non-null pointers; returns null otherwise.
+/// Build a text blob from `text_len` bytes of UTF-8 at `text`.
+///
+/// The string does not need to be NUL-terminated (the terminator, if any,
+/// must not be counted in `text_len`). Returns null if `text` or `font` is
+/// null, `text_len` is impossible, or the bytes are not valid UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_textblob_make_from_text(
     text: *const c_char,
@@ -2880,14 +3442,13 @@ pub unsafe extern "C" fn sk_textblob_make_from_text(
     font: *const sk_font_t,
 ) -> *mut sk_textblob_t {
     catch_panic(|| {
-        if text.is_null() {
-            return ptr::null_mut();
-        }
         let Some(f) = RefCounted::get_ref(font) else {
             return ptr::null_mut();
         };
-        let slice = slice::from_raw_parts(text.cast::<u8>(), text_len);
-        let Ok(s) = std::str::from_utf8(slice) else {
+        let Some(bytes) = checked_slice(text.cast::<u8>(), text_len) else {
+            return ptr::null_mut();
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
             return ptr::null_mut();
         };
         let blob = TextBlob::from_text(s, f, Point::new(0.0, 0.0));
@@ -3027,7 +3588,13 @@ pub struct sk_recording_canvas_t {
     alive: Arc<AtomicBool>,
 }
 
-/// Resolve a recording-canvas handle to its active `(recorder, state)` pair.
+/// Resolve a recording-canvas handle to its recorder's active
+/// `(commands, state)` pair.
+///
+/// The two returned references borrow **disjoint fields** of the recorder
+/// (`commands` and the contents of `state`), each projected straight from
+/// the raw recorder pointer. No `&mut` to the recorder as a whole is ever
+/// created, so the two exclusive borrows never overlap.
 ///
 /// Returns `None` if the handle is null, the recorder that created it has
 /// since been deleted (checked via the shared `alive` flag *before* the
@@ -3035,18 +3602,31 @@ pub struct sk_recording_canvas_t {
 /// that memory, so touching it afterwards would be undefined behavior), or
 /// the recorder's `state` (only populated between `begin_recording` and
 /// `finish_recording`) is absent.
+///
+/// # Safety
+/// `canvas` must be null or a live handle returned by
+/// [`sk_picture_recorder_begin_recording`], and the caller must not hold
+/// any other reference into the recorder for `'a`.
 unsafe fn resolve_recording_canvas<'a>(
     canvas: *mut sk_recording_canvas_t,
-) -> Option<(&'a mut sk_picture_recorder_t, &'a mut CanvasState)> {
-    let rc = canvas.as_mut()?;
+) -> Option<(
+    &'a mut Vec<skia_rs_canvas::DrawCommand>,
+    &'a mut CanvasState,
+)> {
+    let rc = canvas.as_ref()?;
     if !rc.alive.load(Ordering::Acquire) {
         return None;
     }
-    let rec = rc.recorder.as_mut()?;
-    // Split borrow: `rec.state` and `rec` otherwise alias.
-    let state_ptr: *mut Option<CanvasState> = &raw mut rec.state;
+    let recorder: *mut sk_picture_recorder_t = rc.recorder;
+    if recorder.is_null() {
+        return None;
+    }
+    // Field projections through the raw pointer: `commands` and `state` are
+    // disjoint, so these two `&mut` never alias each other.
+    let state_ptr: *mut Option<CanvasState> = &raw mut (*recorder).state;
+    let commands_ptr: *mut Vec<skia_rs_canvas::DrawCommand> = &raw mut (*recorder).commands;
     let state = (&mut *state_ptr).as_mut()?;
-    Some((rec, state))
+    Some((&mut *commands_ptr, state))
 }
 
 /// Begin recording into a fresh picture.
@@ -3070,12 +3650,7 @@ pub unsafe extern "C" fn sk_picture_recorder_begin_recording(
         rec.commands.clear();
         rec.cull_rect = cull;
         rec.recording = true;
-        rec.state = Some(CanvasState {
-            save_count: 0,
-            matrix: Matrix::identity(),
-            stack: Vec::new(),
-            clips: Vec::new(),
-        });
+        rec.state = Some(CanvasState::new());
         let alive = rec.alive.clone();
         Box::into_raw(Box::new(sk_recording_canvas_t { recorder: r, alive }))
     })
@@ -3122,13 +3697,7 @@ pub unsafe extern "C" fn sk_recording_canvas_save(canvas: *mut sk_recording_canv
         let Some((_, state)) = resolve_recording_canvas(canvas) else {
             return 0;
         };
-        let frame = CanvasSaveFrame {
-            matrix: state.matrix,
-            clip_len: state.clips.len(),
-        };
-        state.stack.push(frame);
-        state.save_count += 1;
-        i32::try_from(state.save_count).unwrap_or(i32::MAX)
+        i32::try_from(state.push_frame(None)).unwrap_or(i32::MAX)
     })
 }
 
@@ -3139,11 +3708,9 @@ pub unsafe extern "C" fn sk_recording_canvas_restore(canvas: *mut sk_recording_c
         let Some((_, state)) = resolve_recording_canvas(canvas) else {
             return;
         };
-        if let Some(frame) = state.stack.pop() {
-            state.matrix = frame.matrix;
-            state.clips.truncate(frame.clip_len);
-            state.save_count = state.save_count.saturating_sub(1);
-        }
+        // The recording canvas never opens layers, so the popped frame has
+        // nothing to composite.
+        let _ = state.pop_frame();
     });
 }
 
@@ -3172,7 +3739,7 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_rect(
     paint: *const sk_paint_t,
 ) {
     catch_panic_void(|| {
-        let Some((rec, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
             return;
         };
         let Some(r) = rect.as_ref() else { return };
@@ -3180,7 +3747,7 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_rect(
             return;
         };
         let transformed = state.matrix.map_rect(&Rect::from(*r));
-        rec.commands.push(skia_rs_canvas::DrawCommand::DrawRect {
+        commands.push(skia_rs_canvas::DrawCommand::DrawRect {
             rect: transformed,
             paint: p,
         });
@@ -3195,7 +3762,7 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_path(
     paint: *const sk_paint_t,
 ) {
     catch_panic_void(|| {
-        let Some((rec, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
             return;
         };
         let Some(path_ref) = RefCounted::get_ref(path).cloned() else {
@@ -3205,7 +3772,7 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_path(
             return;
         };
         let transformed = path_ref.transformed(&state.matrix);
-        rec.commands.push(skia_rs_canvas::DrawCommand::DrawPath {
+        commands.push(skia_rs_canvas::DrawCommand::DrawPath {
             path: transformed,
             paint: p,
         });
@@ -3395,11 +3962,13 @@ pub unsafe extern "C" fn sk_patheffect_new_dash(
     phase: f32,
 ) -> *mut sk_patheffect_t {
     catch_panic(|| {
-        if intervals.is_null() || count == 0 {
+        if count == 0 {
             return ptr::null_mut();
         }
-        let src = slice::from_raw_parts(intervals, count).to_vec();
-        DashEffect::new(src, phase).map_or(ptr::null_mut(), |e| {
+        let Some(src) = checked_slice(intervals, count) else {
+            return ptr::null_mut();
+        };
+        DashEffect::new(src.to_vec(), phase).map_or(ptr::null_mut(), |e| {
             let pe: PathEffectRef = Arc::new(e);
             RefCounted::new(pe)
         })
@@ -3687,8 +4256,21 @@ mod tests {
             };
             sk_surface_draw_rect(surface, &raw const rect, paint);
 
+            let mut buf = vec![0u8; 100 * 100 * 4];
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            // (20, 20) is inside the rect: opaque red (RGBA byte order).
+            let inside = (20 * 100 + 20) * 4;
+            assert_eq!(&buf[inside..inside + 4], &[255, 0, 0, 255]);
+            // (5, 5) is outside the rect: still the white clear color.
+            let outside = (5 * 100 + 5) * 4;
+            assert_eq!(&buf[outside..outside + 4], &[255, 255, 255, 255]);
+
             sk_paint_delete(paint);
             sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
         }
     }
 
@@ -3754,7 +4336,6 @@ mod tests {
 
     #[test]
     fn test_cross_thread_refcount_stress() {
-        use std::sync::atomic::AtomicUsize;
         use std::thread;
 
         unsafe {
@@ -4008,15 +4589,6 @@ mod tests {
             );
             assert!(!sk_last_call_panicked());
         }
-    }
-
-    #[test]
-    fn test_counter_sanity() {
-        // Ensures the `AtomicUsize` import is used (keeps the test module
-        // tidy under -D warnings).
-        let c = AtomicUsize::new(0);
-        c.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(c.load(Ordering::SeqCst), 1);
     }
 
     // =========================================================================
@@ -4430,26 +5002,29 @@ mod tests {
             assert!(sk_picture_get_cull_rect(picture, &raw mut cull_out));
             assert!((cull_out.right - 16.0).abs() < f32::EPSILON);
 
-            // Playback onto a fresh canvas.
+            // Playback onto a fresh canvas cleared to opaque black, so the
+            // background cannot be mistaken for the recorded red fill.
             let surface = sk_surface_new_raster(16, 16);
             let canvas = sk_surface_lock_canvas(surface);
-            sk_canvas_clear(canvas, 0xFFFF_FFFF);
+            sk_canvas_clear(canvas, 0xFF00_0000);
             assert!(sk_picture_playback(picture, canvas));
             sk_canvas_release(canvas);
 
             let mut buf = vec![0u8; 16 * 16 * 4];
-            sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len());
-            // Center pixel ought to hold the red fill. Skia pixel layout is
-            // BGRA on little-endian RGBA8888 surfaces in this repo; accept
-            // either order by looking for a high red/blue somewhere.
-            let mut saw_colored = false;
-            for px in buf.chunks_exact(4) {
-                if px[0] > 150 || px[2] > 150 {
-                    saw_colored = true;
-                    break;
-                }
-            }
-            assert!(saw_colored, "picture playback produced no colored pixels");
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            // The rect (2..10) was recorded under translate(1, 1), so it
+            // covers device (3..11). (6, 6) is inside: opaque red in RGBA
+            // byte order. (13, 13) and (1, 1) are outside: still black.
+            let px = |x: usize, y: usize| {
+                let i = (y * 16 + x) * 4;
+                [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+            };
+            assert_eq!(px(6, 6), [255, 0, 0, 255], "playback did not draw the rect");
+            assert_eq!(px(13, 13), [0, 0, 0, 255], "playback drew outside the rect");
+            assert_eq!(px(1, 1), [0, 0, 0, 255], "recorded translate was lost");
 
             sk_surface_unref(surface);
             sk_picture_unref(picture);
@@ -4831,6 +5406,923 @@ mod tests {
 
             assert!(!sk_last_call_panicked());
             sk_recording_canvas_release(rc);
+        }
+    }
+
+    // -- Full-code-review regression tests -------------------------------
+
+    #[test]
+    fn test_last_panic_flag_is_thread_local() {
+        // Clear this thread's flag.
+        let _ = sk_last_call_panicked();
+
+        // A panic caught on another thread must be visible there...
+        let saw_on_other_thread = std::thread::spawn(|| {
+            let v: u32 = catch_panic(|| panic!("boom on worker"));
+            assert_eq!(v, 0);
+            sk_last_call_panicked()
+        })
+        .join()
+        .unwrap();
+        assert!(saw_on_other_thread);
+
+        // ...and must not leak into (or be consumable from) this thread.
+        assert!(!sk_last_call_panicked());
+
+        // Conversely, a panic here is not cleared by another thread's read.
+        catch_panic_void(|| panic!("boom on main"));
+        let other_saw = std::thread::spawn(|| sk_last_call_panicked())
+            .join()
+            .unwrap();
+        assert!(!other_saw);
+        assert!(sk_last_call_panicked());
+    }
+
+    #[test]
+    fn test_pixel_dimensions_ok_bounds() {
+        assert!(pixel_dimensions_ok(1, 1));
+        assert!(pixel_dimensions_ok(16_384, 16_384)); // 1 GiB
+        assert!(!pixel_dimensions_ok(0, 10));
+        assert!(!pixel_dimensions_ok(10, 0));
+        assert!(!pixel_dimensions_ok(-1, 10));
+        assert!(!pixel_dimensions_ok(10, -1));
+        assert!(!pixel_dimensions_ok(i32::MAX, i32::MAX));
+        assert!(!pixel_dimensions_ok(100_000, 100_000)); // 40 GB
+        assert!(!pixel_dimensions_ok(32_768, 16_384)); // exactly 2 GiB > cap
+    }
+
+    #[test]
+    fn test_oversized_dimensions_return_null_without_panicking() {
+        unsafe {
+            let _ = sk_last_call_panicked();
+            for (w, h) in [
+                (i32::MAX, i32::MAX),
+                (100_000, 100_000),
+                (i32::MAX, 1),
+                (1, i32::MAX),
+                (0, 0),
+                (-5, 5),
+            ] {
+                assert!(sk_surface_new_raster(w, h).is_null(), "{w}x{h}");
+                let info = sk_imageinfo_t {
+                    width: w,
+                    height: h,
+                    color_type: 4,
+                    alpha_type: 2,
+                };
+                assert!(
+                    sk_surface_new_raster_with_info(&raw const info).is_null(),
+                    "{w}x{h}"
+                );
+                assert!(sk_image_from_color(w, h, 0xFFFF_FFFF).is_null(), "{w}x{h}");
+            }
+            // Rejected up front, not by catching a capacity-overflow panic.
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_canvas_keeps_surface_alive_after_unref() {
+        unsafe {
+            let surface = sk_surface_new_raster(8, 8);
+            assert_eq!(sk_surface_get_refcnt(surface), 1);
+            let canvas = sk_surface_lock_canvas(surface);
+            assert!(!canvas.is_null());
+            // The canvas holds its own reference on the surface.
+            assert_eq!(sk_surface_get_refcnt(surface), 2);
+
+            // Caller drops its reference first: the surface must survive.
+            sk_surface_unref(surface);
+            assert_eq!(sk_surface_get_refcnt(surface), 1);
+            // Still locked — the lock entry was not dropped by the unref.
+            assert!(is_surface_locked(surface));
+
+            // Drawing through the canvas still targets live memory.
+            sk_canvas_clear(canvas, 0xFF00_FF00);
+            let mut buf = vec![0u8; 8 * 8 * 4];
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(&buf[0..4], &[0, 255, 0, 255]);
+
+            // Releasing the canvas unlocks and frees the surface.
+            let key = surface as usize;
+            sk_canvas_release(canvas);
+            assert!(!locked_surfaces().lock().unwrap().contains(&key));
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_canvas_release_drops_only_its_own_surface_reference() {
+        unsafe {
+            let surface = sk_surface_new_raster(4, 4);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_release(canvas);
+            // Back to the caller's single reference, unlocked, still usable.
+            assert_eq!(sk_surface_get_refcnt(surface), 1);
+            assert!(!is_surface_locked(surface));
+            sk_surface_clear(surface, 0xFFFF_FFFF);
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_checked_slice_rejects_bad_inputs() {
+        unsafe {
+            let data = [1u32, 2, 3, 4];
+            assert_eq!(checked_slice(data.as_ptr(), 4), Some(&data[..]));
+            assert_eq!(checked_slice(data.as_ptr(), 0), Some(&data[..0]));
+            // Null is rejected even with len 0.
+            assert!(checked_slice::<u32>(ptr::null(), 0).is_none());
+            assert!(checked_slice::<u32>(ptr::null(), 4).is_none());
+            // Byte size above isize::MAX.
+            assert!(checked_slice(data.as_ptr(), usize::MAX).is_none());
+            assert!(checked_slice(data.as_ptr(), usize::MAX / 4).is_none());
+            assert!(checked_slice(data.as_ptr().cast::<u8>(), usize::MAX).is_none());
+            // Misaligned pointer.
+            let misaligned = data.as_ptr().wrapping_byte_add(1);
+            assert!(checked_slice(misaligned, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn test_ffi_rejects_impossible_lengths() {
+        unsafe {
+            let _ = sk_last_call_panicked();
+            let bytes = [0u8; 8];
+            let huge = usize::MAX;
+
+            assert!(sk_image_from_encoded(bytes.as_ptr(), huge).is_null());
+            assert!(sk_typeface_from_data(bytes.as_ptr(), huge).is_null());
+            assert!(sk_colorspace_from_icc(bytes.as_ptr(), huge).is_null());
+
+            let tf = sk_typeface_default();
+            let font = sk_font_new(tf, 12.0);
+            let text = bytes.as_ptr().cast::<c_char>();
+            assert!(sk_font_measure_text(font, text, huge) < 0.0);
+            assert!(sk_font_measure_text(font, ptr::null(), 0) < 0.0);
+            assert!(sk_textblob_make_from_text(text, huge, font).is_null());
+            assert!(sk_textblob_make_from_text(ptr::null(), 0, font).is_null());
+            sk_font_unref(font);
+            sk_typeface_unref(tf);
+
+            let colors = [sk_color4f_t::default(); 2];
+            let positions = [0.0f32, 1.0];
+            let p0 = sk_point_t { x: 0.0, y: 0.0 };
+            let p1 = sk_point_t { x: 1.0, y: 1.0 };
+            for count in [huge, huge / 16 + 1] {
+                assert!(
+                    sk_shader_new_linear_gradient(p0, p1, colors.as_ptr(), ptr::null(), count, 0)
+                        .is_null()
+                );
+                assert!(
+                    sk_shader_new_radial_gradient(
+                        p0,
+                        1.0,
+                        colors.as_ptr(),
+                        positions.as_ptr(),
+                        count,
+                        0
+                    )
+                    .is_null()
+                );
+                assert!(
+                    sk_shader_new_sweep_gradient(
+                        p0,
+                        0.0,
+                        360.0,
+                        colors.as_ptr(),
+                        positions.as_ptr(),
+                        count
+                    )
+                    .is_null()
+                );
+            }
+
+            assert!(sk_patheffect_new_dash(positions.as_ptr(), huge, 0.0).is_null());
+
+            // All rejected by validation, none by a caught panic.
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    /// Read back a `w`-wide RGBA surface and return a pixel accessor.
+    unsafe fn read_rgba(
+        surface: *mut sk_surface_t,
+        w: usize,
+        h: usize,
+    ) -> impl Fn(usize, usize) -> [u8; 4] {
+        let mut buf = vec![0u8; w * h * 4];
+        assert_eq!(
+            sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+            buf.len()
+        );
+        move |x, y| {
+            let i = (y * w + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        }
+    }
+
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    #[test]
+    fn test_clip_rect_set_before_translate_stays_in_device_space() {
+        unsafe {
+            let surface = sk_surface_new_raster(40, 40);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+
+            // Clip to device (0..10), THEN translate by (20, 20).
+            let ten = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            };
+            assert!(sk_canvas_clip_rect(canvas, &raw const ten, 1, false));
+            sk_canvas_translate(canvas, 20.0, 20.0);
+
+            // The rect lands at device (20..30), entirely outside the clip:
+            // nothing may be drawn.
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            sk_canvas_draw_rect(canvas, &raw const ten, paint);
+
+            // The clip bounds are still the device-space (0..10) box.
+            let mut ib = sk_irect_t::default();
+            assert!(sk_canvas_get_clip_ibounds(canvas, &raw mut ib));
+            assert_eq!((ib.left, ib.top, ib.right, ib.bottom), (0, 0, 10, 10));
+
+            sk_paint_unref(paint);
+            sk_canvas_release(canvas);
+
+            let px = read_rgba(surface, 40, 40);
+            assert_eq!(px(25, 25), BLACK, "clip moved with the later translate");
+            assert_eq!(px(5, 5), BLACK);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_clip_rect_set_under_transform_keeps_that_transform() {
+        unsafe {
+            let surface = sk_surface_new_raster(40, 40);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+
+            // Translate, clip local (0..10) => device (20..30), translate
+            // back, then fill the whole canvas.
+            let ten = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            };
+            sk_canvas_translate(canvas, 20.0, 20.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const ten, 1, false));
+            sk_canvas_translate(canvas, -20.0, -20.0);
+
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            let all = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 40.0,
+                bottom: 40.0,
+            };
+            sk_canvas_draw_rect(canvas, &raw const all, paint);
+            sk_paint_unref(paint);
+            sk_canvas_release(canvas);
+
+            let px = read_rgba(surface, 40, 40);
+            assert_eq!(
+                px(25, 25),
+                WHITE,
+                "clip lost the transform it was set under"
+            );
+            assert_eq!(
+                px(5, 5),
+                BLACK,
+                "clip was replayed under the draw-time transform"
+            );
+            assert_eq!(px(35, 35), BLACK);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_clip_path_set_before_translate_stays_in_device_space() {
+        unsafe {
+            let surface = sk_surface_new_raster(40, 40);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+
+            let b = sk_pathbuilder_new();
+            let ten = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            };
+            sk_pathbuilder_add_rect(b, &raw const ten);
+            let path = sk_pathbuilder_detach(b);
+            sk_pathbuilder_delete(b);
+
+            assert!(sk_canvas_clip_path(canvas, path, 1, false));
+            sk_canvas_translate(canvas, 20.0, 20.0);
+
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            let all = sk_rect_t {
+                left: -20.0,
+                top: -20.0,
+                right: 20.0,
+                bottom: 20.0,
+            };
+            // Covers the whole device under the translate.
+            sk_canvas_draw_rect(canvas, &raw const all, paint);
+            sk_paint_unref(paint);
+            sk_path_unref(path);
+            sk_canvas_release(canvas);
+
+            let px = read_rgba(surface, 40, 40);
+            assert_eq!(px(5, 5), WHITE, "path clip did not stay at device (0..10)");
+            assert_eq!(
+                px(25, 25),
+                BLACK,
+                "path clip moved with the later translate"
+            );
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_bgra_surface_read_pixels_returns_bgra_and_peek_is_rejected() {
+        unsafe {
+            let info = sk_imageinfo_t {
+                width: 2,
+                height: 2,
+                color_type: 6, // kBGRA_8888
+                alpha_type: 2, // Premul
+            };
+            let surface = sk_surface_new_raster_with_info(&raw const info);
+            assert!(!surface.is_null());
+            sk_surface_clear(surface, 0xFFFF_0000); // opaque red
+
+            // The physical buffer is RGBA; a borrowed pointer cannot honor
+            // the declared BGRA order, so peek must refuse.
+            let mut px: *const u8 = ptr::null();
+            let mut row_bytes: usize = 0;
+            assert!(!sk_surface_peek_pixels(
+                surface,
+                &raw mut px,
+                &raw mut row_bytes
+            ));
+            assert!(px.is_null());
+
+            // The copy-out path delivers the declared byte order: B, G, R, A.
+            let mut buf = vec![0u8; 2 * 2 * 4];
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            for chunk in buf.chunks_exact(4) {
+                assert_eq!(chunk, &[0, 0, 255, 255], "expected BGRA-ordered red");
+            }
+
+            // An RGBA surface is unaffected: R, G, B, A and peek works.
+            let rgba = sk_surface_new_raster(2, 2);
+            sk_surface_clear(rgba, 0xFFFF_0000);
+            assert_eq!(
+                sk_surface_read_pixels(rgba, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(&buf[0..4], &[255, 0, 0, 255]);
+            assert!(sk_surface_peek_pixels(
+                rgba,
+                &raw mut px,
+                &raw mut row_bytes
+            ));
+            assert!(!px.is_null());
+            assert_eq!(row_bytes, 8);
+
+            sk_surface_unref(rgba);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_recording_canvas_records_rect_and_path_with_transform() {
+        unsafe {
+            let rec = sk_picture_recorder_new();
+            let rc = sk_picture_recorder_begin_recording(rec, ptr::null());
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+
+            let b = sk_pathbuilder_new();
+            let r = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 4.0,
+                bottom: 4.0,
+            };
+            sk_pathbuilder_add_rect(b, &raw const r);
+            let path = sk_pathbuilder_detach(b);
+            sk_pathbuilder_delete(b);
+
+            // Interleave state changes (touching `state`) with draws
+            // (touching `commands`) — the two disjoint recorder fields.
+            assert_eq!(sk_recording_canvas_save(rc), 1);
+            sk_recording_canvas_translate(rc, 10.0, 0.0);
+            sk_recording_canvas_draw_rect(rc, &raw const r, paint);
+            sk_recording_canvas_restore(rc);
+            sk_recording_canvas_translate(rc, 0.0, 10.0);
+            sk_recording_canvas_draw_path(rc, path, paint);
+            sk_recording_canvas_release(rc);
+
+            let picture = sk_picture_recorder_finish_recording(rec);
+            assert_eq!(sk_picture_approximate_op_count(picture), 2);
+
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            assert!(sk_picture_playback(picture, canvas));
+            sk_canvas_release(canvas);
+
+            let px = read_rgba(surface, 20, 20);
+            assert_eq!(px(12, 2), WHITE, "rect recorded under translate(10, 0)");
+            assert_eq!(px(2, 12), WHITE, "path recorded under translate(0, 10)");
+            assert_eq!(px(2, 2), BLACK);
+            assert_eq!(
+                px(12, 12),
+                BLACK,
+                "restore did not undo the first translate"
+            );
+
+            sk_surface_unref(surface);
+            sk_picture_unref(picture);
+            sk_path_unref(path);
+            sk_paint_unref(paint);
+            sk_picture_recorder_delete(rec);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_paint_set_style_rejects_out_of_range() {
+        unsafe {
+            let paint = sk_paint_new();
+            let style = |p: *mut sk_paint_t| RefCounted::get_ref(p).unwrap().style();
+            assert_eq!(style(paint), Style::Fill);
+            sk_paint_set_style(paint, 1);
+            assert_eq!(style(paint), Style::Stroke);
+            // Out-of-range values leave the style alone instead of silently
+            // resetting it to Fill.
+            sk_paint_set_style(paint, 3);
+            assert_eq!(style(paint), Style::Stroke);
+            sk_paint_set_style(paint, u32::MAX);
+            assert_eq!(style(paint), Style::Stroke);
+            sk_paint_set_style(paint, 2);
+            assert_eq!(style(paint), Style::StrokeAndFill);
+            sk_paint_set_style(paint, 0);
+            assert_eq!(style(paint), Style::Fill);
+            sk_paint_unref(paint);
+        }
+    }
+
+    #[test]
+    fn test_path_set_filltype_rejects_out_of_range() {
+        unsafe {
+            let path = sk_path_new();
+            assert_eq!(sk_path_get_filltype(path), 0);
+            sk_path_set_filltype(path, 1);
+            assert_eq!(sk_path_get_filltype(path), 1);
+            // Out-of-range values leave the fill type alone instead of
+            // silently resetting it to Winding.
+            sk_path_set_filltype(path, 4);
+            assert_eq!(sk_path_get_filltype(path), 1);
+            sk_path_set_filltype(path, u32::MAX);
+            assert_eq!(sk_path_get_filltype(path), 1);
+            for v in [0, 2, 3] {
+                sk_path_set_filltype(path, v);
+                assert_eq!(sk_path_get_filltype(path), v);
+            }
+            sk_path_unref(path);
+        }
+    }
+
+    #[test]
+    fn test_maskfilter_new_blur_rejects_invalid_style() {
+        unsafe {
+            for style in 0..=3 {
+                let mf = sk_maskfilter_new_blur(style, 1.0);
+                assert!(!mf.is_null(), "style {style} should be accepted");
+                sk_maskfilter_unref(mf);
+            }
+            assert!(sk_maskfilter_new_blur(4, 1.0).is_null());
+            assert!(sk_maskfilter_new_blur(u32::MAX, 1.0).is_null());
+        }
+    }
+
+    #[test]
+    fn test_refcount_saturates_instead_of_wrapping() {
+        unsafe {
+            let paint = sk_paint_new();
+            // Jump straight to the brink of overflow.
+            (*paint).refcnt.store(u32::MAX - 1, Ordering::SeqCst);
+            sk_paint_ref(paint);
+            assert_eq!(sk_paint_get_refcnt(paint), u32::MAX);
+            // A further ref must not wrap the count to 0.
+            sk_paint_ref(paint);
+            assert_eq!(sk_paint_get_refcnt(paint), u32::MAX);
+            // A saturated object is immortal: unref neither decrements nor
+            // frees it.
+            sk_paint_unref(paint);
+            assert_eq!(sk_paint_get_refcnt(paint), u32::MAX);
+            sk_paint_set_color(paint, 0xFF12_3456);
+            assert_eq!(sk_paint_get_color(paint), 0xFF12_3456);
+
+            // Restore a sane count so the test does not leak.
+            (*paint).refcnt.store(1, Ordering::SeqCst);
+            sk_paint_unref(paint);
+        }
+    }
+
+    // -- sk_canvas_save_layer -------------------------------------------
+
+    static FULL: sk_rect_t = sk_rect_t {
+        left: 0.0,
+        top: 0.0,
+        right: 10.0,
+        bottom: 10.0,
+    };
+
+    /// A new paint with the given ARGB color (alpha doubles as layer alpha).
+    unsafe fn paint_with_color(color: sk_color_t) -> *mut sk_paint_t {
+        let paint = sk_paint_new();
+        sk_paint_set_color(paint, color);
+        paint
+    }
+
+    /// Assert `px` is an opaque gray whose channels are within 2 of `level`.
+    fn assert_gray(px: [u8; 4], level: u8, what: &str) {
+        for channel in &px[..3] {
+            assert!(
+                channel.abs_diff(level) <= 2,
+                "{what}: expected gray {level}, got {px:?}"
+            );
+        }
+        assert_eq!(px[3], 255, "{what}: expected opaque, got {px:?}");
+    }
+
+    #[test]
+    fn test_save_layer_composites_with_paint_alpha_on_restore() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+
+            let layer_paint = paint_with_color(0x80FF_FFFF); // ~50% alpha
+            let white = paint_with_color(0xFFFF_FFFF);
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), layer_paint), 1);
+            // The layer paint is copied at save time.
+            sk_paint_set_color(layer_paint, 0xFFFF_FFFF);
+            sk_paint_unref(layer_paint);
+
+            // Two overlapping opaque draws: inside a layer they must not
+            // accumulate (group opacity).
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+
+            // While the layer is open the surface itself is untouched.
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(5, 5), BLACK, "draws must be redirected to the layer");
+
+            sk_canvas_restore(canvas);
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+            let px = read_rgba(surface, 10, 10);
+            // Opaque white at ~50% over opaque black => mid gray.
+            assert_gray(px(5, 5), 128, "50% layer over black");
+            assert_gray(px(0, 0), 128, "50% layer over black");
+
+            sk_paint_unref(white);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_save_layer_null_paint_composites_opaquely() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let white = paint_with_color(0xFFFF_FFFF);
+            let half = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 5.0,
+                bottom: 10.0,
+            };
+
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), ptr::null()), 1);
+            sk_canvas_draw_rect(canvas, &raw const half, white);
+            sk_canvas_restore(canvas);
+
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(2, 5), WHITE);
+            // Untouched (transparent) layer pixels leave the surface alone.
+            assert_eq!(px(7, 5), BLACK);
+
+            sk_paint_unref(white);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_save_layer_nested_layers_multiply_alpha() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let half_alpha = paint_with_color(0x80FF_FFFF);
+            let white = paint_with_color(0xFFFF_FFFF);
+            let left = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 5.0,
+                bottom: 10.0,
+            };
+
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), half_alpha), 1);
+            // Drawn directly in the outer layer: 50%.
+            sk_canvas_draw_rect(canvas, &raw const left, white);
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), half_alpha), 2);
+            // Drawn in the inner layer: 50% of 50% where it lands on
+            // transparent outer-layer pixels.
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+
+            // Inner restore composites into the OUTER layer, not the surface.
+            sk_canvas_restore(canvas);
+            assert_eq!(sk_canvas_get_save_count(canvas), 1);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(7, 5), BLACK, "inner layer must land in the outer layer");
+
+            sk_canvas_restore(canvas);
+            let px = read_rgba(surface, 10, 10);
+            // Right half: only the inner layer's white, at 0.5 * 0.5.
+            assert_gray(px(7, 5), 64, "nested 50% x 50% over black");
+            // Left half: outer white (1.0) under inner white at 50% is still
+            // opaque white in the outer layer, then 50% onto black.
+            assert_gray(px(2, 5), 128, "outer-layer content at 50%");
+
+            sk_paint_unref(white);
+            sk_paint_unref(half_alpha);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_save_layer_bounds_limit_the_layer() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let white = paint_with_color(0xFFFF_FFFF);
+
+            // Bounds are in local space: under translate(2, 2) the local
+            // rect (0..4) is device (2..6).
+            sk_canvas_translate(canvas, 2.0, 2.0);
+            let bounds = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 4.0,
+                bottom: 4.0,
+            };
+            assert_eq!(
+                sk_canvas_save_layer(canvas, &raw const bounds, ptr::null()),
+                1
+            );
+            // Local (-2..8) covers the whole device.
+            let everywhere = sk_rect_t {
+                left: -2.0,
+                top: -2.0,
+                right: 8.0,
+                bottom: 8.0,
+            };
+            sk_canvas_draw_rect(canvas, &raw const everywhere, white);
+            sk_canvas_restore(canvas);
+
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(2, 2), WHITE, "top-left pixel of the layer bounds");
+            assert_eq!(px(5, 5), WHITE, "bottom-right pixel of the layer bounds");
+            assert_eq!(px(1, 3), BLACK, "left of the layer bounds");
+            assert_eq!(px(6, 3), BLACK, "right of the layer bounds");
+            assert_eq!(px(3, 1), BLACK, "above the layer bounds");
+            assert_eq!(px(3, 6), BLACK, "below the layer bounds");
+
+            // A layer whose bounds miss the surface entirely draws nothing
+            // but still balances with its restore.
+            let off_surface = sk_rect_t {
+                left: 100.0,
+                top: 100.0,
+                right: 120.0,
+                bottom: 120.0,
+            };
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            assert_eq!(
+                sk_canvas_save_layer(canvas, &raw const off_surface, ptr::null()),
+                1
+            );
+            sk_canvas_draw_rect(canvas, &raw const everywhere, white);
+            sk_canvas_restore(canvas);
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(5, 5), BLACK);
+            assert_eq!(px(9, 9), BLACK);
+
+            sk_paint_unref(white);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_save_layer_composites_through_the_enclosing_clip() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let half_alpha = paint_with_color(0x80FF_FFFF);
+            let white = paint_with_color(0xFFFF_FFFF);
+
+            // Clip set BEFORE the layer limits the composite; a clip set
+            // INSIDE the layer limits draws into it and is popped by the
+            // restore.
+            let left_half = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 5.0,
+                bottom: 10.0,
+            };
+            let top_half = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 5.0,
+            };
+            assert!(sk_canvas_clip_rect(canvas, &raw const left_half, 1, false));
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), half_alpha), 1);
+            assert!(sk_canvas_clip_rect(canvas, &raw const top_half, 1, false));
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+            sk_canvas_restore(canvas);
+
+            let px = read_rgba(surface, 10, 10);
+            assert_gray(px(2, 2), 128, "inside both clips");
+            assert_eq!(px(7, 2), BLACK, "outside the clip set before the layer");
+            assert_eq!(px(2, 7), BLACK, "outside the clip set inside the layer");
+
+            // The inner clip is gone after the restore; the outer one stays.
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(2, 7), WHITE);
+            assert_eq!(px(7, 7), BLACK);
+
+            sk_paint_unref(white);
+            sk_paint_unref(half_alpha);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_restore_to_count_composites_layers_it_crosses() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let half_alpha = paint_with_color(0x80FF_FFFF);
+            let white = paint_with_color(0xFFFF_FFFF);
+
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+            let outer = sk_canvas_save(canvas);
+            assert_eq!(outer, 1);
+            sk_canvas_translate(canvas, 100.0, 100.0);
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), half_alpha), 2);
+            assert_eq!(sk_canvas_save(canvas), 3);
+            assert_eq!(sk_canvas_save_layer(canvas, ptr::null(), half_alpha), 4);
+            // Local (-100..-90) is device (0..10) under the translate.
+            let device_full = sk_rect_t {
+                left: -100.0,
+                top: -100.0,
+                right: -90.0,
+                bottom: -90.0,
+            };
+            sk_canvas_draw_rect(canvas, &raw const device_full, white);
+
+            // A count above the current one is a no-op.
+            sk_canvas_restore_to_count(canvas, 5);
+            assert_eq!(sk_canvas_get_save_count(canvas), 4);
+
+            // Unwind everything back to (and including) the first save,
+            // crossing both layers.
+            sk_canvas_restore_to_count(canvas, outer);
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+            let px = read_rgba(surface, 10, 10);
+            assert_gray(px(5, 5), 64, "both crossed layers composited (0.5 * 0.5)");
+
+            // The translate saved by the first save is gone again.
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(5, 5), WHITE);
+
+            // Nothing left to restore: both forms are no-ops.
+            sk_canvas_restore_to_count(canvas, 0);
+            sk_canvas_restore(canvas);
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+            assert_eq!(sk_canvas_save(canvas), 1);
+            sk_canvas_restore_to_count(canvas, -7);
+            assert_eq!(sk_canvas_get_save_count(canvas), 0);
+
+            sk_paint_unref(white);
+            sk_paint_unref(half_alpha);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_canvas_release_composites_open_layers() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let half_alpha = paint_with_color(0x80FF_FFFF);
+            let white = paint_with_color(0xFFFF_FFFF);
+
+            sk_canvas_save_layer(canvas, ptr::null(), half_alpha);
+            sk_canvas_save(canvas);
+            sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
+            sk_canvas_draw_rect(canvas, &raw const FULL, white);
+            sk_paint_unref(white);
+            sk_paint_unref(half_alpha);
+
+            // Released with two layers still open: they are flushed, not
+            // dropped, and nothing leaks or dangles.
+            sk_canvas_release(canvas);
+            let px = read_rgba(surface, 10, 10);
+            assert_gray(px(5, 5), 128, "open layers flushed on release");
+
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_save_layer_applies_paint_blend_mode() {
+        unsafe {
+            let surface = sk_surface_new_raster(10, 10);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFFFF_0000); // opaque red
+
+            // DstOver: the layer goes UNDER the opaque surface content, so
+            // an opaque blue layer must leave the red untouched.
+            let dst_over = paint_with_color(0xFFFF_FFFF);
+            assert!(sk_paint_set_blend_mode(dst_over, BlendMode::DstOver as u32));
+            let blue = paint_with_color(0xFF00_00FF);
+            sk_canvas_save_layer(canvas, ptr::null(), dst_over);
+            sk_canvas_draw_rect(canvas, &raw const FULL, blue);
+            sk_canvas_restore(canvas);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(5, 5), [255, 0, 0, 255], "DstOver layer must stay under");
+
+            // Default SrcOver: the same layer now covers the red.
+            sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
+            sk_canvas_draw_rect(canvas, &raw const FULL, blue);
+            sk_canvas_restore(canvas);
+            let px = read_rgba(surface, 10, 10);
+            assert_eq!(px(5, 5), [0, 0, 255, 255]);
+
+            sk_paint_unref(blue);
+            sk_paint_unref(dst_over);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
         }
     }
 
