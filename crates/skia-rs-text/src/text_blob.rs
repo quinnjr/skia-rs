@@ -198,23 +198,36 @@ impl TextBlobBuilder {
     }
 
     /// Allocate a run with horizontal positioning.
+    ///
+    /// `count` is only a capacity hint: an unsatisfiable hint is ignored
+    /// rather than aborting the process.
     pub fn alloc_run(&mut self, font: &Font, count: usize, x: Scalar, y: Scalar) -> &mut Self {
         self.flush_run();
         self.current_font = Some(font.clone());
         self.current_origin = Point::new(x, y);
-        self.current_glyphs.reserve(count);
-        self.current_positions.reserve(count);
+        self.reserve_hint(count);
         self
     }
 
     /// Allocate a run with full positioning.
+    ///
+    /// `count` is only a capacity hint: an unsatisfiable hint is ignored
+    /// rather than aborting the process.
     pub fn alloc_run_pos(&mut self, font: &Font, count: usize) -> &mut Self {
         self.flush_run();
         self.current_font = Some(font.clone());
         self.current_origin = Point::zero();
-        self.current_glyphs.reserve(count);
-        self.current_positions.reserve(count);
+        self.reserve_hint(count);
         self
+    }
+
+    /// Reserve room for `count` glyphs if the allocator can provide it.
+    fn reserve_hint(&mut self, count: usize) {
+        // Fallible on purpose: `count` is caller-supplied and the vectors
+        // grow on demand anyway.
+        if self.current_glyphs.try_reserve(count).is_ok() {
+            let _ = self.current_positions.try_reserve(count);
+        }
     }
 
     /// Add a glyph with position.
@@ -340,6 +353,25 @@ mod tests {
         assert_eq!(b.bottom, 7.0 + 300.0 + m.bottom);
         assert_eq!(b.left, 5.0);
         assert_eq!(b.right, 5.0 + 10.0); // 0.5 * size advance
+    }
+
+    #[test]
+    fn alloc_run_treats_count_as_a_fallible_hint() {
+        // Regression: `reserve(usize::MAX)` panicked with a capacity
+        // overflow (and a merely huge count aborted in the allocator).
+        let font = Font::from_size(12.0);
+        let mut builder = TextBlobBuilder::new();
+        builder
+            .alloc_run(&font, usize::MAX, 3.0, 4.0)
+            .add_glyph(65, Point::new(0.0, 0.0));
+        builder
+            .alloc_run_pos(&font, usize::MAX / 2)
+            .add_glyph(66, Point::new(1.0, 2.0));
+        let blob = builder.build().expect("two runs");
+        assert_eq!(blob.runs().len(), 2);
+        assert_eq!(blob.runs()[0].glyphs, vec![65]);
+        assert_eq!(blob.runs()[0].origin, Point::new(3.0, 4.0));
+        assert_eq!(blob.runs()[1].glyphs, vec![66]);
     }
 
     #[test]

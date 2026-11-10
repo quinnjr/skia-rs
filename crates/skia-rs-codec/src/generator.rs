@@ -147,7 +147,8 @@ pub trait ImageGenerator: Send + Sync {
     /// `Ok(())` on success, `Err` on failure.
     ///
     /// # Errors
-    /// Returns [`GeneratorError::GenerateFailed`] if `pixels` is too small
+    /// Returns [`GeneratorError::GenerateFailed`] if `row_bytes` is
+    /// smaller than one row of `info`, if `pixels` is too small
     /// for `info`, or if the requested `info` is not directly generatable
     /// and not reachable via [`ImageGenerator::query_supports_info`]'s
     /// conversion path.
@@ -157,6 +158,16 @@ pub trait ImageGenerator: Send + Sync {
         pixels: &mut [u8],
         row_bytes: usize,
     ) -> GeneratorResult<()> {
+        // A stride narrower than one row would make rows overlap (and a
+        // zero stride would write every row over the first).
+        if row_bytes < info.min_row_bytes() {
+            return Err(GeneratorError::GenerateFailed(format!(
+                "Row stride too small: {} < {}",
+                row_bytes,
+                info.min_row_bytes()
+            )));
+        }
+
         // Validate buffer size
         let required_size = info.compute_byte_size(row_bytes);
         if pixels.len() < required_size {
@@ -495,6 +506,28 @@ mod tests {
         assert_eq!(pixels[1], 0); // G
         assert_eq!(pixels[2], 0); // B
         assert_eq!(pixels[3], 255); // A
+    }
+
+    #[test]
+    fn test_get_pixels_rejects_row_bytes_below_one_row() {
+        // Regression: a stride of 0 (or anything under width * 4) passed
+        // the size check and every row was written over its neighbours.
+        let generator = SolidColorGenerator::new(4, 4, [9, 8, 7, 255]);
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for row_bytes in [0usize, 1, 15] {
+            let err = generator
+                .get_pixels(generator.info(), &mut pixels, row_bytes)
+                .unwrap_err();
+            assert!(
+                matches!(err, GeneratorError::GenerateFailed(ref m) if m.contains("stride")),
+                "row_bytes {row_bytes}: {err}"
+            );
+        }
+        assert!(pixels.iter().all(|&b| b == 0), "nothing written");
+        generator
+            .get_pixels(generator.info(), &mut pixels, 16)
+            .unwrap();
+        assert_eq!(&pixels[60..64], &[9, 8, 7, 255]);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! - Text alignment and justification
 
 use crate::font::Font;
-use crate::shaper::{ShapedGlyph, Shaper, TextDirection, detect_script};
+use crate::shaper::{ShapedGlyph, Shaper, TextDirection, detect_script, is_break_space};
 use crate::text_blob::{TextBlob, TextBlobBuilder};
 use skia_rs_core::{Point, Rect, Scalar};
 use unicode_bidi::{BidiInfo, Level};
@@ -276,7 +276,8 @@ struct Cluster {
 enum ClusterKind {
     /// Visible glyph cluster (letters, punctuation, etc.).
     Glyph,
-    /// One or more space characters — acts as a break opportunity.
+    /// One or more breaking whitespace characters — acts as a break
+    /// opportunity. Non-breaking spaces (U+00A0 etc.) are `Glyph`.
     Space,
     /// Hard newline — forces a line break; advance is 0.
     Newline,
@@ -285,7 +286,7 @@ enum ClusterKind {
 fn cluster_kind(ch: char) -> ClusterKind {
     if ch == '\n' {
         ClusterKind::Newline
-    } else if ch.is_whitespace() {
+    } else if is_break_space(ch) {
         ClusterKind::Space
     } else {
         ClusterKind::Glyph
@@ -362,7 +363,10 @@ impl Paragraph {
     /// word exceeds `width` it is still placed on its own line (no
     /// mid-word breaking). Hard newlines (`\n`) always force a line
     /// break, and text ending in `\n` ends with an empty line, as in
-    /// Skia. Whitespace at the end of a line is dropped from the line.
+    /// Skia. Whitespace at the end of a line is dropped from the line and
+    /// never causes a break itself (it "hangs"), so laying a paragraph out
+    /// at its own [`Self::max_intrinsic_width`] never wraps. Non-breaking
+    /// spaces (U+00A0, U+2007, U+202F) are not break opportunities.
     ///
     /// A non-finite `width` (`INFINITY` is the usual "measure me" request,
     /// NaN is treated the same) disables wrapping; the paragraph's box
@@ -542,18 +546,16 @@ impl Paragraph {
                 break;
             }
             line_open = cluster.kind == ClusterKind::Newline;
+            // Only a visible cluster can overflow the line. Whitespace
+            // never forces a break: it hangs past the right edge (and is
+            // stripped by `build_line` if it ends the line), so a space
+            // that happens to cross `width` just before a hard newline
+            // cannot produce a spurious empty line.
             let overflows = pending_advance + cluster.advance > width && pending_advance > 0.0;
 
             match cluster.kind {
                 ClusterKind::Newline => {
                     reached_max = flush(self, &mut pending, &mut y, true);
-                    pending_advance = 0.0;
-                }
-                ClusterKind::Space if overflows => {
-                    // Wrap: current line is full. The whitespace cluster
-                    // is consumed by the break (it never "starts" the
-                    // next line — standard soft-wrap behaviour).
-                    reached_max = flush(self, &mut pending, &mut y, false);
                     pending_advance = 0.0;
                 }
                 ClusterKind::Glyph if overflows => {
@@ -938,13 +940,13 @@ impl LineBreaker {
 
         for (i, c) in text.char_indices() {
             // Simple line breaking: break after spaces and hyphens
-            if last_was_space && !c.is_whitespace() {
+            if last_was_space && !is_break_space(c) {
                 breaks.push(i);
             }
             if c == '-' {
                 breaks.push(i + c.len_utf8());
             }
-            last_was_space = c.is_whitespace();
+            last_was_space = is_break_space(c);
         }
 
         // Always allow break at end (a trailing hyphen already added it).
@@ -1297,6 +1299,69 @@ mod tests {
             assert_eq!(line.bounds.left, 0.0);
             assert_eq!(line.bounds.right, 100.0);
         }
+    }
+
+    #[test]
+    fn trailing_space_at_the_wrap_edge_does_not_add_an_empty_line() {
+        // Regression: at width 30 "Hello" fits exactly, the following
+        // space overflowed and flushed the line, and the hard newline then
+        // flushed a second, empty line: 3 lines / height 36.
+        let text = "Hello \nWorld";
+        let mut p = paragraph(ParagraphStyle::default(), &[(text, TextStyle::default())]);
+        p.layout(f32::INFINITY);
+        assert_eq!(p.max_intrinsic_width(), 30.0);
+        p.layout(30.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.height(), 24.0);
+        assert_eq!(p.line_width(0), Some(30.0));
+        assert_eq!(p.line_width(1), Some(30.0));
+        assert_eq!(p.lines()[0].fragments[0].glyphs.len(), 5);
+
+        // Whitespace hangs: a long run of spaces after a full line never
+        // wraps, and the next word still breaks at it.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("Hello      World", TextStyle::default())],
+        );
+        p.layout(30.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.line_width(0), Some(30.0));
+        assert_eq!(p.lines()[1].fragments[0].positions[0].x, 0.0);
+
+        // A space in a different style after the break does not start the
+        // next line either.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[
+                ("Hello ", colored(RED)),
+                (" ", colored(GREEN)),
+                ("World", colored(BLUE)),
+            ],
+        );
+        p.layout(30.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(line_colors(&p.lines()[1]), vec![BLUE]);
+        assert_eq!(p.lines()[1].fragments[0].positions[0].x, 0.0);
+    }
+
+    #[test]
+    fn non_breaking_space_is_not_a_break_opportunity() {
+        // "AA\u{A0}BB CC" at width 30: the NBSP keeps "AA BB" (5 glyphs,
+        // 30 px) together; the only break is at the ordinary space.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA\u{00A0}BB CC", TextStyle::default())],
+        );
+        p.layout(30.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.lines()[0].fragments[0].glyphs.len(), 5);
+        assert_eq!(p.line_width(0), Some(30.0));
+        assert_eq!(p.lines()[1].fragments[0].glyphs.len(), 2);
+        // Even at width 0 the NBSP never splits the word.
+        p.layout(0.0);
+        assert_eq!(p.line_count(), 2);
+
+        assert_eq!(LineBreaker::new("a\u{00A0}b c").breaks(), &[5, 6]);
     }
 
     #[test]

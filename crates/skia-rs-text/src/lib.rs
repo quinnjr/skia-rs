@@ -14,10 +14,14 @@
 
 pub mod font;
 pub mod font_mgr;
+pub mod glyph_budget;
 pub mod paragraph;
 pub mod shaper;
 pub mod text_blob;
 pub mod typeface;
+
+#[cfg(test)]
+mod test_fonts;
 
 pub use font::*;
 pub use font_mgr::*;

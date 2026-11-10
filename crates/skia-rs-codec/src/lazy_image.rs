@@ -81,6 +81,9 @@ struct LazyImageInner {
 struct GenState {
     state: LazyImageState,
     cached: Option<CachedPixels>,
+    /// The thread currently running the generator (set exactly while
+    /// `state == Generating`), used to detect re-entrant generation.
+    generating_thread: Option<std::thread::ThreadId>,
 }
 
 struct CachedPixels {
@@ -117,6 +120,7 @@ impl LazyImage {
                 gen_state: parking_lot::Mutex::new(GenState {
                     state: LazyImageState::NotGenerated,
                     cached: None,
+                    generating_thread: None,
                 }),
                 cv: parking_lot::Condvar::new(),
             }),
@@ -245,11 +249,14 @@ impl LazyImage {
     /// variable until that thread publishes its result, then returns it —
     /// concurrent callers never see a spurious "generation in progress"
     /// error. If generation fails, the failure is cached and returned on
-    /// subsequent calls.
+    /// subsequent calls until [`discard_pixels`](Self::discard_pixels)
+    /// clears it.
     ///
     /// # Errors
     /// Returns the generator's error if pixel generation fails (including
-    /// the cached failure from a previous call).
+    /// the cached failure from a previous call), and an error — not a
+    /// deadlock — if the generator re-enters this image while it is
+    /// generating.
     pub fn ensure_pixels_generated(&self) -> GeneratorResult<()> {
         self.lock_generated().map(drop)
     }
@@ -272,6 +279,14 @@ impl LazyImage {
                     ));
                 }
                 LazyImageState::Generating => {
+                    // The generator itself asked for this image's pixels
+                    // (directly or through a clone). Waiting would park
+                    // this thread on a condvar only it can signal.
+                    if guard.generating_thread == Some(std::thread::current().id()) {
+                        return Err(GeneratorError::GenerateFailed(
+                            "re-entrant pixel generation from the image's own generator".into(),
+                        ));
+                    }
                     // Another thread is decoding; wait for it to finish and
                     // re-check the state it published.
                     self.inner.cv.wait(&mut guard);
@@ -281,6 +296,7 @@ impl LazyImage {
                     // the (potentially expensive) decode does not block
                     // waiters from parking on the condvar.
                     guard.state = LazyImageState::Generating;
+                    guard.generating_thread = Some(std::thread::current().id());
                     drop(guard);
 
                     // Everything between claiming the slot and publishing
@@ -299,6 +315,7 @@ impl LazyImage {
                             Err(payload) => {
                                 let mut guard = self.inner.gen_state.lock();
                                 guard.state = LazyImageState::Failed;
+                                guard.generating_thread = None;
                                 drop(guard);
                                 self.inner.cv.notify_all();
                                 std::panic::resume_unwind(payload);
@@ -306,6 +323,7 @@ impl LazyImage {
                         };
 
                     guard = self.inner.gen_state.lock();
+                    guard.generating_thread = None;
                     match result {
                         Ok(cached) => {
                             guard.cached = Some(cached);
@@ -347,12 +365,17 @@ impl LazyImage {
 
     /// Discard cached pixels to free memory.
     ///
-    /// After calling this, `is_generated()` returns false and
-    /// the next `ensure_pixels_generated()` or `peek_pixels()` call
-    /// will regenerate the pixels.
+    /// After calling this, `is_generated()` returns false and the next
+    /// `ensure_pixels_generated()` call will regenerate the pixels. A
+    /// cached *failure* is discarded as well, so a generator that failed
+    /// transiently gets another attempt. A generation that is in progress
+    /// (on any thread) is left alone.
     pub fn discard_pixels(&self) {
         let mut guard = self.inner.gen_state.lock();
-        if guard.state == LazyImageState::Generated {
+        if matches!(
+            guard.state,
+            LazyImageState::Generated | LazyImageState::Failed
+        ) {
             guard.cached = None;
             guard.state = LazyImageState::NotGenerated;
         }
@@ -814,6 +837,102 @@ mod tests {
         assert_eq!(lazy.state(), LazyImageState::Failed);
         assert!(lazy.ensure_pixels_generated().is_err());
         assert!(lazy.peek_pixels().is_none());
+    }
+
+    /// A generator that asks its own `LazyImage` for pixels mid-decode.
+    struct ReentrantGenerator {
+        info: ImageInfo,
+        owner: Arc<std::sync::Mutex<Option<LazyImage>>>,
+        inner_errors: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ImageGenerator for ReentrantGenerator {
+        fn info(&self) -> &ImageInfo {
+            &self.info
+        }
+        fn on_get_pixels(&self, pixels: &mut [u8], _row_bytes: usize) -> GeneratorResult<()> {
+            let owner = self.owner.lock().unwrap().clone();
+            if let Some(lazy) = owner {
+                let mut scratch = [0u8; 16];
+                let failures = usize::from(lazy.ensure_pixels_generated().is_err())
+                    + usize::from(lazy.to_image().is_none())
+                    + usize::from(!lazy.read_pixels(&mut scratch, 8));
+                self.inner_errors
+                    .fetch_add(failures, std::sync::atomic::Ordering::SeqCst);
+            }
+            pixels.fill(42);
+            Ok(())
+        }
+    }
+
+    /// Regression: a generator re-entering its own image waited on the
+    /// condvar that only it could signal — a permanent self-deadlock. The
+    /// inner calls now fail and the outer generation completes.
+    #[test]
+    fn test_reentrant_generation_errors_instead_of_deadlocking() {
+        let owner = Arc::new(std::sync::Mutex::new(None));
+        let inner_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lazy = LazyImage::from_generator(Box::new(ReentrantGenerator {
+            info: ImageInfo::new(2, 2, ColorType::Rgba8888, AlphaType::Premul),
+            owner: Arc::clone(&owner),
+            inner_errors: Arc::clone(&inner_errors),
+        }));
+        *owner.lock().unwrap() = Some(lazy.clone());
+
+        lazy.ensure_pixels_generated()
+            .expect("outer generation succeeds");
+        assert_eq!(
+            inner_errors.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "all three re-entrant calls must fail"
+        );
+        assert_eq!(lazy.state(), LazyImageState::Generated);
+        assert_eq!(&lazy.peek_pixels().unwrap()[..], &[42u8; 16]);
+
+        // Break the test's reference cycle.
+        *owner.lock().unwrap() = None;
+    }
+
+    /// A generator that fails until told to succeed.
+    struct FlakyGenerator {
+        info: ImageInfo,
+        healthy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ImageGenerator for FlakyGenerator {
+        fn info(&self) -> &ImageInfo {
+            &self.info
+        }
+        fn on_get_pixels(&self, pixels: &mut [u8], _row_bytes: usize) -> GeneratorResult<()> {
+            if self.healthy.load(std::sync::atomic::Ordering::SeqCst) {
+                pixels.fill(7);
+                Ok(())
+            } else {
+                Err(GeneratorError::IoError("not yet".into()))
+            }
+        }
+    }
+
+    /// Regression: `Failed` was permanent — `discard_pixels` only reset a
+    /// `Generated` image, so a transient failure could never be retried.
+    #[test]
+    fn test_discard_pixels_clears_cached_failure() {
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lazy = LazyImage::from_generator(Box::new(FlakyGenerator {
+            info: ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul),
+            healthy: Arc::clone(&healthy),
+        }));
+
+        assert!(lazy.ensure_pixels_generated().is_err());
+        assert_eq!(lazy.state(), LazyImageState::Failed);
+        healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Still the cached failure: the generator is not re-run.
+        assert!(lazy.ensure_pixels_generated().is_err());
+
+        lazy.discard_pixels();
+        assert_eq!(lazy.state(), LazyImageState::NotGenerated);
+        lazy.ensure_pixels_generated().expect("retry succeeds");
+        assert_eq!(&lazy.peek_pixels().unwrap()[..], &[7, 7, 7, 7]);
     }
 
     /// `read_pixels` must report failure (no partial copy) when the

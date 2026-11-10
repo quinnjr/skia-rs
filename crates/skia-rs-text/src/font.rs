@@ -588,8 +588,11 @@ impl Font {
                 },
                 |face| {
                     // Glyph 0 (.notdef) is a real glyph with a real tofu
-                    // box, exactly as in `glyph_bounds`.
-                    face.glyph_bounding_box(ttf_parser::GlyphId(glyph))
+                    // box, exactly as in `glyph_bounds`. A glyph whose
+                    // composite expansion is over budget has no outline.
+                    Some(glyph)
+                        .filter(|&g| self.typeface.is_glyph_outline_bounded(g))
+                        .and_then(|g| face.glyph_bounding_box(ttf_parser::GlyphId(g)))
                         .map_or_else(
                             || {
                                 // Glyph has no outline (e.g. space). Zero-sized box.
@@ -684,6 +687,10 @@ impl Font {
         if let Some(face) = self.typeface.face() {
             let upem = face.units_per_em();
             if upem > 0 {
+                // A composite-glyph bomb is never expanded: no outline.
+                if !self.typeface.is_glyph_outline_bounded(glyph) {
+                    return skia_rs_core::Rect::EMPTY;
+                }
                 if let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(glyph)) {
                     let scale = self.size / Scalar::from(upem);
                     let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
@@ -730,6 +737,9 @@ impl Font {
     /// - the underlying typeface has no font data (e.g. the default typeface)
     /// - the font data fails to parse
     /// - the glyph has no outline (e.g. space, non-printing characters)
+    /// - the glyph is a composite-glyph bomb (see
+    ///   [`Typeface::is_glyph_outline_bounded`]) or its outline exceeds
+    ///   the hard cap of 2^20 path segments
     #[must_use]
     pub fn glyph_path(&self, glyph: u16) -> Option<skia_rs_path::Path> {
         // Glyph 0 (.notdef) has a real outline (the tofu box) in a
@@ -740,6 +750,11 @@ impl Font {
         if upem == 0 {
             return None;
         }
+        // Refuse composite-glyph bombs before the parser expands them
+        // (see `Typeface::is_glyph_outline_bounded`).
+        if !self.typeface.is_glyph_outline_bounded(glyph) {
+            return None;
+        }
         let scale = self.size / Scalar::from(upem);
 
         let mut builder = GlyphOutlineBuilder {
@@ -747,8 +762,13 @@ impl Font {
             scale,
             scale_x: self.scale_x,
             skew_x: self.skew_x,
+            ops: 0,
         };
         face.outline_glyph(ttf_parser::GlyphId(glyph), &mut builder)?;
+        if builder.ops > MAX_OUTLINE_OPS {
+            // Backstop: the outline was truncated, so it is not usable.
+            return None;
+        }
         Some(builder.builder.build())
     }
 
@@ -944,7 +964,9 @@ impl Font {
     /// paragraph foreground color for that span.
     ///
     /// Returns `None` if the glyph has no COLR definition, the font has
-    /// no CPAL, or the typeface has no data.
+    /// no CPAL, the typeface has no data, or the glyph's paint graph is
+    /// over the expansion budget (see
+    /// [`Typeface::is_color_glyph_bounded`]).
     #[must_use]
     pub fn glyph_color_layers(
         &self,
@@ -959,6 +981,11 @@ impl Font {
         let gid = ttf_parser::GlyphId(glyph);
 
         if !face.is_color_glyph(gid) {
+            return None;
+        }
+        // Refuse COLR paint-graph bombs before the parser expands them
+        // (see `Typeface::is_color_glyph_bounded`).
+        if !self.typeface.is_color_glyph_bounded(glyph) {
             return None;
         }
 
@@ -1358,7 +1385,21 @@ struct GlyphOutlineBuilder {
     scale: Scalar,
     scale_x: Scalar,
     skew_x: Scalar,
+    /// Number of outline callbacks received so far.
+    ops: u32,
 }
+
+/// Hard cap on the number of path segments one glyph outline may emit.
+///
+/// A backstop behind [`Typeface::is_glyph_outline_bounded`]: whatever the
+/// font does (deep `CFF` subroutine nesting, a composite that slipped the
+/// pre-flight walk), the path built for a single glyph cannot grow past
+/// this many segments. Real glyphs use a few hundred.
+const MAX_OUTLINE_OPS: u32 = 1 << 20;
+
+/// Hard cap on the number of layers one colour glyph may produce; the
+/// backstop behind [`Typeface::is_color_glyph_bounded`].
+const MAX_COLOR_GLYPH_LAYERS: usize = 1 << 16;
 
 impl GlyphOutlineBuilder {
     /// Map a font-space (y-up) point to the final screen-space point,
@@ -1370,26 +1411,46 @@ impl GlyphOutlineBuilder {
         let py = -y * self.scale;
         (self.scale_x.mul_add(px, self.skew_x * py), py)
     }
+
+    /// Count one outline callback; `false` once the cap is exceeded, in
+    /// which case the segment is dropped.
+    #[inline]
+    const fn admit(&mut self) -> bool {
+        self.ops = self.ops.saturating_add(1);
+        self.ops <= MAX_OUTLINE_OPS
+    }
 }
 
 impl ttf_parser::OutlineBuilder for GlyphOutlineBuilder {
     fn move_to(&mut self, x: f32, y: f32) {
+        if !self.admit() {
+            return;
+        }
         let (x, y) = self.map(x, y);
         self.builder.move_to(x, y);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
+        if !self.admit() {
+            return;
+        }
         let (x, y) = self.map(x, y);
         self.builder.line_to(x, y);
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        if !self.admit() {
+            return;
+        }
         let (x1, y1) = self.map(x1, y1);
         let (x, y) = self.map(x, y);
         self.builder.quad_to(x1, y1, x, y);
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        if !self.admit() {
+            return;
+        }
         let (x1, y1) = self.map(x1, y1);
         let (x2, y2) = self.map(x2, y2);
         let (x, y) = self.map(x, y);
@@ -1397,6 +1458,9 @@ impl ttf_parser::OutlineBuilder for GlyphOutlineBuilder {
     }
 
     fn close(&mut self) {
+        if !self.admit() {
+            return;
+        }
         self.builder.close();
     }
 }
@@ -2036,6 +2100,11 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
         } else {
             return;
         };
+        // Backstop against paint-graph bombs: never accumulate more than
+        // the pre-flight budget allows.
+        if self.layers.len() >= MAX_COLOR_GLYPH_LAYERS {
+            return;
+        }
 
         let transform = self.current_transform();
         let clip_box = self.current_clip_box();
@@ -2504,6 +2573,126 @@ mod tests {
         assert_eq!(b.right, 30.0);
         assert_eq!(b.top, -40.0); // -y_max
         assert_eq!(b.bottom, -20.0); // -y_min
+    }
+
+    // =========================================================================
+    // Glyph bombs
+    // =========================================================================
+
+    fn bomb_font(size: Scalar) -> Font {
+        let tf = Typeface::from_data(crate::test_fonts::bomb_font()).expect("synthetic font");
+        Font::new(Arc::new(tf), size)
+    }
+
+    #[test]
+    fn composite_glyph_bomb_is_rejected_and_ordinary_composite_renders() {
+        use crate::test_fonts::{BOMB, COMPOSITE, TRIANGLE};
+        let started = std::time::Instant::now();
+        let font = bomb_font(1000.0);
+        let tf = font.typeface_ref();
+
+        // An ordinary two-component composite still renders: two
+        // triangles, the second shifted right by 50 units.
+        assert!(tf.is_glyph_outline_bounded(COMPOSITE));
+        let expected = skia_rs_core::Rect::new(0.0, -100.0, 150.0, 0.0);
+        assert_eq!(font.glyph_bounds(COMPOSITE), expected);
+        let path = font.glyph_path(COMPOSITE).expect("composite outline");
+        assert_eq!(path.bounds(), expected);
+        assert_eq!(
+            font.glyph_bounds(TRIANGLE),
+            skia_rs_core::Rect::new(0.0, -100.0, 100.0, 0.0)
+        );
+
+        // The bomb (16^31 leaf outlines) is refused by every accessor
+        // instead of being expanded.
+        assert!(!tf.is_glyph_outline_bounded(BOMB));
+        assert!(tf.has_unbounded_glyph_outlines());
+        assert!(font.glyph_path(BOMB).is_none());
+        assert_eq!(font.glyph_bounds(BOMB), skia_rs_core::Rect::EMPTY);
+        let origin = [Point::new(0.0, 0.0)];
+        assert_eq!(
+            font.glyph_intercepts(&[BOMB], &origin, -200.0, 50.0),
+            Vec::<Scalar>::new()
+        );
+        assert_eq!(
+            font.glyph_intercepts(&[COMPOSITE], &origin, -200.0, 50.0),
+            vec![0.0, 150.0]
+        );
+        // The shaper never sees a font carrying a bomb.
+        assert!(
+            crate::Shaper::new()
+                .shape(
+                    "A",
+                    &font,
+                    crate::TextDirection::Ltr,
+                    crate::Script::LATIN,
+                    None
+                )
+                .is_none()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "bomb must be rejected without being expanded"
+        );
+    }
+
+    #[test]
+    fn colr_paint_bomb_is_rejected_and_ordinary_colr_glyph_renders() {
+        use crate::test_fonts::{BOMB, COMPOSITE, TRIANGLE};
+        let started = std::time::Instant::now();
+        let font = bomb_font(1000.0);
+        let tf = font.typeface_ref();
+
+        assert!(tf.is_color_glyph_bounded(COMPOSITE));
+        let layers = font
+            .glyph_color_layers(COMPOSITE, 0, 0xFF_00_00_00)
+            .expect("ordinary COLR v1 glyph");
+        assert_eq!(layers.len(), 2);
+        for layer in &layers {
+            assert_eq!(layer.glyph, TRIANGLE);
+            assert_eq!(layer.paint, GlyphPaint::Solid(0xFF_11_22_33));
+            assert_eq!(layer.clip_glyph, None);
+        }
+
+        // 255^10 paints: refused before the parser walks the graph.
+        assert!(font.glyph_is_color(BOMB));
+        assert!(!tf.is_color_glyph_bounded(BOMB));
+        assert!(font.glyph_color_layers(BOMB, 0, 0xFF_00_00_00).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "bomb must be rejected without being expanded"
+        );
+    }
+
+    #[test]
+    fn outline_builder_and_layer_walker_have_hard_caps() {
+        use ttf_parser::OutlineBuilder;
+        use ttf_parser::colr::Painter;
+
+        let mut b = GlyphOutlineBuilder {
+            builder: skia_rs_path::PathBuilder::new(),
+            scale: 1.0,
+            scale_x: 1.0,
+            skew_x: 0.0,
+            ops: 0,
+        };
+        b.move_to(0.0, 0.0);
+        for _ in 0..MAX_OUTLINE_OPS + 10 {
+            b.line_to(1.0, 1.0);
+        }
+        assert_eq!(b.ops, MAX_OUTLINE_OPS + 11);
+        // One move + (cap - 1) lines were admitted; the rest dropped.
+        assert_eq!(
+            b.builder.build().verb_count(),
+            usize::try_from(MAX_OUTLINE_OPS).unwrap()
+        );
+
+        let mut w = new_walker();
+        for _ in 0..MAX_COLOR_GLYPH_LAYERS + 5 {
+            w.outline_glyph(ttf_parser::GlyphId(7));
+            w.paint(solid());
+        }
+        assert_eq!(w.layers.len(), MAX_COLOR_GLYPH_LAYERS);
     }
 
     // =========================================================================

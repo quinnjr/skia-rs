@@ -1287,7 +1287,20 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
         )));
     }
 
-    if pixel_offset >= data.len() {
+    // The pixel array cannot start inside the headers (SkBmpCodec: "pixel
+    // data offset less than header size"). For BI_BITFIELDS with a plain
+    // 40-byte header the three channel masks sit between the header and
+    // the pixels (absolute offsets 54..66).
+    let header_end = usize::try_from(header_size)
+        .ok()
+        .and_then(|h| h.checked_add(14))
+        .ok_or_else(|| CodecError::InvalidData("Invalid BMP header size".into()))?;
+    let min_pixel_offset = if compression == 3 {
+        header_end.max(66)
+    } else {
+        header_end
+    };
+    if pixel_offset < min_pixel_offset || pixel_offset >= data.len() {
         return Err(CodecError::InvalidData("Invalid pixel data offset".into()));
     }
 
@@ -1466,8 +1479,11 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
                             rgba[dst] = palette[p + 2]; // R
                             rgba[dst + 1] = palette[p + 1]; // G
                             rgba[dst + 2] = palette[p]; // B
-                            rgba[dst + 3] = 255; // A
                         }
+                        // An index past the declared palette reads as
+                        // black (SkBmpCodec pads the color table with
+                        // opaque black); either way the pixel is opaque.
+                        rgba[dst + 3] = 255; // A
                     }
                 }
             }
@@ -1479,11 +1495,21 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
         }
     }
 
+    // Only a mask-based (16/32-bit BI_BITFIELDS) image with a non-zero
+    // alpha mask carries alpha. Every other layout decodes to alpha 255
+    // throughout and is reported as opaque, as SkBmpCodec does.
+    let has_alpha =
+        matches!(bits_per_pixel, 16 | 32) && masks.is_some_and(|m: BitfieldMasks| m.alpha != 0);
+    let alpha_type = if has_alpha {
+        skia_rs_core::AlphaType::Unpremul
+    } else {
+        skia_rs_core::AlphaType::Opaque
+    };
     let info = crate::ImageInfo::new(
         i32::try_from(width).unwrap_or(i32::MAX),
         i32::try_from(height).unwrap_or(i32::MAX),
         skia_rs_core::ColorType::Rgba8888,
-        skia_rs_core::AlphaType::Unpremul,
+        alpha_type,
     );
 
     Image::from_raster_data_owned(info, rgba, width * 4)
@@ -2018,13 +2044,24 @@ impl ImageDecoder for AvifDecoder {
             .read_to_end(&mut data)
             .map_err(|e| CodecError::Io(e))?;
 
-        // `Decoder::from_avif` already runs the AV1 decode, so the
-        // container-declared size must be bounded before it is called.
+        // `Decoder::from_avif` already runs the AV1 decode, so the size
+        // must be bounded before it is called. Two independent headers
+        // declare it and both are attacker-controlled: the container's
+        // `ispe` box and the AV1 sequence header. The decoder allocates
+        // from the latter, so that is the one that actually bounds the
+        // work; `ispe` is checked as well because it is the cheap probe
+        // and a legitimate file never declares more there.
         let (header_width, header_height) = get_avif_header_dimensions(&data)?;
         check_decode_budget(
             "AVIF",
             dim_from_u32(header_width),
             dim_from_u32(header_height),
+        )?;
+        let (coded_width, coded_height) = get_avif_coded_dimensions(&data)?;
+        check_decode_budget(
+            "AVIF",
+            dim_from_u32(coded_width),
+            dim_from_u32(coded_height),
         )?;
 
         let decoder = Decoder::from_avif(&data)
@@ -2217,9 +2254,13 @@ impl ImageEncoder for AvifEncoder {
 /// Every AVIF image item must carry an `ispe` property
 /// (`size(4) "ispe" version+flags(4) width(4) height(4)`, big-endian). The
 /// box is located by scanning for its tag rather than walking the full
-/// `meta/iprp/ipco` hierarchy, and the largest extents found are returned,
-/// so the result is a conservative upper bound suitable for the pre-decode
-/// budget check.
+/// `meta/iprp/ipco` hierarchy, and the largest extents found are returned.
+///
+/// This is the *container's* claim only. It does **not** bound what the
+/// AV1 decoder allocates: the coded frame size lives in the AV1 sequence
+/// header, which a hostile file can set independently of `ispe`. The
+/// decode path therefore also checks [`get_avif_coded_dimensions`] before
+/// decoding; this probe alone is not a sufficient budget check.
 ///
 /// # Errors
 /// Returns [`CodecError::InvalidData`] if no complete `ispe` box is present.
@@ -2241,6 +2282,32 @@ fn get_avif_header_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
         }
     }
     best.ok_or_else(|| CodecError::InvalidData("AVIF has no image extents (ispe) box".into()))
+}
+
+/// Largest coded frame size declared by the AV1 sequence headers of an
+/// AVIF's primary (color) item and alpha item, as `(width, height)`.
+///
+/// These are the `max_frame_width` / `max_frame_height` fields the AV1
+/// decoder sizes its frame buffers from — no frame of the stream can be
+/// larger — read by parsing the container and the first OBUs only, without
+/// decoding any pixel data.
+///
+/// # Errors
+/// Returns [`CodecError::DecodingError`] if the container or the sequence
+/// header cannot be parsed.
+#[cfg(feature = "avif")]
+fn get_avif_coded_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
+    let parse_error =
+        |e: avif_parse::Error| CodecError::DecodingError(format!("AVIF parse error: {e}"));
+    let avif = avif_parse::read_avif(&mut &*data).map_err(parse_error)?;
+    let color = avif.primary_item_metadata().map_err(parse_error)?;
+    let mut width = color.max_frame_width.get();
+    let mut height = color.max_frame_height.get();
+    if let Some(alpha) = avif.alpha_item_metadata().map_err(parse_error)? {
+        width = width.max(alpha.max_frame_width.get());
+        height = height.max(alpha.max_frame_height.get());
+    }
+    Ok((width, height))
 }
 
 /// Get AVIF dimensions from data.
@@ -2479,12 +2546,19 @@ impl ImageDecoder for RawDecoder {
             .read_to_end(&mut data)
             .map_err(|e| CodecError::Io(e))?;
 
+        // Bound the header-declared sensor size before the real decode:
+        // `rawloader::decode` allocates `width * height` samples straight
+        // from the file's header. `decode_dummy` runs the same header
+        // parsing but skips the pixel allocation and decode.
+        let (probe_width, probe_height) = probe_raw_dimensions(&data)?;
+        check_decode_budget("RAW", probe_width, probe_height)?;
+
         let mut cursor = Cursor::new(&data);
         let raw_image = rawloader::decode(&mut cursor)
             .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
 
-        // Bound the sensor dimensions before the demosaic stage allocates
-        // its normalized / RGB / RGBA buffers from them.
+        // The real decode re-reads the header; check what it produced too
+        // before the demosaic stage allocates its buffers from it.
         check_decode_budget("RAW", raw_image.width, raw_image.height)?;
 
         // Get dimensions
@@ -2711,14 +2785,24 @@ fn get_neighbor_avg_by_color(
     }
 }
 
+/// Read a RAW file's sensor dimensions from its headers without
+/// allocating or decoding the pixel data (`rawloader`'s "dummy" decode).
+#[cfg(feature = "raw")]
+fn probe_raw_dimensions(data: &[u8]) -> CodecResult<(usize, usize)> {
+    let mut cursor = std::io::Cursor::new(data);
+    let raw = rawloader::decode_dummy(&mut cursor)
+        .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
+    Ok((raw.width, raw.height))
+}
+
 /// Get RAW dimensions from data.
 #[cfg(feature = "raw")]
 fn get_raw_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
-    use std::io::Cursor;
-    let mut cursor = Cursor::new(data);
-    let raw = rawloader::decode(&mut cursor)
-        .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
-    Ok((raw.width as i32, raw.height as i32))
+    let (width, height) = probe_raw_dimensions(data)?;
+    Ok((
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
+    ))
 }
 
 #[cfg(not(feature = "raw"))]
@@ -3605,6 +3689,124 @@ mod tests {
         // Pad the header out to `header_size` (for V3/V4 the extra bytes hold
         // the channel masks, which the caller appends).
         bmp
+    }
+
+    // ---- BMP header validation / opacity --------------------------------
+
+    /// Regression: `pixel_offset` was only checked against the end of the
+    /// file, so an offset pointing into the headers decoded header bytes as
+    /// pixels.
+    #[test]
+    fn test_bmp_pixel_offset_inside_headers_is_rejected() {
+        let mut bmp = build_bmp_header(1, 1, 32, 0);
+        bmp.extend_from_slice(&[10, 20, 30, 0]);
+        assert!(decode_bmp(&bmp).is_ok());
+        for bad in [0u32, 14, 53] {
+            bmp[10..14].copy_from_slice(&bad.to_le_bytes());
+            let err = decode_bmp(&bmp).unwrap_err();
+            assert!(matches!(err, CodecError::InvalidData(_)), "{bad}: {err}");
+        }
+
+        // BI_BITFIELDS after a 40-byte header: the masks occupy 54..66.
+        let mut bmp = build_bmp_header(1, 1, 32, 3);
+        for mask in [0x00FF_0000_u32, 0x0000_FF00, 0x0000_00FF] {
+            bmp.extend_from_slice(&mask.to_le_bytes());
+        }
+        bmp.extend_from_slice(&[1, 2, 3, 4]);
+        bmp[10..14].copy_from_slice(&66u32.to_le_bytes());
+        let decoded = decode_bmp(&bmp).unwrap();
+        assert_eq!(decoded.peek_pixels().unwrap(), &[3, 2, 1, 255]);
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        assert!(
+            decode_bmp(&bmp).is_err(),
+            "pixels may not overlap the masks"
+        );
+    }
+
+    /// BMP layouts without an alpha channel are reported `Opaque` (they
+    /// used to be `Unpremul`, so `is_opaque()` was false for every BMP);
+    /// only a non-zero alpha mask makes the image `Unpremul`.
+    #[test]
+    fn test_bmp_alpha_type_reflects_layout() {
+        let mut bgr = build_bmp_header(1, 1, 24, 0);
+        bgr.extend_from_slice(&[1, 2, 3, 0]);
+        let decoded = decode_bmp(&bgr).unwrap();
+        assert_eq!(decoded.alpha_type(), skia_rs_core::AlphaType::Opaque);
+        assert_eq!(decoded.peek_pixels().unwrap(), &[3, 2, 1, 255]);
+
+        let mut padded = build_bmp_header(1, 1, 32, 0);
+        padded.extend_from_slice(&[1, 2, 3, 0]);
+        assert!(decode_bmp(&padded).unwrap().is_opaque());
+
+        let mut packed = build_bmp_header(1, 1, 16, 0);
+        packed.extend_from_slice(&[0xFF, 0x7F, 0, 0]);
+        let decoded = decode_bmp(&packed).unwrap();
+        assert!(decoded.is_opaque());
+        assert_eq!(decoded.peek_pixels().unwrap(), &[255, 255, 255, 255]);
+
+        // The encoder's V4 header has an alpha mask: stays Unpremul.
+        let image = rgba_image(1, 1, vec![9, 8, 7, 6], skia_rs_core::AlphaType::Unpremul);
+        let bmp = BmpEncoder::new().encode_bytes(&image).unwrap();
+        let decoded = decode_bmp(&bmp).unwrap();
+        assert_eq!(decoded.alpha_type(), skia_rs_core::AlphaType::Unpremul);
+        assert_eq!(decoded.peek_pixels().unwrap(), &[9, 8, 7, 6]);
+    }
+
+    /// Regression: an 8-bit pixel indexing past the declared palette was
+    /// left as transparent black (0,0,0,0) in an otherwise opaque image.
+    #[test]
+    fn test_bmp_out_of_range_palette_index_is_opaque_black() {
+        // Two-entry palette (colors used = 2), 2x1 image: index 1, index 9.
+        let mut bmp = build_bmp_header(2, 1, 8, 0);
+        bmp[46..50].copy_from_slice(&2u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&(54u32 + 8).to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 0, 0]); // palette[0] = black
+        bmp.extend_from_slice(&[30, 20, 10, 0]); // palette[1] = B, G, R
+        bmp.extend_from_slice(&[1, 9, 0, 0]); // one padded row
+        let decoded = decode_bmp(&bmp).unwrap();
+        assert!(decoded.is_opaque());
+        assert_eq!(
+            decoded.peek_pixels().unwrap(),
+            &[10, 20, 30, 255, 0, 0, 0, 255]
+        );
+    }
+
+    /// An AVIF whose container (`ispe`) claims a tiny image while the AV1
+    /// sequence header codes a huge one must be rejected from the coded
+    /// size, before the AV1 decoder allocates frame buffers for it.
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_budget_uses_av1_coded_size_not_only_ispe() {
+        // Encode a real 8x8 AVIF, then check the coded-size probe agrees
+        // with the container and that decoding still works.
+        let image = test_checkerboard(8, 8);
+        let avif = AvifEncoder::new().encode_bytes(&image).unwrap();
+        assert_eq!(get_avif_header_dimensions(&avif).unwrap(), (8, 8));
+        // The encoder may round the coded size up to its block size.
+        let (coded_width, coded_height) = get_avif_coded_dimensions(&avif).unwrap();
+        assert!((8..=16).contains(&coded_width), "{coded_width}");
+        assert!((8..=16).contains(&coded_height), "{coded_height}");
+        assert_eq!(
+            AvifDecoder::new().decode_bytes(&avif).unwrap().dimensions(),
+            (8, 8)
+        );
+
+        // The gate itself: a file with a valid `ispe` but no parseable
+        // AV1 item fails in the coded-size probe (a parse error) and never
+        // reaches the AV1 decoder.
+        let mut data = b"\x00\x00\x00\x1Cftypavif\x00\x00\x00\x00avifmif1miaf".to_vec();
+        data.extend_from_slice(&20u32.to_be_bytes());
+        data.extend_from_slice(b"ispe");
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&1u32.to_be_bytes());
+        assert_eq!(get_avif_header_dimensions(&data).unwrap(), (1, 1));
+        assert!(get_avif_coded_dimensions(&data).is_err());
+        let err = AvifDecoder::new().decode_bytes(&data).unwrap_err();
+        assert!(
+            matches!(err, CodecError::DecodingError(ref m) if m.contains("AVIF parse error")),
+            "got {err}"
+        );
     }
 
     // ---- Malformed ICO robustness ---------------------------------------

@@ -2,6 +2,7 @@
 //!
 //! A typeface represents a specific font file or font family member.
 
+use crate::glyph_budget::{ColrBudget, GlyfBudget};
 use std::sync::{Arc, OnceLock};
 
 /// Font weight (100-900).
@@ -234,6 +235,10 @@ pub struct Typeface {
     face_index: u32,
     /// Cached parsed metadata (initialized on first access).
     parsed: OnceLock<Option<ParsedTypeface>>,
+    /// Cached composite-glyph expansion budget (`None` without `glyf`).
+    glyf_budget: OnceLock<Option<GlyfBudget>>,
+    /// Cached `COLR` paint-graph budget (`None` without `COLR`).
+    colr_budget: OnceLock<Option<ColrBudget>>,
 }
 
 /// Process-wide source of typeface ids, shared by every constructor so
@@ -259,6 +264,8 @@ impl Typeface {
             glyph_count: 256,
             face_index: 0,
             parsed: OnceLock::new(),
+            glyf_budget: OnceLock::new(),
+            colr_budget: OnceLock::new(),
         }
     }
 
@@ -329,6 +336,8 @@ impl Typeface {
             glyph_count,
             face_index: index,
             parsed: OnceLock::new(),
+            glyf_budget: OnceLock::new(),
+            colr_budget: OnceLock::new(),
         })
     }
 
@@ -438,6 +447,85 @@ impl Typeface {
                 })
             })
             .as_ref()
+    }
+
+    /// Composite-glyph budget for this face, computed once from the raw
+    /// `glyf`/`loca` tables of the selected collection face.
+    fn glyf_budget(&self) -> Option<&GlyfBudget> {
+        self.glyf_budget
+            .get_or_init(|| {
+                let face = self.face()?;
+                let raw = face.raw_face();
+                let glyf = raw.table(ttf_parser::Tag::from_bytes(b"glyf"))?;
+                let loca = raw.table(ttf_parser::Tag::from_bytes(b"loca"))?;
+                let head = raw.table(ttf_parser::Tag::from_bytes(b"head"))?;
+                // head.indexToLocFormat: 0 = short offsets, 1 = long.
+                let long_loca = head.get(50..52)? != [0, 0];
+                Some(GlyfBudget::compute(
+                    glyf,
+                    loca,
+                    long_loca,
+                    face.number_of_glyphs(),
+                ))
+            })
+            .as_ref()
+    }
+
+    /// `COLR` paint-graph budget for this face, computed once from the raw
+    /// table of the selected collection face.
+    fn colr_budget(&self) -> Option<&ColrBudget> {
+        self.colr_budget
+            .get_or_init(|| {
+                let face = self.face()?;
+                let colr = face
+                    .raw_face()
+                    .table(ttf_parser::Tag::from_bytes(b"COLR"))?;
+                Some(ColrBudget::compute(colr))
+            })
+            .as_ref()
+    }
+
+    /// Whether `glyph`'s outline can be expanded with bounded work.
+    ///
+    /// TrueType composite glyphs form a graph that font parsers expand
+    /// without memoisation, so a hostile font can describe a glyph whose
+    /// outline has billions of components in under a kilobyte. This
+    /// returns `false` for such glyphs (more than
+    /// [`MAX_COMPOSITE_GLYPH_VISITS`](crate::glyph_budget::MAX_COMPOSITE_GLYPH_VISITS)
+    /// glyph visits, a component cycle, or nesting deeper than the parser
+    /// supports); every outline/bounds accessor on [`crate::Font`] treats
+    /// them as having no outline. Callers that hand
+    /// [`Self::font_data`] to their own parser should check this first.
+    ///
+    /// The answer is computed once per typeface (for the face selected by
+    /// [`Self::face_index`]) in time linear in the `glyf` table and cached.
+    /// Always `true` for fonts without a `glyf` table.
+    #[must_use]
+    pub fn is_glyph_outline_bounded(&self, glyph: u16) -> bool {
+        self.glyf_budget().is_none_or(|b| b.is_bounded(glyph))
+    }
+
+    /// Whether any glyph of this typeface fails
+    /// [`Self::is_glyph_outline_bounded`].
+    #[must_use]
+    pub fn has_unbounded_glyph_outlines(&self) -> bool {
+        self.glyf_budget().is_some_and(GlyfBudget::any_over)
+    }
+
+    /// Whether `glyph`'s `COLR` paint graph can be walked with bounded
+    /// work.
+    ///
+    /// `COLR` v1 paint tables form a graph that is expanded without
+    /// memoisation; this returns `false` for a glyph whose graph expands
+    /// to more than
+    /// [`MAX_COLR_PAINT_NODES`](crate::glyph_budget::MAX_COLR_PAINT_NODES)
+    /// paints, contains a cycle, or nests deeper than the parser supports.
+    /// [`crate::Font::glyph_color_layers`] returns `None` for such glyphs.
+    /// Computed once per typeface and cached; always `true` for fonts
+    /// without a `COLR` table.
+    #[must_use]
+    pub fn is_color_glyph_bounded(&self, glyph: u16) -> bool {
+        self.colr_budget().is_none_or(|b| b.is_bounded(glyph))
     }
 
     /// Get the glyph ID for a character.

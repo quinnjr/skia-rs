@@ -202,6 +202,13 @@ impl Shaper {
         // Get the typeface
         let typeface = font.typeface()?;
 
+        // A font carrying a composite-glyph bomb is not handed to the
+        // shaper at all: shaping may query glyph extents (fallback mark
+        // positioning), which expands the composite without any budget.
+        if typeface.has_unbounded_glyph_outlines() {
+            return None;
+        }
+
         // Try to create a rustybuzz face from the typeface data
         let face = Self::create_face(typeface)?;
 
@@ -405,6 +412,16 @@ pub struct ParagraphLine {
     pub height: Scalar,
 }
 
+/// Whether `ch` is whitespace that offers a line-break opportunity.
+///
+/// Every Unicode whitespace character except the non-breaking ones
+/// (UAX #14 class `GL`): U+00A0 NO-BREAK SPACE, U+2007 FIGURE SPACE and
+/// U+202F NARROW NO-BREAK SPACE, which must keep their neighbours on the
+/// same line.
+pub(crate) fn is_break_space(ch: char) -> bool {
+    ch.is_whitespace() && !matches!(ch, '\u{00A0}' | '\u{2007}' | '\u{202F}')
+}
+
 /// Token class used by [`ParagraphLayout::layout`]'s word wrapping.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokenKind {
@@ -416,7 +433,7 @@ enum TokenKind {
 fn token_kind(ch: char) -> TokenKind {
     if ch == '\n' {
         TokenKind::Newline
-    } else if ch.is_whitespace() {
+    } else if is_break_space(ch) {
         TokenKind::Space
     } else {
         TokenKind::Word
@@ -452,9 +469,12 @@ impl ParagraphLayout {
     /// [`ShapedRun`] whose `start`/`end` (and glyph clusters) are byte
     /// offsets into `text`. Lines are broken at whitespace when the next
     /// word would exceed `max_width` (a single over-long word still gets
-    /// a line of its own) and at every `\n`. Whitespace at a soft break
-    /// is dropped. Runs are stored in logical order; the whole text is
-    /// shaped in the direction of its first strong character.
+    /// a line of its own) and at every `\n`. Whitespace never forces a
+    /// break and whitespace at the end of a line (soft break, hard break
+    /// or end of text) is dropped, so it is not counted in the line's
+    /// `width`. Non-breaking spaces are part of a word. Runs are stored in
+    /// logical order; the whole text is shaped in the direction of its
+    /// first strong character.
     ///
     /// `baseline` of every line is the positive distance from the line
     /// top to the baseline (`-ascent`).
@@ -472,8 +492,19 @@ impl ParagraphLayout {
             baseline,
             height: line_height,
         };
-        let is_space_run =
-            |run: &ShapedRun| text[run.start..run.end].chars().all(char::is_whitespace);
+        let is_space_run = |run: &ShapedRun| text[run.start..run.end].chars().all(is_break_space);
+        // Whitespace at the end of a line is not part of it: drop the
+        // trailing whitespace runs and take their width back out.
+        let strip_trailing_space = |line: &mut ParagraphLine| {
+            while line.runs.last().is_some_and(is_space_run) {
+                if let Some(space) = line.runs.pop() {
+                    line.width -= space.width;
+                }
+            }
+            if line.runs.is_empty() {
+                line.width = 0.0;
+            }
+        };
 
         let mut lines = Vec::new();
         let mut current_line = new_line();
@@ -486,6 +517,7 @@ impl ParagraphLayout {
         for (kind, start, end) in tokenize(text) {
             ended_with_newline = kind == TokenKind::Newline;
             if kind == TokenKind::Newline {
+                strip_trailing_space(&mut current_line);
                 lines.push(std::mem::replace(&mut current_line, new_line()));
                 continue;
             }
@@ -501,21 +533,18 @@ impl ParagraphLayout {
                 glyph.cluster = glyph.cluster.saturating_add(base);
             }
 
-            if current_line.width + run.width > max_width && current_line.width > 0.0 {
-                // Soft wrap: trailing whitespace stays off both lines.
-                while current_line.runs.last().is_some_and(is_space_run) {
-                    if let Some(space) = current_line.runs.pop() {
-                        current_line.width -= space.width;
-                    }
-                }
-                if current_line.runs.is_empty() {
-                    // The line held only whitespace; nothing to emit.
-                    current_line.width = 0.0;
-                } else {
+            // Only a word can overflow the line; whitespace hangs past
+            // the edge and is stripped when the line ends, so it never
+            // forces a break (which would leave an empty line behind when
+            // a hard newline follows).
+            if kind == TokenKind::Word
+                && current_line.width + run.width > max_width
+                && current_line.width > 0.0
+            {
+                strip_trailing_space(&mut current_line);
+                // A line that held only whitespace has nothing to emit.
+                if !current_line.runs.is_empty() {
                     lines.push(std::mem::replace(&mut current_line, new_line()));
-                }
-                if kind == TokenKind::Space {
-                    continue;
                 }
             }
 
@@ -523,6 +552,7 @@ impl ParagraphLayout {
             current_line.runs.push(run);
         }
 
+        strip_trailing_space(&mut current_line);
         if !current_line.runs.is_empty() || ended_with_newline {
             lines.push(current_line);
         }

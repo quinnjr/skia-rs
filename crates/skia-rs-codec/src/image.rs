@@ -623,6 +623,9 @@ impl Image {
     ///   cost bump.
     /// - [`SamplingOptions::Lanczos3`]: 6-tap per axis windowed sinc, best
     ///   quality for photographic downscaling.
+    ///
+    /// Returns `None` for non-positive dimensions or when the output or
+    /// the resampler's working buffers cannot be allocated.
     #[must_use]
     pub fn make_scaled_with(
         &self,
@@ -732,7 +735,7 @@ impl Image {
                     height_usize,
                     new_row_bytes,
                     sampling,
-                );
+                )?;
             }
         }
 
@@ -896,24 +899,39 @@ struct Taps {
     tap_count: usize,
 }
 
-fn build_taps(src_len: usize, dst_len: usize, sampling: SamplingOptions) -> Taps {
+/// Allocate a `len`-element vector filled with `value`, returning `None`
+/// (instead of aborting the process) when the allocation fails.
+fn try_filled_vec<T: Clone>(len: usize, value: T) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).ok()?;
+    v.resize(len, value);
+    Some(v)
+}
+
+/// Build the tap table for resampling `src_len` samples to `dst_len`.
+///
+/// Returns `None` when the table size overflows or cannot be allocated.
+fn build_taps(src_len: usize, dst_len: usize, sampling: SamplingOptions) -> Option<Taps> {
     let scale = usize_to_scalar(src_len) / usize_to_scalar(dst_len);
     // When downscaling, stretch the kernel by `scale` so the anti-aliasing
     // footprint matches the reduction ratio. When upscaling, leave it alone.
     let filter_scale = if scale > 1.0 { scale } else { 1.0 };
     let support = kernel_radius(sampling) * filter_scale;
-    let tap_count = usize::try_from(skia_rs_core::cast::ceil_to_i32(support)).unwrap_or(0) * 2;
+    let tap_count = usize::try_from(skia_rs_core::cast::ceil_to_i32(support))
+        .unwrap_or(0)
+        .checked_mul(2)?;
     let max_idx = i32::try_from(src_len).unwrap_or(i32::MAX) - 1;
 
-    let mut indices = vec![0i32; dst_len * tap_count];
-    let mut weights = vec![0f32; dst_len * tap_count];
+    let table_len = dst_len.checked_mul(tap_count)?;
+    let mut indices = try_filled_vec(table_len, 0i32)?;
+    let mut weights = try_filled_vec(table_len, 0f32)?;
 
     for i in 0..dst_len {
         let center = (usize_to_scalar(i) + 0.5).mul_add(scale, -0.5);
         let left = floor_to_i32(center - support + 0.5);
         let mut sum = 0.0f32;
         for k in 0..tap_count {
-            let sx = left + i32::try_from(k).unwrap_or(i32::MAX);
+            let sx = left.saturating_add(i32::try_from(k).unwrap_or(i32::MAX));
             let t = (scalar_from_i32(sx) - center) / filter_scale;
             let w = kernel_weight(sampling, t);
             let clamped = sx.clamp(0, max_idx);
@@ -929,11 +947,11 @@ fn build_taps(src_len: usize, dst_len: usize, sampling: SamplingOptions) -> Taps
         }
     }
 
-    Taps {
+    Some(Taps {
         indices,
         weights,
         tap_count,
-    }
+    })
 }
 
 /// Nearest-neighbor resampling: sample pixel centers via `src =
@@ -1035,6 +1053,152 @@ fn resample_linear(
     }
 }
 
+/// A sample of a resampling buffer: `u8` for source/destination pixels,
+/// `f32` for the unclamped intermediate between the two passes.
+trait Sample: Copy {
+    fn to_f32(self) -> f32;
+    fn from_f32(v: f32) -> Self;
+}
+
+impl Sample for u8 {
+    #[inline]
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        skia_rs_core::cast::f32_to_u8_sat(v)
+    }
+}
+
+impl Sample for f32 {
+    #[inline]
+    fn to_f32(self) -> f32 {
+        self
+    }
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        v
+    }
+}
+
+/// Which axis a separable resample filters first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassOrder {
+    /// Horizontal then vertical: intermediate is `src_h x dst_w`.
+    HorizontalFirst,
+    /// Vertical then horizontal: intermediate is `dst_h x src_w`.
+    VerticalFirst,
+}
+
+/// Choose the pass order with the smaller intermediate buffer and return
+/// it with that buffer's length in samples. `None` when neither size is
+/// representable.
+///
+/// The intermediate mixes one source and one destination dimension, so
+/// the wrong order can be enormous even when both images are modest: a
+/// 1 x 16M source scaled to 4096 x 4096 needs 16M x 4096 samples one way
+/// and 4096 x 1 the other.
+const fn separable_plan(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    bpp: usize,
+) -> Option<(PassOrder, usize)> {
+    let horizontal = match src_h.checked_mul(dst_w) {
+        Some(n) => n.checked_mul(bpp),
+        None => None,
+    };
+    let vertical = match dst_h.checked_mul(src_w) {
+        Some(n) => n.checked_mul(bpp),
+        None => None,
+    };
+    match (horizontal, vertical) {
+        (Some(h), Some(v)) => {
+            if v < h {
+                Some((PassOrder::VerticalFirst, v))
+            } else {
+                Some((PassOrder::HorizontalFirst, h))
+            }
+        }
+        (Some(h), None) => Some((PassOrder::HorizontalFirst, h)),
+        (None, Some(v)) => Some((PassOrder::VerticalFirst, v)),
+        (None, None) => None,
+    }
+}
+
+/// Filter every row of `src` horizontally into `dst` (`taps` maps each
+/// destination column to its source columns). Strides are in samples.
+#[allow(clippy::too_many_arguments)]
+fn resample_rows<S: Sample, D: Sample>(
+    src: &[S],
+    src_stride: usize,
+    rows: usize,
+    bpp: usize,
+    taps: &Taps,
+    dst_w: usize,
+    dst: &mut [D],
+    dst_stride: usize,
+) {
+    for y in 0..rows {
+        let src_row = &src[y * src_stride..];
+        let dst_row = &mut dst[y * dst_stride..];
+        for x in 0..dst_w {
+            let base = x * taps.tap_count;
+            let mut acc = [0f32; 4];
+            for k in 0..taps.tap_count {
+                let sx = usize::try_from(taps.indices[base + k]).unwrap_or(0);
+                let w = taps.weights[base + k];
+                let p = &src_row[sx * bpp..sx * bpp + bpp];
+                for c in 0..bpp {
+                    acc[c] = p[c].to_f32().mul_add(w, acc[c]);
+                }
+            }
+            for c in 0..bpp {
+                dst_row[x * bpp + c] = D::from_f32(acc[c]);
+            }
+        }
+    }
+}
+
+/// Filter every column of `src` vertically into `dst` (`taps` maps each
+/// destination row to its source rows). Strides are in samples.
+#[allow(clippy::too_many_arguments)]
+fn resample_columns<S: Sample, D: Sample>(
+    src: &[S],
+    src_stride: usize,
+    cols: usize,
+    bpp: usize,
+    taps: &Taps,
+    dst_h: usize,
+    dst: &mut [D],
+    dst_stride: usize,
+) {
+    for y in 0..dst_h {
+        let base = y * taps.tap_count;
+        let dst_row = &mut dst[y * dst_stride..];
+        for x in 0..cols {
+            let mut acc = [0f32; 4];
+            for k in 0..taps.tap_count {
+                let sy = usize::try_from(taps.indices[base + k]).unwrap_or(0);
+                let w = taps.weights[base + k];
+                let at = sy * src_stride + x * bpp;
+                let p = &src[at..at + bpp];
+                for c in 0..bpp {
+                    acc[c] = p[c].to_f32().mul_add(w, acc[c]);
+                }
+            }
+            for c in 0..bpp {
+                dst_row[x * bpp + c] = D::from_f32(acc[c]);
+            }
+        }
+    }
+}
+
+/// Two-pass separable resample. Returns `None` — leaving `dst` in an
+/// unspecified state — when the tap tables or the intermediate buffer
+/// cannot be sized or allocated.
 #[allow(clippy::too_many_arguments)]
 fn resample_separable(
     src: &[u8],
@@ -1047,53 +1211,65 @@ fn resample_separable(
     dst_h: usize,
     dst_row_bytes: usize,
     sampling: SamplingOptions,
-) {
-    // Horizontal pass: src_w columns -> dst_w columns, same src_h rows.
-    let h_taps = build_taps(src_w, dst_w, sampling);
-    let intermediate_row_bytes = dst_w * bpp;
-    let mut intermediate = vec![0f32; src_h * dst_w * bpp];
+) -> Option<()> {
+    let (order, intermediate_len) = separable_plan(src_w, src_h, dst_w, dst_h, bpp)?;
+    let h_taps = build_taps(src_w, dst_w, sampling)?;
+    let v_taps = build_taps(src_h, dst_h, sampling)?;
+    // The intermediate stays in unclamped f32 so ringing in the first
+    // pass is not clipped before the second.
+    let mut intermediate = try_filled_vec(intermediate_len, 0f32)?;
 
-    for y in 0..src_h {
-        let src_row = &src[y * src_row_bytes..y * src_row_bytes + src_w * bpp];
-        let dst_row = &mut intermediate[y * dst_w * bpp..y * dst_w * bpp + dst_w * bpp];
-        for x in 0..dst_w {
-            let base = x * h_taps.tap_count;
-            let mut acc = [0f32; 4];
-            for k in 0..h_taps.tap_count {
-                let sx = usize::try_from(h_taps.indices[base + k]).unwrap_or(0);
-                let w = h_taps.weights[base + k];
-                let p = &src_row[sx * bpp..sx * bpp + bpp];
-                for c in 0..bpp {
-                    acc[c] = f32::from(p[c]).mul_add(w, acc[c]);
-                }
-            }
-            for c in 0..bpp {
-                dst_row[x * bpp + c] = acc[c];
-            }
+    match order {
+        PassOrder::HorizontalFirst => {
+            // src_w x src_h -> dst_w x src_h -> dst_w x dst_h.
+            let stride = dst_w * bpp;
+            resample_rows(
+                src,
+                src_row_bytes,
+                src_h,
+                bpp,
+                &h_taps,
+                dst_w,
+                &mut intermediate,
+                stride,
+            );
+            resample_columns(
+                &intermediate,
+                stride,
+                dst_w,
+                bpp,
+                &v_taps,
+                dst_h,
+                dst,
+                dst_row_bytes,
+            );
+        }
+        PassOrder::VerticalFirst => {
+            // src_w x src_h -> src_w x dst_h -> dst_w x dst_h.
+            let stride = src_w * bpp;
+            resample_columns(
+                src,
+                src_row_bytes,
+                src_w,
+                bpp,
+                &v_taps,
+                dst_h,
+                &mut intermediate,
+                stride,
+            );
+            resample_rows(
+                &intermediate,
+                stride,
+                dst_h,
+                bpp,
+                &h_taps,
+                dst_w,
+                dst,
+                dst_row_bytes,
+            );
         }
     }
-
-    // Vertical pass: src_h rows -> dst_h rows, dst_w columns.
-    let v_taps = build_taps(src_h, dst_h, sampling);
-
-    for y in 0..dst_h {
-        let base = y * v_taps.tap_count;
-        let dst_row = &mut dst[y * dst_row_bytes..y * dst_row_bytes + intermediate_row_bytes];
-        for x in 0..dst_w {
-            let mut acc = [0f32; 4];
-            for k in 0..v_taps.tap_count {
-                let sy = usize::try_from(v_taps.indices[base + k]).unwrap_or(0);
-                let w = v_taps.weights[base + k];
-                let p = &intermediate[sy * dst_w * bpp + x * bpp..sy * dst_w * bpp + x * bpp + bpp];
-                for c in 0..bpp {
-                    acc[c] = p[c].mul_add(w, acc[c]);
-                }
-            }
-            for c in 0..bpp {
-                dst_row[x * bpp + c] = skia_rs_core::cast::f32_to_u8_sat(acc[c]);
-            }
-        }
-    }
+    Some(())
 }
 
 /// A reference to an image (shared ownership).
@@ -1443,6 +1619,116 @@ mod tests {
         assert_eq!(px[1], 0, "no green bleed from transparent texel");
         assert_eq!(px[2], 0, "blue stays zero");
         assert!(px[0] > 200, "red survives, got {}", px[0]);
+    }
+
+    // ---- Separable resampler working memory -----------------------------
+
+    #[test]
+    fn test_separable_plan_picks_the_smaller_intermediate() {
+        // Tall source, square target: vertical first (dst_h * src_w).
+        assert_eq!(
+            separable_plan(1, 16_000_000, 4096, 4096, 4),
+            Some((PassOrder::VerticalFirst, 4096 * 4))
+        );
+        // Wide source: horizontal first (src_h * dst_w).
+        assert_eq!(
+            separable_plan(16_000_000, 1, 4096, 4096, 4),
+            Some((PassOrder::HorizontalFirst, 4096 * 4))
+        );
+        // Ties keep the historical horizontal-first order.
+        assert_eq!(
+            separable_plan(8, 8, 4, 4, 4),
+            Some((PassOrder::HorizontalFirst, 8 * 4 * 4))
+        );
+        // One order overflows: the other is used. Both overflow: None.
+        assert_eq!(
+            separable_plan(1, usize::MAX, 2, 2, 4),
+            Some((PassOrder::VerticalFirst, 8))
+        );
+        assert_eq!(separable_plan(usize::MAX, usize::MAX, 2, 2, 4), None);
+    }
+
+    /// Regression: the intermediate was always `src_h * dst_w` f32s from an
+    /// infallible `vec!`, so a 1 x 200000 strip scaled to 512 x 512 asked
+    /// for ~400 MB (and a 16M-tall strip for a terabyte, aborting the
+    /// process). Vertical-first needs 512 samples.
+    #[test]
+    fn test_cubic_scale_of_tall_strip_uses_small_intermediate() {
+        let info = ImageInfo::new(1, 200_000, ColorType::Alpha8, AlphaType::Premul);
+        let image = Image::from_raster_data_owned(info, vec![200u8; 200_000], 1).unwrap();
+        for sampling in [SamplingOptions::Mitchell, SamplingOptions::Lanczos3] {
+            let scaled = image.make_scaled_with(512, 512, sampling).unwrap();
+            assert_eq!(scaled.dimensions(), (512, 512));
+            let px = scaled.peek_pixels().unwrap();
+            assert_eq!(px.len(), 512 * 512);
+            assert!(px.iter().all(|&v| v.abs_diff(200) <= 1), "{sampling:?}");
+        }
+    }
+
+    /// The vertical-first code path is checked against the long-standing
+    /// horizontal-first one: resampling the transposed image vertical-first
+    /// must give the transpose of the horizontal-first result.
+    #[test]
+    fn test_separable_pass_orders_agree() {
+        let (w, h) = (6usize, 5usize);
+        let src: Vec<u8> = (0..w * h * 4)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+            .collect();
+        let run = |src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, data: &[u8]| {
+            let mut out = vec![0u8; dst_w * dst_h * 4];
+            resample_separable(
+                data,
+                src_w,
+                src_h,
+                src_w * 4,
+                4,
+                &mut out,
+                dst_w,
+                dst_h,
+                dst_w * 4,
+                SamplingOptions::CatmullRom,
+            )
+            .unwrap();
+            out
+        };
+        // 6x5 -> 3x9 is horizontal-first (5*3 < 9*6).
+        assert_eq!(
+            separable_plan(w, h, 3, 9, 4).unwrap().0,
+            PassOrder::HorizontalFirst
+        );
+        let direct = run(w, h, 3, 9, &src);
+        // Transposed problem (5x6 -> 9x3) is vertical-first and must give
+        // the transposed result.
+        let mut transposed = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (from, to) = ((y * w + x) * 4, (x * h + y) * 4);
+                transposed[to..to + 4].copy_from_slice(&src[from..from + 4]);
+            }
+        }
+        assert_eq!(
+            separable_plan(h, w, 9, 3, 4).unwrap().0,
+            PassOrder::VerticalFirst
+        );
+        let swapped = run(h, w, 9, 3, &transposed);
+        for y in 0..9usize {
+            for x in 0..3usize {
+                for c in 0..4usize {
+                    let a = direct[(y * 3 + x) * 4 + c];
+                    let b = swapped[(x * 9 + y) * 4 + c];
+                    assert!(a.abs_diff(b) <= 1, "({x},{y}) c{c}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    /// Tap tables are allocated fallibly too.
+    #[test]
+    fn test_build_taps_reports_unallocatable_tables() {
+        assert!(build_taps(4, usize::MAX / 2, SamplingOptions::Lanczos3).is_none());
+        let taps = build_taps(4, 8, SamplingOptions::Mitchell).unwrap();
+        assert_eq!(taps.tap_count, 4);
+        assert_eq!(taps.indices.len(), 32);
     }
 
     // ---- Layout validation ----------------------------------------------

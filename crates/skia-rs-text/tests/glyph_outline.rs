@@ -1145,6 +1145,38 @@ fn paragraph_layout_edge_cases() {
     assert!(ParagraphLayout::layout("", &Font::from_size(12.0), 100.0, &shaper).is_none());
 }
 
+#[test]
+fn paragraph_layout_hangs_trailing_whitespace() {
+    // demo.ttf: 'A' and the space (.notdef) both have real advances.
+    let font = demo_font(50.0);
+    let shaper = Shaper::new();
+    let word_width = 2.0 * font.glyph_advance(1);
+
+    // Regression: at exactly the word's width the space after "AA"
+    // overflowed and pushed the line, then the newline pushed a second,
+    // empty one (3 lines).
+    let l = ParagraphLayout::layout("AA \nAA", &font, word_width, &shaper).unwrap();
+    assert_eq!(l.lines.len(), 2);
+    for line in &l.lines {
+        assert_eq!(line.runs.len(), 1);
+        assert!((line.width - word_width).abs() < 1e-3);
+    }
+
+    // Trailing whitespace is not part of a line's width, whether the line
+    // ends at a hard break or at the end of the text.
+    let l = ParagraphLayout::layout("AA  \nAA ", &font, 10_000.0, &shaper).unwrap();
+    assert_eq!(l.lines.len(), 2);
+    assert!((l.lines[0].width - word_width).abs() < 1e-3);
+    assert!((l.lines[1].width - word_width).abs() < 1e-3);
+    assert!((l.width - word_width).abs() < 1e-3);
+    assert_eq!((l.lines[1].runs[0].start, l.lines[1].runs[0].end), (5, 7));
+
+    // A non-breaking space keeps its neighbours in one run.
+    let l = ParagraphLayout::layout("AA\u{00A0}AA AA", &font, word_width, &shaper).unwrap();
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!((l.lines[0].runs[0].start, l.lines[0].runs[0].end), (0, 6));
+}
+
 // =============================================================================
 // Degenerate sizes
 // =============================================================================
