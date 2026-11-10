@@ -14,6 +14,8 @@
 //!   working. A six-letter subset prefix is prepended to the `BaseFont` name
 //!   per PDF convention.
 
+use crate::document::PdfError;
+use crate::syntax::escape_pdf_name;
 use skia_rs_core::Scalar;
 use skia_rs_core::cast::{floor_to_i32, saturate_to_i32};
 use std::collections::{BTreeMap, HashMap};
@@ -198,8 +200,35 @@ impl PdfFont {
     /// while preserving every other table — callers do not need to do
     /// anything special; draws via [`PdfCanvas::draw_text`](crate::PdfCanvas::draw_text)
     /// record usage automatically.
+    ///
+    /// # Invalid font data
+    ///
+    /// Only single-face, `glyf`-flavoured TrueType data can be embedded as a
+    /// `FontFile2` stream. If `data` is anything else (CFF-flavoured
+    /// OpenType, a `.ttc` collection, truncated or garbage bytes) this
+    /// constructor cannot report an error, so it falls back to the standard
+    /// Helvetica font ([`PdfFont::standard`]) — the document stays a valid
+    /// PDF and nothing unparseable is embedded. Use
+    /// [`try_truetype`](Self::try_truetype) to get an error instead.
     #[must_use]
     pub fn truetype(name: &str, data: Vec<u8>) -> Self {
+        Self::try_truetype(name, data).unwrap_or_else(|_| Self::standard(StandardFont::Helvetica))
+    }
+
+    /// Fallible variant of [`truetype`](Self::truetype).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfError::Unsupported`] when `data` is not a single-face
+    /// TrueType font with `glyf`/`loca`/`head`/`maxp` tables that
+    /// `ttf-parser` can parse.
+    pub fn try_truetype(name: &str, data: Vec<u8>) -> Result<Self, PdfError> {
+        validate_font_data(name, &data)?;
+        Ok(Self::truetype_unchecked(name, data))
+    }
+
+    /// Build a simple TrueType font from data already known to be valid.
+    fn truetype_unchecked(name: &str, data: Vec<u8>) -> Self {
         let metrics = parse_truetype_metrics(&data);
         let subset_tag = subset_tag_for(&data, name);
 
@@ -243,12 +272,37 @@ impl PdfFont {
     /// is not yet implemented. Calling
     /// [`PdfCanvas::draw_text`](crate::PdfCanvas::draw_text) or
     /// [`PdfCanvas::draw_text_with_font`](crate::PdfCanvas::draw_text_with_font)
-    /// against a font returned from this constructor will panic rather
-    /// than silently emit invalid 1-byte codes against the `/Identity-H`
-    /// encoding. Use [`truetype`](Self::truetype) if you need to draw
-    /// live text today.
+    /// against a font returned from this constructor returns
+    /// `Err(PdfError::Unsupported)` rather than silently emitting invalid
+    /// 1-byte codes against the `/Identity-H` encoding. Use
+    /// [`truetype`](Self::truetype) if you need to draw live text today.
+    ///
+    /// # Invalid font data
+    ///
+    /// As with [`truetype`](Self::truetype), data that is not an embeddable
+    /// TrueType font makes this constructor fall back to the standard
+    /// Helvetica font. Use [`try_truetype_cid`](Self::try_truetype_cid) to
+    /// get an error instead.
     #[must_use]
     pub fn truetype_cid(name: &str, data: Vec<u8>) -> Self {
+        Self::try_truetype_cid(name, data)
+            .unwrap_or_else(|_| Self::standard(StandardFont::Helvetica))
+    }
+
+    /// Fallible variant of [`truetype_cid`](Self::truetype_cid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfError::Unsupported`] when `data` is not a single-face
+    /// TrueType font with `glyf`/`loca`/`head`/`maxp` tables that
+    /// `ttf-parser` can parse.
+    pub fn try_truetype_cid(name: &str, data: Vec<u8>) -> Result<Self, PdfError> {
+        validate_font_data(name, &data)?;
+        Ok(Self::truetype_cid_unchecked(name, data))
+    }
+
+    /// Build a Type0 font from data already known to be valid.
+    fn truetype_cid_unchecked(name: &str, data: Vec<u8>) -> Self {
         let metrics = parse_truetype_metrics(&data);
         let subset_tag = subset_tag_for(&data, name);
 
@@ -304,13 +358,40 @@ impl PdfFont {
 
     /// Return the `BaseFont` name as it should appear in PDF, including the
     /// `XXXXXX+` subset prefix when one is assigned.
+    ///
+    /// The result is the body of a PDF name object (everything after the
+    /// leading `/`): spaces are removed, and delimiters, `#` and non-ASCII
+    /// bytes are `#xx`-escaped per PDF 32000-1 §7.3.5, so a caller-supplied
+    /// font name can never terminate the name token or inject syntax.
     #[must_use]
     pub fn pdf_base_font(&self) -> String {
-        let bare = self.base_font.replace(' ', "");
+        let bare = escape_pdf_name(&self.base_font.replace(' ', ""));
         match self.subset_tag {
-            Some(ref tag) => format!("{tag}+{bare}"),
+            Some(ref tag) => format!("{}+{bare}", escape_pdf_name(tag)),
             None => bare,
         }
+    }
+
+    /// Whether this font's outlines are embedded in the PDF as a
+    /// `FontFile2` stream: true for TrueType / Type0 fonts that carry font
+    /// data, false for the standard 14 fonts and for any font whose data is
+    /// missing (those are written as non-embedded standard fonts).
+    #[must_use]
+    pub const fn is_embedded(&self) -> bool {
+        matches!(self.font_type, PdfFontType::TrueType | PdfFontType::Type0)
+            && self.font_data.is_some()
+    }
+
+    /// Whether a `/ToUnicode` `CMap` is written for this font.
+    ///
+    /// Symbolic standard fonts (Symbol, `ZapfDingbats` — Type1 with no
+    /// declared `/Encoding`) use a built-in encoding whose codes do not map
+    /// to the Latin characters a `WinAnsi`-based `CMap` would claim, so no
+    /// `CMap` is emitted for them and readers fall back to their own
+    /// knowledge of those fonts.
+    #[must_use]
+    pub const fn has_to_unicode(&self) -> bool {
+        !(matches!(self.font_type, PdfFontType::Type1) && self.encoding.is_none())
     }
 
     /// Generate the `CIDFontType2` descendant font dictionary referenced
@@ -618,13 +699,18 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
 
     // Populate widths for WinAnsi 32..=255. PDF readers expect Widths[i]
     // (for i in FirstChar..=LastChar) to equal the advance of the glyph
-    // assigned to character code i by the encoding. For WinAnsiEncoding
-    // Latin-1 characters 32..=255 map to their Unicode code point with a
-    // handful of rearrangements in 0x80..=0x9F — we use the BMP mapping
-    // for simplicity, which is correct for the overwhelming majority of
-    // characters and wrong only for 0x80..0x9F decoratives.
+    // assigned to character code i by the encoding. The content stream
+    // carries WinAnsi bytes (see `PdfCanvas::draw_text_with_font`), so each
+    // code is resolved through `winansi_char` — in particular 0x80..=0x9F
+    // are the CP1252 punctuation block (€, curly quotes, dashes, …), not
+    // the C1 control characters of the same numeric value.
     for code in 32u16..=255u16 {
-        let ch = char::from_u32(u32::from(code)).unwrap_or('\0');
+        let Some(ch) = u8::try_from(code)
+            .ok()
+            .and_then(crate::canvas::winansi_char)
+        else {
+            continue;
+        };
         if let Some(gid) = face.glyph_index(ch) {
             if let Some(adv) = face.glyph_hor_advance(gid) {
                 metrics.widths.insert(
@@ -645,6 +731,13 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
     }
 
     metrics
+}
+
+/// Validate caller-supplied font bytes for `FontFile2` embedding.
+fn validate_font_data(name: &str, data: &[u8]) -> Result<(), PdfError> {
+    subset::validate_truetype(data).map_err(|e| {
+        PdfError::Unsupported(format!("font '{name}' cannot be embedded as TrueType: {e}"))
+    })
 }
 
 /// Deterministically derive a 6-character subset tag from the font data and
@@ -707,31 +800,84 @@ impl PdfFontManager {
     }
 
     /// Register a TrueType font.
+    ///
+    /// Registering the same `name` with the same bytes again returns the
+    /// existing index; the same name with *different* bytes (or a name that
+    /// collides with a standard font) registers a separate font.
+    ///
+    /// If `data` is not an embeddable TrueType font (see
+    /// [`PdfFont::truetype`]) this registers — and returns the index of —
+    /// the standard Helvetica font instead, so the document stays a valid
+    /// PDF. Use [`try_register_truetype`](Self::try_register_truetype) to
+    /// get an error instead of the fallback.
     pub fn register_truetype(&mut self, name: &str, data: Vec<u8>) -> usize {
-        if let Some(&idx) = self.name_to_index.get(name) {
-            return idx;
+        self.try_register_truetype(name, data)
+            .unwrap_or_else(|_| self.register_standard(StandardFont::Helvetica))
+    }
+
+    /// Fallible variant of [`register_truetype`](Self::register_truetype).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfError::Unsupported`] when `data` is not a single-face
+    /// TrueType font that can be embedded as a `FontFile2` stream.
+    pub fn try_register_truetype(&mut self, name: &str, data: Vec<u8>) -> Result<usize, PdfError> {
+        if let Some(idx) = self.find_embedded(PdfFontType::TrueType, name, &data) {
+            return Ok(idx);
         }
 
+        let font = PdfFont::try_truetype(name, data)?;
         let idx = self.fonts.len();
-        self.fonts.push(PdfFont::truetype(name, data));
-        self.name_to_index.insert(name.to_string(), idx);
-        idx
+        self.fonts.push(font);
+        self.name_to_index.entry(name.to_string()).or_insert(idx);
+        Ok(idx)
     }
 
     /// Register a Type0 (CID-keyed) TrueType font — see
     /// [`PdfFont::truetype_cid`]. Uses a distinct name key (`{name}#cid`)
     /// so the same underlying font data can be registered both as a simple
     /// TrueType font and as a Type0 font without colliding.
+    ///
+    /// Invalid font data falls back to the standard Helvetica font exactly
+    /// as in [`register_truetype`](Self::register_truetype); use
+    /// [`try_register_truetype_cid`](Self::try_register_truetype_cid) to get
+    /// an error instead.
     pub fn register_truetype_cid(&mut self, name: &str, data: Vec<u8>) -> usize {
-        let key = format!("{name}#cid");
-        if let Some(&idx) = self.name_to_index.get(&key) {
-            return idx;
+        self.try_register_truetype_cid(name, data)
+            .unwrap_or_else(|_| self.register_standard(StandardFont::Helvetica))
+    }
+
+    /// Fallible variant of
+    /// [`register_truetype_cid`](Self::register_truetype_cid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfError::Unsupported`] when `data` is not a single-face
+    /// TrueType font that can be embedded as a `FontFile2` stream.
+    pub fn try_register_truetype_cid(
+        &mut self,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Result<usize, PdfError> {
+        if let Some(idx) = self.find_embedded(PdfFontType::Type0, name, &data) {
+            return Ok(idx);
         }
 
+        let font = PdfFont::try_truetype_cid(name, data)?;
         let idx = self.fonts.len();
-        self.fonts.push(PdfFont::truetype_cid(name, data));
-        self.name_to_index.insert(key, idx);
-        idx
+        self.fonts.push(font);
+        self.name_to_index
+            .entry(format!("{name}#cid"))
+            .or_insert(idx);
+        Ok(idx)
+    }
+
+    /// Find an already-registered embedded font with the same type, name
+    /// and bytes.
+    fn find_embedded(&self, font_type: PdfFontType, name: &str, data: &[u8]) -> Option<usize> {
+        self.fonts.iter().position(|f| {
+            f.font_type == font_type && f.base_font == name && f.font_data.as_deref() == Some(data)
+        })
     }
 
     /// Get font by index.
@@ -781,6 +927,8 @@ impl PdfFontManager {
 mod tests {
     use super::*;
 
+    const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+
     #[test]
     fn test_standard_font() {
         let font = PdfFont::standard(StandardFont::Helvetica);
@@ -801,7 +949,8 @@ mod tests {
 
     #[test]
     fn test_cid_font_dict() {
-        let font = PdfFont::truetype_cid("MyFont", vec![0, 1, 2, 3]);
+        let font = PdfFont::truetype_cid("MyFont", DEMO_TTF.to_vec());
+        assert_eq!(font.font_type, PdfFontType::Type0);
         let cid_dict = font.to_cid_font_dict(11, 12);
         assert!(cid_dict.contains("/Subtype /CIDFontType2"));
         assert!(cid_dict.contains("/CIDToGIDMap /Identity"));
@@ -855,14 +1004,94 @@ mod tests {
     }
 
     #[test]
-    fn test_truetype_invalid_data_defaults() {
-        let font = PdfFont::truetype("Bogus", vec![0, 1, 2, 3]);
-        // Defaults.
-        assert_eq!(saturate_to_i32(font.ascender), 750);
-        assert_eq!(saturate_to_i32(font.descender), -250);
-        // Subset tag is still assigned so the BaseFont name is consistent.
+    fn invalid_truetype_data_falls_back_to_standard_font() {
+        // Garbage, CFF-flavoured OpenType and collections must never be
+        // carried as embeddable font data.
+        let mut otto = b"OTTO".to_vec();
+        otto.extend_from_slice(&[0u8; 64]);
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&[0u8; 64]);
+        for bad in [vec![0, 1, 2, 3], otto, ttc] {
+            assert!(PdfFont::try_truetype("Bogus", bad.clone()).is_err());
+            assert!(PdfFont::try_truetype_cid("Bogus", bad.clone()).is_err());
+
+            let font = PdfFont::truetype("Bogus", bad.clone());
+            assert_eq!(font.font_type, PdfFontType::Type1);
+            assert_eq!(font.base_font, "Helvetica");
+            assert!(font.font_data.is_none());
+            assert!(!font.is_embedded());
+
+            let cid = PdfFont::truetype_cid("Bogus", bad);
+            assert_eq!(cid.font_type, PdfFontType::Type1);
+            assert!(cid.font_data.is_none());
+        }
+    }
+
+    #[test]
+    fn valid_truetype_data_is_embedded() {
+        let font = PdfFont::try_truetype("Demo", DEMO_TTF.to_vec()).expect("valid font");
+        assert_eq!(font.font_type, PdfFontType::TrueType);
+        assert!(font.is_embedded());
         assert!(font.subset_tag.is_some());
         assert!(font.pdf_base_font().contains('+'));
+    }
+
+    #[test]
+    fn manager_try_register_reports_invalid_data_and_fallback_is_helvetica() {
+        let mut manager = PdfFontManager::new();
+        assert!(manager.try_register_truetype("Bad", vec![1, 2, 3]).is_err());
+        assert!(
+            manager
+                .try_register_truetype_cid("Bad", vec![1, 2, 3])
+                .is_err()
+        );
+        assert_eq!(manager.len(), 0, "failed registration must not add a font");
+
+        let idx = manager.register_truetype("Bad", vec![1, 2, 3]);
+        let again = manager.register_truetype_cid("Bad", vec![4, 5, 6]);
+        assert_eq!(idx, again, "fallback font is shared");
+        assert_eq!(manager.get(idx).unwrap().base_font, "Helvetica");
+        assert_eq!(manager.len(), 1);
+    }
+
+    #[test]
+    fn manager_does_not_alias_fonts_that_only_share_a_name() {
+        let mut manager = PdfFontManager::new();
+        let standard = manager.register_standard(StandardFont::Helvetica);
+        // A TrueType font that happens to be called "Helvetica" must not be
+        // silently replaced by the standard font registered under that name.
+        let ttf = manager.register_truetype("Helvetica", DEMO_TTF.to_vec());
+        assert_ne!(standard, ttf);
+        assert!(manager.get(ttf).unwrap().is_embedded());
+        // Same name + same bytes dedupes.
+        assert_eq!(
+            ttf,
+            manager.register_truetype("Helvetica", DEMO_TTF.to_vec())
+        );
+        // Simple and CID registrations of the same data stay distinct.
+        let cid = manager.register_truetype_cid("Helvetica", DEMO_TTF.to_vec());
+        assert_ne!(ttf, cid);
+        assert_eq!(
+            cid,
+            manager.register_truetype_cid("Helvetica", DEMO_TTF.to_vec())
+        );
+    }
+
+    #[test]
+    fn base_font_name_is_escaped() {
+        let mut font = PdfFont::standard(StandardFont::Helvetica);
+        font.base_font = "Open Sans (Bold)/x#".to_string();
+        assert_eq!(font.pdf_base_font(), "OpenSans#28Bold#29#2Fx#23");
+        font.subset_tag = Some("ABCDEF".to_string());
+        assert_eq!(font.pdf_base_font(), "ABCDEF+OpenSans#28Bold#29#2Fx#23");
+    }
+
+    #[test]
+    fn symbolic_standard_fonts_have_no_to_unicode() {
+        assert!(!PdfFont::standard(StandardFont::Symbol).has_to_unicode());
+        assert!(!PdfFont::standard(StandardFont::ZapfDingbats).has_to_unicode());
+        assert!(PdfFont::standard(StandardFont::Helvetica).has_to_unicode());
+        assert!(PdfFont::truetype("Demo", DEMO_TTF.to_vec()).has_to_unicode());
     }
 
     #[test]

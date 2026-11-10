@@ -36,7 +36,10 @@
 
 use std::collections::BTreeSet;
 
-use skia_rs_core::cast::floor_to_i32;
+/// Upper bound on the number of table records a font may carry and still be
+/// subsetted. Real fonts have a few dozen tables; anything beyond this is
+/// treated as hostile so directory bookkeeping stays small.
+const MAX_SUBSET_TABLES: usize = 256;
 
 /// Subsetting failure modes.
 #[derive(Debug)]
@@ -62,37 +65,30 @@ impl core::fmt::Display for SubsetError {
 
 impl std::error::Error for SubsetError {}
 
-/// Subset a TrueType font to include only the specified glyph IDs (plus
-/// any glyphs they reference as composite components, transitively, and
-/// `.notdef` (glyph 0) which PDF viewers always expect to be present).
-///
-/// Returns a byte stream containing a fresh TrueType font identical to
-/// the input in every way *except* that the `glyf` table contains only
-/// the used glyphs' outlines (with zero-length entries for the rest) and
-/// the `loca` table has been rebuilt accordingly. `head.checkSumAdjustment`
-/// is zeroed — PDF readers and PDF/A validators do not require a valid
-/// checksum on embedded `FontFile2` streams, and computing it correctly
-/// would require re-hashing the entire output file.
-pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u8>, SubsetError> {
-    let face = read_face(data)?;
+/// The four tables a glyf-flavoured TrueType font must carry to be embedded
+/// as a `FontFile2` stream and subsetted.
+struct CoreTables<'a> {
+    glyf: &'a [u8],
+    loca: &'a [u8],
+    head: &'a [u8],
+    num_glyphs: usize,
+    long_loca: bool,
+}
 
-    let glyf_range = face
-        .table_range(*b"glyf")
+/// Locate and sanity-check `glyf`/`loca`/`head`/`maxp`.
+fn core_tables<'a>(data: &'a [u8], face: &Face) -> Result<CoreTables<'a>, SubsetError> {
+    let glyf = face
+        .table(data, *b"glyf")
         .ok_or(SubsetError::MissingTable("glyf"))?;
-    let loca_range = face
-        .table_range(*b"loca")
+    let loca = face
+        .table(data, *b"loca")
         .ok_or(SubsetError::MissingTable("loca"))?;
-    let head_range = face
-        .table_range(*b"head")
+    let head = face
+        .table(data, *b"head")
         .ok_or(SubsetError::MissingTable("head"))?;
-    let maxp_range = face
-        .table_range(*b"maxp")
+    let maxp = face
+        .table(data, *b"maxp")
         .ok_or(SubsetError::MissingTable("maxp"))?;
-
-    let glyf = &data[glyf_range];
-    let loca = &data[loca_range];
-    let head = &data[head_range];
-    let maxp = &data[maxp_range];
 
     // head.indexToLocFormat is at offset 50-51 (u16). 0 = short (u16 * 2),
     // 1 = long (u32).
@@ -105,11 +101,61 @@ pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u
     if maxp.len() < 6 {
         return Err(SubsetError::Malformed("maxp table too short"));
     }
-    let num_glyphs = read_u16_be(maxp, 4) as usize;
+    let num_glyphs = usize::from(read_u16_be(maxp, 4));
+    if num_glyphs == 0 {
+        // Every TrueType font has at least `.notdef`; a zero-glyph font has
+        // no glyph 0 for the subsetter to keep.
+        return Err(SubsetError::Malformed("font has no glyphs"));
+    }
+
+    Ok(CoreTables {
+        glyf,
+        loca,
+        head,
+        num_glyphs,
+        long_loca,
+    })
+}
+
+/// Check that `data` is a single-face, glyf-flavoured TrueType font that can
+/// legitimately be embedded as a PDF `FontFile2` stream.
+///
+/// Rejects collections, CFF-flavoured OpenType (`OTTO`), truncated table
+/// directories, fonts missing `glyf`/`loca`/`head`/`maxp`, zero-glyph fonts
+/// and anything `ttf-parser` cannot parse.
+pub fn validate_truetype(data: &[u8]) -> Result<(), SubsetError> {
+    let face = read_face(data)?;
+    core_tables(data, &face)?;
+    ttf_parser::Face::parse(data, 0)
+        .map_err(|_| SubsetError::Malformed("font tables failed to parse"))?;
+    Ok(())
+}
+
+/// Subset a TrueType font to include only the specified glyph IDs (plus
+/// any glyphs they reference as composite components, transitively, and
+/// `.notdef` (glyph 0) which PDF viewers always expect to be present).
+///
+/// Returns a byte stream containing a fresh TrueType font identical to
+/// the input in every way *except* that the `glyf` table contains only
+/// the used glyphs' outlines (with zero-length entries for the rest) and
+/// the `loca` table has been rebuilt accordingly. `head.checkSumAdjustment`
+/// is zeroed — PDF readers and PDF/A validators do not require a valid
+/// checksum on embedded `FontFile2` streams, and computing it correctly
+/// would require re-hashing the entire output file.
+///
+/// The input is treated as untrusted: every offset is bounds-checked with
+/// overflow-safe arithmetic, and fonts whose table directory is implausible
+/// (too many records, duplicate tags, overlapping bodies, bodies inside the
+/// directory) are rejected so the output can never be larger than the
+/// input plus alignment padding.
+pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u8>, SubsetError> {
+    let face = read_face(data)?;
+    check_subsettable(&face)?;
+    let core = core_tables(data, &face)?;
 
     // Parse loca to get current glyph byte offsets.
-    let glyf_offsets = parse_loca(loca, long_loca, num_glyphs)?;
-    if glyf_offsets.len() != num_glyphs + 1 {
+    let glyf_offsets = parse_loca(core.loca, core.long_loca, core.num_glyphs)?;
+    if glyf_offsets.len() != core.num_glyphs + 1 {
         return Err(SubsetError::Malformed("loca length mismatch"));
     }
 
@@ -118,45 +164,44 @@ pub fn subset_truetype(data: &[u8], used_glyphs: &BTreeSet<u16>) -> Result<Vec<u
     let mut keep: BTreeSet<u16> = BTreeSet::new();
     keep.insert(0);
     for &gid in used_glyphs {
-        if usize::from(gid) < num_glyphs {
+        if usize::from(gid) < core.num_glyphs {
             keep.insert(gid);
         }
     }
     expand_composites(
-        glyf,
+        core.glyf,
         &glyf_offsets,
         &mut keep,
-        u16::try_from(num_glyphs).unwrap_or(u16::MAX),
+        u16::try_from(core.num_glyphs).unwrap_or(u16::MAX),
     );
 
     // Rebuild glyf + loca. For unused glyphs we emit a zero-length slot
     // (loca[i] == loca[i+1]). For used glyphs we copy their bytes verbatim.
-    let (new_glyf, new_loca) = rebuild_glyf_and_loca(glyf, &glyf_offsets, &keep, long_loca);
+    let (new_glyf, new_loca) =
+        rebuild_glyf_and_loca(core.glyf, &glyf_offsets, &keep, core.long_loca)?;
 
-    // Write the new font with updated glyf + loca and every other table
-    // copied straight from the input.
-    let mut tables: Vec<(Tag, Vec<u8>)> = Vec::new();
+    // Zero out checkSumAdjustment (bytes 8..12) so the output is well-formed
+    // even without recomputing the file checksum. `core_tables` guarantees
+    // the head table is at least 54 bytes.
+    let mut new_head = core.head.to_vec();
+    new_head[8..12].copy_from_slice(&[0, 0, 0, 0]);
+
+    // Write the new font with updated glyf + loca + head and every other
+    // table borrowed straight from the input (no per-table copies).
+    let mut tables: Vec<(Tag, &[u8])> = Vec::with_capacity(face.records.len());
     for rec in &face.records {
-        let tag = rec.tag;
-        let body: Vec<u8> = if &tag == b"glyf" {
-            new_glyf.clone()
-        } else if &tag == b"loca" {
-            new_loca.clone()
-        } else if &tag == b"head" {
-            // Zero out checkSumAdjustment (bytes 8..12) so the output is
-            // well-formed even without recomputing the file checksum.
-            let mut h = data[face.table_range(tag).unwrap()].to_vec();
-            if h.len() >= 12 {
-                h[8..12].copy_from_slice(&[0, 0, 0, 0]);
-            }
-            h
-        } else {
-            data[face.table_range(tag).unwrap()].to_vec()
+        let body: &[u8] = match &rec.tag {
+            b"glyf" => &new_glyf,
+            b"loca" => &new_loca,
+            b"head" => &new_head,
+            _ => data
+                .get(rec.start..rec.end)
+                .ok_or(SubsetError::Malformed("table body truncated"))?,
         };
-        tables.push((tag, body));
+        tables.push((rec.tag, body));
     }
 
-    Ok(write_font(face.sfnt_version, &tables))
+    write_font(face.sfnt_version, &tables)
 }
 
 /// Raw face view with the tables we need to find quickly.
@@ -167,20 +212,21 @@ struct Face {
 
 type Tag = [u8; 4];
 
+/// A table directory entry whose byte range has already been validated to
+/// lie inside the font data.
 #[derive(Clone)]
 struct TableRecord {
     tag: Tag,
-    offset: u32,
-    length: u32,
+    start: usize,
+    end: usize,
 }
 
 impl Face {
-    fn table_range(&self, tag: Tag) -> Option<std::ops::Range<usize>> {
-        self.records.iter().find(|r| r.tag == tag).map(|r| {
-            let start = r.offset as usize;
-            let end = start + r.length as usize;
-            start..end
-        })
+    fn table<'a>(&self, data: &'a [u8], tag: Tag) -> Option<&'a [u8]> {
+        self.records
+            .iter()
+            .find(|r| r.tag == tag)
+            .and_then(|r| data.get(r.start..r.end))
     }
 }
 
@@ -202,8 +248,10 @@ fn read_face(data: &[u8]) -> Result<Face, SubsetError> {
             "unsupported sfnt version (expected TrueType)",
         ));
     }
-    let num_tables = read_u16_be(data, 4) as usize;
-    if data.len() < 12 + num_tables * 16 {
+    let num_tables = usize::from(read_u16_be(data, 4));
+    // num_tables <= 65535, so this cannot overflow even on 16-bit usize.
+    let directory_end = 12 + num_tables * 16;
+    if data.len() < directory_end {
         return Err(SubsetError::Malformed("table directory truncated"));
     }
     let mut records = Vec::with_capacity(num_tables);
@@ -213,14 +261,15 @@ fn read_face(data: &[u8]) -> Result<Face, SubsetError> {
         tag.copy_from_slice(&data[rec_off..rec_off + 4]);
         let offset = read_u32_be(data, rec_off + 8);
         let length = read_u32_be(data, rec_off + 12);
-        if (offset as usize) + (length as usize) > data.len() {
-            return Err(SubsetError::Malformed("table body truncated"));
-        }
-        records.push(TableRecord {
-            tag,
-            offset,
-            length,
+        // Overflow-safe on 32-bit targets, where `offset + length` can wrap.
+        let range = usize::try_from(offset).ok().and_then(|start| {
+            let end = start.checked_add(usize::try_from(length).ok()?)?;
+            (end <= data.len()).then_some((start, end))
         });
+        let Some((start, end)) = range else {
+            return Err(SubsetError::Malformed("table body truncated"));
+        };
+        records.push(TableRecord { tag, start, end });
     }
 
     let mut sfnt_version = [0u8; 4];
@@ -229,6 +278,38 @@ fn read_face(data: &[u8]) -> Result<Face, SubsetError> {
         sfnt_version,
         records,
     })
+}
+
+/// Reject table directories no legitimate font has but which would let a
+/// small input blow up the subsetter's output: too many records, duplicate
+/// tags, bodies that overlap each other or the directory itself.
+fn check_subsettable(face: &Face) -> Result<(), SubsetError> {
+    if face.records.is_empty() || face.records.len() > MAX_SUBSET_TABLES {
+        return Err(SubsetError::Malformed("implausible table count"));
+    }
+
+    let mut tags: Vec<Tag> = face.records.iter().map(|r| r.tag).collect();
+    tags.sort_unstable();
+    if tags.windows(2).any(|w| w[0] == w[1]) {
+        return Err(SubsetError::Malformed("duplicate table tag"));
+    }
+
+    let directory_end = 12 + face.records.len() * 16;
+    let mut ranges: Vec<(usize, usize)> = face
+        .records
+        .iter()
+        .filter(|r| r.end > r.start)
+        .map(|r| (r.start, r.end))
+        .collect();
+    ranges.sort_unstable();
+    let mut previous_end = directory_end;
+    for (start, end) in ranges {
+        if start < previous_end {
+            return Err(SubsetError::Malformed("overlapping table bodies"));
+        }
+        previous_end = end;
+    }
+    Ok(())
 }
 
 fn parse_loca(loca: &[u8], long: bool, num_glyphs: usize) -> Result<Vec<u32>, SubsetError> {
@@ -253,6 +334,14 @@ fn parse_loca(loca: &[u8], long: bool, num_glyphs: usize) -> Result<Vec<u32>, Su
     Ok(out)
 }
 
+/// Byte range of glyph `gid` inside `glyf`, or `None` when the glyph is
+/// empty or its `loca` entries are out of range / non-monotonic.
+fn glyph_range(glyf: &[u8], offsets: &[u32], gid: usize) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(*offsets.get(gid)?).ok()?;
+    let end = usize::try_from(*offsets.get(gid.checked_add(1)?)?).ok()?;
+    (end > start && end <= glyf.len()).then_some(start..end)
+}
+
 /// Flag bits in composite glyph component records.
 const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
 const WE_HAVE_A_SCALE: u16 = 0x0008;
@@ -269,12 +358,10 @@ fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num
         changed = false;
         let snapshot: Vec<u16> = keep.iter().copied().collect();
         for gid in snapshot {
-            let start = offsets[gid as usize] as usize;
-            let end = offsets[gid as usize + 1] as usize;
-            if end <= start || end > glyf.len() {
+            let Some(range) = glyph_range(glyf, offsets, usize::from(gid)) else {
                 continue;
-            }
-            let body = &glyf[start..end];
+            };
+            let body = &glyf[range];
             // numberOfContours (i16) at offset 0. Negative = composite.
             if body.len() < 10 {
                 continue;
@@ -323,23 +410,39 @@ fn expand_composites(glyf: &[u8], offsets: &[u32], keep: &mut BTreeSet<u16>, num
 }
 
 /// Rebuild the glyf and loca tables retaining only glyphs in `keep`.
+///
+/// Fails (rather than clamping) when the rebuilt `glyf` no longer fits the
+/// source font's `loca` format — only possible for malformed fonts whose
+/// `loca` entries overlap, so kept glyphs duplicate data.
 fn rebuild_glyf_and_loca(
     glyf: &[u8],
     offsets: &[u32],
     keep: &BTreeSet<u16>,
     long_loca: bool,
-) -> (Vec<u8>, Vec<u8>) {
-    let num_glyphs = offsets.len() - 1;
+) -> Result<(Vec<u8>, Vec<u8>), SubsetError> {
+    const TOO_LARGE: SubsetError = SubsetError::Malformed("rebuilt glyf exceeds loca range");
+
+    let num_glyphs = offsets.len().saturating_sub(1);
+    // Kept glyphs can only duplicate data when loca entries overlap; cap the
+    // rebuilt table at what the loca format can address so a hostile loca
+    // cannot make the output grow without bound.
+    let max_len: usize = if long_loca {
+        usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+    } else {
+        usize::from(u16::MAX) * 2
+    };
     let mut new_glyf: Vec<u8> = Vec::with_capacity(glyf.len());
     let mut new_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
     new_offsets.push(0);
 
     for gid in 0..num_glyphs {
-        if keep.contains(&u16::try_from(gid).unwrap_or(u16::MAX)) {
-            let start = offsets[gid] as usize;
-            let end = offsets[gid + 1] as usize;
-            if end > start && end <= glyf.len() {
-                new_glyf.extend_from_slice(&glyf[start..end]);
+        let kept = u16::try_from(gid).is_ok_and(|g| keep.contains(&g));
+        if kept {
+            if let Some(range) = glyph_range(glyf, offsets, gid) {
+                if new_glyf.len() + range.len() > max_len {
+                    return Err(TOO_LARGE);
+                }
+                new_glyf.extend_from_slice(&glyf[range]);
             }
         }
         // If short loca is in effect, offsets must be 2-byte aligned — pad
@@ -347,7 +450,7 @@ fn rebuild_glyf_and_loca(
         if !long_loca && new_glyf.len() % 2 == 1 {
             new_glyf.push(0);
         }
-        new_offsets.push(u32::try_from(new_glyf.len()).unwrap_or(u32::MAX));
+        new_offsets.push(u32::try_from(new_glyf.len()).map_err(|_| TOO_LARGE)?);
     }
 
     // Emit loca in the same format as the source.
@@ -359,26 +462,36 @@ fn rebuild_glyf_and_loca(
         }
     } else {
         for o in &new_offsets {
-            let half = u16::try_from(*o / 2).unwrap_or(u16::MAX);
+            let half = u16::try_from(*o / 2).map_err(|_| TOO_LARGE)?;
             new_loca.extend_from_slice(&half.to_be_bytes());
         }
     }
 
-    (new_glyf, new_loca)
+    Ok((new_glyf, new_loca))
 }
 
 /// Write an sfnt-packed font with the given tables. Tables are serialised
 /// in tag-alphabetical order per the spec's "recommended order" guidance,
 /// with 4-byte zero padding after each table body. Each table's own
 /// checksum is computed and stored in its table record.
-fn write_font(sfnt_version: [u8; 4], tables: &[(Tag, Vec<u8>)]) -> Vec<u8> {
-    let mut sorted: Vec<(Tag, Vec<u8>)> = tables.to_vec();
+fn write_font(sfnt_version: [u8; 4], tables: &[(Tag, &[u8])]) -> Result<Vec<u8>, SubsetError> {
+    const TOO_LARGE: SubsetError = SubsetError::Malformed("subset font too large");
+
+    let mut sorted: Vec<(Tag, &[u8])> = tables.to_vec();
     sorted.sort_by_key(|t| t.0);
 
-    let num_tables = u16::try_from(sorted.len()).unwrap_or(u16::MAX);
-    let entry_selector = u16::try_from(floor_to_i32(f32::from(num_tables).log2())).unwrap_or(0);
-    let search_range = (1u16 << entry_selector) * 16;
-    let range_shift = num_tables * 16 - search_range;
+    let num_tables = u16::try_from(sorted.len()).map_err(|_| TOO_LARGE)?;
+    if num_tables == 0 {
+        return Err(SubsetError::Malformed("no tables to write"));
+    }
+    // searchRange = 16 * 2^floor(log2(numTables)); computed in u32 so a
+    // large table count can never overflow the u16 header fields silently.
+    let entry_selector = u32::from(num_tables).ilog2();
+    let search_range = (1u32 << entry_selector) * 16;
+    let range_shift = u32::from(num_tables) * 16 - search_range;
+    let entry_selector = u16::try_from(entry_selector).map_err(|_| TOO_LARGE)?;
+    let search_range = u16::try_from(search_range).map_err(|_| TOO_LARGE)?;
+    let range_shift = u16::try_from(range_shift).map_err(|_| TOO_LARGE)?;
 
     let directory_size = 12 + sorted.len() * 16;
 
@@ -387,12 +500,11 @@ fn write_font(sfnt_version: [u8; 4], tables: &[(Tag, Vec<u8>)]) -> Vec<u8> {
     let mut body_offsets: Vec<u32> = Vec::with_capacity(sorted.len());
     let mut cursor = directory_size;
     for (_, body) in &sorted {
-        body_offsets.push(u32::try_from(cursor).unwrap_or(u32::MAX));
-        cursor += body.len();
-        // 4-byte alignment between table bodies.
-        while cursor % 4 != 0 {
-            cursor += 1;
-        }
+        body_offsets.push(u32::try_from(cursor).map_err(|_| TOO_LARGE)?);
+        cursor = cursor
+            .checked_add(body.len())
+            .and_then(|c| c.checked_next_multiple_of(4))
+            .ok_or(TOO_LARGE)?;
     }
     let total_size = cursor;
 
@@ -411,7 +523,11 @@ fn write_font(sfnt_version: [u8; 4], tables: &[(Tag, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(tag);
         out.extend_from_slice(&checksum.to_be_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
-        out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend_from_slice(
+            &u32::try_from(body.len())
+                .map_err(|_| TOO_LARGE)?
+                .to_be_bytes(),
+        );
     }
 
     // Table bodies.
@@ -426,7 +542,7 @@ fn write_font(sfnt_version: [u8; 4], tables: &[(Tag, Vec<u8>)]) -> Vec<u8> {
         out.push(0);
     }
 
-    out
+    Ok(out)
 }
 
 /// OpenType table checksum: sum of 32-bit big-endian words in the table,
@@ -449,15 +565,15 @@ fn table_checksum(body: &[u8]) -> u32 {
     sum
 }
 
-fn read_u16_be(buf: &[u8], off: usize) -> u16 {
+const fn read_u16_be(buf: &[u8], off: usize) -> u16 {
     u16::from_be_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_i16_be(buf: &[u8], off: usize) -> i16 {
+const fn read_i16_be(buf: &[u8], off: usize) -> i16 {
     i16::from_be_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_u32_be(buf: &[u8], off: usize) -> u32 {
+const fn read_u32_be(buf: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
@@ -467,6 +583,46 @@ mod tests {
     use std::collections::BTreeSet;
 
     const DEMO_TTF: &[u8] = include_bytes!("../../tests/fixtures/demo.ttf");
+
+    /// A raw table directory record: `(tag, offset, length)`.
+    type RawRecord = ([u8; 4], u32, u32);
+
+    /// Build an sfnt from raw directory records followed by `payload`
+    /// bytes (which start right after the directory).
+    fn raw_sfnt(records: &[RawRecord], payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x00, 0x01, 0x00, 0x00];
+        out.extend_from_slice(&u16::try_from(records.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        for (tag, offset, length) in records {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Payload holding a 54-byte head, a 6-byte maxp with `num_glyphs`, a
+    /// short loca with `num_glyphs + 1` zero entries, and an 8-byte glyf.
+    /// Returns the records (offsets relative to a directory of `extra`
+    /// additional records) and the payload.
+    fn core_payload(num_glyphs: u16, extra: usize) -> (Vec<RawRecord>, Vec<u8>) {
+        let dir = u32::try_from(12 + (4 + extra) * 16).unwrap();
+        let loca_len = (u32::from(num_glyphs) + 1) * 2;
+        let mut payload = vec![0u8; 54];
+        payload.extend_from_slice(&[0, 0, 0, 0]);
+        payload.extend_from_slice(&num_glyphs.to_be_bytes());
+        payload.extend_from_slice(&vec![0u8; usize::try_from(loca_len).unwrap()]);
+        payload.extend_from_slice(&[0u8; 8]);
+        let records = vec![
+            (*b"head", dir, 54),
+            (*b"maxp", dir + 54, 6),
+            (*b"loca", dir + 60, loca_len),
+            (*b"glyf", dir + 60 + loca_len, 8),
+        ];
+        (records, payload)
+    }
 
     #[test]
     fn subset_preserves_requested_glyphs() {
@@ -512,15 +668,139 @@ mod tests {
     #[test]
     fn subset_rejects_ttc_data() {
         let mut ttc = vec![b't', b't', b'c', b'f'];
-        ttc.extend_from_slice(&[0, 0, 0, 0]); // rest garbage
+        ttc.extend_from_slice(&[0u8; 12]); // rest garbage
         let err = subset_truetype(&ttc, &BTreeSet::new()).unwrap_err();
-        matches!(err, SubsetError::CollectionNotSupported);
+        assert!(
+            matches!(err, SubsetError::CollectionNotSupported),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
     fn subset_rejects_truncated_data() {
         let err = subset_truetype(&[0u8; 4], &BTreeSet::new()).unwrap_err();
-        matches!(err, SubsetError::Malformed(_));
+        assert!(
+            matches!(err, SubsetError::Malformed(_)),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subset_accepts_minimal_well_formed_directory() {
+        // Guards the hostile-font tests below: the same builder with sane
+        // values must be accepted, so those tests fail for the right reason.
+        let (records, payload) = core_payload(1, 0);
+        let font = raw_sfnt(&records, &payload);
+        subset_truetype(&font, &BTreeSet::new()).expect("well-formed minimal font");
+    }
+
+    #[test]
+    fn subset_rejects_zero_glyph_font() {
+        // maxp.numGlyphs == 0 used to index offsets[1] out of bounds for the
+        // unconditionally-kept glyph 0.
+        let (records, payload) = core_payload(0, 0);
+        let font = raw_sfnt(&records, &payload);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(err, SubsetError::Malformed(_)),
+            "unexpected error: {err}"
+        );
+        assert!(validate_truetype(&font).is_err());
+    }
+
+    #[test]
+    fn subset_rejects_duplicate_table_tags() {
+        let (mut records, mut payload) = core_payload(1, 1);
+        let end = u32::try_from(12 + 5 * 16 + payload.len()).unwrap();
+        payload.extend_from_slice(&[0u8; 4]);
+        records.push((*b"head", end, 4));
+        let font = raw_sfnt(&records, &payload);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(err, SubsetError::Malformed("duplicate table tag")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subset_rejects_overlapping_table_bodies() {
+        // An extra record aliasing the whole file (directory included) is
+        // how a small font used to be amplified into a huge copy.
+        let (mut records, payload) = core_payload(1, 1);
+        let total = u32::try_from(12 + 5 * 16 + payload.len()).unwrap();
+        records.push((*b"junk", 0, total));
+        let font = raw_sfnt(&records, &payload);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(err, SubsetError::Malformed("overlapping table bodies")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subset_rejects_excessive_table_count() {
+        // 5000 distinct zero-length records: previously accepted, and (with
+        // overflow checks on) overflowed the u16 searchRange arithmetic.
+        let extra = 5000usize;
+        let (mut records, payload) = core_payload(1, extra);
+        for i in 0..extra {
+            let n = u32::try_from(i).unwrap();
+            let tag = [
+                b'a' + u8::try_from(n / 676 % 26).unwrap(),
+                b'a' + u8::try_from(n / 26 % 26).unwrap(),
+                b'a' + u8::try_from(n % 26).unwrap(),
+                b'0',
+            ];
+            records.push((tag, 0, 0));
+        }
+        let font = raw_sfnt(&records, &payload);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(err, SubsetError::Malformed("implausible table count")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn subset_rejects_out_of_range_table_offsets() {
+        // offset + length wraps a 32-bit usize; must be rejected, not sliced.
+        let (mut records, payload) = core_payload(1, 0);
+        records[3] = (*b"glyf", 0xFFFF_FFF0, 0x20);
+        let font = raw_sfnt(&records, &payload);
+        let err = subset_truetype(&font, &BTreeSet::new()).unwrap_err();
+        assert!(
+            matches!(err, SubsetError::Malformed("table body truncated")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rebuild_fails_instead_of_clamping_short_loca() {
+        // Non-monotonic loca: glyphs 0 and 2 both cover the same 70 KB, so
+        // keeping both needs 140 KB — more than a short loca can address.
+        let glyf = vec![0u8; 70_000];
+        let offsets = [0u32, 70_000, 0, 70_000];
+        let keep: BTreeSet<u16> = [0u16, 2].into_iter().collect();
+        assert!(rebuild_glyf_and_loca(&glyf, &offsets, &keep, false).is_err());
+        // The same data fits a long loca.
+        assert!(rebuild_glyf_and_loca(&glyf, &offsets, &keep, true).is_ok());
+    }
+
+    #[test]
+    fn expand_composites_tolerates_short_offset_table() {
+        // A keep-set entry with no loca slot must be skipped, not indexed.
+        let mut keep: BTreeSet<u16> = [0u16, 7].into_iter().collect();
+        expand_composites(&[0u8; 16], &[0, 16], &mut keep, 8);
+        assert_eq!(keep.len(), 2);
+    }
+
+    #[test]
+    fn validate_truetype_accepts_demo_and_rejects_garbage() {
+        validate_truetype(DEMO_TTF).expect("demo.ttf is a valid TrueType font");
+        assert!(validate_truetype(&[0, 1, 2, 3]).is_err());
+        let mut otto = b"OTTO".to_vec();
+        otto.extend_from_slice(&[0u8; 32]);
+        assert!(validate_truetype(&otto).is_err());
     }
 
     #[test]

@@ -12,7 +12,10 @@
 use skia_rs_core::cast::floor_to_i32;
 use skia_rs_core::{Color, Rect};
 use skia_rs_paint::Paint;
-use skia_rs_pdf::{PdfALevel, PdfDocument, StandardFont};
+use skia_rs_pdf::{
+    ExtGraphicsState, PageContent, PdfALevel, PdfDocument, PdfError, SoftMask, StandardFont,
+    TransparencyGroup,
+};
 
 const DEMO_TTF: &[u8] = include_bytes!("fixtures/demo.ttf");
 
@@ -51,13 +54,18 @@ fn end_to_end_pdf_with_text_image_transparency_pdfa() {
     let mut doc = PdfDocument::new();
     doc.set_pdfa_conformance(PdfALevel::A2b); // A2b permits transparency.
 
-    // Seed an RGBA image on the document.
+    // Seed an RGBA image on the document. PDF/A forbids /Interpolate true.
     let data = vec![200u8; 8 * 8 * 4];
-    let (img_idx, _mask_idx) = doc.images_mut().add_rgba(8, 8, &data);
+    let (img_idx, mask_idx) = doc.images_mut().add_rgba(8, 8, &data);
+    doc.images_mut().get_mut(img_idx).unwrap().interpolate = false;
+    doc.images_mut().get_mut(mask_idx).unwrap().interpolate = false;
+
+    // PDF/A requires every font to be embedded, the standard 14 included.
+    let font_idx = doc.fonts_mut().register_truetype("Demo", DEMO_TTF.to_vec());
 
     {
         let mut canvas = doc.begin_page(612.0, 792.0);
-        canvas.use_standard_font(StandardFont::Helvetica);
+        canvas.set_font(font_idx);
 
         let mut paint = Paint::new();
         paint.set_color32(Color::from_rgb(0, 0, 0));
@@ -113,6 +121,10 @@ fn end_to_end_pdf_with_text_image_transparency_pdfa() {
     // ToUnicode CMap emitted for the font.
     assert!(s.contains("/ToUnicode"));
     assert!(s.contains("beginbfchar"));
+    assert!(s.contains("/FontFile2"));
+    assert!(!s.contains("/Interpolate"));
+
+    assert_pdf_structure(&buf);
 }
 
 #[test]
@@ -446,6 +458,16 @@ fn pdfa_output_intent_embeds_real_icc_profile() {
 /// outline data. The resulting font is structurally valid enough for
 /// ttf-parser to parse, which is all the subsetter test needs.
 fn build_synthetic_ttf(num_glyphs: u16, outline_bytes: usize) -> Vec<u8> {
+    build_synthetic_ttf_with_char(num_glyphs, outline_bytes, 65)
+}
+
+/// As [`build_synthetic_ttf`], with the single cmap entry mapping the BMP
+/// code point `mapped_char` (instead of `A`) to glyph 1.
+fn build_synthetic_ttf_with_char(
+    num_glyphs: u16,
+    outline_bytes: usize,
+    mapped_char: u16,
+) -> Vec<u8> {
     use std::io::Write as _;
     // ---- Build individual tables ----
     //
@@ -530,7 +552,7 @@ fn build_synthetic_ttf(num_glyphs: u16, outline_bytes: usize) -> Vec<u8> {
     // cmap (minimal format-4 mapping chars 32..32+num_glyphs-1 to glyphs
     // 1..num_glyphs). We leave this tiny — ttf-parser needs at least one
     // encoding record to be happy.
-    let cmap = build_minimal_cmap(num_glyphs);
+    let cmap = build_minimal_cmap(mapped_char);
 
     let tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
@@ -591,7 +613,7 @@ fn build_synthetic_ttf(num_glyphs: u16, outline_bytes: usize) -> Vec<u8> {
     out
 }
 
-fn build_minimal_cmap(num_glyphs: u16) -> Vec<u8> {
+fn build_minimal_cmap(mapped_char: u16) -> Vec<u8> {
     // cmap header: version(u16)=0, numTables(u16)=1.
     let mut cmap: Vec<u8> = Vec::new();
     cmap.extend_from_slice(&0u16.to_be_bytes());
@@ -602,11 +624,10 @@ fn build_minimal_cmap(num_glyphs: u16) -> Vec<u8> {
     cmap.extend_from_slice(&1u16.to_be_bytes());
     cmap.extend_from_slice(&12u32.to_be_bytes());
 
-    // cmap format 4 subtable: map single range [65 .. 65 + num_glyphs-1]
-    // to glyph IDs [1 .. num_glyphs-1]. Two segments: the main one plus
-    // the mandatory terminator segment starting at 0xFFFF.
+    // cmap format 4 subtable: map the single code point `mapped_char` to
+    // glyph ID 1. Two segments: the main one plus the mandatory terminator
+    // segment starting at 0xFFFF.
     let seg_count = 2u16;
-    let _ = num_glyphs;
     // format 4 header:
     //   format(u16)=4, length(u16), language(u16)=0, segCountX2(u16),
     //   searchRange, entrySelector, rangeShift, endCode[seg_count],
@@ -617,7 +638,7 @@ fn build_minimal_cmap(num_glyphs: u16) -> Vec<u8> {
     let search_range_4 = 2 * (1u16 << entry_selector_4);
     let range_shift_4 = seg_count_x2 - search_range_4;
 
-    // Segment 1: end=65, start=65, delta=-64 (wraps to produce GID 1)
+    // Segment 1: end=start=mapped_char, delta=1-mapped_char (wraps to GID 1)
     // Segment 2: end=0xFFFF, start=0xFFFF, delta=1, idRangeOffset=0 (GID 0)
     let body_len = 16 + (seg_count as usize) * 8;
     let total_len = 14 + body_len;
@@ -631,15 +652,15 @@ fn build_minimal_cmap(num_glyphs: u16) -> Vec<u8> {
     sub.extend_from_slice(&entry_selector_4.to_be_bytes());
     sub.extend_from_slice(&range_shift_4.to_be_bytes());
     // endCode
-    sub.extend_from_slice(&65u16.to_be_bytes());
+    sub.extend_from_slice(&mapped_char.to_be_bytes());
     sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
     // reservedPad
     sub.extend_from_slice(&0u16.to_be_bytes());
     // startCode
-    sub.extend_from_slice(&65u16.to_be_bytes());
+    sub.extend_from_slice(&mapped_char.to_be_bytes());
     sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
-    // idDelta — choose so GID[65] = 1 → idDelta = 1 - 65 = -64
-    sub.extend_from_slice(&(-64i16).to_be_bytes());
+    // idDelta — chosen so GID[mapped_char] = 1 (mod 65536), e.g. -64 for 'A'.
+    sub.extend_from_slice(&1u16.wrapping_sub(mapped_char).to_be_bytes());
     sub.extend_from_slice(&1i16.to_be_bytes());
     // idRangeOffset
     sub.extend_from_slice(&0u16.to_be_bytes());
@@ -668,4 +689,705 @@ fn regex_lite(haystack: &str, start: &str, end: &str) -> bool {
         i = abs;
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Structural validation helper
+// ---------------------------------------------------------------------------
+
+/// Parse an unsigned decimal integer at the start of `bytes`, returning the
+/// value and the number of digits consumed.
+fn parse_uint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let value = std::str::from_utf8(&bytes[..digits]).ok()?.parse().ok()?;
+    Some((value, digits))
+}
+
+/// First position of `needle` in `haystack` at or after `from`.
+fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// Verify the object structure of a PDF produced by this crate and return,
+/// per object number, whether the xref table marks it in use.
+///
+/// Checks that:
+/// - `startxref` points at the `xref` keyword and the file ends with `%%EOF`;
+/// - every xref entry is exactly 20 bytes in the fixed
+///   `nnnnnnnnnn ggggg x \n` layout, entry 0 is the free-list head;
+/// - every in-use entry's offset lands on `N 0 obj` for its own number `N`;
+/// - the trailer's `/Size` equals the number of xref entries;
+/// - every stream's `/Length` is exactly the number of bytes between
+///   `stream\n` and `\nendstream`;
+/// - objects are contiguous (each ends where the next begins, the last at
+///   the xref table), so nothing is written outside a tracked object;
+/// - every indirect reference `N 0 R` in an object's dictionary names an
+///   in-use object.
+#[allow(
+    clippy::too_many_lines,
+    clippy::option_if_let_else,
+    reason = "a linear structural walk over the file reads best as one function with explicit match arms"
+)]
+fn assert_pdf_structure(buf: &[u8]) -> Vec<bool> {
+    assert!(buf.starts_with(b"%PDF-1."), "missing header");
+    assert!(buf.ends_with(b"%%EOF\n"), "missing %%EOF trailer");
+
+    // startxref
+    let sx = buf
+        .windows(10)
+        .rposition(|w| w == b"startxref\n")
+        .expect("startxref keyword");
+    let (xref_off, _) = parse_uint(&buf[sx + 10..]).expect("startxref offset");
+    assert!(
+        buf[xref_off..].starts_with(b"xref\n0 "),
+        "startxref does not point at the xref table"
+    );
+
+    // xref subsection header: "0 <size>\n"
+    let (size, size_digits) = parse_uint(&buf[xref_off + 7..]).expect("xref size");
+    let entries_start = xref_off + 7 + size_digits + 1;
+    assert_eq!(buf[entries_start - 1], b'\n');
+
+    let mut in_use = vec![false; size];
+    let mut offsets: Vec<(usize, usize)> = Vec::new(); // (offset, object number)
+    for (n, used) in in_use.iter_mut().enumerate() {
+        let e = &buf[entries_start + n * 20..entries_start + n * 20 + 20];
+        assert!(
+            e[..10].iter().all(u8::is_ascii_digit)
+                && e[10] == b' '
+                && e[11..16].iter().all(u8::is_ascii_digit)
+                && e[16] == b' '
+                && &e[18..] == b" \n",
+            "malformed xref entry {n}: {:?}",
+            String::from_utf8_lossy(e)
+        );
+        let (off, _) = parse_uint(&e[..10]).unwrap();
+        match e[17] {
+            b'n' => {
+                assert_ne!(n, 0, "object 0 must be free");
+                assert_eq!(&e[11..16], b"00000");
+                *used = true;
+                offsets.push((off, n));
+            }
+            b'f' => {
+                assert_eq!(&e[11..16], b"65535", "free entry {n} generation");
+            }
+            other => panic!("xref entry {n} has type {:?}", char::from(other)),
+        }
+    }
+    assert!(!in_use[0]);
+
+    // trailer
+    let trailer_off = entries_start + size * 20;
+    let expected_trailer = format!("trailer\n<< /Size {size} /Root ");
+    assert!(
+        buf[trailer_off..].starts_with(expected_trailer.as_bytes()),
+        "trailer /Size does not match the xref entry count: {:?}",
+        String::from_utf8_lossy(&buf[trailer_off..(trailer_off + 60).min(buf.len())])
+    );
+
+    // objects
+    offsets.sort_unstable();
+    let mut expected_start = offsets.first().map_or(xref_off, |&(off, _)| off);
+    for &(off, n) in &offsets {
+        assert_eq!(
+            off, expected_start,
+            "object {n} does not start where the previous object ended"
+        );
+        let header = format!("{n} 0 obj\n");
+        assert!(
+            buf[off..].starts_with(header.as_bytes()),
+            "xref offset for object {n} lands on {:?}",
+            String::from_utf8_lossy(&buf[off..(off + 20).min(buf.len())])
+        );
+
+        let endobj = find_from(buf, b"endobj\n", off).expect("endobj");
+        let stream = find_from(buf, b"\nstream\n", off).filter(|&p| p < endobj);
+        let (dict_end, object_end) = match stream {
+            Some(stream_kw) => {
+                let dict = &buf[off..stream_kw];
+                let len_pos = find_from(dict, b"/Length ", 0)
+                    .unwrap_or_else(|| panic!("stream object {n} has no /Length"));
+                let (length, _) = parse_uint(&dict[len_pos + 8..]).expect("/Length value");
+                let data_start = stream_kw + 8;
+                let tail = b"\nendstream\nendobj\n";
+                assert!(
+                    buf[(data_start + length).min(buf.len())..].starts_with(tail),
+                    "object {n}: /Length {length} does not match the stream data"
+                );
+                (stream_kw, data_start + length + tail.len())
+            }
+            None => (endobj, endobj + 7),
+        };
+        expected_start = object_end;
+
+        // Every `N 0 R` in the dictionary must name an in-use object.
+        let dict = String::from_utf8_lossy(&buf[off + header.len()..dict_end]).into_owned();
+        let mut rest = dict.as_str();
+        while let Some(pos) = rest.find(" 0 R") {
+            let before = &rest[..pos];
+            let digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+            let target: usize = before[before.len() - digits..]
+                .parse()
+                .unwrap_or_else(|_| panic!("object {n}: malformed reference in {dict}"));
+            assert!(
+                in_use.get(target).copied().unwrap_or(false),
+                "object {n} references object {target}, which is not in the file: {dict}"
+            );
+            rest = &rest[pos + 4..];
+        }
+    }
+    assert_eq!(
+        expected_start, xref_off,
+        "the last object does not end at the xref table"
+    );
+
+    in_use
+}
+
+/// Write `doc` and run [`assert_pdf_structure`] over the result.
+fn write_checked(doc: &mut PdfDocument) -> Vec<u8> {
+    let mut buf = Vec::new();
+    doc.write_to(&mut buf).expect("write should succeed");
+    assert_pdf_structure(&buf);
+    buf
+}
+
+/// Add one page to `doc`, drawing through `draw`.
+fn add_page(doc: &mut PdfDocument, draw: impl FnOnce(&mut skia_rs_pdf::PdfCanvas<'_>)) {
+    let mut canvas = doc.begin_page(200.0, 200.0);
+    draw(&mut canvas);
+    let page = canvas.finish();
+    doc.end_page(page);
+}
+
+// ---------------------------------------------------------------------------
+// Structural tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn structure_of_empty_document_is_valid() {
+    let mut doc = PdfDocument::new();
+    let buf = write_checked(&mut doc);
+    assert!(String::from_utf8_lossy(&buf).contains("/Count 0"));
+
+    // And with an empty page plus metadata.
+    let mut doc = PdfDocument::new();
+    doc.metadata_mut().title = Some("Empty (page)".to_string());
+    add_page(&mut doc, |_| {});
+    write_checked(&mut doc);
+}
+
+#[test]
+fn structure_of_pdfa_document_is_valid() {
+    for level in [PdfALevel::A1b, PdfALevel::A2b, PdfALevel::A3b] {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(level);
+        doc.metadata_mut().title = Some("Archive".to_string());
+        let font = doc.fonts_mut().register_truetype("Demo", DEMO_TTF.to_vec());
+        add_page(&mut doc, |c| {
+            c.set_font(font);
+            c.draw_text("A", 10.0, 20.0, 12.0, &Paint::new()).unwrap();
+            c.draw_rect(&Rect::from_xywh(5.0, 5.0, 20.0, 20.0), &Paint::new());
+        });
+        let buf = write_checked(&mut doc);
+        let s = String::from_utf8_lossy(&buf);
+        assert!(s.contains("/Type /Metadata"));
+        assert!(s.contains("/Type /OutputIntent"));
+    }
+}
+
+#[test]
+fn structure_of_embedded_font_document_is_valid() {
+    let mut doc = PdfDocument::new();
+    let demo = doc.fonts_mut().register_truetype("Demo", DEMO_TTF.to_vec());
+    let synthetic = doc
+        .fonts_mut()
+        .register_truetype("Synthetic", build_synthetic_ttf(10, 1024));
+    add_page(&mut doc, |c| {
+        c.set_font(demo);
+        c.draw_text("A", 10.0, 20.0, 12.0, &Paint::new()).unwrap();
+        c.set_font(synthetic);
+        c.draw_text("A", 10.0, 40.0, 12.0, &Paint::new()).unwrap();
+        c.use_standard_font(StandardFont::Helvetica);
+        c.draw_text("plain (text) \\ here", 10.0, 60.0, 12.0, &Paint::new())
+            .unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert_eq!(s.matches("/FontFile2 ").count(), 2);
+}
+
+#[test]
+fn structure_of_type0_document_is_valid() {
+    let mut doc = PdfDocument::new();
+    let font = doc
+        .fonts_mut()
+        .register_truetype_cid("Demo", DEMO_TTF.to_vec());
+    add_page(&mut doc, |c| c.set_font(font));
+    let buf = write_checked(&mut doc);
+    assert!(String::from_utf8_lossy(&buf).contains("/DescendantFonts ["));
+}
+
+#[test]
+fn structure_of_image_document_is_valid() {
+    let mut doc = PdfDocument::new();
+    let rgb = doc.images_mut().add_rgb(2, 2, &[7u8; 12]);
+    let (rgba, _mask) = doc.images_mut().add_rgba(3, 3, &[9u8; 36]);
+    let gray = doc.images_mut().add_grayscale(2, 1, &[0, 255]);
+    let jpeg = doc
+        .images_mut()
+        .add_jpeg(1, 1, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    let empty = doc.images_mut().add_rgb(0, 0, &[]);
+    add_page(&mut doc, |c| {
+        for (i, idx) in [rgb, rgba, gray, jpeg, empty].into_iter().enumerate() {
+            let x = 10.0 * f32::from(u8::try_from(i).unwrap());
+            c.draw_image(idx, x, 0.0, 10.0, 10.0);
+        }
+        let mut translucent = Paint::new();
+        translucent.set_color32(Color::from_argb(100, 0, 0, 255));
+        c.draw_rect(&Rect::from_xywh(0.0, 50.0, 10.0, 10.0), &translucent);
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert_eq!(s.matches("/SMask ").count(), 1);
+    // The zero-sized image is never referenced from the page.
+    assert!(
+        !s.contains("/Im6 "),
+        "zero-sized image must not be a resource"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests
+// ---------------------------------------------------------------------------
+
+/// A Type0 font whose data has been removed used to reserve an object id
+/// that was never written, shifting every later xref entry.
+#[test]
+fn type0_font_without_data_keeps_xref_consistent() {
+    let mut doc = PdfDocument::new();
+    let font = doc
+        .fonts_mut()
+        .register_truetype_cid("Demo", DEMO_TTF.to_vec());
+    doc.fonts_mut().get_mut(font).unwrap().font_data = None;
+    let helvetica = doc.fonts_mut().register_standard(StandardFont::Helvetica);
+    doc.images_mut().add_rgb(1, 1, &[1, 2, 3]);
+    add_page(&mut doc, |c| {
+        c.set_font(font);
+        c.set_font(helvetica);
+        c.draw_text("after", 0.0, 0.0, 10.0, &Paint::new()).unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    // Written as a complete, non-embedded standard font instead of a Type0
+    // dictionary with a dangling /DescendantFonts.
+    assert!(!s.contains("/DescendantFonts"));
+    assert!(!s.contains("/Subtype /Type0"));
+
+    // Same for a font relabelled to the unsupported CFF type.
+    let mut doc = PdfDocument::new();
+    let font = doc.fonts_mut().register_truetype("Demo", DEMO_TTF.to_vec());
+    doc.fonts_mut().get_mut(font).unwrap().font_type = skia_rs_pdf::PdfFontType::OpenTypeCff;
+    add_page(&mut doc, |c| c.set_font(font));
+    let buf = write_checked(&mut doc);
+    assert!(!String::from_utf8_lossy(&buf).contains("/Subtype /Type0"));
+}
+
+#[test]
+fn font_name_is_escaped_as_pdf_name() {
+    let mut doc = PdfDocument::new();
+    let hostile = "Open Sans (Bold)/x >>\nendobj\n99 0 obj é#";
+    let simple = doc
+        .fonts_mut()
+        .register_truetype(hostile, DEMO_TTF.to_vec());
+    let cid = doc
+        .fonts_mut()
+        .register_truetype_cid(hostile, DEMO_TTF.to_vec());
+    add_page(&mut doc, |c| {
+        c.set_font(cid);
+        c.set_font(simple);
+        c.draw_text("A", 0.0, 10.0, 10.0, &Paint::new()).unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    let escaped = "+OpenSans#28Bold#29#2Fx#3E#3E#0Aendobj#0A990obj#C3#A9#23";
+    // BaseFont (simple, Type0, CIDFont) and FontName (two descriptors).
+    assert_eq!(s.matches(escaped).count(), 5, "{s}");
+    assert!(!s.contains("99 0 obj"), "name injected an object");
+    assert!(!s.contains("(Bold)"));
+}
+
+#[test]
+fn truetype_widths_use_winansi_codes() {
+    // A font whose only mapped character is U+20AC EURO SIGN, which
+    // WinAnsiEncoding places at code 0x80 (128).
+    let font_data = build_synthetic_ttf_with_char(3, 16, 0x20AC);
+    let mut doc = PdfDocument::new();
+    let font = doc.fonts_mut().register_truetype("Euro", font_data);
+    assert!(doc.fonts_mut().get(font).unwrap().is_embedded());
+    add_page(&mut doc, |c| {
+        c.set_font(font);
+        c.draw_text("\u{20AC}", 0.0, 10.0, 10.0, &Paint::new())
+            .unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(s.contains("/FirstChar 128\n/LastChar 128\n"), "{s}");
+    assert!(s.contains("/Widths [1000 ]"), "{s}");
+    // The content stream and ToUnicode CMap use the same code.
+    assert!(buf.windows(6).any(|w| w == b"(\x80) Tj"));
+    assert!(s.contains("<80> <20AC>"));
+}
+
+#[test]
+fn fallback_question_mark_glyph_survives_subsetting() {
+    // Font whose only mapped character is '?', at glyph 1.
+    let font_data = build_synthetic_ttf_with_char(3, 16, u16::from(b'?'));
+    let mut doc = PdfDocument::new();
+    let font = doc.fonts_mut().register_truetype("Q", font_data);
+    add_page(&mut doc, |c| {
+        c.set_font(font);
+        // U+4E2D is not representable; it is drawn as '?'.
+        c.draw_text("\u{4E2D}", 0.0, 10.0, 10.0, &Paint::new())
+            .unwrap();
+    });
+    assert_eq!(
+        doc.fonts_mut().get(font).unwrap().used_glyphs,
+        vec![1],
+        "the glyph actually drawn must be kept by the subsetter"
+    );
+    write_checked(&mut doc);
+}
+
+#[test]
+fn invalid_truetype_data_is_never_embedded() {
+    let mut otto = b"OTTO".to_vec();
+    otto.extend_from_slice(&[0u8; 128]);
+
+    let mut doc = PdfDocument::new();
+    assert!(matches!(
+        doc.fonts_mut().try_register_truetype("Cff", otto.clone()),
+        Err(PdfError::Unsupported(_))
+    ));
+    assert!(matches!(
+        doc.fonts_mut()
+            .try_register_truetype_cid("Cff", otto.clone()),
+        Err(PdfError::Unsupported(_))
+    ));
+
+    let simple = doc.fonts_mut().register_truetype("Cff", otto.clone());
+    let cid = doc.fonts_mut().register_truetype_cid("Cff", otto);
+    add_page(&mut doc, |c| {
+        c.set_font(simple);
+        c.draw_text("text", 0.0, 10.0, 10.0, &Paint::new()).unwrap();
+        // The fallback is a simple font, so drawing through the "CID"
+        // registration works too.
+        c.set_font(cid);
+        c.draw_text("text", 0.0, 30.0, 10.0, &Paint::new()).unwrap();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(!s.contains("/FontFile2"));
+    assert!(!s.contains("OTTO"));
+    assert!(s.contains("/Subtype /Type1\n/BaseFont /Helvetica\n"));
+}
+
+#[test]
+fn pdfa_rejects_unembedded_standard_font() {
+    for level in [PdfALevel::A1b, PdfALevel::A2b] {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(level);
+        add_page(&mut doc, |c| {
+            c.use_standard_font(StandardFont::Helvetica);
+            c.draw_text("x", 0.0, 10.0, 10.0, &Paint::new()).unwrap();
+        });
+        let errors = doc
+            .validate_pdfa()
+            .expect_err("standard font is not embedded");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == skia_rs_pdf::PdfAErrorCode::FontNotEmbedded),
+            "{errors:?}"
+        );
+        let mut buf = Vec::new();
+        match doc.write_to(&mut buf) {
+            Err(PdfError::Validation(msgs)) => {
+                assert!(msgs.join(" ").contains("Helvetica"), "{msgs:?}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        assert_eq!(buf.len(), 0, "nothing may be written on failure");
+    }
+}
+
+#[test]
+fn pdfa_rejects_interpolated_images() {
+    let mut doc = PdfDocument::new();
+    doc.set_pdfa_conformance(PdfALevel::A2b);
+    let img = doc.images_mut().add_rgb(1, 1, &[1, 2, 3]);
+    add_page(&mut doc, |c| c.draw_image(img, 0.0, 0.0, 10.0, 10.0));
+
+    match doc.to_bytes() {
+        Err(PdfError::Validation(msgs)) => {
+            assert!(msgs.join(" ").contains("/Interpolate"), "{msgs:?}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+
+    doc.images_mut().get_mut(img).unwrap().interpolate = false;
+    let buf = write_checked(&mut doc);
+    assert!(!String::from_utf8_lossy(&buf).contains("/Interpolate"));
+}
+
+#[test]
+fn pdfa1_rejects_soft_masked_images() {
+    let build = |level| {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(level);
+        let (img, mask) = doc.images_mut().add_rgba(1, 1, &[1, 2, 3, 128]);
+        doc.images_mut().get_mut(img).unwrap().interpolate = false;
+        doc.images_mut().get_mut(mask).unwrap().interpolate = false;
+        add_page(&mut doc, |c| c.draw_image(img, 0.0, 0.0, 10.0, 10.0));
+        doc
+    };
+
+    match build(PdfALevel::A1b).to_bytes() {
+        Err(PdfError::Validation(msgs)) => {
+            assert!(msgs.join(" ").contains("Transparency"), "{msgs:?}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+    // PDF/A-2 permits transparency.
+    write_checked(&mut build(PdfALevel::A2b));
+}
+
+/// Text between `open` and `close` in `s`.
+fn between<'a>(s: &'a str, open: &str, close: &str) -> &'a str {
+    let start = s.find(open).unwrap_or_else(|| panic!("missing {open}")) + open.len();
+    let end = s[start..]
+        .find(close)
+        .unwrap_or_else(|| panic!("missing {close} after {open}"));
+    &s[start..start + end]
+}
+
+#[test]
+fn pdfa_info_and_xmp_agree() {
+    let mut doc = PdfDocument::new();
+    doc.set_pdfa_conformance(PdfALevel::A2b);
+    {
+        let md = doc.metadata_mut();
+        md.title = Some("T & <x>".to_string());
+        md.author = Some("Ann Author".to_string());
+        md.subject = Some("Subj".to_string());
+        md.keywords = Some("k1, k2".to_string());
+        md.creator = Some("App".to_string());
+        md.creation_date = Some("D:20240102030405+02'00'".to_string());
+    }
+    add_page(&mut doc, |_| {});
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf).into_owned();
+
+    // Info dictionary.
+    assert!(s.contains("/Title (T & <x>)"));
+    assert!(s.contains("/Author (Ann Author)"));
+    assert!(s.contains("/Subject (Subj)"));
+    assert!(s.contains("/Keywords (k1, k2)"));
+    assert!(s.contains("/Creator (App)"));
+    assert!(s.contains("/CreationDate (D:20240102030405+02'00')"));
+
+    // XMP packet carries the equivalent of every Info entry.
+    assert_eq!(
+        between(
+            &s,
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">",
+            "<"
+        ),
+        "T &amp; &lt;x&gt;"
+    );
+    assert_eq!(
+        between(&s, "<dc:creator><rdf:Seq><rdf:li>", "<"),
+        "Ann Author"
+    );
+    assert_eq!(
+        between(
+            &s,
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">",
+            "<"
+        ),
+        "Subj"
+    );
+    assert_eq!(between(&s, "<pdf:Keywords>", "<"), "k1, k2");
+    assert_eq!(between(&s, "<xmp:CreatorTool>", "<"), "App");
+    assert_eq!(
+        between(&s, "<xmp:CreateDate>", "<"),
+        "2024-01-02T03:04:05+02:00"
+    );
+    assert_eq!(
+        between(&s, "<pdf:Producer>", "<"),
+        between(&s, "/Producer (", ")")
+    );
+
+    // No ModDate was supplied: both sides use the generated timestamp.
+    let digits = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+    let info_mod = between(&s, "/ModDate (", ")");
+    let xmp_mod = between(&s, "<xmp:ModifyDate>", "<");
+    assert!(
+        info_mod.starts_with("D:") && info_mod.ends_with('Z'),
+        "{info_mod}"
+    );
+    assert_eq!(digits(info_mod), digits(xmp_mod));
+
+    // With no caller metadata at all the two still agree.
+    let mut doc = PdfDocument::new();
+    doc.set_pdfa_conformance(PdfALevel::A1b);
+    add_page(&mut doc, |_| {});
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf).into_owned();
+    assert!(!s.contains("<dc:title>") && !s.contains("/Title"));
+    assert_eq!(
+        between(&s, "<xmp:CreatorTool>", "<"),
+        between(&s, "/Creator (", ")")
+    );
+    assert_eq!(
+        digits(between(&s, "/CreationDate (", ")")),
+        digits(between(&s, "<xmp:CreateDate>", "<"))
+    );
+}
+
+#[test]
+fn info_dict_writes_creation_and_mod_dates() {
+    let mut doc = PdfDocument::new();
+    doc.metadata_mut().creation_date = Some("D:20200101000000Z".to_string());
+    doc.metadata_mut().mod_date = Some("D:20210203040506Z".to_string());
+    add_page(&mut doc, |_| {});
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(s.contains("/CreationDate (D:20200101000000Z)"), "{s}");
+    assert!(s.contains("/ModDate (D:20210203040506Z)"), "{s}");
+    assert!(
+        s.contains("/Info "),
+        "dates alone must produce an Info dict"
+    );
+}
+
+#[test]
+fn soft_masks_and_groups_are_written_with_resolved_references() {
+    let mut doc = PdfDocument::new();
+    let (good_gs, dangling_gs, orphan_gs) = {
+        let t = doc.transparency_mut();
+        let mut group = TransparencyGroup::new([0.0, 0.0, 10.0, 10.0]);
+        group.set_isolated(true).set_color_space("DeviceGray");
+        group.content = b"0.5 g 0 0 10 10 re f".to_vec();
+        let group_idx = u32::try_from(t.add_group(group)).unwrap();
+
+        let mut mask = SoftMask::luminosity(group_idx);
+        mask.transfer = Some(4242); // no such object: must not be written
+        let mask_idx = u32::try_from(t.add_soft_mask(mask)).unwrap();
+        // A soft mask pointing at a group that does not exist.
+        let bad_mask_idx = u32::try_from(t.add_soft_mask(SoftMask::alpha(77))).unwrap();
+
+        let mut good = ExtGraphicsState::default();
+        good.set_soft_mask(mask_idx);
+        let mut dangling = ExtGraphicsState::default();
+        dangling.set_soft_mask(999);
+        let mut orphan = ExtGraphicsState::default();
+        orphan.set_soft_mask(bad_mask_idx);
+        (
+            t.add_ext_gstate(good),
+            t.add_ext_gstate(dangling),
+            t.add_ext_gstate(orphan),
+        )
+    };
+    add_page(&mut doc, |c| {
+        assert!(c.use_ext_gstate(good_gs));
+        assert!(c.use_ext_gstate(dangling_gs));
+        assert!(c.use_ext_gstate(orphan_gs));
+        c.draw_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &Paint::new());
+    });
+
+    // `assert_pdf_structure` proves every reference resolves.
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(s.contains("/Subtype /Form"), "group XObject missing");
+    assert!(s.contains("/S /Luminosity"), "soft mask missing");
+    assert_eq!(s.matches("/Type /Mask").count(), 1, "invalid mask written");
+    assert_eq!(s.matches("/SMask ").count(), 1, "dangling /SMask written");
+    assert!(!s.contains("/TR "));
+    assert!(!s.contains("4242") && !s.contains("999 0 R") && !s.contains("77 0 R"));
+}
+
+#[test]
+fn image_soft_mask_with_unknown_index_is_dropped() {
+    let mut doc = PdfDocument::new();
+    let img = doc.images_mut().add_rgb(1, 1, &[1, 2, 3]);
+    doc.images_mut().get_mut(img).unwrap().set_soft_mask(42);
+    add_page(&mut doc, |c| c.draw_image(img, 0.0, 0.0, 10.0, 10.0));
+    let buf = write_checked(&mut doc);
+    assert!(!String::from_utf8_lossy(&buf).contains("/SMask"));
+}
+
+#[test]
+fn symbolic_standard_fonts_omit_tounicode() {
+    for font in [StandardFont::Symbol, StandardFont::ZapfDingbats] {
+        let mut doc = PdfDocument::new();
+        add_page(&mut doc, |c| {
+            c.use_standard_font(font);
+            c.draw_text("abc", 0.0, 10.0, 10.0, &Paint::new()).unwrap();
+        });
+        let buf = write_checked(&mut doc);
+        assert!(!String::from_utf8_lossy(&buf).contains("/ToUnicode"));
+    }
+}
+
+#[test]
+fn hand_built_page_with_unknown_resources_does_not_panic() {
+    let mut doc = PdfDocument::new();
+    doc.end_page(PageContent {
+        width: f32::NAN,
+        height: f32::INFINITY,
+        object_id: 0,
+        content: b"0 0 1 1 re f".to_vec(),
+        used_fonts: vec![9],
+        used_images: vec![9],
+        used_ext_gstates: vec![9],
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(!s.contains("NaN") && !s.contains("inf"), "{s}");
+    assert!(s.contains("/MediaBox [0 0 1 1]"), "{s}");
+    assert!(!s.contains("/F10") && !s.contains("/Im10") && !s.contains("/GS10"));
+}
+
+#[test]
+fn non_finite_page_size_is_replaced() {
+    let mut doc = PdfDocument::new();
+    let canvas = doc.begin_page(f32::NAN, -5.0);
+    let page = canvas.finish();
+    doc.end_page(page);
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert!(s.contains("/MediaBox [0 0 1 1]"), "{s}");
+    assert!(!s.contains("NaN"));
+}
+
+#[test]
+fn unbalanced_save_is_closed_in_the_written_page() {
+    let mut doc = PdfDocument::new();
+    add_page(&mut doc, |c| {
+        c.save();
+        c.translate(5.0, 5.0);
+        c.save();
+    });
+    let buf = write_checked(&mut doc);
+    let s = String::from_utf8_lossy(&buf);
+    assert_eq!(s.matches("q\n").count(), s.matches("Q\n").count());
+    assert_eq!(s.matches("Q\n").count(), 2);
 }

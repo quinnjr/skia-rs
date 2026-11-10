@@ -11,25 +11,39 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use skia_rs_pdf::{PdfDocument, PdfALevel, PdfAValidator};
+//! ```
+//! use skia_rs_pdf::{PdfALevel, PdfDocument};
 //!
 //! let mut doc = PdfDocument::new();
 //! doc.set_pdfa_conformance(PdfALevel::A1b);
 //!
 //! // ... add content ...
 //!
-//! // Validate before saving
-//! let validator = PdfAValidator::new(PdfALevel::A1b);
-//! if let Err(errors) = validator.validate(&doc) {
+//! // Validate before saving (`write_to` also does this and refuses to
+//! // write a non-conforming document).
+//! if let Err(errors) = doc.validate_pdfa() {
 //!     for error in errors {
-//!         eprintln!("PDF/A violation: {}", error);
+//!         eprintln!("PDF/A violation: {error}");
 //!     }
 //! }
 //! ```
+//!
+//! # What validation covers
+//!
+//! The checks are the ones this writer can get wrong: unembedded fonts
+//! (the standard 14 included), transparency under PDF/A-1 (alpha, blend
+//! modes, soft masks), `/Interpolate` on images, missing XMP / document id /
+//! output intent, and the structure, encryption and embedded-file rules
+//! tracked on [`PdfADocument`]. It is not a substitute for a full
+//! third-party validator such as veraPDF.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+
+/// Producer string written to both the Info dictionary (`/Producer`) and the
+/// XMP packet (`pdf:Producer`). PDF/A requires the two to agree, so both
+/// emitters read this one constant.
+pub(crate) const PRODUCER: &str = concat!("skia-rs ", env!("CARGO_PKG_VERSION"));
 
 // =============================================================================
 // PDF/A Conformance Levels
@@ -347,12 +361,20 @@ impl XmpMetadata {
         }
 
         if let Some(ref create_date) = self.create_date {
-            let _ = write!(xmp, r"      <xmp:CreateDate>{create_date}</xmp:CreateDate>");
+            let _ = write!(
+                xmp,
+                r"      <xmp:CreateDate>{}</xmp:CreateDate>",
+                escape_xml(create_date)
+            );
             xmp.push('\n');
         }
 
         if let Some(ref modify_date) = self.modify_date {
-            let _ = write!(xmp, r"      <xmp:ModifyDate>{modify_date}</xmp:ModifyDate>");
+            let _ = write!(
+                xmp,
+                r"      <xmp:ModifyDate>{}</xmp:ModifyDate>",
+                escape_xml(modify_date)
+            );
             xmp.push('\n');
         }
 
@@ -364,8 +386,20 @@ impl XmpMetadata {
             r#"    <rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/">"#,
         );
         xmp.push('\n');
-        xmp.push_str(r"      <pdf:Producer>skia-rs 0.1.0</pdf:Producer>");
+        let _ = write!(
+            xmp,
+            r"      <pdf:Producer>{}</pdf:Producer>",
+            escape_xml(PRODUCER)
+        );
         xmp.push('\n');
+        if !self.keywords.is_empty() {
+            let _ = write!(
+                xmp,
+                r"      <pdf:Keywords>{}</pdf:Keywords>",
+                escape_xml(&self.keywords.join(", "))
+            );
+            xmp.push('\n');
+        }
         xmp.push_str(r"    </rdf:Description>");
         xmp.push('\n');
 
@@ -393,7 +427,8 @@ impl XmpMetadata {
             if let Some(ref doc_id) = self.document_id {
                 let _ = write!(
                     xmp,
-                    r"      <xmpMM:DocumentID>uuid:{doc_id}</xmpMM:DocumentID>"
+                    r"      <xmpMM:DocumentID>uuid:{}</xmpMM:DocumentID>",
+                    escape_xml(doc_id)
                 );
                 xmp.push('\n');
             }
@@ -401,7 +436,8 @@ impl XmpMetadata {
             if let Some(ref inst_id) = self.instance_id {
                 let _ = write!(
                     xmp,
-                    r"      <xmpMM:InstanceID>uuid:{inst_id}</xmpMM:InstanceID>"
+                    r"      <xmpMM:InstanceID>uuid:{}</xmpMM:InstanceID>",
+                    escape_xml(inst_id)
                 );
                 xmp.push('\n');
             }
@@ -426,13 +462,141 @@ impl XmpMetadata {
     }
 }
 
-/// Escape XML special characters.
+/// Escape XML special characters and drop characters that XML 1.0 cannot
+/// represent at all (C0 controls other than tab/LF/CR, and the U+FFFE /
+/// U+FFFF non-characters) — a single one of those makes the whole XMP
+/// packet ill-formed.
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_xml_illegal(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `c` cannot appear in an XML 1.0 document, even escaped.
+fn is_xml_illegal(c: char) -> bool {
+    (u32::from(c) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFE}' || c == '\u{FFFF}'
+}
+
+/// Two-digit date field starting at byte `start` of `s`, or `default` when
+/// the digit run (`digits` bytes long) ends before it.
+fn date_field<'a>(s: &'a str, digits: usize, start: usize, default: &'a str) -> &'a str {
+    if digits >= start + 2 {
+        &s[start..start + 2]
+    } else {
+        default
+    }
+}
+
+/// Whether every byte of `s` is an ASCII digit (and `s` is non-empty).
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Convert a PDF date string (`D:YYYYMMDDHHmmSSOHH'mm'`, PDF 32000-1
+/// §7.9.4, with everything after the year optional) to the ISO 8601 form
+/// XMP uses. Returns `None` if `s` is not a well-formed PDF date.
+pub(crate) fn pdf_date_to_iso8601(s: &str) -> Option<String> {
+    let s = s.strip_prefix("D:").unwrap_or(s);
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if !matches!(digits, 4 | 6 | 8 | 10 | 12 | 14) {
+        return None;
+    }
+    // The first `digits` bytes are ASCII, so these slices are in bounds and
+    // on character boundaries.
+    let year = &s[..4];
+    let month = date_field(s, digits, 4, "01");
+    let day = date_field(s, digits, 6, "01");
+    let hour = date_field(s, digits, 8, "00");
+    let minute = date_field(s, digits, 10, "00");
+    let second = date_field(s, digits, 12, "00");
+    let in_range =
+        |v: &str, lo: u32, hi: u32| v.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n));
+    if !(in_range(month, 1, 12)
+        && in_range(day, 1, 31)
+        && in_range(hour, 0, 23)
+        && in_range(minute, 0, 59)
+        && in_range(second, 0, 59))
+    {
+        return None;
+    }
+
+    let rest = &s[digits..];
+    let zone = match rest.as_bytes().first() {
+        None => String::new(),
+        Some(b'Z') => {
+            // "Z" may be followed by a redundant 00'00' offset.
+            let tail = rest[1..].replace('\'', "");
+            if !(tail.is_empty() || tail == "00" || tail == "0000") {
+                return None;
+            }
+            "Z".to_string()
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            let body = rest[1..].replace('\'', "");
+            let (hh, mm) = match body.len() {
+                2 => (body.as_str(), "00"),
+                4 if body.is_ascii() => (&body[..2], &body[2..]),
+                _ => return None,
+            };
+            if !(all_digits(hh) && all_digits(mm) && in_range(hh, 0, 23) && in_range(mm, 0, 59)) {
+                return None;
+            }
+            format!("{}{hh}:{mm}", char::from(*sign))
+        }
+        Some(_) => return None,
+    };
+
+    Some(format!(
+        "{year}-{month}-{day}T{hour}:{minute}:{second}{zone}"
+    ))
+}
+
+/// Convert an ISO 8601 timestamp of the form this module generates
+/// (`YYYY-MM-DDThh:mm:ss` followed by nothing, `Z`, or `±hh:mm`) to a PDF
+/// date string. Returns `None` for any other shape.
+pub(crate) fn iso8601_to_pdf_date(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if !s.is_ascii() || b.len() < 19 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let parts = [
+        &s[0..4],
+        &s[5..7],
+        &s[8..10],
+        &s[11..13],
+        &s[14..16],
+        &s[17..19],
+    ];
+    if !parts.iter().all(|p| all_digits(p)) {
+        return None;
+    }
+    let zone = match &s[19..] {
+        "" => String::new(),
+        "Z" => "Z".to_string(),
+        z if z.len() == 6
+            && (z.starts_with('+') || z.starts_with('-'))
+            && z.as_bytes()[3] == b':'
+            && all_digits(&z[1..3])
+            && all_digits(&z[4..6]) =>
+        {
+            format!("{}{}'{}'", &z[..1], &z[1..3], &z[4..6])
+        }
+        _ => return None,
+    };
+    Some(format!("D:{}{zone}", parts.concat()))
 }
 
 // =============================================================================
@@ -970,6 +1134,71 @@ mod tests {
         assert!(xml.contains("Test Author"));
         assert!(xml.contains("pdfaid:part>1"));
         assert!(xml.contains("pdfaid:conformance>B"));
+    }
+
+    #[test]
+    fn xmp_escapes_every_interpolation_and_strips_illegal_chars() {
+        let mut xmp = XmpMetadata::new().with_title("a\u{0}b\u{B}<c>\u{FFFF}");
+        xmp.create_date = Some("2024<01".to_string());
+        xmp.modify_date = Some("2024&02".to_string());
+        xmp.document_id = Some("id<1>".to_string());
+        xmp.instance_id = Some("id&2".to_string());
+        xmp.keywords = vec!["k<1>".to_string(), "k2".to_string()];
+        let xml = xmp.to_xmp();
+
+        assert!(xml.contains(">ab&lt;c&gt;</rdf:li>"), "{xml}");
+        assert!(xml.contains("<xmp:CreateDate>2024&lt;01</xmp:CreateDate>"));
+        assert!(xml.contains("<xmp:ModifyDate>2024&amp;02</xmp:ModifyDate>"));
+        assert!(xml.contains("uuid:id&lt;1&gt;<"));
+        assert!(xml.contains("uuid:id&amp;2<"));
+        assert!(xml.contains("<pdf:Keywords>k&lt;1&gt;, k2</pdf:Keywords>"));
+        assert!(
+            !xml.chars()
+                .any(|c| (u32::from(c) < 0x20 && c != '\n') || c == '\u{FFFF}'),
+            "XML-illegal character survived"
+        );
+        assert!(xml.contains(&format!("<pdf:Producer>{PRODUCER}</pdf:Producer>")));
+    }
+
+    #[test]
+    fn pdf_and_iso_dates_round_trip() {
+        assert_eq!(
+            pdf_date_to_iso8601("D:20240102030405Z").as_deref(),
+            Some("2024-01-02T03:04:05Z")
+        );
+        assert_eq!(
+            pdf_date_to_iso8601("D:20240102030405+02'30'").as_deref(),
+            Some("2024-01-02T03:04:05+02:30")
+        );
+        assert_eq!(
+            pdf_date_to_iso8601("D:20240102030405-05'00").as_deref(),
+            Some("2024-01-02T03:04:05-05:00")
+        );
+        assert_eq!(
+            pdf_date_to_iso8601("2024").as_deref(),
+            Some("2024-01-01T00:00:00")
+        );
+        assert_eq!(pdf_date_to_iso8601("D:20241302"), None);
+        assert_eq!(pdf_date_to_iso8601("yesterday"), None);
+        assert_eq!(pdf_date_to_iso8601("D:2024010203040"), None);
+        assert_eq!(pdf_date_to_iso8601("D:20240102030405+é"), None);
+
+        assert_eq!(
+            iso8601_to_pdf_date("2024-01-02T03:04:05Z").as_deref(),
+            Some("D:20240102030405Z")
+        );
+        assert_eq!(
+            iso8601_to_pdf_date("2024-01-02T03:04:05+02:30").as_deref(),
+            Some("D:20240102030405+02'30'")
+        );
+        assert_eq!(
+            iso8601_to_pdf_date("2024-01-02T03:04:05").as_deref(),
+            Some("D:20240102030405")
+        );
+        assert_eq!(iso8601_to_pdf_date("2024-01-02"), None);
+        assert_eq!(iso8601_to_pdf_date("2024-01-02T03:04:05+0230"), None);
+        // What `create_xmp_metadata` generates always converts.
+        assert!(iso8601_to_pdf_date(&iso8601_now()).is_some());
     }
 
     #[test]

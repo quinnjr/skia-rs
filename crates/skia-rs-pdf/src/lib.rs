@@ -17,6 +17,7 @@ pub mod font;
 pub mod image;
 pub mod pdfa;
 pub mod stream;
+pub(crate) mod syntax;
 pub mod transparency;
 
 pub use canvas::*;
