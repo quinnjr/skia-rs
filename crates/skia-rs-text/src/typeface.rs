@@ -2,6 +2,7 @@
 //!
 //! A typeface represents a specific font file or font family member.
 
+use crate::cff_budget::CffBudget;
 use crate::glyph_budget::{ColrBudget, GlyfBudget};
 use std::sync::{Arc, OnceLock};
 
@@ -239,6 +240,85 @@ pub struct Typeface {
     glyf_budget: OnceLock<Option<GlyfBudget>>,
     /// Cached `COLR` paint-graph budget (`None` without `COLR`).
     colr_budget: OnceLock<Option<ColrBudget>>,
+    /// Cached charstring budget (`None` without `CFF `/`CFF2`).
+    cff_budget: OnceLock<Option<CffBudget>>,
+}
+
+/// Largest font file handed to the parsers. Every offset in the format is
+/// 32-bit; keeping the data under 2 GiB keeps `offset + length` of any
+/// in-bounds read below `u32::MAX`, which the parser asserts on.
+const MAX_FONT_DATA_LEN: usize = i32::MAX as usize;
+
+/// Size of the fixed part of an sfnt / `ttcf` header.
+const FONT_HEADER_LEN: usize = 12;
+
+fn be_u32_at(data: &[u8], at: usize) -> Option<u64> {
+    let b = data.get(at..at.checked_add(4)?)?;
+    Some(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+}
+
+/// Number of faces in `data` — 1 for a plain font — after validating the
+/// container structure without calling any font parser.
+///
+/// For a TrueType collection (`ttcf`) the header-declared face count is
+/// attacker-controlled: `ttf-parser` multiplies it by four and asserts
+/// (in builds with debug assertions) that the product fits the file, so a
+/// 17-byte file with a huge count panics instead of failing to parse.
+/// This checks that the whole offset table lies inside the data and that
+/// every face offset points past the offset table at a complete sfnt
+/// header that is not itself a collection.
+///
+/// Returns `None` for data that is too short, too large, or a malformed
+/// collection.
+#[must_use]
+pub fn validated_face_count(data: &[u8]) -> Option<u32> {
+    if data.len() < FONT_HEADER_LEN || data.len() > MAX_FONT_DATA_LEN {
+        return None;
+    }
+    if &data[0..4] != b"ttcf" {
+        return Some(1);
+    }
+
+    let len = u64::try_from(data.len()).ok()?;
+    let count = be_u32_at(data, 8)?;
+    let table_end = 12 + count.checked_mul(4)?;
+    if count == 0 || table_end > len {
+        return None;
+    }
+    for i in 0..usize::try_from(count).ok()? {
+        let offset = be_u32_at(data, FONT_HEADER_LEN + i * 4)?;
+        if offset < table_end || offset + 12 > len {
+            return None;
+        }
+        let face = usize::try_from(offset).ok()?;
+        if data.get(face..face + 4)? == b"ttcf" {
+            return None;
+        }
+    }
+    u32::try_from(count).ok()
+}
+
+/// Validate the container and that `index` names one of its faces.
+fn validate_font_container(data: &[u8], index: u32) -> Option<()> {
+    (index < validated_face_count(data)?).then_some(())
+}
+
+/// Run a closure that calls into `ttf-parser` / `rustybuzz`, turning a
+/// panic inside those crates into `None`.
+///
+/// `ttf-parser` 0.24 guards its length arithmetic with `debug_assert!`
+/// (`parser.rs`, `Stream::read_bytes`) at some forty sites that take a
+/// 32-bit count or length from the file; in builds with debug assertions
+/// a hostile table header panics there. The sites reached while a
+/// typeface is constructed are covered by running construction under this
+/// guard; the lazily parsed ones this crate reaches afterwards (colour
+/// bitmap strikes, shaping tables) are wrapped individually. It is a last
+/// resort: it has no effect when panics abort (`panic = "abort"`, or a
+/// fuzzer's aborting panic hook).
+pub(crate) fn guard_parser<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .ok()
+        .flatten()
 }
 
 /// Process-wide source of typeface ids, shared by every constructor so
@@ -266,6 +346,7 @@ impl Typeface {
             parsed: OnceLock::new(),
             glyf_budget: OnceLock::new(),
             colr_budget: OnceLock::new(),
+            cff_budget: OnceLock::new(),
         }
     }
 
@@ -286,42 +367,61 @@ impl Typeface {
     /// when the data is not a valid font or `index` is out of range —
     /// never a different face than the one asked for.
     ///
+    /// The container (including a collection's offset table, see
+    /// [`validated_face_count`]) is validated before the bytes reach the
+    /// font parser, and a parser panic on hostile table data is reported
+    /// as `None`.
+    ///
     /// Corresponds to the `ttcIndex` argument of Skia's
     /// `SkFontMgr::makeFromData`.
     #[must_use]
     pub fn from_data_index(data: Vec<u8>, index: u32) -> Option<Self> {
-        if data.len() < 12 {
-            return None;
-        }
+        // Validate the container before any parser sees the bytes.
+        validate_font_container(&data, index)?;
 
-        // ttf-parser ignores the index for non-collection files, so range
-        // check it explicitly.
-        let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
-        if index >= face_count {
-            return None;
-        }
+        // Last resort behind the validation above: `ttf-parser` carries
+        // debug assertions on length arithmetic that hostile table headers
+        // can still trip in builds with debug assertions enabled. A panic
+        // while parsing means "not a usable font", not a crashed caller.
+        let (units_per_em, glyph_count, family_name, weight, slant, width) = guard_parser(|| {
+            let face = ttf_parser::Face::parse(&data, index).ok()?;
 
-        let face = ttf_parser::Face::parse(&data, index).ok()?;
-        let units_per_em = face.units_per_em();
-        let glyph_count = face.number_of_glyphs();
+            // `cmap` subtables are parsed lazily on every lookup; parse
+            // each once here so a subtable that trips an assertion
+            // rejects the font instead of panicking in `char_to_glyph`.
+            if let Some(cmap) = face.tables().cmap {
+                for i in 0..cmap.subtables.len() {
+                    let _ = cmap.subtables.get(i);
+                }
+            }
 
-        // Pull the first English family name from the name table if present.
-        let family_name = face
-            .names()
-            .into_iter()
-            .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-            .and_then(|n| n.to_string())
-            .unwrap_or_else(|| "Unknown".to_string());
+            // Pull the first English family name from the name table if
+            // present.
+            let family_name = face
+                .names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+                .and_then(|n| n.to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
 
-        let weight = FontWeight(face.weight().to_number());
-        let slant = if face.is_italic() {
-            FontSlant::Italic
-        } else if face.is_oblique() {
-            FontSlant::Oblique
-        } else {
-            FontSlant::Upright
-        };
-        let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
+            let weight = FontWeight(face.weight().to_number());
+            let slant = if face.is_italic() {
+                FontSlant::Italic
+            } else if face.is_oblique() {
+                FontSlant::Oblique
+            } else {
+                FontSlant::Upright
+            };
+            let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
+            Some((
+                face.units_per_em(),
+                face.number_of_glyphs(),
+                family_name,
+                weight,
+                slant,
+                width,
+            ))
+        })?;
 
         Some(Self {
             family_name,
@@ -338,6 +438,7 @@ impl Typeface {
             parsed: OnceLock::new(),
             glyf_budget: OnceLock::new(),
             colr_budget: OnceLock::new(),
+            cff_budget: OnceLock::new(),
         })
     }
 
@@ -471,6 +572,31 @@ impl Typeface {
             .as_ref()
     }
 
+    /// Charstring budget for this face, computed once from the raw
+    /// `CFF ` / `CFF2` table of the selected collection face. Only tables
+    /// the real parser accepted are analysed.
+    fn cff_budget(&self) -> Option<&CffBudget> {
+        self.cff_budget
+            .get_or_init(|| {
+                let face = self.face()?;
+                let raw = face.raw_face();
+                if let Some(cff) = face.tables().cff.as_ref() {
+                    return Some(
+                        raw.table(ttf_parser::Tag::from_bytes(b"CFF "))
+                            .map_or_else(CffBudget::refuse_all, |data| {
+                                CffBudget::compute_cff1(data, cff.number_of_glyphs())
+                            }),
+                    );
+                }
+                face.tables().cff2.as_ref()?;
+                Some(
+                    raw.table(ttf_parser::Tag::from_bytes(b"CFF2"))
+                        .map_or_else(CffBudget::refuse_all, CffBudget::compute_cff2),
+                )
+            })
+            .as_ref()
+    }
+
     /// `COLR` paint-graph budget for this face, computed once from the raw
     /// table of the selected collection face.
     fn colr_budget(&self) -> Option<&ColrBudget> {
@@ -497,12 +623,19 @@ impl Typeface {
     /// them as having no outline. Callers that hand
     /// [`Self::font_data`] to their own parser should check this first.
     ///
+    /// `CFF` / `CFF2` charstrings have the same problem through nested
+    /// subroutine calls; a glyph whose charstring would execute more than
+    /// [`MAX_CHARSTRING_STEPS`](crate::cff_budget::MAX_CHARSTRING_STEPS)
+    /// operators is refused too (see [`crate::cff_budget`]).
+    ///
     /// The answer is computed once per typeface (for the face selected by
-    /// [`Self::face_index`]) in time linear in the `glyf` table and cached.
-    /// Always `true` for fonts without a `glyf` table.
+    /// [`Self::face_index`]) and cached: in time linear in the `glyf`
+    /// table, and for `CFF` by one bounded dry run over every charstring.
+    /// Always `true` for fonts with neither table.
     #[must_use]
     pub fn is_glyph_outline_bounded(&self, glyph: u16) -> bool {
         self.glyf_budget().is_none_or(|b| b.is_bounded(glyph))
+            && self.cff_budget().is_none_or(|b| b.is_bounded(glyph))
     }
 
     /// Whether any glyph of this typeface fails
@@ -510,6 +643,7 @@ impl Typeface {
     #[must_use]
     pub fn has_unbounded_glyph_outlines(&self) -> bool {
         self.glyf_budget().is_some_and(GlyfBudget::any_over)
+            || self.cff_budget().is_some_and(CffBudget::any_over)
     }
 
     /// Whether `glyph`'s `COLR` paint graph can be walked with bounded
@@ -631,6 +765,78 @@ mod tests {
         let tf = Typeface::from_data_index(DEMO_TTF.to_vec(), 0).expect("index 0");
         assert_eq!(tf.face_index(), 0);
         assert!(Typeface::from_data_index(DEMO_TTF.to_vec(), 1).is_none());
+    }
+
+    #[test]
+    fn malformed_collection_headers_are_rejected_before_parsing() {
+        const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+
+        // Regression (fuzzer, 17 bytes): a `ttcf` header declaring
+        // 0xB3000000 faces made ttf-parser compute a 12 GB offset table
+        // and trip `debug_assert!(offset + len <= u32::MAX)` in
+        // `Stream::read_bytes` — a panic in dev, test and fuzz builds.
+        let fuzzed: [u8; 17] = [
+            0x74, 0x74, 0x63, 0x66, 0x74, 0x72, 0x75, 0x65, 0xB3, 0x00, 0x00, 0x00, 0x3B, 0x2B,
+            0x00, 0xFF, 0x40,
+        ];
+        assert_eq!(validated_face_count(&fuzzed), None);
+        assert!(Typeface::from_data(fuzzed.to_vec()).is_none());
+        assert!(Typeface::from_data_index(fuzzed.to_vec(), 7).is_none());
+        let mgr = crate::DefaultFontMgr::new();
+        assert!(crate::FontMgr::make_from_data(&mgr, &fuzzed, 0).is_none());
+
+        let ttcf = |count: u32, offsets: &[u32], tail: &[u8]| {
+            let mut d = b"ttcf".to_vec();
+            d.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            d.extend_from_slice(&count.to_be_bytes());
+            for offset in offsets {
+                d.extend_from_slice(&offset.to_be_bytes());
+            }
+            d.extend_from_slice(tail);
+            d
+        };
+        let sfnt_header = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cases = [
+            ("maximum count", ttcf(u32::MAX, &[], &[0; 8])),
+            ("count * 4 wraps u32", ttcf(0x4000_0000, &[], &[0; 8])),
+            ("zero faces", ttcf(0, &[], &[0; 16])),
+            ("offset table cut short", ttcf(2, &[20], &sfnt_header)),
+            ("face offset past the end", ttcf(1, &[4096], &sfnt_header)),
+            ("face header cut short", ttcf(1, &[16], &sfnt_header[..11])),
+            ("face offset inside the header", ttcf(1, &[4], &sfnt_header)),
+            (
+                "face offset inside the offset table",
+                ttcf(1, &[12], &sfnt_header),
+            ),
+            ("nested collection", ttcf(1, &[16], b"ttcf\0\0\0\0\0\0\0\0")),
+        ];
+        for (what, data) in &cases {
+            assert_eq!(validated_face_count(data), None, "{what}");
+            assert!(Typeface::from_data(data.clone()).is_none(), "{what}");
+            assert!(
+                Typeface::from_data_index(data.clone(), 1).is_none(),
+                "{what}"
+            );
+        }
+
+        // A structurally valid collection header is counted (the face
+        // itself is then judged by the parser: no tables, so no font).
+        let empty_face = ttcf(1, &[16], &sfnt_header);
+        assert_eq!(validated_face_count(&empty_face), Some(1));
+        assert!(Typeface::from_data(empty_face).is_none());
+
+        // Plain fonts are one face; short data is none.
+        assert_eq!(validated_face_count(DEMO_TTF), Some(1));
+        assert!(Typeface::from_data(DEMO_TTF.to_vec()).is_some());
+        assert_eq!(validated_face_count(&DEMO_TTF[..11]), None);
+    }
+
+    #[test]
+    fn parser_panics_become_none() {
+        assert_eq!(guard_parser(|| Some(3)), Some(3));
+        assert_eq!(guard_parser(|| None::<u8>), None);
+        let caught: Option<u8> = guard_parser(|| panic!("parser assertion"));
+        assert_eq!(caught, None);
     }
 
     #[test]

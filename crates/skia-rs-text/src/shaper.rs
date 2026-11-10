@@ -199,6 +199,22 @@ impl Shaper {
         script: Script,
         language: Option<&Language>,
     ) -> Option<Vec<ShapedRun>> {
+        // The shaper reads `GSUB`/`GPOS`/`morx`/`kerx` lazily through the
+        // same parser whose debug assertions a hostile table can trip;
+        // a panic in there means "cannot shape", not a crashed caller.
+        crate::typeface::guard_parser(|| {
+            Self::shape_unguarded(text, font, direction, script, language)
+        })
+    }
+
+    /// [`Self::shape`] without the parser-panic guard.
+    fn shape_unguarded(
+        text: &str,
+        font: &Font,
+        direction: TextDirection,
+        script: Script,
+        language: Option<&Language>,
+    ) -> Option<Vec<ShapedRun>> {
         // Get the typeface
         let typeface = font.typeface()?;
 
@@ -225,17 +241,18 @@ impl Shaper {
         // Set script. `COMMON`/`UNKNOWN` mean "not determined": leave the
         // buffer's script unset so rustybuzz guesses it from the text
         // instead of being pinned to the generic shaper.
-        if script != Script::COMMON && script != Script::UNKNOWN {
-            if let Some(rb_script) = script_to_rustybuzz(script) {
-                buffer.set_script(rb_script);
-            }
+        if script != Script::COMMON
+            && script != Script::UNKNOWN
+            && let Some(rb_script) = script_to_rustybuzz(script)
+        {
+            buffer.set_script(rb_script);
         }
 
         // Set language
-        if let Some(lang) = language {
-            if let Ok(rb_lang) = lang.0.parse::<rustybuzz::Language>() {
-                buffer.set_language(rb_lang);
-            }
+        if let Some(lang) = language
+            && let Ok(rb_lang) = lang.0.parse::<rustybuzz::Language>()
+        {
+            buffer.set_language(rb_lang);
         }
 
         // Shape the text
@@ -418,7 +435,7 @@ pub struct ParagraphLine {
 /// (UAX #14 class `GL`): U+00A0 NO-BREAK SPACE, U+2007 FIGURE SPACE and
 /// U+202F NARROW NO-BREAK SPACE, which must keep their neighbours on the
 /// same line.
-pub(crate) fn is_break_space(ch: char) -> bool {
+pub(crate) const fn is_break_space(ch: char) -> bool {
     ch.is_whitespace() && !matches!(ch, '\u{00A0}' | '\u{2007}' | '\u{202F}')
 }
 
@@ -430,7 +447,7 @@ enum TokenKind {
     Newline,
 }
 
-fn token_kind(ch: char) -> TokenKind {
+const fn token_kind(ch: char) -> TokenKind {
     if ch == '\n' {
         TokenKind::Newline
     } else if is_break_space(ch) {
@@ -448,11 +465,11 @@ fn tokenize(text: &str) -> Vec<(TokenKind, usize, usize)> {
     let mut current: Option<TokenKind> = None;
     for (i, ch) in text.char_indices() {
         let kind = token_kind(ch);
-        if let Some(prev) = current {
-            if prev != kind || kind == TokenKind::Newline {
-                tokens.push((prev, start, i));
-                start = i;
-            }
+        if let Some(prev) = current
+            && (prev != kind || kind == TokenKind::Newline)
+        {
+            tokens.push((prev, start, i));
+            start = i;
         }
         current = Some(kind);
     }

@@ -171,6 +171,7 @@ pub fn fill_span_solid(dst: &mut [u8], color: Color) {
         return;
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     let caps = simd_capabilities();
 
     // Use SIMD for semi-transparent blending

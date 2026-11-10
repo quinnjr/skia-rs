@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod cff_budget;
 pub mod font;
 pub mod font_mgr;
 pub mod glyph_budget;

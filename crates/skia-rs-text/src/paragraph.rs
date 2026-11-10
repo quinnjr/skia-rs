@@ -283,7 +283,7 @@ enum ClusterKind {
     Newline,
 }
 
-fn cluster_kind(ch: char) -> ClusterKind {
+const fn cluster_kind(ch: char) -> ClusterKind {
     if ch == '\n' {
         ClusterKind::Newline
     } else if is_break_space(ch) {
@@ -796,7 +796,7 @@ impl Paragraph {
 
     /// Get the number of lines.
     #[must_use]
-    pub fn line_count(&self) -> usize {
+    pub const fn line_count(&self) -> usize {
         self.lines.len()
     }
 

@@ -655,10 +655,10 @@ impl Font {
         // up space). Do not special-case it to zero.
         if let Some(face) = self.typeface.face() {
             let upem = face.units_per_em();
-            if upem > 0 {
-                if let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph)) {
-                    return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
-                }
+            if upem > 0
+                && let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph))
+            {
+                return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
             }
         }
         self.size * 0.5 * self.scale_x
@@ -829,7 +829,8 @@ impl Font {
         }
 
         let ppem = skia_rs_core::cast::f32_to_u16_sat(self.size.ceil().max(1.0));
-        if face.glyph_raster_image(gid, ppem).is_some() {
+        // Bitmap strike tables are parsed per lookup; see `guard_parser`.
+        if crate::typeface::guard_parser(|| face.glyph_raster_image(gid, ppem)).is_some() {
             return true;
         }
 
@@ -865,7 +866,8 @@ impl Font {
         let gid = ttf_parser::GlyphId(glyph);
 
         let ppem = skia_rs_core::cast::f32_to_u16_sat(self.size.ceil().max(1.0));
-        let raster = face.glyph_raster_image(gid, ppem)?;
+        // Bitmap strike tables are parsed per lookup; see `guard_parser`.
+        let raster = crate::typeface::guard_parser(|| face.glyph_raster_image(gid, ppem))?;
 
         // Scale raster bitmap offsets from the strike's ppem into the
         // font's current size so the returned left/top offsets are in
@@ -2661,6 +2663,66 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
             "bomb must be rejected without being expanded"
+        );
+    }
+
+    #[test]
+    fn cff_subroutine_bomb_is_rejected_and_subroutinised_glyphs_render() {
+        use crate::test_fonts::{
+            CFF_BOMB, CFF_SEAC, CFF_SUBROUTINISED, CFF_TRIANGLE, cff1_font, cff2_font,
+        };
+        let started = std::time::Instant::now();
+        let triangle = skia_rs_core::Rect::new(0.0, -100.0, 100.0, 0.0);
+        let two_triangles = skia_rs_core::Rect::new(0.0, -100.0, 150.0, 0.0);
+        let origin = [Point::new(0.0, 0.0)];
+
+        for (name, data, has_seac) in [("CFF", cff1_font(), true), ("CFF2", cff2_font(), false)] {
+            let tf = Typeface::from_data(data).unwrap_or_else(|| panic!("{name} font parses"));
+            let font = Font::new(Arc::new(tf), 1000.0);
+            let tf = font.typeface_ref();
+
+            // Ordinary glyphs, including one drawn entirely through a
+            // local and a global subroutine, still render.
+            assert_eq!(font.glyph_bounds(CFF_TRIANGLE), triangle, "{name}");
+            assert!(tf.is_glyph_outline_bounded(CFF_SUBROUTINISED), "{name}");
+            assert_eq!(
+                font.glyph_bounds(CFF_SUBROUTINISED),
+                two_triangles,
+                "{name}"
+            );
+            let path = font.glyph_path(CFF_SUBROUTINISED).expect("outline");
+            assert_eq!(path.bounds(), two_triangles, "{name}");
+            if has_seac {
+                assert_eq!(font.glyph_bounds(CFF_SEAC), two_triangles, "{name} seac");
+            }
+
+            // The bomb (16^10 subroutine calls, no drawing operators) is
+            // refused by every accessor instead of being interpreted.
+            assert!(!tf.is_glyph_outline_bounded(CFF_BOMB), "{name}");
+            assert!(tf.has_unbounded_glyph_outlines(), "{name}");
+            assert!(font.glyph_path(CFF_BOMB).is_none(), "{name}");
+            assert_eq!(font.glyph_bounds(CFF_BOMB), skia_rs_core::Rect::EMPTY);
+            assert_eq!(
+                font.glyph_intercepts(&[CFF_BOMB], &origin, -200.0, 50.0),
+                Vec::<Scalar>::new(),
+                "{name}"
+            );
+            assert!(
+                crate::Shaper::new()
+                    .shape(
+                        "A",
+                        &font,
+                        crate::TextDirection::Ltr,
+                        crate::Script::LATIN,
+                        None
+                    )
+                    .is_none(),
+                "{name}: the shaper never sees a font carrying a bomb"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "bomb must be rejected without being interpreted"
         );
     }
 
