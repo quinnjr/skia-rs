@@ -6,7 +6,7 @@
 [![Documentation](https://docs.rs/skia-rs-safe/badge.svg)](https://docs.rs/skia-rs-safe)
 [![License](https://img.shields.io/crates/l/skia-rs-safe.svg)](https://github.com/quinnjr/skia-rs#license)
 [![Build Status](https://github.com/quinnjr/skia-rs/workflows/CI/badge.svg)](https://github.com/quinnjr/skia-rs/actions)
-[![MSRV](https://img.shields.io/badge/MSRV-1.85-blue.svg)](https://blog.rust-lang.org/2024/02/08/Rust-1.85.0.html)
+[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/)
 
 **A 100% Rust implementation of the Skia 2D graphics library**
 
@@ -34,21 +34,23 @@
 
 ## Getting Started
 
-Add `skia-rs-safe` to your `Cargo.toml`:
+Add the crates you need to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-skia-rs-safe = "0.1"
+skia-rs-core = "0.4"    # Core types: Point, Rect, Matrix, Color
+skia-rs-path = "0.4"    # Path geometry and operations
+skia-rs-paint = "0.4"   # Paint, shaders, filters
+skia-rs-canvas = "0.4"  # Canvas and surface
 ```
 
-Or use individual crates for more control:
+Or depend on `skia-rs-safe`, which re-exports them as modules
+(`skia_rs_safe::core`, `skia_rs_safe::path`, `skia_rs_safe::paint`,
+`skia_rs_safe::canvas`, plus `codec`, `svg`, `text`, ... behind features):
 
 ```toml
 [dependencies]
-skia-rs-core = "0.1"    # Core types: Point, Rect, Matrix, Color
-skia-rs-path = "0.1"    # Path geometry and operations
-skia-rs-paint = "0.1"   # Paint, shaders, filters
-skia-rs-canvas = "0.1"  # Canvas and surface
+skia-rs-safe = "0.4"
 ```
 
 ### Quick Example
@@ -63,8 +65,8 @@ fn main() {
     let mut surface = Surface::new_raster_n32_premul(800, 600)
         .expect("Failed to create surface");
 
-    // Get a canvas to draw on
-    let canvas = surface.canvas();
+    // Get a canvas that draws into the surface
+    let mut canvas = surface.canvas();
 
     // Clear with a dark background
     canvas.clear(Color::from_rgb(18, 18, 26));
@@ -72,17 +74,21 @@ fn main() {
     // Create a paint with an orange color
     let mut paint = Paint::new();
     paint.set_anti_alias(true);
-    paint.set_color(Color::from_rgb(255, 107, 53));
+    paint.set_color32(Color::from_rgb(255, 107, 53));
     paint.set_style(Style::Fill);
 
     // Draw a rounded rectangle
     let rect = Rect::from_xywh(100.0, 100.0, 600.0, 400.0);
     canvas.draw_round_rect(&rect, 20.0, 20.0, &paint);
-
-    // Draw some text
-    paint.set_color(Color::WHITE);
-    canvas.draw_string("Hello, skia-rs!", 150.0, 320.0, &paint);
 }
+```
+
+Runnable examples live in [`crates/skia-rs-safe/examples/`](crates/skia-rs-safe/examples/)
+and [`examples/`](examples/). From the repository root:
+
+```bash
+cargo run --example basic_drawing   # draws shapes and writes basic_drawing_output.png
+cargo run --example animation --release
 ```
 
 ## Features
@@ -152,25 +158,17 @@ The `skia-rs-safe` crate supports feature flags:
 
 ```toml
 # All features
-skia-rs-safe = { version = "0.1", features = ["codec", "svg", "pdf", "gpu"] }
+skia-rs-safe = { version = "0.4", features = ["codec", "svg", "pdf", "gpu"] }
 
 # Minimal (no codecs or extras)
-skia-rs-safe = { version = "0.1", default-features = false }
+skia-rs-safe = { version = "0.4", default-features = false }
 ```
 
 ## Performance
 
-skia-rs includes a comprehensive benchmark suite. Key performance highlights:
-
-| Operation | Performance |
-|-----------|-------------|
-| Rectangle fill (1000×1000) | 224 ns |
-| Clear (1000×1000) | 189 ns |
-| Anti-aliased line | 502 ns |
-| Path boolean union | 12.4 µs |
-| SVG path parsing | 890 ns |
-
-Run benchmarks locally:
+skia-rs includes a Criterion benchmark suite covering core types, paths,
+paint, rasterization, codecs and text. See [BENCHMARK.md](BENCHMARK.md) for
+recorded results and how to reproduce them, or run the suite locally:
 
 ```bash
 cargo bench -p skia-rs-bench
@@ -182,28 +180,31 @@ cargo bench -p skia-rs-bench
 
 ```rust
 use skia_rs_canvas::Surface;
-use skia_rs_core::{Color, Rect, Point};
+use skia_rs_core::{Color, Point};
 use skia_rs_paint::{Paint, Style};
 use skia_rs_path::PathBuilder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut surface = Surface::new_raster_n32_premul(400, 400)?;
-    let canvas = surface.canvas();
+    // `new_raster_n32_premul` returns an `Option`
+    let mut surface =
+        Surface::new_raster_n32_premul(400, 400).ok_or("failed to create surface")?;
+    let mut canvas = surface.canvas();
     canvas.clear(Color::WHITE);
 
     // Draw a circle
     let mut paint = Paint::new();
-    paint.set_color(Color::from_rgb(66, 133, 244));
+    paint.set_color32(Color::from_rgb(66, 133, 244));
     paint.set_anti_alias(true);
     canvas.draw_circle(Point::new(200.0, 200.0), 80.0, &paint);
 
     // Draw a custom path
-    let path = PathBuilder::new()
+    let mut builder = PathBuilder::new();
+    builder
         .move_to(100.0, 300.0)
-        .quad_to(200.0, 250.0, 300.0, 300.0)
-        .build();
+        .quad_to(200.0, 250.0, 300.0, 300.0);
+    let path = builder.build();
 
-    paint.set_color(Color::from_rgb(234, 67, 53));
+    paint.set_color32(Color::from_rgb(234, 67, 53));
     paint.set_style(Style::Stroke);
     paint.set_stroke_width(4.0);
     canvas.draw_path(&path, &paint);
@@ -212,39 +213,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`Paint::set_color` takes a floating-point `Color4f`; use `set_color32` for a
+packed 8-bit `Color`.
+
 ### Gradients
 
 ```rust
-use skia_rs_paint::{Paint, LinearGradient, TileMode};
-use skia_rs_core::{Point, Color4f};
+use std::sync::Arc;
 
-let gradient = LinearGradient::new(
-    Point::new(0.0, 0.0),
-    Point::new(400.0, 0.0),
-    &[Color4f::RED, Color4f::BLUE],
-    None,
-    TileMode::Clamp,
-);
+use skia_rs_canvas::Surface;
+use skia_rs_core::{Color4f, Point, Rect};
+use skia_rs_paint::{LinearGradient, Paint, TileMode};
 
-let mut paint = Paint::new();
-paint.set_shader(gradient);
-canvas.draw_rect(&rect, &paint);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut surface =
+        Surface::new_raster_n32_premul(400, 200).ok_or("failed to create surface")?;
+    let mut canvas = surface.canvas();
+
+    let gradient = LinearGradient::new(
+        Point::new(0.0, 0.0),
+        Point::new(400.0, 0.0),
+        vec![
+            Color4f::new(1.0, 0.0, 0.0, 1.0),
+            Color4f::new(0.0, 0.0, 1.0, 1.0),
+        ],
+        None,
+        TileMode::Clamp,
+    );
+
+    let mut paint = Paint::new();
+    paint.set_shader(Some(Arc::new(gradient)));
+    canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 400.0, 200.0), &paint);
+
+    Ok(())
+}
 ```
 
 ### Image I/O
 
+Decoding and encoding live in `skia-rs-codec`:
+
 ```rust
-use skia_rs_codec::{Image, ImageFormat};
+use skia_rs_canvas::Surface;
+use skia_rs_codec::{Image, ImageDecoder, ImageEncoder, ImageInfo, PngDecoder, PngEncoder};
+use skia_rs_core::{AlphaType, Color, ColorType};
 
-// Load an image
-let image = Image::from_file("input.png")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Load an image
+    let bytes = std::fs::read("input.png")?;
+    let image = PngDecoder::new().decode_bytes(&bytes)?;
+    println!("loaded {}x{}", image.width(), image.height());
 
-// Draw it
-canvas.draw_image(&image, 0.0, 0.0, None);
+    // Render something
+    let mut surface =
+        Surface::new_raster_n32_premul(256, 256).ok_or("failed to create surface")?;
+    {
+        let mut canvas = surface.canvas();
+        canvas.clear(Color::WHITE);
+    }
 
-// Save to file
-surface.save_png("output.png")?;
+    // Save the surface as a PNG
+    let info = ImageInfo::new(
+        surface.width(),
+        surface.height(),
+        ColorType::Rgba8888,
+        AlphaType::Premul,
+    );
+    let row_bytes = usize::try_from(surface.width())? * 4;
+    let snapshot = Image::from_raster_data(&info, surface.pixels(), row_bytes)
+        .ok_or("surface pixels do not match its dimensions")?;
+    std::fs::write("output.png", PngEncoder::new().encode_bytes(&snapshot)?)?;
+
+    Ok(())
+}
 ```
+
+To draw a decoded image onto a canvas, enable the `codec` feature of
+`skia-rs-canvas` and call `canvas.draw_image(&image, 0.0, 0.0, None)`.
 
 ## C FFI
 
@@ -280,7 +325,8 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guid
 ### Development
 
 ```bash
-# Clone the repository
+# Clone the repository (test fixtures are stored in Git LFS)
+git lfs install
 git clone https://github.com/quinnjr/skia-rs.git
 cd skia-rs
 
@@ -293,15 +339,15 @@ cargo test --workspace
 # Run benchmarks
 cargo bench -p skia-rs-bench
 
-# Run fuzzing (requires nightly)
-cd fuzz && cargo +nightly fuzz run fuzz_path
+# Run fuzzing (requires nightly and cargo-fuzz)
+cargo +nightly fuzz run fuzz_path
 ```
 
 ## Roadmap
 
 See [TODO.md](TODO.md) for the complete development roadmap.
 
-**v0.1.0** (Current):
+**Available** (current release line: 0.4):
 - Core types and geometry ✅
 - Path system with boolean operations ✅
 - Full paint/shader/filter stack ✅
@@ -310,7 +356,7 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Image codecs (PNG, JPEG, GIF, WebP) ✅
 - C FFI bindings ✅
 
-**v0.2.0** (Planned):
+**Planned**:
 - GPU rendering via wgpu
 - SVG export
 - Performance optimizations

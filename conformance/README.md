@@ -1,53 +1,55 @@
-# Backend Conformance Testing
+# Conformance Image Generation
 
-This directory contains reference images and tooling for cross-backend conformance testing.
+`examples/conformance_gen.rs` renders a fixed set of drawing test cases with
+the software (raster) backend and writes each one as a PNG. The images are
+meant to be diffed between two builds, for example before and after a change
+to the rasterizer.
 
-## Structure
+> **Scope.** The generator only drives the raster backend. It does not render
+> through wgpu, Vulkan, OpenGL or Metal, there are no committed reference
+> images, and no CI job compares its output. Treat it as a local regression
+> aid, not as a cross-backend conformance suite.
 
-```
-conformance/
-├── README.md           # This file
-├── reference/          # Reference images (generated from raster backend)
-└── test_cases.json     # Test case definitions
-```
+## Generating Images
 
-## Supported Backends
-
-| Backend | Platforms | CI Support |
-|---------|-----------|------------|
-| **Raster** | All | ✅ Full |
-| **WebGPU/WGPU** | All | ✅ Software (GL fallback) |
-| **Vulkan** | Linux, Windows | ✅ With SDK |
-| **OpenGL** | Linux, Windows | ✅ Mesa software |
-| **Metal** | macOS | ✅ Native |
-
-## Running Conformance Tests
-
-### Generate Reference Images
+Run from the repository root:
 
 ```bash
-# Generate raster reference images
-cargo run --example conformance_gen -- --backend raster --output-dir conformance/reference
+cargo run --example conformance_gen -- --output-dir conformance_output
 ```
 
-### Test a Specific Backend
+`--output-dir` is optional and defaults to `conformance_output/`. One file is
+written per test case, named `<test_case>.png` (200x200, RGBA).
+
+## Comparing Two Builds
+
+Generate the images once per build into different directories, then compare
+them, for example with ImageMagick:
 
 ```bash
-# Test WebGPU backend
-cargo run --example conformance_gen --features wgpu-backend -- --backend wgpu --output-dir test_output
+# On the baseline commit
+cargo run --example conformance_gen -- --output-dir /tmp/conformance_before
 
-# Compare with reference
-compare -metric RMSE test_output/wgpu_solid_rect.png conformance/reference/raster_solid_rect.png null:
+# On the commit under test
+cargo run --example conformance_gen -- --output-dir /tmp/conformance_after
+
+# RMSE per test case (0 means identical)
+for img in /tmp/conformance_before/*.png; do
+  name=$(basename "$img")
+  printf '%s: ' "$name"
+  compare -metric RMSE "$img" "/tmp/conformance_after/$name" null: 2>&1 || true
+  echo
+done
 ```
 
-### CI Integration
+The same build renders the same pixels every time, so any non-zero difference
+comes from the code change. As a rough guide for judging a difference:
 
-The CI workflow automatically:
-1. Builds each backend on supported platforms
-2. Generates test images using `conformance_gen`
-3. Compares output with reference images using ImageMagick
-4. Reports RMSE (Root Mean Square Error) differences
-5. Uploads artifacts for manual inspection
+| Kind of change | Expected RMSE |
+|----------------|---------------|
+| None intended (refactor) | 0 |
+| Anti-aliasing / coverage tweak | small, confined to edges |
+| Anything larger | inspect the images |
 
 ## Test Cases
 
@@ -76,40 +78,17 @@ The CI workflow automatically:
 ### Stroke Properties
 - `stroke_widths` - Various stroke widths
 
-## Tolerance Settings
-
-Due to differences in anti-aliasing and floating-point precision:
-
-| Comparison | RMSE Threshold |
-|------------|----------------|
-| Same backend | 0 |
-| Cross-backend (no AA) | < 0.01 |
-| Cross-backend (with AA) | < 0.05 |
-| GPU vs CPU | < 0.10 |
-
 ## Adding New Test Cases
 
 1. Add a new drawing function in `examples/conformance_gen.rs`
-2. Add it to the `test_cases` vector
-3. Regenerate reference images
-4. Commit the new reference images
+2. Add it to the list returned by `test_cases()`
+3. Add it to the list above
 
-## Troubleshooting
+## Related
 
-### CI Failures
-
-1. Check if the RMSE exceeds thresholds
-2. Download artifacts to compare visually
-3. Determine if difference is:
-   - Platform-specific (acceptable)
-   - Bug in backend (needs fix)
-   - Reference image needs update
-
-### Software Rendering
-
-In CI, GPU backends fall back to software rendering:
-- `LIBGL_ALWAYS_SOFTWARE=1` for OpenGL
-- `WGPU_BACKEND=gl` for WebGPU
-- Mesa drivers for Vulkan (lavapipe)
-
-This may cause minor visual differences but ensures consistent testing.
+- `crates/skia-rs-bench/src/dm.rs` has a DM-style runner with a `PngSink`
+  (writes PNGs) and a `ComparisonSink` (fails a test whose output is missing
+  from, or differs from, a directory of reference PNGs). Its own tests run as
+  part of `cargo test -p skia-rs-bench`.
+- `tests/conformance/` holds test-case definitions for a planned comparison
+  against the original Skia library; see its README for the current status.

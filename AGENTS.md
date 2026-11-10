@@ -158,17 +158,20 @@ skia-rs-path (depends on: core)
     ↓
 skia-rs-paint (depends on: core, path)
     ↓
-skia-rs-canvas (depends on: core, path, paint)
-    ↓
+skia-rs-codec (depends on: core, paint)
 skia-rs-text (depends on: core, path, paint)
     ↓
-skia-rs-gpu (depends on: core, path, paint, canvas)
-skia-rs-codec (depends on: core)
-skia-rs-svg (depends on: core, path, paint, canvas)
-skia-rs-pdf (depends on: core, path, paint, canvas, text)
+skia-rs-canvas (depends on: core, path, paint; optional: codec, text)
     ↓
-skia-rs-ffi (depends on: all above)
-skia-rs-safe (depends on: all above, re-exports)
+skia-rs-gpu (depends on: core, path, paint, codec)
+skia-rs-svg (depends on: core, path, paint, canvas, text, codec)
+skia-rs-pdf (depends on: core, path, paint, canvas, text)
+skia-rs-skottie (depends on: core, path, paint, canvas)
+    ↓
+skia-rs-ffi (depends on: core, path, paint, canvas, text, codec, gpu)
+skia-rs-safe (depends on: core, path, paint, canvas; optional: text, codec, svg, pdf, gpu, skottie; re-exports)
+    ↓
+skia-rs (umbrella crate: re-exports safe and the crates above behind features)
 ```
 
 ## File Organization
@@ -272,7 +275,7 @@ Applies to: `["**/*.rs"]`
 ## Rust Edition & Version
 
 - **Edition**: 2024
-- **MSRV**: 1.85
+- **MSRV**: 1.88
 - All code must compile on stable Rust
 
 ## Naming Conventions
@@ -401,7 +404,7 @@ cargo clippy --workspace -- -D warnings
 
 - Keep the `skia/` submodule updated for reference
 - Commit messages should reference Skia types/functions being implemented
-- Use feature branches for new implementations
+- Git flow: branch from `develop` as `feature/<desc>` or `bugfix/<desc>` and open the PR against `develop`; only `release/<version>` and `hotfix/<desc>` branches target `main`
 - Update `TODO.md` as features are completed
 
 ## Conventional Commits
@@ -421,8 +424,8 @@ test(paint): add property tests for color conversion
 The project uses `cargo-husky` for git hooks:
 
 - **pre-commit**: Runs `cargo fmt --check` and `cargo clippy`
-- **pre-push**: Runs full test suite
-- **commit-msg**: Validates Conventional Commits format
+- **pre-push**: Runs fmt, clippy and the full test suite, then uploads Git LFS objects (`git lfs pre-push`)
+- **commit-msg**: Validates Conventional Commits format (including `feat!:` / `feat(scope)!:` for breaking changes)
 
 
 ## Cursor rule: `.cursor/rules/ffi.mdc`
@@ -509,14 +512,13 @@ Applies to: `["fuzz/**"]`
 ```bash
 # Install nightly toolchain and cargo-fuzz
 rustup install nightly
-cargo install cargo-fuzz
+cargo install cargo-fuzz --locked
 ```
 
 ## Running Fuzz Tests
 
 ```bash
-# Run a fuzz target
-cd fuzz
+# Run a fuzz target (from the repository root)
 cargo +nightly fuzz run fuzz_point
 
 # Run with time limit
@@ -531,11 +533,23 @@ cargo +nightly fuzz list
 - `fuzz_point` - Point operations
 - `fuzz_rect` - Rectangle operations
 - `fuzz_matrix` - Matrix transformations
+- `fuzz_matrix44` - 4x4 matrix chains and invariants
 - `fuzz_color` - Color conversions
+- `fuzz_region` - Region boolean operations
 - `fuzz_path` - Path construction
 - `fuzz_path_builder` - PathBuilder shapes
+- `fuzz_path_ops` - Path boolean operations
+- `fuzz_svg_path` - SVG path-data parser
 - `fuzz_paint` - Paint configuration
-- `fuzz_canvas` - Canvas operations
+- `fuzz_paint_deserialize` - Paint deserialization
+- `fuzz_sksl` - SkSL runtime-effect compilation and sampling
+- `fuzz_canvas` - Rasterization into a bounded raster surface
+- `fuzz_codec_png` / `fuzz_codec_jpeg` / `fuzz_codec_gif` / `fuzz_codec_webp` - Image decoders
+- `fuzz_format_detect` - Image format detection
+- `fuzz_svg` - SVG document parser and renderer
+- `fuzz_skottie` - Lottie JSON loading
+- `fuzz_pdf_font_subset` - TrueType subsetting for PDF
+- `fuzz_typeface` - Font loading, metrics and shaping
 
 ## Writing Fuzz Targets
 
@@ -587,10 +601,12 @@ Applies to: `["crates/skia-rs-gpu/**"]`
 
 ```toml
 [features]
-default = ["wgpu-backend"]
+default = []          # no backend is enabled by default
 vulkan = ["dep:ash"]
 opengl = ["dep:glow"]
-wgpu-backend = ["dep:wgpu"]
+metal = ["dep:metal"]  # the dependency is only built on macOS/iOS
+wgpu-backend = ["dep:wgpu", "dep:pollster"]
+webgpu = ["wgpu-backend"]
 ```
 
 ## Backend Abstraction
@@ -604,7 +620,7 @@ pub trait GpuBackend: Send + Sync {
 
 ## Supported Backends
 
-- **wgpu**: Cross-platform WebGPU abstraction (default)
+- **wgpu**: Cross-platform WebGPU abstraction (`wgpu-backend` feature)
 - **Vulkan**: Low-level via `ash` crate
 - **OpenGL**: Via `glow` crate
 - **Metal**: macOS/iOS (planned)

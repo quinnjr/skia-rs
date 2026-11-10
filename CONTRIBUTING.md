@@ -10,8 +10,8 @@ This project adheres to the [Rust Code of Conduct](https://www.rust-lang.org/pol
 
 ### Prerequisites
 
-- Rust 1.85 or later (stable)
-- Git
+- Rust 1.88 or later (stable)
+- Git with [Git LFS](https://git-lfs.com/) (`git lfs install`): test fixtures such as fonts and images are stored in LFS
 - For fuzzing: Rust nightly and cargo-fuzz
 
 ### Setup
@@ -35,12 +35,14 @@ cargo test --workspace
 
 ### Branch Naming
 
-- `feat/description` - New features
-- `fix/description` - Bug fixes
-- `docs/description` - Documentation changes
-- `refactor/description` - Code refactoring
-- `test/description` - Test additions/improvements
-- `perf/description` - Performance improvements
+The repository follows [git flow](https://nvie.com/posts/a-successful-git-branching-model/). `develop` is the integration branch; `main` only ever contains released code.
+
+- `feature/description` - New features and other non-urgent work (docs, refactoring, tests, performance); branched from `develop`, merged into `develop`
+- `bugfix/description` - Bug fixes for unreleased code; branched from `develop`, merged into `develop`
+- `release/x.y.z` - Release preparation; branched from `develop`, merged into `main` and back into `develop`
+- `hotfix/description` - Urgent fixes to released code; branched from `main`, merged into `main` and back into `develop`
+
+Never commit directly to `develop` or `main`; changes reach them through reviewed pull requests.
 
 ### Commit Messages
 
@@ -78,15 +80,15 @@ perf(rasterizer): optimize rectangle fill with SIMD
 ### Pull Request Process
 
 1. **Fork** the repository
-2. **Create** a feature branch from `main`
+2. **Create** a `feature/...` or `bugfix/...` branch from `develop`
 3. **Make** your changes with tests
 4. **Ensure** all checks pass:
    ```bash
-   cargo fmt --all --check
-   cargo clippy --workspace -- -D warnings
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-5. **Submit** a pull request
+5. **Submit** a pull request against `develop` (only `release/*` and `hotfix/*` branches target `main`)
 
 ### Code Style
 
@@ -185,7 +187,6 @@ cargo bench -p skia-rs-bench
 Run fuzz tests for robustness:
 
 ```bash
-cd fuzz
 cargo +nightly fuzz run fuzz_path -- -max_total_time=60
 ```
 
@@ -222,11 +223,12 @@ Update crate READMEs when adding features.
 
 Releases are managed by maintainers. The process:
 
-1. Update version in `Cargo.toml` (workspace)
-2. Update `CHANGELOG.md`
-3. Create release PR
-4. Tag after merge: `git tag v0.x.y`
-5. Publish to crates.io
+1. Create a `release/x.y.z` branch from `develop`
+2. Update version in `Cargo.toml` (workspace) and `CHANGELOG.md`
+3. Open the release PR against `main`
+4. Tag after merge: `git tag -a vx.y.z -m "Release vx.y.z"` (the tag must match the workspace version; the release workflow checks this)
+5. Publish to crates.io from the tagged commit: `./scripts/publish.sh --execute`
+6. Merge `main` back into `develop`
 
 ## Getting Help
 
