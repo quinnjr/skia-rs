@@ -155,12 +155,27 @@ impl Default for Font {
     }
 }
 
+/// Clamp a requested font size to a usable value.
+///
+/// Matches `SkFont`'s `valid_size` contract: a negative, NaN or infinite
+/// size is not drawable, so it collapses to 0 rather than poisoning every
+/// derived metric, advance and outline coordinate with non-finite values.
+const fn sanitize_size(size: Scalar) -> Scalar {
+    if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        0.0
+    }
+}
+
 impl Font {
     /// Create a new font with the given typeface and size.
+    ///
+    /// A negative or non-finite `size` is clamped to 0.
     pub const fn new(typeface: TypefaceRef, size: Scalar) -> Self {
         Self {
             typeface,
-            size,
+            size: sanitize_size(size),
             scale_x: 1.0,
             skew_x: 0.0,
             edging: FontEdging::AntiAlias,
@@ -208,9 +223,11 @@ impl Font {
     }
 
     /// Set the font size.
+    ///
+    /// A negative or non-finite `size` is clamped to 0.
     #[inline]
     pub const fn set_size(&mut self, size: Scalar) -> &mut Self {
-        self.size = size.max(0.0);
+        self.size = sanitize_size(size);
         self
     }
 
@@ -222,9 +239,11 @@ impl Font {
     }
 
     /// Set the horizontal scale.
+    ///
+    /// A non-finite `scale` resets the scale to 1.0.
     #[inline]
     pub const fn set_scale_x(&mut self, scale: Scalar) -> &mut Self {
-        self.scale_x = scale;
+        self.scale_x = if scale.is_finite() { scale } else { 1.0 };
         self
     }
 
@@ -236,9 +255,11 @@ impl Font {
     }
 
     /// Set the skew factor.
+    ///
+    /// A non-finite `skew` resets the skew to 0.0.
     #[inline]
     pub const fn set_skew_x(&mut self, skew: Scalar) -> &mut Self {
-        self.skew_x = skew;
+        self.skew_x = if skew.is_finite() { skew } else { 0.0 };
         self
     }
 
@@ -539,10 +560,7 @@ impl Font {
         let metrics = self.metrics();
         let mut out = Vec::with_capacity(text.chars().count());
 
-        let parsed = self
-            .typeface
-            .font_data()
-            .and_then(|data| ttf_parser::Face::parse(data, 0).ok());
+        let parsed = self.typeface.face();
 
         let scale = parsed.as_ref().map_or(1.0, |face| {
             let upem = face.units_per_em();
@@ -569,9 +587,8 @@ impl Font {
                     )
                 },
                 |face| {
-                    if glyph == 0 {
-                        return skia_rs_core::Rect::from_xywh(x_offset, 0.0, 0.0, 0.0);
-                    }
+                    // Glyph 0 (.notdef) is a real glyph with a real tofu
+                    // box, exactly as in `glyph_bounds`.
                     face.glyph_bounding_box(ttf_parser::GlyphId(glyph))
                         .map_or_else(
                             || {
@@ -633,13 +650,11 @@ impl Font {
         // Glyph 0 (.notdef) is a real glyph: it carries an `hmtx` advance
         // like any other and Skia advances the pen by it (a tofu box takes
         // up space). Do not special-case it to zero.
-        if let Some(data) = self.typeface.font_data() {
-            if let Ok(face) = ttf_parser::Face::parse(data, 0) {
-                let upem = face.units_per_em();
-                if upem > 0 {
-                    if let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph)) {
-                        return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
-                    }
+        if let Some(face) = self.typeface.face() {
+            let upem = face.units_per_em();
+            if upem > 0 {
+                if let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph)) {
+                    return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
                 }
             }
         }
@@ -666,22 +681,20 @@ impl Font {
     pub fn glyph_bounds(&self, glyph: u16) -> skia_rs_core::Rect {
         // Glyph 0 (.notdef) has a real outline (the tofu box) and real
         // bounds; treat it like any other glyph.
-        if let Some(data) = self.typeface.font_data() {
-            if let Ok(face) = ttf_parser::Face::parse(data, 0) {
-                let upem = face.units_per_em();
-                if upem > 0 {
-                    if let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(glyph)) {
-                        let scale = self.size / Scalar::from(upem);
-                        let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
-                        let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
-                        let top = -Scalar::from(bbox.y_max) * scale;
-                        let bottom = -Scalar::from(bbox.y_min) * scale;
-                        return skia_rs_core::Rect::new(left, top, right, bottom);
-                    }
-                    // No outline — still report a zero-sized rect rather
-                    // than the old ascent×descent approximation.
-                    return skia_rs_core::Rect::EMPTY;
+        if let Some(face) = self.typeface.face() {
+            let upem = face.units_per_em();
+            if upem > 0 {
+                if let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(glyph)) {
+                    let scale = self.size / Scalar::from(upem);
+                    let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
+                    let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
+                    let top = -Scalar::from(bbox.y_max) * scale;
+                    let bottom = -Scalar::from(bbox.y_min) * scale;
+                    return skia_rs_core::Rect::new(left, top, right, bottom);
                 }
+                // No outline — still report a zero-sized rect rather
+                // than the old ascent×descent approximation.
+                return skia_rs_core::Rect::EMPTY;
             }
         }
 
@@ -710,8 +723,10 @@ impl Font {
     /// screen-space (y-down) so that drawing it at the baseline position
     /// produces correctly oriented glyphs.
     ///
+    /// Glyph 0 (.notdef) is treated like any other glyph: its tofu-box
+    /// outline is returned when the font defines one.
+    ///
     /// Returns `None` if:
-    /// - `glyph` is 0 (.notdef)
     /// - the underlying typeface has no font data (e.g. the default typeface)
     /// - the font data fails to parse
     /// - the glyph has no outline (e.g. space, non-printing characters)
@@ -719,8 +734,7 @@ impl Font {
     pub fn glyph_path(&self, glyph: u16) -> Option<skia_rs_path::Path> {
         // Glyph 0 (.notdef) has a real outline (the tofu box) in a
         // well-formed font; emit it like any other glyph.
-        let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = self.typeface.face()?;
 
         let upem = face.units_per_em();
         if upem == 0 {
@@ -784,10 +798,7 @@ impl Font {
         if glyph == 0 {
             return false;
         }
-        let Some(data) = self.typeface.font_data() else {
-            return false;
-        };
-        let Ok(face) = ttf_parser::Face::parse(data, 0) else {
+        let Some(face) = self.typeface.face() else {
             return false;
         };
 
@@ -830,8 +841,7 @@ impl Font {
         if glyph == 0 {
             return None;
         }
-        let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = self.typeface.face()?;
         let gid = ttf_parser::GlyphId(glyph);
 
         let ppem = skia_rs_core::cast::f32_to_u16_sat(self.size.ceil().max(1.0));
@@ -885,8 +895,7 @@ impl Font {
         if glyph == 0 {
             return None;
         }
-        let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = self.typeface.face()?;
         face.glyph_svg_image(ttf_parser::GlyphId(glyph))
             .map(|doc| doc.data.to_vec())
     }
@@ -896,8 +905,7 @@ impl Font {
     /// no CPAL).
     #[must_use]
     pub fn color_palette_count(&self) -> Option<u16> {
-        let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = self.typeface.face()?;
         Some(face.color_palettes()?.get())
     }
 
@@ -947,8 +955,7 @@ impl Font {
         if glyph == 0 {
             return None;
         }
-        let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = self.typeface.face()?;
         let gid = ttf_parser::GlyphId(glyph);
 
         if !face.is_color_glyph(gid) {
@@ -1026,16 +1033,22 @@ impl Font {
     /// underline rather than be struck through).
     ///
     /// For each glyph in `glyphs`, the outline is read via `glyph_path`,
-    /// flattened to line segments, and intersected with the horizontal
-    /// band between `y = top` and `y = bottom`. Every segment that enters
-    /// or leaves the band contributes an x-coordinate intercept; these
-    /// are returned sorted in the form `[enter_1, exit_1, enter_2,
-    /// exit_2, ...]` so callers can walk the list in pairs.
+    /// flattened to line segments, and clipped to the horizontal band
+    /// between `y = top` and `y = bottom`. A glyph that reaches into the
+    /// band contributes one interval — the min and max x of its outline
+    /// inside the band, as in Skia's `SkFont::getIntercepts`. The
+    /// intervals are returned sorted in the form `[enter_1, exit_1,
+    /// enter_2, exit_2, ...]` so callers can walk the list in pairs.
     ///
     /// When the underlying typeface has no font data (the default
-    /// typeface) or a glyph has no outline (spaces), the function falls
-    /// back to the bounding-box intercepts — the old placeholder
-    /// behaviour — which produces a continuous underline for that glyph.
+    /// typeface), the function falls back to the glyph's bounding box:
+    /// if the box overlaps the band its `[left, right]` extent is reported
+    /// as a single intercept pair.
+    ///
+    /// Intervals from different glyphs that overlap are merged, so the
+    /// result is always a sorted list of disjoint `[enter, exit]` pairs.
+    /// Glyphs with a non-finite position, and non-finite bands, contribute
+    /// nothing.
     #[must_use]
     pub fn glyph_intercepts(
         &self,
@@ -1050,13 +1063,20 @@ impl Font {
             (bottom, top)
         };
 
-        let mut intercepts: Vec<Scalar> = Vec::new();
+        if !(top.is_finite() && bottom.is_finite()) {
+            return Vec::new();
+        }
+
+        let mut intervals: Vec<(Scalar, Scalar)> = Vec::new();
 
         for (i, &glyph) in glyphs.iter().enumerate() {
             if glyph == 0 {
                 continue;
             }
             let pos = positions.get(i).copied().unwrap_or_default();
+            if !(pos.x.is_finite() && pos.y.is_finite()) {
+                continue;
+            }
 
             let glyph_xs = self.glyph_path(glyph).map_or_else(Vec::new, |path| {
                 path_band_intercepts(&path, top - pos.y, bottom - pos.y)
@@ -1071,40 +1091,89 @@ impl Font {
                     let glyph_top = pos.y + bounds.top;
                     let glyph_bottom = pos.y + bounds.bottom;
                     if glyph_bottom >= top && glyph_top <= bottom {
-                        intercepts.push(pos.x + bounds.left);
-                        intercepts.push(pos.x + bounds.right);
+                        intervals.push((pos.x + bounds.left, pos.x + bounds.right));
                     }
                 }
             } else {
-                for x in glyph_xs {
-                    intercepts.push(pos.x + x);
+                for (lo, hi) in glyph_xs {
+                    intervals.push((pos.x + lo, pos.x + hi));
                 }
             }
         }
 
-        // Sort + collapse overlapping pairs so callers can walk them as
-        // enter/exit pairs.
-        intercepts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        intercepts
+        // Sort the intervals *as pairs* and collapse overlapping ones so
+        // callers can walk the result as enter/exit pairs. (Sorting the
+        // flattened endpoints would re-pair unrelated values.)
+        merge_intervals(intervals, 0.0)
     }
+}
+
+/// Sort `[lo, hi]` intervals by their start and merge every pair that
+/// overlaps or lies within `slack` of its predecessor. Returns the merged
+/// intervals flattened as `[lo_1, hi_1, lo_2, hi_2, …]`. Intervals with a
+/// non-finite endpoint are discarded.
+fn merge_intervals(mut intervals: Vec<(Scalar, Scalar)>, slack: Scalar) -> Vec<Scalar> {
+    intervals.retain(|(lo, hi)| lo.is_finite() && hi.is_finite());
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut merged: Vec<Scalar> = Vec::with_capacity(intervals.len() * 2);
+    let mut cur: Option<(Scalar, Scalar)> = None;
+    for (lo, hi) in intervals {
+        cur = match cur {
+            Some((a, b)) if lo <= b + slack => Some((a, b.max(hi))),
+            Some((a, b)) => {
+                merged.push(a);
+                merged.push(b);
+                Some((lo, hi))
+            }
+            None => Some((lo, hi)),
+        };
+    }
+    if let Some((a, b)) = cur {
+        merged.push(a);
+        merged.push(b);
+    }
+    merged
+}
+
+/// Maximum recursion depth for curve flattening. Each level halves the
+/// curve, so a curve yields at most `2^MAX_FLATTEN_DEPTH` chords no matter
+/// how large (or degenerate) its coordinates are.
+const MAX_FLATTEN_DEPTH: u32 = 10;
+
+#[inline]
+const fn point_is_finite(p: skia_rs_core::Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
 }
 
 /// Flatten a Path into line segments and return the x-coordinates where
 /// the outline crosses the horizontal band [`y_top`, `y_bottom`] (y-down
-/// screen space). Returns crossings grouped as enter/exit pairs per
-/// continuous interval.
+/// screen space). Returns the single `(min_x, max_x)` interval spanned by
+/// every part of the outline that lies inside the band, or nothing when
+/// the outline misses the band.
+///
+/// This is Skia's glyph-intercept contract (`SkGlyph::ensureIntercepts`
+/// keeps one `[min, max]` interval per glyph): the gap an underline must
+/// leave is the glyph's whole extent within the band, including the
+/// filled interior between two edges of a stem — not just the edges.
 ///
 /// The quad/cubic/conic segments are approximated by adaptive subdivision
 /// until the chord-to-curve error drops below a flatness tolerance
 /// proportional to the band height (1/32 of band height, or 0.25 px
 /// whichever is larger). For typical font sizes this produces 4-16
 /// segments per curve, which is plenty for decoration gap rendering
-/// without being wasteful.
-fn path_band_intercepts(path: &skia_rs_path::Path, y_top: Scalar, y_bottom: Scalar) -> Vec<Scalar> {
+/// without being wasteful. Subdivision is capped at
+/// [`MAX_FLATTEN_DEPTH`] and non-finite geometry is ignored, so the work
+/// is bounded for any input.
+fn path_band_intercepts(
+    path: &skia_rs_path::Path,
+    y_top: Scalar,
+    y_bottom: Scalar,
+) -> Vec<(Scalar, Scalar)> {
     use skia_rs_core::Point;
     use skia_rs_path::PathElement;
 
-    if y_top >= y_bottom {
+    if !(y_top.is_finite() && y_bottom.is_finite()) || y_top >= y_bottom {
         return Vec::new();
     }
 
@@ -1126,18 +1195,18 @@ fn path_band_intercepts(path: &skia_rs_path::Path, y_top: Scalar, y_bottom: Scal
                 current = p;
             }
             PathElement::Quad(c, p) => {
-                flatten_quad(current, c, p, tolerance, &mut segments);
+                flatten_quad(current, c, p, tolerance, 0, &mut segments);
                 current = p;
             }
             PathElement::Conic(c, p, _w) => {
                 // Approximate conic as quadratic (sufficient for decoration
                 // intercepts; the exact rational-quadratic form isn't
                 // needed at a 0.25px tolerance).
-                flatten_quad(current, c, p, tolerance, &mut segments);
+                flatten_quad(current, c, p, tolerance, 0, &mut segments);
                 current = p;
             }
             PathElement::Cubic(c1, c2, p) => {
-                flatten_cubic(current, c1, c2, p, tolerance, &mut segments);
+                flatten_cubic(current, c1, c2, p, tolerance, 0, &mut segments);
                 current = p;
             }
             PathElement::Close => {
@@ -1149,14 +1218,14 @@ fn path_band_intercepts(path: &skia_rs_path::Path, y_top: Scalar, y_bottom: Scal
         }
     }
 
-    // Collect x-crossings for each horizontal line at the band edges.
     // For the gap-drawing case we want the *entire range* the outline
-    // covers inside the band; it's sufficient to take the union of
-    // segment endpoints that lie inside the band together with
-    // intersections with each band edge. A conservative bound is to use
-    // every segment that touches the band and emit its min/max x.
-    let mut xs: Vec<Scalar> = Vec::new();
+    // covers inside the band: clip every segment to the band and take the
+    // min/max x over all the clipped pieces.
+    let mut extent: Option<(Scalar, Scalar)> = None;
     for &(a, b) in &segments {
+        if !(point_is_finite(a) && point_is_finite(b)) {
+            continue;
+        }
         let seg_top = a.y.min(b.y);
         let seg_bot = a.y.max(b.y);
         // Segment disjoint from band → skip.
@@ -1185,110 +1254,90 @@ fn path_band_intercepts(path: &skia_rs_path::Path, y_top: Scalar, y_bottom: Scal
         }
         let x0 = (b.x - a.x).mul_add(t0, a.x);
         let x1 = (b.x - a.x).mul_add(t1, a.x);
-        xs.push(x0.min(x1));
-        xs.push(x0.max(x1));
+        let (lo, hi) = (x0.min(x1), x0.max(x1));
+        extent = Some(extent.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
     }
 
-    if xs.is_empty() {
-        return xs;
-    }
+    extent.into_iter().collect()
+}
 
-    // Merge into non-overlapping intervals so callers can consume them
-    // as [enter_1, exit_1, enter_2, exit_2, …] pairs. Each pair of
-    // xs[2k], xs[2k+1] represents a contiguous range of x where the
-    // outline occupies the band.
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut merged: Vec<Scalar> = Vec::with_capacity(xs.len());
-    let mut iter = xs.chunks_exact(2);
-    let mut cur: Option<(Scalar, Scalar)> = None;
-    for pair in &mut iter {
-        let (lo, hi) = (pair[0], pair[1]);
-        cur = match cur {
-            Some((a, b)) if lo <= b + tolerance => Some((a, b.max(hi))),
-            Some((a, b)) => {
-                merged.push(a);
-                merged.push(b);
-                Some((lo, hi))
-            }
-            None => Some((lo, hi)),
-        };
-    }
-    if let Some((a, b)) = cur {
-        merged.push(a);
-        merged.push(b);
-    }
+/// Midpoint of two points.
+#[inline]
+const fn midpoint(a: skia_rs_core::Point, b: skia_rs_core::Point) -> skia_rs_core::Point {
+    skia_rs_core::Point::new(f32::midpoint(a.x, b.x), f32::midpoint(a.y, b.y))
+}
 
-    merged
+/// Squared distance between two points.
+#[inline]
+fn distance_squared(a: skia_rs_core::Point, b: skia_rs_core::Point) -> Scalar {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    dx.mul_add(dx, dy * dy)
 }
 
 /// Recursively subdivide a quadratic bezier into chord approximations
-/// until the control point is within `tol` of the chord midpoint.
-#[allow(
-    clippy::similar_names,
-    reason = "midx/midy are the natural names for a chord midpoint's x/y in curve-flattening math"
-)]
+/// until the control point is within `tol` of the chord midpoint or
+/// [`MAX_FLATTEN_DEPTH`] is reached. Non-finite curves emit nothing.
 fn flatten_quad(
     p0: skia_rs_core::Point,
     p1: skia_rs_core::Point,
     p2: skia_rs_core::Point,
     tol: Scalar,
+    depth: u32,
     out: &mut Vec<(skia_rs_core::Point, skia_rs_core::Point)>,
 ) {
-    use skia_rs_core::Point;
-    // Midpoint of p0-p2 chord.
-    let midx = (p0.x + p2.x) * 0.5;
-    let midy = (p0.y + p2.y) * 0.5;
-    // Distance from control to the chord midpoint.
-    let dx = p1.x - midx;
-    let dy = p1.y - midy;
-    if dx * dx + dy * dy <= tol * tol {
+    if !(point_is_finite(p0) && point_is_finite(p1) && point_is_finite(p2)) {
+        return;
+    }
+    // Flat enough when the control point is within `tol` of the chord
+    // midpoint.
+    let tol_sq = tol * tol;
+    let flat = distance_squared(p1, midpoint(p0, p2)) <= tol_sq;
+    if flat || depth >= MAX_FLATTEN_DEPTH {
         out.push((p0, p2));
         return;
     }
     // Subdivide at t=0.5 using de Casteljau.
-    let q0 = Point::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-    let q1 = Point::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
-    let mid = Point::new((q0.x + q1.x) * 0.5, (q0.y + q1.y) * 0.5);
-    flatten_quad(p0, q0, mid, tol, out);
-    flatten_quad(mid, q1, p2, tol, out);
+    let q0 = midpoint(p0, p1);
+    let q1 = midpoint(p1, p2);
+    let mid = midpoint(q0, q1);
+    flatten_quad(p0, q0, mid, tol, depth + 1, out);
+    flatten_quad(mid, q1, p2, tol, depth + 1, out);
 }
 
-/// Recursively subdivide a cubic bezier into chord approximations.
+/// Recursively subdivide a cubic bezier into chord approximations, with
+/// the same depth cap and non-finite handling as [`flatten_quad`].
 fn flatten_cubic(
     p0: skia_rs_core::Point,
     p1: skia_rs_core::Point,
     p2: skia_rs_core::Point,
     p3: skia_rs_core::Point,
     tol: Scalar,
+    depth: u32,
     out: &mut Vec<(skia_rs_core::Point, skia_rs_core::Point)>,
 ) {
-    use skia_rs_core::Point;
-    // Flatness heuristic: distance of control points from the chord.
-    let cx = (p0.x + p3.x) * 0.5;
-    let cy = (p0.y + p3.y) * 0.5;
-    let d1 = {
-        let dx = p1.x - cx;
-        let dy = p1.y - cy;
-        dx * dx + dy * dy
-    };
-    let d2 = {
-        let dx = p2.x - cx;
-        let dy = p2.y - cy;
-        dx * dx + dy * dy
-    };
-    if d1 <= tol * tol && d2 <= tol * tol {
+    if !(point_is_finite(p0) && point_is_finite(p1) && point_is_finite(p2) && point_is_finite(p3)) {
+        return;
+    }
+    // Flatness heuristic: distance of both control points from the chord
+    // midpoint.
+    let tol_sq = tol * tol;
+    let chord_mid = midpoint(p0, p3);
+    let flat =
+        distance_squared(p1, chord_mid) <= tol_sq && distance_squared(p2, chord_mid) <= tol_sq;
+    if flat || depth >= MAX_FLATTEN_DEPTH {
         out.push((p0, p3));
         return;
     }
     // De Casteljau at t=0.5.
-    let q0 = Point::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-    let q1 = Point::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
-    let q2 = Point::new((p2.x + p3.x) * 0.5, (p2.y + p3.y) * 0.5);
-    let r0 = Point::new((q0.x + q1.x) * 0.5, (q0.y + q1.y) * 0.5);
-    let r1 = Point::new((q1.x + q2.x) * 0.5, (q1.y + q2.y) * 0.5);
-    let mid = Point::new((r0.x + r1.x) * 0.5, (r0.y + r1.y) * 0.5);
-    flatten_cubic(p0, q0, r0, mid, tol, out);
-    flatten_cubic(mid, r1, q2, p3, tol, out);
+    let q0 = midpoint(p0, p1);
+    let q1 = midpoint(p1, p2);
+    let q2 = midpoint(p2, p3);
+    let r0 = midpoint(q0, q1);
+    let r1 = midpoint(q1, q2);
+    let mid = midpoint(r0, r1);
+    flatten_cubic(p0, q0, r0, mid, tol, depth + 1, out);
+    flatten_cubic(mid, r1, q2, p3, tol, depth + 1, out);
 }
 
 /// Adapts `ttf_parser::OutlineBuilder` onto `skia_rs_path::PathBuilder`.
@@ -1927,8 +1976,8 @@ impl ColorLayerWalker {
                 let (s, sx, kx) = (self.scale, self.scale_x, self.skew_x);
                 GlyphPaint::SweepGradient {
                     center: scale_colr_point(g.center_x, g.center_y, s, sx, kx),
-                    start_angle: g.start_angle * 180.0,
-                    end_angle: g.end_angle * 180.0,
+                    start_angle: sweep_angle_degrees(g.start_angle),
+                    end_angle: sweep_angle_degrees(g.end_angle),
                     stops: collect_stops(g.stops(palette, &[])),
                     extend: g.extend.into(),
                 }
@@ -1949,6 +1998,14 @@ fn scale_colr_point(x: f32, y: f32, scale: Scalar, scale_x: Scalar, skew_x: Scal
     let px = x * scale;
     let py = -y * scale;
     Point::new(scale_x.mul_add(px, skew_x * py), py)
+}
+
+/// Convert a raw COLR sweep angle (an `F2Dot14` in units of 180°, as handed
+/// back by ttf-parser) to degrees. No negation is applied — see the note
+/// in [`ColorLayerWalker::convert_paint`].
+#[inline]
+fn sweep_angle_degrees(raw: f32) -> f32 {
+    raw * 180.0
 }
 
 fn collect_stops(iter: ttf_parser::colr::GradientStopsIter<'_, '_>) -> Vec<GradientStop> {
@@ -2449,15 +2506,199 @@ mod tests {
         assert_eq!(b.bottom, -20.0); // -y_min
     }
 
+    // =========================================================================
+    // Size sanitising and bounded curve flattening
+    // =========================================================================
+
     #[test]
-    fn sweep_gradient_angles_are_degrees_without_extra_negation() {
-        // ttf-parser hands sweep angles as raw F2Dot14 in units of 180°.
-        // Converting must multiply by 180 (to degrees) with no negation.
-        // Verify the arithmetic our converter applies: raw 0.5 → 90°.
-        let raw_start = 0.5f32; // F2Dot14 value == 90 degrees
-        let raw_end = 1.0f32; // == 180 degrees
-        assert_eq!(raw_start * 180.0, 90.0);
-        assert_eq!(raw_end * 180.0, 180.0);
+    fn font_size_is_sanitised_to_a_finite_non_negative_value() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.0] {
+            assert_eq!(Font::from_size(bad).size(), 0.0, "new({bad})");
+            let mut f = Font::from_size(12.0);
+            f.set_size(bad);
+            assert_eq!(f.size(), 0.0, "set_size({bad})");
+        }
+        let mut f = Font::from_size(12.0);
+        f.set_scale_x(f32::NAN).set_skew_x(f32::INFINITY);
+        assert_eq!(f.scale_x(), 1.0);
+        assert_eq!(f.skew_x(), 0.0);
+        // A zero-size font measures to exactly zero, never NaN.
+        assert_eq!(Font::from_size(f32::NAN).measure_text("abc"), 0.0);
+        assert_eq!(Font::from_size(0.0).metrics().line_height(), 0.0);
+    }
+
+    #[test]
+    fn flatten_terminates_on_non_finite_and_huge_curves() {
+        // Regression: the flatness test is never true for NaN/inf control
+        // points, so the uncapped recursion overflowed the stack.
+        let nan = Point::new(f32::NAN, f32::NAN);
+        let inf = Point::new(f32::INFINITY, 0.0);
+        let o = Point::new(0.0, 0.0);
+        let mut out = Vec::new();
+        flatten_quad(o, nan, Point::new(1.0, 1.0), 0.25, 0, &mut out);
+        flatten_quad(o, inf, Point::new(1.0, 1.0), 0.25, 0, &mut out);
+        flatten_cubic(o, nan, inf, Point::new(1.0, 1.0), 0.25, 0, &mut out);
+        assert!(out.is_empty(), "non-finite curves emit no chords");
+
+        // A finite but astronomically large curve is bounded by the depth
+        // cap instead of generating billions of chords.
+        let big = 1.0e30_f32;
+        flatten_quad(
+            o,
+            Point::new(big, big),
+            Point::new(big, 0.0),
+            0.25,
+            0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1 << MAX_FLATTEN_DEPTH);
+        out.clear();
+        flatten_cubic(
+            o,
+            Point::new(big, big),
+            Point::new(-big, big),
+            Point::new(big, 0.0),
+            0.25,
+            0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1 << MAX_FLATTEN_DEPTH);
+    }
+
+    #[test]
+    fn path_band_intercepts_ignores_non_finite_geometry() {
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0)
+            .quad_to(f32::NAN, 1.0, 2.0, 2.0)
+            .line_to(f32::INFINITY, 1.0)
+            .close();
+        let path = b.build();
+        // Must terminate; the only finite segments are irrelevant here.
+        let xs = path_band_intercepts(&path, -1.0, 3.0);
+        assert!(xs.iter().all(|(lo, hi)| lo.is_finite() && hi.is_finite()));
+        assert_eq!(path_band_intercepts(&path, f32::NAN, 3.0).len(), 0);
+        assert_eq!(path_band_intercepts(&path, 0.0, f32::INFINITY).len(), 0);
+    }
+
+    // =========================================================================
+    // Band intercept pairing
+    // =========================================================================
+
+    #[test]
+    fn path_band_intercepts_keeps_horizontal_bar_as_one_interval() {
+        // Regression: a 10-wide bar entirely inside the band used to come
+        // back as two zero-width intervals [0,0] and [10,10] because the
+        // (lo, hi) pairs were sorted as a flat list.
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(10.0, 5.0)
+            .line_to(0.0, 5.0)
+            .close();
+        let xs = path_band_intercepts(&b.build(), -1.0, 6.0);
+        assert_eq!(xs, vec![(0.0, 10.0)]);
+    }
+
+    #[test]
+    fn path_band_intercepts_covers_the_interior_of_a_stem() {
+        // Regression: a band crossing the middle of a vertical stem only
+        // touches its two side edges, which used to be reported as two
+        // zero-width intervals [0,0] and [2,2] — i.e. no gap at all for
+        // the descender of a 'p' or 'q'. The stem's full width is needed.
+        let stem = |b: &mut skia_rs_path::PathBuilder, x: f32| {
+            b.move_to(x, 0.0)
+                .line_to(x + 2.0, 0.0)
+                .line_to(x + 2.0, 20.0)
+                .line_to(x, 20.0)
+                .close();
+        };
+        let mut b = skia_rs_path::PathBuilder::new();
+        stem(&mut b, 0.0);
+        assert_eq!(
+            path_band_intercepts(&b.build(), 8.0, 12.0),
+            vec![(0.0, 2.0)]
+        );
+
+        // Two stems in one glyph: one interval spanning both, matching
+        // Skia's single [min, max] interval per glyph.
+        let mut b = skia_rs_path::PathBuilder::new();
+        stem(&mut b, 0.0);
+        stem(&mut b, 12.0);
+        let path = b.build();
+        assert_eq!(path_band_intercepts(&path, 8.0, 12.0), vec![(0.0, 14.0)]);
+        // Outline entirely outside the band: nothing.
+        assert_eq!(path_band_intercepts(&path, 30.0, 40.0).len(), 0);
+    }
+
+    #[test]
+    fn path_band_intercepts_clips_slanted_edges_to_the_band() {
+        // A right triangle (0,0)-(10,10)-(0,10): inside the band y∈[5,10]
+        // the hypotenuse runs from x=5 to x=10, the vertical edge sits at
+        // x=0, so the extent is [0, 10]; inside y∈[0,2] it is [0, 2].
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0)
+            .line_to(10.0, 10.0)
+            .line_to(0.0, 10.0)
+            .close();
+        let path = b.build();
+        assert_eq!(path_band_intercepts(&path, 5.0, 10.0), vec![(0.0, 10.0)]);
+        assert_eq!(path_band_intercepts(&path, 0.0, 2.0), vec![(0.0, 2.0)]);
+    }
+
+    #[test]
+    fn merge_intervals_merges_nested_and_overlapping_pairs() {
+        // Nested: [3,4] inside [0,10] must not split the outer interval.
+        assert_eq!(
+            merge_intervals(vec![(3.0, 4.0), (0.0, 10.0)], 0.0),
+            vec![0.0, 10.0]
+        );
+        // Overlapping neighbours merge; a disjoint one stays separate.
+        assert_eq!(
+            merge_intervals(vec![(18.0, 25.0), (10.0, 20.0), (40.0, 41.0)], 0.0),
+            vec![10.0, 25.0, 40.0, 41.0]
+        );
+        // Non-finite intervals are dropped.
+        assert_eq!(
+            merge_intervals(vec![(f32::NAN, 1.0), (2.0, 3.0)], 0.0),
+            vec![2.0, 3.0]
+        );
+    }
+
+    // =========================================================================
+    // COLR sweep gradient conversion
+    // =========================================================================
+
+    #[test]
+    fn sweep_angle_degrees_scales_by_180_without_negation() {
+        // Exercises the conversion `convert_paint` applies to both sweep
+        // angles: raw F2Dot14 0.5 → 90°, 1.0 → 180°, sign preserved.
+        assert_eq!(sweep_angle_degrees(0.5), 90.0);
+        assert_eq!(sweep_angle_degrees(1.0), 180.0);
+        assert_eq!(sweep_angle_degrees(-0.25), -45.0);
+        // The sweep centre goes through the shared y-flip + scale mapping:
+        // font (500, 250) at 16/1000 → (8, -4).
+        let p = scale_colr_point(500.0, 250.0, 16.0 / 1000.0, 1.0, 0.0);
+        assert_eq!(p, Point::new(8.0, -4.0));
+    }
+
+    #[test]
+    fn walker_emits_nothing_without_a_fill_shape() {
+        use ttf_parser::colr::Painter;
+        // `paint` with neither a pending outline nor a glyph clip has no
+        // fill shape and must emit nothing (rather than a gid-0 layer).
+        let mut w = new_walker();
+        w.paint(solid());
+        assert_eq!(w.layers.len(), 0);
+        // A box clip alone is still not a fill shape.
+        w.push_clip_box(ttf_parser::RectF {
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: 1.0,
+            y_max: 1.0,
+        });
+        w.paint(solid());
+        w.pop_clip();
+        assert_eq!(w.layers.len(), 0);
     }
 
     // =========================================================================

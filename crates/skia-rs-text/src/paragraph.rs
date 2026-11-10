@@ -8,9 +8,10 @@
 //! - Text alignment and justification
 
 use crate::font::Font;
-use crate::shaper::{ShapedGlyph, Shaper, TextDirection};
+use crate::shaper::{ShapedGlyph, Shaper, TextDirection, detect_script};
 use crate::text_blob::{TextBlob, TextBlobBuilder};
 use skia_rs_core::{Point, Rect, Scalar};
+use unicode_bidi::{BidiInfo, Level};
 
 /// Text alignment within a paragraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -196,6 +197,7 @@ impl ParagraphBuilder {
             lines: Vec::new(),
             width: 0.0,
             height: 0.0,
+            max_intrinsic_width: 0.0,
             laid_out: false,
         }
     }
@@ -208,6 +210,8 @@ pub struct Paragraph {
     lines: Vec<TextLine>,
     width: Scalar,
     height: Scalar,
+    /// Width the text would need with no soft wrapping (widest hard line).
+    max_intrinsic_width: Scalar,
     laid_out: bool,
 }
 
@@ -234,7 +238,8 @@ pub struct LineFragment {
 /// A line of text in a paragraph.
 #[derive(Debug, Clone)]
 pub struct TextLine {
-    /// Per-style fragments that make up the line (in reading order).
+    /// Per-style fragments that make up the line, in visual (left-to-right)
+    /// order — for bidirectional text this differs from reading order.
     pub fragments: Vec<LineFragment>,
     /// Baseline Y position relative to the paragraph origin.
     pub baseline: Scalar,
@@ -245,16 +250,17 @@ pub struct TextLine {
     /// Maximum descent (positive) used by any fragment on this line.
     pub descent: Scalar,
     /// Total content width (sum of fragment widths before alignment).
+    /// Whitespace at the end of the line is not part of the line, so it is
+    /// not counted here (and does not shift right/centre alignment).
     pub width: Scalar,
 }
 
 /// A shaped cluster bundled with its style — the atomic unit fed to the
-/// line-break loop. A "cluster" is whatever contiguous group of shaped
-/// glyphs rustybuzz reports as belonging to a single input codepoint
-/// cluster; breaking inside a cluster would corrupt grapheme clusters
-/// (ligatures, combining marks, etc.).
+/// line-break loop. A "cluster" is a maximal piece of one `TextRun` that
+/// has a single break-kind and a single bidi embedding level; it is shaped
+/// as a whole so ligatures/kerning survive, and is never broken inside.
 struct Cluster {
-    /// Shaped glyphs in this cluster.
+    /// Shaped glyphs in this cluster, in visual order.
     glyphs: Vec<ShapedGlyph>,
     /// Total advance (sum of `x_advance` + `letter_spacing` adjustments).
     advance: Scalar,
@@ -262,6 +268,8 @@ struct Cluster {
     style: TextStyle,
     /// Whether this cluster is a whitespace (or hard line break) cluster.
     kind: ClusterKind,
+    /// Resolved bidi embedding level (UAX #9); odd means right-to-left.
+    level: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,21 +282,92 @@ enum ClusterKind {
     Newline,
 }
 
+fn cluster_kind(ch: char) -> ClusterKind {
+    if ch == '\n' {
+        ClusterKind::Newline
+    } else if ch.is_whitespace() {
+        ClusterKind::Space
+    } else {
+        ClusterKind::Glyph
+    }
+}
+
+/// Compute the visual order of items with the given bidi embedding levels
+/// (UAX #9 rule L2): from the highest level down to the lowest odd level,
+/// reverse every maximal run of items at that level or higher. Returns the
+/// logical index of the item to place at each visual position.
+fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    let Some(max) = levels.iter().copied().max() else {
+        return order;
+    };
+    let Some(min_odd) = levels.iter().copied().filter(|l| l % 2 == 1).min() else {
+        return order;
+    };
+    for level in (min_odd..=max).rev() {
+        let mut i = 0;
+        while i < order.len() {
+            if levels[order[i]] < level {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < order.len() && levels[order[i]] >= level {
+                i += 1;
+            }
+            order[start..i].reverse();
+        }
+    }
+    order
+}
+
+/// Width of the widest hard line (text between `\n`s) with no soft
+/// wrapping, ignoring whitespace at the end of each hard line.
+fn unwrapped_width(clusters: &[Cluster]) -> Scalar {
+    let mut widest: Scalar = 0.0;
+    let mut pen: Scalar = 0.0;
+    let mut visible_end: Scalar = 0.0;
+    for cluster in clusters {
+        match cluster.kind {
+            ClusterKind::Newline => {
+                widest = widest.max(visible_end);
+                pen = 0.0;
+                visible_end = 0.0;
+            }
+            ClusterKind::Space => pen += cluster.advance,
+            ClusterKind::Glyph => {
+                pen += cluster.advance;
+                visible_end = pen;
+            }
+        }
+    }
+    widest.max(visible_end)
+}
+
 impl Paragraph {
     /// Layout the paragraph to fit within the given width.
     ///
     /// Uses rustybuzz shaping via [`Shaper`] for real OpenType advances,
-    /// ligatures, kerning, RTL reordering, and so on. Each input
-    /// `TextRun` is shaped independently, then broken into per-cluster
-    /// units that participate in word-wrap. The resulting lines preserve
-    /// the original per-span [`TextStyle`] so that [`Self::to_text_blob`]
-    /// can emit one glyph run per style (preserving font, color, and
-    /// decoration per span).
+    /// ligatures and kerning. The paragraph's text is first run through
+    /// the Unicode Bidirectional Algorithm (UAX #9, via `unicode-bidi`)
+    /// with [`ParagraphStyle::text_direction`] as the base direction; each
+    /// `TextRun` is then split into clusters of uniform kind (visible /
+    /// whitespace / newline) and bidi level, every cluster is shaped in
+    /// its resolved direction, and after line breaking each line's
+    /// clusters are reordered into visual order (rule L2). The resulting
+    /// lines preserve the original per-span [`TextStyle`] so that
+    /// [`Self::to_text_blob`] can emit one glyph run per style.
     ///
     /// Word-wrap happens at whitespace cluster boundaries; if a single
     /// word exceeds `width` it is still placed on its own line (no
-    /// mid-word breaking, matching the previous behaviour). Hard newlines
-    /// (`\n`) always force a line break.
+    /// mid-word breaking). Hard newlines (`\n`) always force a line
+    /// break, and text ending in `\n` ends with an empty line, as in
+    /// Skia. Whitespace at the end of a line is dropped from the line.
+    ///
+    /// A non-finite `width` (`INFINITY` is the usual "measure me" request,
+    /// NaN is treated the same) disables wrapping; the paragraph's box
+    /// then shrinks to its longest line, so alignment is a no-op instead
+    /// of pushing glyphs to infinity.
     pub fn layout(&mut self, width: Scalar) {
         self.width = width;
         self.lines.clear();
@@ -297,13 +376,44 @@ impl Paragraph {
         let shaper = Shaper::new();
         let mut clusters: Vec<Cluster> = Vec::new();
 
+        // Resolve bidi levels over the whole paragraph text so direction
+        // is consistent across style-run boundaries.
+        let full_text: String = self.runs.iter().map(|r| r.text.as_str()).collect();
+        let base_level = match self.style.text_direction {
+            TextDirection::Ltr => Level::ltr(),
+            TextDirection::Rtl => Level::rtl(),
+        };
+        let bidi = BidiInfo::new(&full_text, Some(base_level));
+
         // Shape every run, flattening into a stream of styled clusters.
+        let mut offset = 0usize;
         for run in &self.runs {
-            Self::shape_run_into_clusters(&shaper, run, &mut clusters);
+            let end = offset + run.text.len();
+            let levels = bidi.levels.get(offset..end).unwrap_or(&[]);
+            Self::shape_run_into_clusters(&shaper, run, levels, base_level, &mut clusters);
+            offset = end;
         }
 
-        // Pack clusters into lines respecting max width and max_lines.
-        self.pack_clusters_into_lines(clusters, width);
+        self.max_intrinsic_width = unwrapped_width(&clusters);
+
+        // Pack clusters into lines respecting max width and max_lines. Any
+        // non-finite width means "unbounded".
+        let wrap_width = if width.is_finite() {
+            width
+        } else {
+            Scalar::INFINITY
+        };
+        self.pack_clusters_into_lines(clusters, wrap_width);
+
+        if !width.is_finite() {
+            // Unbounded layout: the box is the longest line.
+            let longest = self.longest_line();
+            self.width = longest;
+            for line in &mut self.lines {
+                line.bounds.right = line.bounds.left + longest;
+            }
+        }
+        self.apply_alignment();
 
         // Compute final height from the last line's extent.
         self.height = self.lines.last().map_or(0.0, |l| l.bounds.bottom);
@@ -312,105 +422,94 @@ impl Paragraph {
 
     /// Shape a single `TextRun` and append per-cluster atoms to `out`.
     ///
-    /// We split on whitespace/newline codepoints *before* shaping so that
-    /// each cluster's break-kind is known without re-inspecting the
-    /// post-shaping glyph stream (which no longer has a 1:1 mapping to
-    /// codepoints for ligated scripts).
-    fn shape_run_into_clusters(shaper: &Shaper, run: &TextRun, out: &mut Vec<Cluster>) {
-        // Segment the run's text at newlines and runs of whitespace so
-        // each segment becomes one cluster. Within visible segments we
-        // still shape the whole thing so ligatures/kerning survive.
-        let mut segment_start = 0usize;
-        let bytes = run.text.as_bytes();
-        let mut i = 0usize;
-        let push_visible = |out: &mut Vec<Cluster>, seg: &str| {
+    /// `levels` holds the resolved bidi level of every byte of the run's
+    /// text. The run is segmented *before* shaping at every change of
+    /// kind (visible / whitespace / newline) or bidi level, so each
+    /// cluster's break-kind and direction are known without re-inspecting
+    /// the post-shaping glyph stream (which no longer has a 1:1 mapping
+    /// to codepoints for ligated scripts). All slicing happens at
+    /// `char_indices` boundaries.
+    fn shape_run_into_clusters(
+        shaper: &Shaper,
+        run: &TextRun,
+        levels: &[Level],
+        base_level: Level,
+        out: &mut Vec<Cluster>,
+    ) {
+        let mut emit = |seg: &str, kind: ClusterKind, level: Level| {
             if seg.is_empty() {
                 return;
             }
-            let shape_result = shaper.shape_auto(seg, &run.style.font);
-            let glyphs: Vec<ShapedGlyph> = shape_result.map_or_else(
-                || fallback_shape(seg, &run.style.font),
-                |runs| runs.into_iter().flat_map(|r| r.glyphs).collect(),
-            );
-            // Cluster advance includes letter_spacing between every glyph.
-            // This is what the line-break loop compares against `width`,
-            // so it has to agree with `build_line`'s pen-advance loop
-            // (which adds x_advance + letter_spacing per glyph).
-            let advance: Scalar = glyphs
-                .iter()
-                .map(|g| g.x_advance + run.style.letter_spacing)
-                .sum();
-            out.push(Cluster {
-                glyphs,
-                advance,
-                style: run.style.clone(),
-                kind: ClusterKind::Glyph,
-            });
-        };
-
-        while i < bytes.len() {
-            // Advance to next char boundary. We know text is utf-8.
-            let ch = run.text[i..].chars().next().unwrap();
-            let ch_len = ch.len_utf8();
-
-            if ch == '\n' {
-                // Flush preceding visible text, then emit a newline cluster.
-                push_visible(out, &run.text[segment_start..i]);
+            if kind == ClusterKind::Newline {
                 out.push(Cluster {
                     glyphs: Vec::new(),
                     advance: 0.0,
                     style: run.style.clone(),
-                    kind: ClusterKind::Newline,
+                    kind,
+                    level: level.number(),
                 });
-                i += ch_len;
-                segment_start = i;
-                continue;
+                return;
             }
 
-            if ch.is_whitespace() {
-                // Flush visible text, then consume a run of whitespace.
-                push_visible(out, &run.text[segment_start..i]);
-                let mut j = i;
-                while j < bytes.len() {
-                    let wsc = run.text[j..].chars().next().unwrap();
-                    if wsc == '\n' || !wsc.is_whitespace() {
-                        break;
-                    }
-                    j += wsc.len_utf8();
-                }
-                // Shape the whitespace to get real space advances.
-                let ws_text = &run.text[i..j];
-                let shape_result = shaper.shape_auto(ws_text, &run.style.font);
-                let glyphs: Vec<ShapedGlyph> = shape_result.map_or_else(
-                    || fallback_shape(ws_text, &run.style.font),
+            let font = &run.style.font;
+            let direction = if level.is_rtl() {
+                TextDirection::Rtl
+            } else {
+                TextDirection::Ltr
+            };
+            let glyphs: Vec<ShapedGlyph> = shaper
+                .shape(seg, font, direction, detect_script(seg), None)
+                .map_or_else(
+                    || fallback_shape(seg, font, level.is_rtl()),
                     |runs| runs.into_iter().flat_map(|r| r.glyphs).collect(),
                 );
-                // Apply word_spacing once per whitespace cluster, matching
-                // the previous implementation's per-space bump.
-                let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
-                let advance = base + run.style.word_spacing;
-                out.push(Cluster {
-                    glyphs,
-                    advance,
-                    style: run.style.clone(),
-                    kind: ClusterKind::Space,
-                });
-                i = j;
-                segment_start = j;
-                continue;
+
+            let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
+            let advance = if kind == ClusterKind::Space {
+                // word_spacing is applied once per whitespace cluster;
+                // letter_spacing is not applied inside whitespace.
+                base + run.style.word_spacing
+            } else {
+                // Cluster advance includes letter_spacing after every
+                // glyph. This is what the line-break loop compares
+                // against `width`, so it has to agree with `build_line`'s
+                // pen-advance loop.
+                let count = skia_rs_core::cast::scalar_from_i32(
+                    i32::try_from(glyphs.len()).unwrap_or(i32::MAX),
+                );
+                run.style.letter_spacing.mul_add(count, base)
+            };
+            out.push(Cluster {
+                glyphs,
+                advance,
+                style: run.style.clone(),
+                kind,
+                level: level.number(),
+            });
+        };
+
+        let mut segment_start = 0usize;
+        let mut current: Option<(ClusterKind, Level)> = None;
+        for (i, ch) in run.text.char_indices() {
+            let key = (
+                cluster_kind(ch),
+                levels.get(i).copied().unwrap_or(base_level),
+            );
+            if let Some((kind, level)) = current {
+                // Every newline is its own cluster; otherwise a cluster
+                // ends where the kind or the bidi level changes.
+                if key != (kind, level) || kind == ClusterKind::Newline {
+                    emit(&run.text[segment_start..i], kind, level);
+                    segment_start = i;
+                }
             }
-
-            i += ch_len;
+            current = Some(key);
         }
-
-        // Tail — any remaining visible text.
-        push_visible(out, &run.text[segment_start..]);
+        if let Some((kind, level)) = current {
+            emit(&run.text[segment_start..], kind, level);
+        }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "line-breaking/packing state machine; splitting would fragment cohesive break-decision logic"
-    )]
     fn pack_clusters_into_lines(&mut self, clusters: Vec<Cluster>, width: Scalar) {
         let mut pending: Vec<Cluster> = Vec::new();
         let mut pending_advance: Scalar = 0.0;
@@ -418,106 +517,91 @@ impl Paragraph {
 
         let max_lines = self.style.max_lines;
         let mut reached_max = false;
+        // True while the text so far ends in a hard newline: the (possibly
+        // empty) line after it still has to be emitted.
+        let mut line_open = false;
 
+        // Emit `line_clusters` as a line. An empty line is only emitted
+        // for a forced (hard) break. Returns true once `max_lines` lines
+        // exist.
         let flush = |this: &mut Self,
                      line_clusters: &mut Vec<Cluster>,
-                     content_width: &mut Scalar,
                      y: &mut Scalar,
                      forced_break: bool| {
             if line_clusters.is_empty() && !forced_break {
                 return false;
             }
-            let line = this.build_line(std::mem::take(line_clusters), *content_width, *y);
-            let line_height = line.bounds.height();
+            let line = this.build_line(std::mem::take(line_clusters), *y);
+            *y += line.bounds.height();
             this.lines.push(line);
-            *content_width = 0.0;
-            *y += line_height;
-            if max_lines > 0 && this.lines.len() >= max_lines {
-                return true;
-            }
-            false
+            max_lines > 0 && this.lines.len() >= max_lines
         };
 
         for cluster in clusters {
             if reached_max {
                 break;
             }
+            line_open = cluster.kind == ClusterKind::Newline;
+            let overflows = pending_advance + cluster.advance > width && pending_advance > 0.0;
 
             match cluster.kind {
                 ClusterKind::Newline => {
-                    reached_max = flush(self, &mut pending, &mut pending_advance, &mut y, true);
+                    reached_max = flush(self, &mut pending, &mut y, true);
+                    pending_advance = 0.0;
                 }
-                ClusterKind::Space => {
-                    // Try to add this space cluster to the current line. If
-                    // even the space alone overflows, we emit the current
-                    // line and drop the space (it would be trailing ws).
-                    if pending_advance + cluster.advance > width && pending_advance > 0.0 {
-                        // Wrap: current line is full. Drop the whitespace
-                        // cluster (trailing on the wrapped line; never
-                        // "starts" the next line — matches standard
-                        // soft-wrap behaviour).
-                        reached_max =
-                            flush(self, &mut pending, &mut pending_advance, &mut y, false);
-                        // The space itself is consumed.
-                    } else {
-                        pending_advance += cluster.advance;
-                        pending.push(cluster);
-                    }
+                ClusterKind::Space if overflows => {
+                    // Wrap: current line is full. The whitespace cluster
+                    // is consumed by the break (it never "starts" the
+                    // next line — standard soft-wrap behaviour).
+                    reached_max = flush(self, &mut pending, &mut y, false);
+                    pending_advance = 0.0;
                 }
-                ClusterKind::Glyph => {
-                    if pending_advance + cluster.advance > width && pending_advance > 0.0 {
-                        // Find the last break point — the last space cluster
-                        // in `pending`. If there is one, break there; else
-                        // this word is longer than the line so we ship the
-                        // current line as-is and start fresh with this
-                        // cluster (matches prior behaviour).
-                        let last_space_ix = pending
-                            .iter()
-                            .rposition(|c| matches!(c.kind, ClusterKind::Space));
-                        if let Some(ix) = last_space_ix {
-                            // Split: everything up to `ix` stays on this line,
-                            // the space at `ix` is dropped, everything after
-                            // plus the new cluster goes to the next line.
+                ClusterKind::Glyph if overflows => {
+                    // Break at the last space cluster in `pending` if
+                    // there is one: everything before it stays on this
+                    // line, the space is dropped, everything after it
+                    // (the start of the current word, when a word spans
+                    // several style runs) moves to the next line. With no
+                    // space to break at, ship the current line as-is.
+                    let carried = pending
+                        .iter()
+                        .rposition(|c| matches!(c.kind, ClusterKind::Space))
+                        .map_or_else(Vec::new, |ix| {
                             let after = pending.split_off(ix + 1);
-                            // Remove the space at `ix`.
                             pending.pop();
-                            let line_width_before: Scalar = pending.iter().map(|c| c.advance).sum();
-                            let mut before_adv = line_width_before;
-                            reached_max = flush(self, &mut pending, &mut before_adv, &mut y, false);
-                            // Now start the next line with `after` + cluster.
-                            pending = after;
-                            pending_advance = pending.iter().map(|c| c.advance).sum();
-                            if !reached_max {
-                                pending_advance += cluster.advance;
-                                pending.push(cluster);
-                            }
-                        } else {
-                            // No space to break at; ship the current line
-                            // and start a new one with this cluster.
-                            reached_max =
-                                flush(self, &mut pending, &mut pending_advance, &mut y, false);
-                            if !reached_max {
-                                pending_advance = cluster.advance;
-                                pending.push(cluster);
-                            }
-                        }
-                    } else {
+                            after
+                        });
+                    reached_max = flush(self, &mut pending, &mut y, false);
+                    pending = carried;
+                    pending_advance = pending.iter().map(|c| c.advance).sum();
+                    if !reached_max {
                         pending_advance += cluster.advance;
                         pending.push(cluster);
                     }
+                }
+                ClusterKind::Space | ClusterKind::Glyph => {
+                    pending_advance += cluster.advance;
+                    pending.push(cluster);
                 }
             }
         }
 
-        if !reached_max && !pending.is_empty() {
-            // Flush final line.
-            let line = self.build_line(pending, pending_advance, y);
+        if !reached_max && (line_open || !pending.is_empty()) {
+            // Flush final line. After a trailing hard newline this is an
+            // empty line, matching Skia (text "A\n" has two lines).
+            let line = self.build_line(pending, y);
             self.lines.push(line);
         }
+    }
 
-        // Apply horizontal alignment in-place.
+    /// Apply horizontal alignment to the laid-out lines in place. Requires
+    /// a finite box width; `layout` guarantees that.
+    fn apply_alignment(&mut self) {
         let align = self.style.text_align;
         let box_width = self.width;
+        if !box_width.is_finite() {
+            return;
+        }
         let is_rtl = matches!(self.style.text_direction, TextDirection::Rtl);
         for line in &mut self.lines {
             let offset = match align {
@@ -540,18 +624,27 @@ impl Paragraph {
                     }
                 }
             };
-            if offset != 0.0 {
+            if offset != 0.0 && offset.is_finite() {
                 for frag in &mut line.fragments {
                     for p in &mut frag.positions {
                         p.x += offset;
                     }
                 }
-                line.bounds = line.bounds.offset(offset, 0.0);
             }
         }
     }
 
-    fn build_line(&self, clusters: Vec<Cluster>, content_width: Scalar, y: Scalar) -> TextLine {
+    fn build_line(&self, mut clusters: Vec<Cluster>, y: Scalar) -> TextLine {
+        // Whitespace at the end of a line is not part of the line: it must
+        // not widen it (which would shift right/centre alignment) and, per
+        // UAX #9 rule L1, must not be reordered into the middle of it.
+        while clusters
+            .last()
+            .is_some_and(|c| matches!(c.kind, ClusterKind::Space))
+        {
+            clusters.pop();
+        }
+
         // Derive per-line ascent/descent by taking the max over each
         // cluster's font metrics (mixed-style lines use the tallest
         // fragment's metrics as the line height).
@@ -585,9 +678,24 @@ impl Paragraph {
             leading = m.leading;
         }
 
+        let content_width: Scalar = clusters.iter().map(|c| c.advance).sum();
         let line_height = (-ascent + descent + leading) * self.style.height;
         let baseline = y - ascent;
-        let bounds = Rect::from_xywh(0.0, y, self.width, line_height);
+        // With an unbounded box the line box is patched to the longest
+        // line once all lines are known (see `layout`).
+        let box_width = if self.width.is_finite() {
+            self.width
+        } else {
+            content_width
+        };
+        let bounds = Rect::from_xywh(0.0, y, box_width, line_height);
+
+        // Reorder the clusters from logical into visual order (UAX #9 L2).
+        let levels: Vec<u8> = clusters.iter().map(|c| c.level).collect();
+        let mut slots: Vec<Option<Cluster>> = clusters.into_iter().map(Some).collect();
+        let visual = visual_order(&levels)
+            .into_iter()
+            .filter_map(|ix| slots.get_mut(ix).and_then(Option::take));
 
         // Merge adjacent clusters with the same style into single fragments
         // so to_text_blob produces one glyph run per style change rather
@@ -595,7 +703,7 @@ impl Paragraph {
         let mut fragments: Vec<LineFragment> = Vec::new();
         let mut cursor_x: Scalar = 0.0;
 
-        for cluster in clusters {
+        for cluster in visual {
             // Merge into the last fragment when styles match.
             let can_merge = fragments
                 .last()
@@ -609,7 +717,9 @@ impl Paragraph {
                     width: 0.0,
                 });
             }
-            let last = fragments.last_mut().unwrap();
+            let Some(last) = fragments.last_mut() else {
+                continue;
+            };
 
             let is_space = matches!(cluster.kind, ClusterKind::Space);
             let letter_spacing = if is_space {
@@ -657,9 +767,22 @@ impl Paragraph {
         }
     }
 
-    /// Get the laid-out width.
+    /// Get the maximum intrinsic width: the width the paragraph would
+    /// occupy with no soft wrapping at all (its widest hard line).
+    ///
+    /// Corresponds to Skia's `Paragraph::getMaxIntrinsicWidth`. For the
+    /// width of the widest line of the *current* layout use
+    /// [`Self::longest_line`].
     #[must_use]
-    pub fn max_intrinsic_width(&self) -> Scalar {
+    pub const fn max_intrinsic_width(&self) -> Scalar {
+        self.max_intrinsic_width
+    }
+
+    /// Get the width of the widest laid-out line (after wrapping).
+    ///
+    /// Corresponds to Skia's `Paragraph::getLongestLine`.
+    #[must_use]
+    pub fn longest_line(&self) -> Scalar {
         self.lines.iter().map(|l| l.width).fold(0.0f32, f32::max)
     }
 
@@ -736,10 +859,14 @@ impl Paragraph {
 /// one glyph per character using the typeface's cmap fallback and the
 /// font's default glyph advance, so paragraphs built on the default
 /// typeface still lay out visibly rather than collapsing to an empty line.
-fn fallback_shape(text: &str, font: &Font) -> Vec<ShapedGlyph> {
+///
+/// Clusters are UTF-8 byte offsets, as with the real shaper, and for
+/// right-to-left text the glyphs are returned in visual order (reversed),
+/// again matching the shaper's output convention.
+fn fallback_shape(text: &str, font: &Font, rtl: bool) -> Vec<ShapedGlyph> {
     use crate::shaper::GlyphId;
-    text.chars()
-        .enumerate()
+    let mut glyphs: Vec<ShapedGlyph> = text
+        .char_indices()
         .map(|(i, c)| {
             let gid = font.char_to_glyph(c);
             let adv = font.glyph_advance(gid);
@@ -752,12 +879,17 @@ fn fallback_shape(text: &str, font: &Font) -> Vec<ShapedGlyph> {
                 y_offset: 0.0,
             }
         })
-        .collect()
+        .collect();
+    if rtl {
+        glyphs.reverse();
+    }
+    glyphs
 }
 
 /// Compare two text styles by the fields that affect glyph run emission.
-/// Fonts are compared by typeface identity and size/scale/skew so two
-/// otherwise-identical styles merge into one run.
+/// Fonts are compared by typeface identity and every rendering attribute
+/// (size/scale/skew, embolden, edging, hinting, …) so only styles that
+/// would render identically merge into one run.
 fn styles_eq(a: &TextStyle, b: &TextStyle) -> bool {
     let fa = &a.font;
     let fb = &b.font;
@@ -766,6 +898,13 @@ fn styles_eq(a: &TextStyle, b: &TextStyle) -> bool {
         && fa.size() == fb.size()
         && fa.scale_x() == fb.scale_x()
         && fa.skew_x() == fb.skew_x()
+        && fa.is_embolden() == fb.is_embolden()
+        && fa.edging() == fb.edging()
+        && fa.hinting() == fb.hinting()
+        && fa.is_subpixel() == fb.is_subpixel()
+        && fa.is_linear_metrics() == fb.is_linear_metrics()
+        && fa.is_force_auto_hinting() == fb.is_force_auto_hinting()
+        && fa.is_embedded_bitmaps() == fb.is_embedded_bitmaps()
         && a.color == b.color
         && a.background_color == b.background_color
         && decoration_eq(&a.decoration, &b.decoration)
@@ -808,8 +947,10 @@ impl LineBreaker {
             last_was_space = c.is_whitespace();
         }
 
-        // Always allow break at end
-        breaks.push(text.len());
+        // Always allow break at end (a trailing hyphen already added it).
+        if breaks.last() != Some(&text.len()) {
+            breaks.push(text.len());
+        }
 
         Self { breaks }
     }
@@ -865,26 +1006,33 @@ impl Hyphenator {
 
     /// Find hyphenation points in a word.
     ///
-    /// Returns byte offsets where hyphens can be inserted.
+    /// Returns byte offsets where hyphens can be inserted. Every offset
+    /// is a char boundary strictly inside the word, leaving at least
+    /// `min_prefix` characters before it and `min_suffix` after it.
     #[must_use]
     pub fn hyphenate(&self, word: &str) -> Vec<usize> {
         let chars: Vec<char> = word.chars().collect();
         let char_count = chars.len();
 
-        if char_count < self.min_prefix + self.min_suffix {
+        if char_count < self.min_prefix.saturating_add(self.min_suffix) {
             return Vec::new();
         }
 
         let mut points = Vec::new();
         let mut byte_offset = 0;
 
-        for (i, &c) in chars.iter().enumerate() {
+        for (i, pair) in chars.windows(2).enumerate() {
+            let (c, next) = (pair[0], pair[1]);
             byte_offset += c.len_utf8();
+            // A break after character `i` leaves `i + 1` characters before
+            // it and `char_count - (i + 1)` after it.
+            let prefix_len = i + 1;
+            let suffix_len = char_count - prefix_len;
 
             // Simple rule: allow hyphenation between vowels and consonants
-            if i >= self.min_prefix
-                && char_count - i > self.min_suffix
-                && is_vowel(c) != is_vowel(chars.get(i + 1).copied().unwrap_or('x'))
+            if prefix_len >= self.min_prefix
+                && suffix_len >= self.min_suffix
+                && is_vowel(c) != is_vowel(next)
             {
                 points.push(byte_offset);
             }
@@ -899,8 +1047,66 @@ const fn is_vowel(c: char) -> bool {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::float_cmp,
+    reason = "exact-value assertions on deterministic layout arithmetic"
+)]
 mod tests {
     use super::*;
+    use crate::typeface::Typeface;
+    use std::sync::Arc;
+
+    const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+
+    const RED: u32 = 0xFF_FF_00_00;
+    const GREEN: u32 = 0xFF_00_FF_00;
+    const BLUE: u32 = 0xFF_00_00_FF;
+
+    /// Default (dataless) font style in the given colour. Every character
+    /// advances by `size / 2` = 6 px, which makes positions easy to pin.
+    fn colored(color: u32) -> TextStyle {
+        TextStyle {
+            color,
+            ..TextStyle::default()
+        }
+    }
+
+    fn demo_style(size: Scalar) -> TextStyle {
+        let tf = Typeface::from_data(DEMO_TTF.to_vec()).expect("parse demo.ttf");
+        TextStyle {
+            font: Font::new(Arc::new(tf), size),
+            ..TextStyle::default()
+        }
+    }
+
+    fn paragraph(style: ParagraphStyle, spans: &[(&str, TextStyle)]) -> Paragraph {
+        let mut builder = ParagraphBuilder::new(style);
+        for (text, text_style) in spans {
+            builder.push_style(text_style);
+            builder.add_text(text);
+            builder.pop();
+        }
+        builder.build()
+    }
+
+    fn line_colors(line: &TextLine) -> Vec<u32> {
+        line.fragments.iter().map(|f| f.style.color).collect()
+    }
+
+    fn assert_all_finite(p: &Paragraph) {
+        assert!(p.height().is_finite());
+        assert!(p.bounds().right.is_finite() && p.bounds().bottom.is_finite());
+        for line in p.lines() {
+            assert!(line.width.is_finite() && line.baseline.is_finite());
+            assert!(line.bounds.left.is_finite() && line.bounds.right.is_finite());
+            for frag in &line.fragments {
+                assert_eq!(frag.glyphs.len(), frag.positions.len());
+                for pos in &frag.positions {
+                    assert!(pos.x.is_finite() && pos.y.is_finite(), "{pos:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_paragraph_builder() {
@@ -909,31 +1115,429 @@ mod tests {
         builder.add_text("Hello, world!");
         let paragraph = builder.build();
         assert!(!paragraph.laid_out);
+        assert!(paragraph.to_text_blob().is_none(), "no blob before layout");
     }
 
     #[test]
     fn test_paragraph_layout() {
-        let style = ParagraphStyle::default();
-        let mut builder = ParagraphBuilder::new(style);
-        builder.add_text("Hello, world! This is a test.");
-        let mut paragraph = builder.build();
-        paragraph.layout(100.0);
+        // Default font, size 12: 6 px per character, line height 12.
+        // "Hello, world! This is a test." at width 100 wraps as
+        // "Hello, world!" (78) / "This is a test." (90).
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("Hello, world! This is a test.", TextStyle::default())],
+        );
+        p.layout(100.0);
 
-        assert!(paragraph.laid_out);
-        assert!(paragraph.height() > 0.0);
+        assert!(p.laid_out);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.line_width(0), Some(78.0));
+        assert_eq!(p.line_width(1), Some(90.0));
+        assert_eq!(p.height(), 24.0);
+        assert_eq!(p.longest_line(), 90.0);
+    }
+
+    // ------------------------------------------------------------------
+    // BiDi
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn visual_order_implements_rule_l2() {
+        assert_eq!(visual_order(&[]), Vec::<usize>::new());
+        assert_eq!(visual_order(&[0, 0, 0]), vec![0, 1, 2]);
+        // An RTL run inside LTR text is reversed in place.
+        assert_eq!(visual_order(&[0, 1, 1, 0]), vec![0, 2, 1, 3]);
+        // RTL paragraph with an embedded LTR (level 2) run: the inner run
+        // keeps its own order while the line as a whole is reversed.
+        assert_eq!(visual_order(&[1, 2, 2, 1]), vec![3, 1, 2, 0]);
+        assert_eq!(visual_order(&[1, 1, 1]), vec![2, 1, 0]);
     }
 
     #[test]
+    fn hebrew_two_words_are_placed_right_to_left() {
+        // Regression: words were always laid out left-to-right in logical
+        // order, so "שלום עולם" rendered with the first word on the left.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[
+                ("שלום", colored(RED)),
+                (" ", colored(GREEN)),
+                ("עולם", colored(BLUE)),
+            ],
+        );
+        p.layout(1000.0);
+        assert_eq!(p.line_count(), 1);
+        let line = &p.lines()[0];
+        // Visual order: second word, space, first word.
+        assert_eq!(line_colors(line), vec![BLUE, GREEN, RED]);
+        assert_eq!(line.fragments[0].positions[0].x, 0.0);
+        assert_eq!(line.fragments[1].positions[0].x, 24.0);
+        assert_eq!(line.fragments[2].positions[0].x, 30.0);
+        assert_eq!(line.width, 54.0);
+    }
+
+    #[test]
+    fn hebrew_two_words_single_run_keep_both_words() {
+        // Same text as one span: a single 9-glyph fragment, 54 px wide.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("שלום עולם", TextStyle::default())],
+        );
+        p.layout(1000.0);
+        let line = &p.lines()[0];
+        assert_eq!(line.fragments.len(), 1);
+        assert_eq!(line.fragments[0].glyphs.len(), 9);
+        assert_eq!(line.width, 54.0);
+    }
+
+    #[test]
+    fn mixed_cyrillic_and_hebrew_keeps_cyrillic_left_to_right() {
+        // LTR paragraph: Cyrillic first (left), Hebrew after it.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("Привет, ", colored(RED)), ("שלום", colored(BLUE))],
+        );
+        p.layout(1000.0);
+        let line = &p.lines()[0];
+        assert_eq!(line_colors(line), vec![RED, BLUE]);
+        assert_eq!(line.fragments[1].positions[0].x, 48.0);
+
+        // The two scripts in ONE unbroken word must still be split into an
+        // LTR cluster and an RTL cluster. Regression: the whole word was
+        // shaped right-to-left because Cyrillic was not "strong LTR",
+        // which reversed the Cyrillic glyphs.
+        let run = TextRun {
+            text: "Приветשלום".to_string(),
+            style: demo_style(20.0),
+        };
+        let bidi = BidiInfo::new(&run.text, Some(Level::ltr()));
+        let mut clusters = Vec::new();
+        Paragraph::shape_run_into_clusters(
+            &Shaper::new(),
+            &run,
+            &bidi.levels,
+            Level::ltr(),
+            &mut clusters,
+        );
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].level, 0);
+        assert_eq!(clusters[1].level, 1);
+        let offsets = |c: &Cluster| c.glyphs.iter().map(|g| g.cluster).collect::<Vec<u32>>();
+        // Cyrillic: logical == visual, byte offsets ascending (2 bytes each).
+        assert_eq!(offsets(&clusters[0]), vec![0, 2, 4, 6, 8, 10]);
+        // Hebrew: visual order is reversed.
+        assert_eq!(offsets(&clusters[1]), vec![6, 4, 2, 0]);
+    }
+
+    #[test]
+    fn rtl_paragraph_reverses_the_line_and_keeps_latin_readable() {
+        let style = ParagraphStyle {
+            text_direction: TextDirection::Rtl,
+            text_align: TextAlign::Start,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(
+            style,
+            &[
+                ("abc", colored(RED)),
+                (" ", colored(GREEN)),
+                ("שלום", colored(BLUE)),
+            ],
+        );
+        p.layout(100.0);
+        let line = &p.lines()[0];
+        // RTL paragraph: first logical item ends up on the right.
+        assert_eq!(line_colors(line), vec![BLUE, GREEN, RED]);
+        // "abc" stays in LTR glyph order (ASCII glyph ids are the
+        // codepoints for the dataless typeface).
+        assert_eq!(line.fragments[2].glyphs, vec![97, 98, 99]);
+        // Start-aligned in an RTL paragraph == flush right: content is
+        // 48 px wide in a 100 px box.
+        assert_eq!(line.fragments[0].positions[0].x, 52.0);
+        assert_eq!(line.fragments[2].positions[2].x, 94.0);
+    }
+
+    #[test]
+    fn fallback_shape_uses_byte_clusters_and_visual_order() {
+        let font = Font::default();
+        let ltr = fallback_shape("aé", &font, false);
+        assert_eq!(
+            ltr.iter().map(|g| g.cluster).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let rtl = fallback_shape("אבa", &font, true);
+        assert_eq!(
+            rtl.iter().map(|g| g.cluster).collect::<Vec<_>>(),
+            vec![4, 2, 0]
+        );
+        assert_eq!(rtl[0].glyph_id.0, 97);
+    }
+
+    // ------------------------------------------------------------------
+    // Line breaking details
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn trailing_whitespace_does_not_shift_right_alignment() {
+        // Regression: the space before a hard newline was counted in the
+        // line width, so right-aligned "Hello" sat one space short.
+        let style = ParagraphStyle {
+            text_align: TextAlign::Right,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("Hello \nWorld  ", TextStyle::default())]);
+        p.layout(100.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.line_width(0), Some(30.0));
+        assert_eq!(p.line_width(1), Some(30.0));
+        for line in p.lines() {
+            assert_eq!(line.fragments[0].glyphs.len(), 5);
+            assert_eq!(line.fragments[0].positions[0].x, 70.0);
+            // The line box itself stays the paragraph box.
+            assert_eq!(line.bounds.left, 0.0);
+            assert_eq!(line.bounds.right, 100.0);
+        }
+    }
+
+    #[test]
+    fn trailing_newline_produces_a_final_empty_line() {
+        let mut p = paragraph(ParagraphStyle::default(), &[("A\n", TextStyle::default())]);
+        p.layout(100.0);
+        assert_eq!(p.line_count(), 2, "Skia: \"A\\n\" has two lines");
+        assert_eq!(p.lines()[1].fragments.len(), 0);
+        assert_eq!(p.height(), 24.0);
+
+        // ... but max_lines still caps it.
+        let style = ParagraphStyle {
+            max_lines: 1,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("A\n", TextStyle::default())]);
+        p.layout(100.0);
+        assert_eq!(p.line_count(), 1);
+
+        // No trailing newline, no extra line; empty paragraph has none.
+        let mut p = paragraph(ParagraphStyle::default(), &[("A", TextStyle::default())]);
+        p.layout(100.0);
+        assert_eq!(p.line_count(), 1);
+        let mut p = paragraph(ParagraphStyle::default(), &[]);
+        p.layout(100.0);
+        assert_eq!(p.line_count(), 0);
+        assert_eq!(p.height(), 0.0);
+    }
+
+    #[test]
+    fn non_finite_width_does_not_push_glyphs_to_infinity() {
+        // Regression: Right/Center alignment computed `inf - width` and
+        // every glyph x (and the line bounds) became inf / NaN.
+        for width in [f32::INFINITY, f32::NAN] {
+            for align in [TextAlign::Right, TextAlign::Center, TextAlign::End] {
+                let style = ParagraphStyle {
+                    text_align: align,
+                    ..ParagraphStyle::default()
+                };
+                let mut p = paragraph(style, &[("AA AA\nA", TextStyle::default())]);
+                p.layout(width);
+                assert_eq!(p.line_count(), 2, "no soft wrap at {width}");
+                assert_all_finite(&p);
+                // The box shrinks to the longest line (30 px).
+                assert_eq!(p.bounds().right, 30.0);
+                assert_eq!(p.lines()[0].fragments[0].positions[0].x, 0.0);
+                assert_eq!(p.lines()[0].bounds.right, 30.0);
+                let blob = p.to_text_blob().expect("blob");
+                assert!(blob.bounds().is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn zero_and_negative_widths_put_each_word_on_its_own_line() {
+        for width in [0.0, -50.0] {
+            let mut p = paragraph(
+                ParagraphStyle::default(),
+                &[("AA BB CC", TextStyle::default())],
+            );
+            p.layout(width);
+            assert_eq!(p.line_count(), 3, "width {width}");
+            for line in p.lines() {
+                assert_eq!(line.fragments[0].glyphs.len(), 2);
+            }
+            assert_all_finite(&p);
+        }
+    }
+
+    #[test]
+    fn degenerate_font_sizes_lay_out_finite_and_terminate() {
+        for size in [0.0, -3.0, f32::NAN, f32::INFINITY] {
+            for style in [
+                demo_style(size),
+                TextStyle {
+                    font: Font::from_size(size),
+                    ..TextStyle::default()
+                },
+            ] {
+                let mut p = paragraph(ParagraphStyle::default(), &[("AA AA\nAA", style)]);
+                p.layout(10.0);
+                assert_all_finite(&p);
+                assert_eq!(p.height(), 0.0, "size {size} collapses to 0");
+                assert_eq!(p.max_intrinsic_width(), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn multibyte_text_never_slices_inside_a_character() {
+        // Accents, CJK, astral emoji, NBSP, combining mark, mixed RTL, and
+        // whitespace runs of multi-byte spaces — at widths that force
+        // breaks everywhere.
+        let text = "héllo wörld\u{2003}\u{3000}日本語 😀👍🏽\n\u{00A0}e\u{0301} שלום-עולם مرحبا\n";
+        for style in [TextStyle::default(), demo_style(10.0)] {
+            for width in [0.0, 7.0, 40.0, 1000.0, f32::INFINITY] {
+                let mut p = paragraph(ParagraphStyle::default(), &[(text, style.clone())]);
+                p.layout(width);
+                assert!(p.line_count() >= 3, "two hard breaks → at least 3 lines");
+                assert_all_finite(&p);
+            }
+        }
+        // With the dataless font every char is one glyph: at unbounded
+        // width only whitespace at line ends is dropped.
+        let mut p = paragraph(ParagraphStyle::default(), &[(text, TextStyle::default())]);
+        p.layout(f32::INFINITY);
+        let glyphs: usize = p
+            .lines()
+            .iter()
+            .flat_map(|l| &l.fragments)
+            .map(|f| f.glyphs.len())
+            .sum();
+        assert_eq!(glyphs, text.chars().filter(|&c| c != '\n').count());
+    }
+
+    #[test]
+    fn max_intrinsic_width_is_the_unwrapped_width() {
+        // Regression: it returned the longest *wrapped* line.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA AA AA\nAAAA ", TextStyle::default())],
+        );
+        p.layout(20.0);
+        assert_eq!(p.line_count(), 4);
+        assert_eq!(p.longest_line(), 24.0); // "AAAA"
+        assert_eq!(p.max_intrinsic_width(), 48.0); // "AA AA AA"
+        // Unwrapped, the two agree.
+        p.layout(1000.0);
+        assert_eq!(p.longest_line(), 48.0);
+        assert_eq!(p.max_intrinsic_width(), 48.0);
+    }
+
+    #[test]
+    fn spans_differing_only_in_font_flags_are_not_merged() {
+        // Regression: `styles_eq` ignored embolden/edging/hinting/…, so
+        // the second span was drawn with the first span's font.
+        let plain = TextStyle::default();
+        let mut bold = plain.clone();
+        bold.font.set_embolden(true);
+        let mut aliased = plain.clone();
+        aliased.font.set_edging(crate::font::FontEdging::Alias);
+
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[
+                ("A", plain.clone()),
+                ("B", bold),
+                ("C", aliased),
+                ("D", plain),
+            ],
+        );
+        p.layout(1000.0);
+        let blob = p.to_text_blob().expect("blob");
+        assert_eq!(blob.runs().len(), 4);
+        assert!(!blob.runs()[0].font.is_embolden());
+        assert!(blob.runs()[1].font.is_embolden());
+        assert_eq!(blob.runs()[2].font.edging(), crate::font::FontEdging::Alias);
+
+        // Identical styles (same typeface Arc) still merge.
+        let style = TextStyle::default();
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("A", style.clone()), ("B", style)],
+        );
+        p.layout(1000.0);
+        assert_eq!(p.lines()[0].fragments.len(), 1);
+    }
+
+    #[test]
+    fn text_blob_bounds_cover_every_line() {
+        // Regression (GlyphRun::bounds ignored per-glyph y): a 3-line
+        // paragraph's blob bounds only covered a band around y = 0.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("A\nB\nC", TextStyle::default())],
+        );
+        p.layout(100.0);
+        let blob = p.to_text_blob().expect("blob");
+        let bounds = blob.bounds();
+        for line in p.lines() {
+            assert!(bounds.top <= line.baseline + line.ascent);
+            assert!(bounds.bottom >= line.baseline + line.descent);
+        }
+        assert!(bounds.bottom >= p.height());
+    }
+
+    // ------------------------------------------------------------------
+    // LineBreaker / Hyphenator
+    // ------------------------------------------------------------------
+
+    #[test]
     fn test_line_breaker() {
-        let breaker = LineBreaker::new("Hello world");
-        assert!(!breaker.breaks().is_empty());
+        assert_eq!(LineBreaker::new("Hello world").breaks(), &[6, 11]);
+        assert_eq!(LineBreaker::new("a-b c").breaks(), &[2, 4, 5]);
+        assert_eq!(LineBreaker::new("").breaks(), &[0]);
+        // Multi-byte: offsets are byte offsets on char boundaries.
+        let text = "é 日本";
+        let breaker = LineBreaker::new(text);
+        assert_eq!(breaker.breaks(), &[3, 9]);
+        assert!(breaker.breaks().iter().all(|&b| text.is_char_boundary(b)));
+        assert_eq!(breaker.find_break_before(5), 3);
+        assert_eq!(breaker.find_break_before(2), 0);
+    }
+
+    #[test]
+    fn line_breaker_does_not_duplicate_the_final_break() {
+        // Regression: a trailing hyphen pushed `text.len()` twice.
+        assert_eq!(LineBreaker::new("well-").breaks(), &[5]);
     }
 
     #[test]
     fn test_hyphenator() {
-        let hyphenator = Hyphenator::default();
-        let points = hyphenator.hyphenate("hyphenation");
-        // Should find some hyphenation points in a long word
-        assert!(!points.is_empty() || "hyphenation".len() < 5);
+        // min_prefix 2 / min_suffix 3. "hyphenation" (11 chars): breaks
+        // need a vowel/consonant change with >= 2 chars before and >= 3
+        // after.
+        let points = Hyphenator::default().hyphenate("hyphenation");
+        assert_eq!(points, vec![4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn hyphenator_honours_min_prefix_and_suffix_exactly() {
+        // Regression (off-by-one): a break after exactly `min_prefix`
+        // characters was rejected. "abide" → "ab-ide" is the only break
+        // with >= 2 before and >= 3 after.
+        assert_eq!(Hyphenator::new(2, 3).hyphenate("abide"), vec![2]);
+        // Never at the very end, even with min_suffix 0.
+        let points = Hyphenator::new(1, 0).hyphenate("abc");
+        assert!(points.iter().all(|&p| p < 3), "{points:?}");
+        // Too short for the constraints.
+        assert_eq!(Hyphenator::new(2, 3).hyphenate("abcd").len(), 0);
+    }
+
+    #[test]
+    fn hyphenator_handles_multibyte_and_huge_limits() {
+        let word = "naïveté";
+        let points = Hyphenator::new(1, 1).hyphenate(word);
+        assert_ne!(points.len(), 0);
+        assert!(points.iter().all(|&p| word.is_char_boundary(p)));
+        // Regression: `min_prefix + min_suffix` overflowed (debug panic).
+        assert_eq!(Hyphenator::new(usize::MAX, 1).hyphenate("hello").len(), 0);
+        assert_eq!(Hyphenator::new(1, usize::MAX).hyphenate("hello").len(), 0);
+        assert_eq!(Hyphenator::default().hyphenate("").len(), 0);
     }
 }

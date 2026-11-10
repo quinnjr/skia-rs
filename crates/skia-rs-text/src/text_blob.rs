@@ -48,8 +48,11 @@ impl GlyphRun {
     /// `top`/`bottom` metrics (Skia's `fTop`/`fBottom`, derived from the
     /// font's global bounding box), not the tighter ascent/descent — this
     /// matches `SkTextBlob`'s run bounds, which must contain every glyph's
-    /// ink. The horizontal extent spans every glyph position with the right
-    /// edge extended by the actual per-glyph advance from `hmtx`.
+    /// ink. Both are offset by each glyph's own `y` position, so runs with
+    /// per-glyph vertical placement (e.g. the multi-line runs emitted by
+    /// `Paragraph::to_text_blob`) are fully covered. The horizontal extent
+    /// spans every glyph position with the right edge extended by the
+    /// actual per-glyph advance from `hmtx`.
     #[must_use]
     pub fn bounds(&self) -> Rect {
         if self.positions.is_empty() {
@@ -57,21 +60,26 @@ impl GlyphRun {
         }
 
         let metrics = self.font.metrics();
-        let top = self.origin.y + metrics.top;
-        let bottom = self.origin.y + metrics.bottom;
 
         let mut left = self.origin.x + self.positions[0].x;
         let mut right = left;
+        let mut min_y = self.positions[0].y;
+        let mut max_y = min_y;
 
         for (i, pos) in self.positions.iter().enumerate() {
             let x = self.origin.x + pos.x;
             left = left.min(x);
+            min_y = min_y.min(pos.y);
+            max_y = max_y.max(pos.y);
             let advance = self
                 .glyphs
                 .get(i)
                 .map_or_else(|| self.font.size() * 0.5, |&g| self.font.glyph_advance(g));
             right = right.max(x + advance);
         }
+
+        let top = self.origin.y + min_y + metrics.top;
+        let bottom = self.origin.y + max_y + metrics.bottom;
 
         Rect::new(left, top, right, bottom)
     }
@@ -311,6 +319,27 @@ mod tests {
         let blob = builder.build().unwrap();
 
         assert_eq!(blob.runs().len(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "exact metric arithmetic")]
+    fn glyph_run_bounds_follow_per_glyph_y() {
+        // Regression: bounds ignored `positions[i].y`, so a run whose
+        // glyphs sit on baselines y=100 and y=300 reported a box around
+        // y=0 that contained none of them.
+        let font = Font::from_size(20.0);
+        let m = font.metrics();
+        let run = GlyphRun::new(
+            font,
+            vec![65, 66],
+            vec![Point::new(0.0, 100.0), Point::new(0.0, 300.0)],
+            Point::new(5.0, 7.0),
+        );
+        let b = run.bounds();
+        assert_eq!(b.top, 7.0 + 100.0 + m.top);
+        assert_eq!(b.bottom, 7.0 + 300.0 + m.bottom);
+        assert_eq!(b.left, 5.0);
+        assert_eq!(b.right, 5.0 + 10.0); // 0.5 * size advance
     }
 
     #[test]

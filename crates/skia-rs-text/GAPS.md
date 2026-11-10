@@ -33,18 +33,30 @@ pipelines). See per-gap `**Status:**` lines below.
   avoid a dependency cycle — `skia-rs-svg` depends on `skia-rs-canvas`
   and `skia-rs-text`.
 
+**Full-code-review status:** 2026-11-10 — bug-fix pass over the whole crate
+(no new features). Fixed: unbounded curve-flattening recursion on non-finite
+geometry (font sizes are now sanitised), intercept interval pairing,
+`GlyphRun::bounds` ignoring per-glyph y, bidi visual reordering in
+`Paragraph` (UAX #9 via `unicode-bidi`), strong-LTR/RTL and script detection
+in the shaper, non-finite layout widths, `ParagraphLayout` wrapping and
+baseline sign, font-collection face index (`Typeface::from_data_index`),
+typeface id collisions, style merging, trailing whitespace / trailing
+newline handling, `max_intrinsic_width` (plus new `longest_line`),
+`get_bounds` for .notdef, `Hyphenator` and `LineBreaker` edge cases.
+Still unimplemented: `ParagraphStyle::ellipsis`, `strut_enabled`,
+`height_override`, and `TextAlign::Justify`.
+
 ## Summary
 
 - Total public functions reviewed: ~140 (`pub fn` across font.rs, font_mgr.rs, paragraph.rs, shaper.rs, text_blob.rs, typeface.rs)
-- Total test functions: 19 baseline → **57 after Phase 6A**
-  - font.rs: 4
-  - typeface.rs: 3
-  - font_mgr.rs: 3 → 8 (+5 covering make_from_data/file and character coverage)
-  - shaper.rs: 2
-  - paragraph.rs: 4
-  - text_blob.rs: 3
-  - tests/glyph_outline.rs: 6 → 34 (+28 covering metrics, shaping, paragraph,
-    color fonts, and intercept bands)
+- Total test functions: 19 baseline → 57 after Phase 6A → **134 after the 2026-11-10 review**
+  - font.rs: 33
+  - typeface.rs: 8
+  - font_mgr.rs: 8
+  - shaper.rs: 6
+  - paragraph.rs: 22
+  - text_blob.rs: 4
+  - tests/glyph_outline.rs: 53
 - Total gaps found: 14
 - Critical gaps: 5 — all 5 resolved (C-5 with a documented partial scope for
   COLR v1 gradients).
@@ -53,6 +65,10 @@ pipelines). See per-gap `**Status:**` lines below.
 - Estimated complexity: **Medium** — the font data plumbing (ttf-parser cmap/hmtx/glyph outlines) from Phase 5 is in place; remaining gaps are paragraph/shaping integration and color glyph support.
 
 ## Files Reviewed
+
+Line counts are as of the original 2026-04-25 gap analysis; the files have
+grown substantially since (font.rs is ~2700 lines, paragraph.rs ~1500).
+
 - [x] lib.rs (27 lines)
 - [x] font.rs (655 lines)
 - [x] font_mgr.rs (293 lines)

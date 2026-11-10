@@ -115,7 +115,7 @@ struct ParsedTypeface {
 /// callers fall back to a bbox-derived estimate. ttf-parser does not
 /// surface this field, hence the manual offset read.
 #[inline]
-fn os2_avg_char_width(table: &[u8]) -> Option<i16> {
+const fn os2_avg_char_width(table: &[u8]) -> Option<i16> {
     if table.len() >= 4 {
         Some(i16::from_be_bytes([table[2], table[3]]))
     } else {
@@ -230,22 +230,34 @@ pub struct Typeface {
     units_per_em: u16,
     /// Number of glyphs.
     glyph_count: u16,
+    /// Index of this face within its font collection (0 for plain fonts).
+    face_index: u32,
     /// Cached parsed metadata (initialized on first access).
     parsed: OnceLock<Option<ParsedTypeface>>,
 }
 
+/// Process-wide source of typeface ids, shared by every constructor so
+/// [`Typeface::unique_id`] really is unique (mirrors `SkTypeface`'s
+/// `fUniqueID`). Ids start at 1.
+static NEXT_TYPEFACE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[inline]
+fn next_typeface_id() -> u32 {
+    NEXT_TYPEFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Typeface {
     /// Create a default typeface.
+    #[must_use]
     pub fn default_typeface() -> Self {
-        static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
         Self {
             family_name: "sans-serif".to_string(),
             style: FontStyle::NORMAL,
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_typeface_id(),
             data: None,
             units_per_em: 2048,
             glyph_count: 256,
+            face_index: 0,
             parsed: OnceLock::new(),
         }
     }
@@ -255,14 +267,34 @@ impl Typeface {
     /// The data is parsed with `ttf_parser` to extract real `units_per_em`,
     /// glyph count, family name, and style flags. Returns `None` if the data
     /// is not a valid OpenType/TrueType font (or collection, index 0).
+    #[must_use]
     pub fn from_data(data: Vec<u8>) -> Option<Self> {
-        static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        Self::from_data_index(data, 0)
+    }
 
+    /// Create a typeface from face `index` of the given font data.
+    ///
+    /// For a TrueType/OpenType collection (`.ttc`/`.otc`) `index` selects
+    /// the face; for a plain font file only index 0 exists. Returns `None`
+    /// when the data is not a valid font or `index` is out of range —
+    /// never a different face than the one asked for.
+    ///
+    /// Corresponds to the `ttcIndex` argument of Skia's
+    /// `SkFontMgr::makeFromData`.
+    #[must_use]
+    pub fn from_data_index(data: Vec<u8>, index: u32) -> Option<Self> {
         if data.len() < 12 {
             return None;
         }
 
-        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        // ttf-parser ignores the index for non-collection files, so range
+        // check it explicitly.
+        let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+        if index >= face_count {
+            return None;
+        }
+
+        let face = ttf_parser::Face::parse(&data, index).ok()?;
         let units_per_em = face.units_per_em();
         let glyph_count = face.number_of_glyphs();
 
@@ -291,10 +323,11 @@ impl Typeface {
                 width,
                 slant,
             },
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_typeface_id(),
             data: Some(Arc::new(data)),
             units_per_em,
             glyph_count,
+            face_index: index,
             parsed: OnceLock::new(),
         })
     }
@@ -315,6 +348,21 @@ impl Typeface {
     #[inline]
     pub const fn unique_id(&self) -> u32 {
         self.id
+    }
+
+    /// Get the index of this face within its font collection.
+    ///
+    /// Always 0 for typefaces loaded from a plain (non-collection) font
+    /// file and for the dataless default typeface.
+    #[inline]
+    pub const fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
+    /// Parse the backing font data as a `ttf_parser::Face` for this
+    /// typeface's collection index. `None` for dataless typefaces.
+    pub(crate) fn face(&self) -> Option<ttf_parser::Face<'_>> {
+        ttf_parser::Face::parse(self.font_data()?, self.face_index).ok()
     }
 
     /// Get units per EM.
@@ -356,8 +404,7 @@ impl Typeface {
     fn parsed(&self) -> Option<&ParsedTypeface> {
         self.parsed
             .get_or_init(|| {
-                let data = self.font_data()?;
-                let face = ttf_parser::Face::parse(data, 0).ok()?;
+                let face = self.face()?;
                 let (underline_position, underline_thickness) = face
                     .underline_metrics()
                     .map_or((None, None), |lm| (Some(lm.position), Some(lm.thickness)));
@@ -399,10 +446,8 @@ impl Typeface {
     /// Falls back to returning the character code for ASCII when no font
     /// data is available (the default typeface has no backing font).
     pub fn char_to_glyph(&self, c: char) -> u16 {
-        if let Some(data) = self.font_data() {
-            if let Ok(face) = ttf_parser::Face::parse(data, 0) {
-                return face.glyph_index(c).map_or(0, |g| g.0);
-            }
+        if let Some(face) = self.face() {
+            return face.glyph_index(c).map_or(0, |g| g.0);
         }
         // Fallback for the dataless default typeface — just use the codepoint
         // for ASCII so existing non-data tests continue to produce non-zero
@@ -472,6 +517,32 @@ mod tests {
         assert_eq!(tf.family_name(), "sans-serif");
         assert!(!tf.is_bold());
         assert!(!tf.is_italic());
+    }
+
+    #[test]
+    fn unique_ids_do_not_collide_across_constructors() {
+        // Regression: `default_typeface` and `from_data` used separate
+        // counters that both started at 1, so their ids collided.
+        const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+        let ids = [
+            Typeface::default_typeface().unique_id(),
+            Typeface::from_data(DEMO_TTF.to_vec()).unwrap().unique_id(),
+            Typeface::default_typeface().unique_id(),
+            Typeface::from_data(DEMO_TTF.to_vec()).unwrap().unique_id(),
+        ];
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                assert_ne!(a, b, "typeface ids must be unique: {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_data_index_rejects_out_of_range_index_for_plain_font() {
+        const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+        let tf = Typeface::from_data_index(DEMO_TTF.to_vec(), 0).expect("index 0");
+        assert_eq!(tf.face_index(), 0);
+        assert!(Typeface::from_data_index(DEMO_TTF.to_vec(), 1).is_none());
     }
 
     #[test]

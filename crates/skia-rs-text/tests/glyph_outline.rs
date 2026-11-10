@@ -8,7 +8,8 @@
 //! single glyph for 'A' (glyph id 1).
 
 use skia_rs_text::{
-    Font, ParagraphBuilder, ParagraphStyle, Shaper, TextAlign, TextStyle, Typeface,
+    DefaultFontMgr, Font, FontMgr, ParagraphBuilder, ParagraphLayout, ParagraphStyle, Shaper,
+    TextAlign, TextStyle, Typeface,
 };
 use std::sync::Arc;
 
@@ -17,6 +18,94 @@ const DEMO_TTF: &[u8] = include_bytes!("fixtures/demo.ttf");
 fn demo_font(size: f32) -> Font {
     let tf = Typeface::from_data(DEMO_TTF.to_vec()).expect("parse demo.ttf");
     Font::new(Arc::new(tf), size)
+}
+
+/// Build a TrueType collection out of copies of demo.ttf, one face per
+/// entry of `upems`, each with `head.unitsPerEm` patched to that value so
+/// the faces are distinguishable.
+fn demo_ttc(upems: &[u16]) -> Vec<u8> {
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let count = u32::try_from(upems.len()).unwrap();
+    let header_len = 12 + 4 * upems.len();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ttcf");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+    for i in 0..upems.len() {
+        let offset = u32::try_from(header_len + i * DEMO_TTF.len()).unwrap();
+        out.extend_from_slice(&offset.to_be_bytes());
+    }
+
+    for (i, upem) in upems.iter().enumerate() {
+        let base = u32::try_from(header_len + i * DEMO_TTF.len()).unwrap();
+        let mut face = DEMO_TTF.to_vec();
+        let num_tables = usize::from(u16::from_be_bytes([face[4], face[5]]));
+        for t in 0..num_tables {
+            let record = 12 + t * 16;
+            let table_offset = be32(&face, record + 8);
+            if &face[record..record + 4] == b"head" {
+                let at = usize::try_from(table_offset).unwrap() + 18;
+                face[at..at + 2].copy_from_slice(&upem.to_be_bytes());
+            }
+            // Table offsets are relative to the start of the file.
+            face[record + 8..record + 12].copy_from_slice(&(table_offset + base).to_be_bytes());
+        }
+        out.extend_from_slice(&face);
+    }
+    out
+}
+
+#[test]
+fn make_from_data_selects_the_requested_collection_face() {
+    // Regression: the collection index was ignored everywhere (face 0 was
+    // hardcoded), so `make_from_data(ttc, 2)` silently returned face 0.
+    let ttc = demo_ttc(&[1000, 2000, 500]);
+    let mgr = DefaultFontMgr::new();
+
+    let upem_of = |index: i32| mgr.make_from_data(&ttc, index).map(|tf| tf.units_per_em());
+    assert_eq!(upem_of(0), Some(1000));
+    assert_eq!(upem_of(1), Some(2000));
+    assert_eq!(upem_of(2), Some(500));
+    assert_eq!(upem_of(3), None, "out of range");
+    assert_eq!(upem_of(-1), None, "negative index");
+
+    let face2 = mgr.make_from_data(&ttc, 2).unwrap();
+    assert_eq!(face2.face_index(), 2);
+    assert_eq!(face2.raw_metrics().unwrap().units_per_em, 500);
+    assert_eq!(face2.char_to_glyph('A'), 1);
+
+    // Typeface::from_data keeps meaning "face 0".
+    assert_eq!(Typeface::from_data(ttc).unwrap().units_per_em(), 1000);
+}
+
+#[test]
+fn collection_face_index_reaches_metrics_outlines_and_shaping() {
+    // Every consumer must parse the *selected* face: with upem 500 instead
+    // of 1000, the same design-unit values come out twice as large.
+    let ttc = demo_ttc(&[1000, 2000, 500]);
+    let face0 = Font::new(
+        Arc::new(Typeface::from_data_index(ttc.clone(), 0).unwrap()),
+        100.0,
+    );
+    let face2 = Font::new(Arc::new(Typeface::from_data_index(ttc, 2).unwrap()), 100.0);
+
+    let twice = |a: f32, b: f32| 2.0f32.mul_add(-a, b).abs() < 1e-3;
+    assert!(twice(face0.glyph_advance(1), face2.glyph_advance(1)));
+    assert!(twice(face0.metrics().ascent, face2.metrics().ascent));
+    assert!(twice(
+        face0.glyph_bounds(1).width(),
+        face2.glyph_bounds(1).width()
+    ));
+    assert!(twice(
+        face0.glyph_path(1).unwrap().bounds().width(),
+        face2.glyph_path(1).unwrap().bounds().width()
+    ));
+
+    // rustybuzz must be handed the same face index.
+    let shaper = Shaper::new();
+    let adv = |font: &Font| shaper.shape_auto("A", font).unwrap()[0].glyphs[0].x_advance;
+    assert!(twice(adv(&face0), adv(&face2)));
 }
 
 #[test]
@@ -244,6 +333,23 @@ fn get_bounds_uses_real_glyph_bbox() {
 }
 
 #[test]
+fn get_bounds_reports_the_notdef_tofu_box() {
+    // Regression: `get_bounds` returned a zero rect for unmapped
+    // characters although `glyph_bounds(0)` (and the drawn glyph) is the
+    // real tofu box.
+    let font = demo_font(100.0);
+    let bounds = font.get_bounds("AB");
+    let tofu = font.glyph_bounds(0);
+    assert!(!tofu.is_empty(), "tofu box must be non-empty");
+    let advance_a = font.glyph_advance(1);
+    let b = bounds[1];
+    assert!((b.left - (advance_a + tofu.left)).abs() < 1e-3);
+    assert!((b.right - (advance_a + tofu.right)).abs() < 1e-3);
+    assert!((b.top - tofu.top).abs() < 1e-3);
+    assert!((b.bottom - tofu.bottom).abs() < 1e-3);
+}
+
+#[test]
 fn glyph_bounds_returns_real_outline_box() {
     let font = demo_font(100.0);
     let bbox = font.glyph_bounds(1);
@@ -379,22 +485,32 @@ fn paragraph_height_reflects_real_font_metrics() {
 #[test]
 fn paragraph_wraps_at_word_boundaries() {
     // Gap T-3: verify word-wrap happens at whitespace (not mid-word).
+    let font = demo_font(50.0);
+    let word_width = 2.0 * font.glyph_advance(1);
     let style = ParagraphStyle::default();
     let mut builder = ParagraphBuilder::new(style);
     builder.push_style(&demo_text_style(50.0));
-    // With size=50, each 'A' advances ~27px. Five words separated by
-    // spaces on a narrow width force multiple lines.
     builder.add_text("AA AA AA AA AA AA");
     let mut paragraph = builder.build();
-    // Narrow enough to force several breaks but wide enough to hold a
-    // single "AA" group (≈54px).
-    paragraph.layout(80.0);
+    // Exactly one "AA" fits; "AA AA" does not.
+    paragraph.layout(word_width + 1.0);
 
-    assert!(
-        paragraph.line_count() > 1,
-        "narrow paragraph must wrap into multiple lines, got {}",
-        paragraph.line_count()
-    );
+    assert_eq!(paragraph.line_count(), 6, "one word per line");
+    for line in paragraph.lines() {
+        // Each line is exactly the two 'A' glyphs (gid 1): never a split
+        // word, never a leading/trailing space glyph (gid 0).
+        let glyphs: Vec<u16> = line
+            .fragments
+            .iter()
+            .flat_map(|f| f.glyphs.iter().copied())
+            .collect();
+        assert_eq!(glyphs, vec![1, 1]);
+        assert!((line.width - word_width).abs() < 1e-3);
+    }
+    assert!((paragraph.longest_line() - word_width).abs() < 1e-3);
+    // Unwrapped: 6 words + 5 spaces (space → .notdef advance).
+    let unwrapped = 6.0f32.mul_add(word_width, 5.0 * font.glyph_advance(0));
+    assert!((paragraph.max_intrinsic_width() - unwrapped).abs() < 1e-2);
 }
 
 #[test]
@@ -598,32 +714,81 @@ fn glyph_svg_returns_none_without_svg_table() {
 
 #[test]
 fn glyph_intercepts_band_spans_whole_glyph() {
-    // Gap N-5: intercepts must come from the real outline, not the
-    // bounding box.
-    //
-    // Place a single glyph at origin and ask for intercepts across a
-    // band that covers the glyph's vertical extent. We should get back
-    // an even number of values forming enter/exit pairs that span the
-    // glyph's width — not the single [pos.x, pos.x+width] bounding-box
-    // pair that the old placeholder returned.
+    // Gap N-5: intercepts must come from the real outline. With a band
+    // covering the whole glyph, the outline occupies one contiguous x
+    // range: exactly one enter/exit pair equal to the outline's extent.
     use skia_rs_core::Point;
     let font = demo_font(100.0);
-    let positions = vec![Point::new(0.0, 0.0)];
-    // Band covers the full glyph: from top=-100 to bottom=10 (screen y,
-    // glyph-A spans roughly [-65.6, 0]).
-    let xs = font.glyph_intercepts(&[1u16], &positions, -100.0, 10.0);
+    let outline = font.glyph_path(1).unwrap().bounds();
+    let xs = font.glyph_intercepts(&[1u16], &[Point::new(0.0, 0.0)], -100.0, 10.0);
+    assert_eq!(xs.len(), 2, "one enter/exit pair, got {xs:?}");
+    assert!((xs[0] - outline.left).abs() < 0.01, "{xs:?} vs {outline:?}");
     assert!(
-        xs.len() >= 2,
-        "expected at least one enter/exit pair, got {xs:?}"
+        (xs[1] - outline.right).abs() < 0.01,
+        "{xs:?} vs {outline:?}"
     );
-    // Enter/exit pairs must be sorted.
-    for w in xs.windows(2) {
-        assert!(w[0] <= w[1], "intercepts not sorted: {xs:?}");
+
+    // The glyph position offsets the result.
+    let shifted = font.glyph_intercepts(&[1u16], &[Point::new(40.0, 3.0)], -100.0, 10.0);
+    assert!((shifted[0] - (xs[0] + 40.0)).abs() < 0.01);
+    assert!((shifted[1] - (xs[1] + 40.0)).abs() < 0.01);
+}
+
+#[test]
+fn glyph_intercepts_merge_overlapping_glyphs_into_one_pair() {
+    // Regression: endpoints of different glyphs were sorted as a flat
+    // list, so two overlapping glyph intervals [a,b] and [a+5,b+5] came
+    // back as [a,a+5] and [b,b+5] — a bogus hole in the middle.
+    use skia_rs_core::Point;
+    let font = demo_font(100.0);
+    let outline = font.glyph_path(1).unwrap().bounds();
+    let positions = [Point::new(0.0, 0.0), Point::new(5.0, 0.0)];
+    let xs = font.glyph_intercepts(&[1u16, 1], &positions, -100.0, 10.0);
+    assert_eq!(xs.len(), 2, "overlapping glyphs form one interval: {xs:?}");
+    assert!((xs[0] - outline.left).abs() < 0.01);
+    assert!((xs[1] - (outline.right + 5.0)).abs() < 0.01);
+
+    // Far apart, they stay two disjoint, ordered pairs.
+    let positions = [Point::new(500.0, 0.0), Point::new(0.0, 0.0)];
+    let xs = font.glyph_intercepts(&[1u16, 1], &positions, -100.0, 10.0);
+    assert_eq!(xs.len(), 4);
+    assert!(xs.windows(2).all(|w| w[0] <= w[1]), "sorted: {xs:?}");
+    assert!((xs[2] - (outline.left + 500.0)).abs() < 0.01);
+}
+
+#[test]
+fn glyph_intercepts_survive_non_finite_inputs() {
+    // Regression: non-finite geometry sent the curve flattener into
+    // unbounded recursion (stack overflow). Sizes are sanitised and the
+    // band/positions are checked, so all of these return quietly.
+    use skia_rs_core::Point;
+    let origin = [Point::new(0.0, 0.0)];
+    for size in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1.0e30] {
+        let font = demo_font(size);
+        for gid in [0u16, 1] {
+            let xs = font.glyph_intercepts(&[gid], &origin, -1.0e30, 1.0e30);
+            assert!(xs.iter().all(|x| x.is_finite()), "size {size}: {xs:?}");
+            assert_eq!(xs.len() % 2, 0);
+        }
     }
-    // The overall span should approximate the glyph's width.
-    let first = *xs.first().unwrap();
-    let last = *xs.last().unwrap();
-    assert!(last - first > 10.0, "span {} too narrow", last - first);
+    let font = demo_font(100.0);
+    assert_eq!(
+        font.glyph_intercepts(&[1], &origin, f32::NAN, 10.0).len(),
+        0
+    );
+    assert_eq!(
+        font.glyph_intercepts(&[1], &origin, -10.0, f32::INFINITY),
+        Vec::<f32>::new()
+    );
+    let bad = [Point::new(f32::NAN, 0.0)];
+    assert_eq!(font.glyph_intercepts(&[1], &bad, -100.0, 10.0).len(), 0);
+    let bad = [Point::new(0.0, f32::INFINITY)];
+    assert_eq!(font.glyph_intercepts(&[1], &bad, -100.0, 10.0).len(), 0);
+
+    let mut skewed = demo_font(100.0);
+    skewed.set_skew_x(f32::NAN).set_scale_x(f32::INFINITY);
+    let xs = skewed.glyph_intercepts(&[1], &origin, -100.0, 10.0);
+    assert_eq!(xs.len(), 2);
 }
 
 #[test]
@@ -643,20 +808,18 @@ fn glyph_intercepts_empty_for_band_above_glyph() {
 }
 
 #[test]
+#[allow(clippy::float_cmp, reason = "exact fallback-box arithmetic")]
 fn glyph_intercepts_fallback_for_dataless_typeface() {
-    // When the typeface has no outline data we fall back to bbox
-    // intercepts so the function still returns *something* rather than
-    // a silent empty result.
+    // With no outline data the glyph's fallback box (advance × line
+    // height: x 0..10, y -16..4 at size 20) stands in for the outline.
     use skia_rs_core::Point;
     let font = Font::from_size(20.0);
-    // Synthesise a glyph id; dataless typeface will fail to load an
-    // outline but glyph_bounds falls back to an advance×metric box.
-    let positions = vec![Point::new(0.0, 0.0)];
-    // glyph_intercepts on a dataless typeface returns no intercepts
-    // because glyph_bounds for glyph != 0 falls back to advance×height
-    // box (which is empty when the typeface has no data). This test
-    // pins the documented fallback behaviour.
-    let _ = font.glyph_intercepts(&[42u16], &positions, -10.0, 10.0);
+    let positions = vec![Point::new(3.0, 0.0)];
+    let xs = font.glyph_intercepts(&[42u16], &positions, -10.0, 10.0);
+    assert_eq!(xs, vec![3.0, 13.0]);
+    // A band that misses the box yields nothing.
+    let xs = font.glyph_intercepts(&[42u16], &positions, 100.0, 110.0);
+    assert!(xs.is_empty(), "{xs:?}");
 }
 
 #[test]
@@ -765,7 +928,7 @@ fn notdef_glyph_has_real_advance_bounds_and_outline() {
         font.glyph_path(0).is_some(),
         "notdef must yield its tofu-box outline"
     );
-    assert!(!font.glyph_bounds(0).is_empty());
+    assert!(!font.glyph_bounds(0).is_empty(), "notdef bounds");
 }
 
 #[test]
@@ -916,4 +1079,99 @@ fn paragraph_empty_line_uses_paragraph_style_height() {
         empty_height > 100.0,
         "empty line height {empty_height} must reflect the size-100 style"
     );
+}
+
+// =============================================================================
+// ParagraphLayout (shaper.rs)
+// =============================================================================
+
+#[test]
+fn paragraph_layout_wraps_and_has_positive_baseline() {
+    // Regression: `Shaper::shape` returns one run, so the old "run does
+    // not fit" loop could never wrap — everything landed on one line wider
+    // than `max_width` — and `baseline` was the (negative) ascent.
+    let font = demo_font(50.0);
+    let word_width = 2.0 * font.glyph_advance(1);
+    let text = "AA AA AA\nAA";
+    let layout = ParagraphLayout::layout(text, &font, word_width + 1.0, &Shaper::new())
+        .expect("demo font shapes");
+
+    assert_eq!(layout.lines.len(), 4);
+    for line in &layout.lines {
+        assert_eq!(line.runs.len(), 1, "one word, no whitespace runs");
+        assert!((line.width - word_width).abs() < 1e-3);
+        assert!(line.width <= word_width + 1.0);
+        assert!((line.baseline - -font.ascent()).abs() < 1e-3);
+        assert!(line.baseline > 0.0);
+    }
+    // Runs and clusters carry byte offsets into the original text.
+    let spans: Vec<(usize, usize)> = layout
+        .lines
+        .iter()
+        .map(|l| (l.runs[0].start, l.runs[0].end))
+        .collect();
+    assert_eq!(spans, vec![(0, 2), (3, 5), (6, 8), (9, 11)]);
+    assert_eq!(layout.lines[1].runs[0].glyphs[0].cluster, 3);
+    assert!((layout.width - word_width).abs() < 1e-3);
+    assert!(4.0f32.mul_add(-font.spacing(), layout.height).abs() < 1e-3);
+}
+
+#[test]
+fn paragraph_layout_edge_cases() {
+    let font = demo_font(50.0);
+    let shaper = Shaper::new();
+
+    // Wide enough: a single line holding words and the spaces between.
+    let wide = ParagraphLayout::layout("AA AA", &font, 10_000.0, &shaper).unwrap();
+    assert_eq!(wide.lines.len(), 1);
+    assert_eq!(wide.lines[0].runs.len(), 3);
+
+    // Non-finite and zero widths, multi-byte text: no panic, finite sizes.
+    for width in [f32::INFINITY, f32::NAN, 0.0, -1.0] {
+        let l = ParagraphLayout::layout("é 日本語\n😀 שלום", &font, width, &shaper).unwrap();
+        assert!(l.lines.len() >= 2, "hard break at width {width}");
+        assert!(l.width.is_finite() && l.height.is_finite());
+    }
+
+    // Trailing newline → trailing empty line; empty text → one empty line.
+    let l = ParagraphLayout::layout("A\n", &font, 100.0, &shaper).unwrap();
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(l.lines[1].runs.len(), 0);
+    let l = ParagraphLayout::layout("", &font, 100.0, &shaper).unwrap();
+    assert_eq!(l.lines.len(), 1);
+
+    // Dataless typeface cannot be shaped.
+    assert!(ParagraphLayout::layout("A", &Font::from_size(12.0), 100.0, &shaper).is_none());
+    assert!(ParagraphLayout::layout("", &Font::from_size(12.0), 100.0, &shaper).is_none());
+}
+
+// =============================================================================
+// Degenerate sizes
+// =============================================================================
+
+#[test]
+fn degenerate_font_sizes_produce_finite_results() {
+    use skia_rs_core::Point;
+    use skia_rs_text::TextBlob;
+    for size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
+        let font = demo_font(size);
+        assert!(font.size().abs() < f32::EPSILON, "size {size} clamps to 0");
+        assert!(font.measure_text("AAA").abs() < f32::EPSILON);
+        assert!(font.metrics().line_height().abs() < f32::EPSILON);
+        assert!(font.glyph_bounds(1).is_finite());
+        let path_bounds = font.glyph_path(1).unwrap().bounds();
+        assert!(path_bounds.is_finite());
+        assert!(
+            TextBlob::from_text("AA", &font, Point::zero())
+                .bounds()
+                .is_finite()
+        );
+        let runs = Shaper::new().shape_auto("AA", &font).unwrap();
+        assert!(
+            runs[0]
+                .glyphs
+                .iter()
+                .all(|g| g.x_advance.abs() < f32::EPSILON)
+        );
+    }
 }
