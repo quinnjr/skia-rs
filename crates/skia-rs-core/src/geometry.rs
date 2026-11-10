@@ -81,18 +81,18 @@ impl IPoint {
     #[must_use]
     pub const fn negate(&self) -> Self {
         Self {
-            x: -self.x,
-            y: -self.y,
+            x: self.x.wrapping_neg(),
+            y: self.y.wrapping_neg(),
         }
     }
 
-    /// Offsets the point by (dx, dy).
+    /// Offsets the point by (dx, dy), saturating at the `i32` limits.
     #[inline]
     #[must_use]
     pub const fn offset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            x: self.x + dx,
-            y: self.y + dy,
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
         }
     }
 }
@@ -586,14 +586,16 @@ impl IRect {
     #[inline]
     #[must_use]
     pub const fn width(&self) -> i32 {
-        self.right - self.left
+        // Wrapping, like Skia's `Sk32_can_overflow_sub`: a rect whose span
+        // exceeds `i32` reports as empty via `is_empty`.
+        self.right.wrapping_sub(self.left)
     }
 
     /// Returns the height.
     #[inline]
     #[must_use]
     pub const fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.wrapping_sub(self.top)
     }
 
     /// Returns the size.
@@ -610,7 +612,12 @@ impl IRect {
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.left >= self.right || self.top >= self.bottom
+        // Matches `SkIRect::isEmpty`: also empty when the width or height
+        // does not fit in an `i32`, so `width()`/`height()` are always
+        // positive for a non-empty rect.
+        let w = self.right as i64 - self.left as i64;
+        let h = self.bottom as i64 - self.top as i64;
+        w <= 0 || h <= 0 || w > i32::MAX as i64 || h > i32::MAX as i64
     }
 
     /// Returns true if the point is inside the rectangle.
@@ -659,15 +666,15 @@ impl IRect {
         }
     }
 
-    /// Offsets the rectangle by (dx, dy).
+    /// Offsets the rectangle by (dx, dy), saturating at the `i32` limits.
     #[inline]
     #[must_use]
     pub const fn offset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            left: self.left + dx,
-            top: self.top + dy,
-            right: self.right + dx,
-            bottom: self.bottom + dy,
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            right: self.right.saturating_add(dx),
+            bottom: self.bottom.saturating_add(dy),
         }
     }
 
@@ -683,15 +690,16 @@ impl IRect {
         )
     }
 
-    /// Insets the rectangle by (dx, dy) on each side.
+    /// Insets the rectangle by (dx, dy) on each side, saturating at the
+    /// `i32` limits.
     #[inline]
     #[must_use]
     pub const fn inset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            left: self.left + dx,
-            top: self.top + dy,
-            right: self.right - dx,
-            bottom: self.bottom - dy,
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            right: self.right.saturating_sub(dx),
+            bottom: self.bottom.saturating_sub(dy),
         }
     }
 }
@@ -803,10 +811,10 @@ impl Rect {
     /// Returns the center point.
     #[inline]
     #[must_use]
-    pub fn center(&self) -> Point {
+    pub const fn center(&self) -> Point {
         Point {
-            x: (self.left + self.right) * 0.5,
-            y: (self.top + self.bottom) * 0.5,
+            x: f32::midpoint(self.left, self.right),
+            y: f32::midpoint(self.top, self.bottom),
         }
     }
 
@@ -1452,6 +1460,35 @@ impl Matrix {
         const THRESHOLD: f64 = NEARLY_ZERO * NEARLY_ZERO * NEARLY_ZERO;
         let m = &self.values;
 
+        // Skia's `invertNonIdentity` inverts scale+translate matrices directly
+        // and only fails when a scale is zero (or the result is non-finite);
+        // the determinant tolerance below does not apply to them.
+        if self.is_scale_translate() {
+            let (sx, sy) = (m[Self::SCALE_X], m[Self::SCALE_Y]);
+            if sx == 0.0 || sy == 0.0 {
+                return None;
+            }
+            let (inv_x, inv_y) = (1.0 / sx, 1.0 / sy);
+            let inv = Self {
+                values: [
+                    inv_x,
+                    0.0,
+                    -m[Self::TRANS_X] * inv_x,
+                    0.0,
+                    inv_y,
+                    -m[Self::TRANS_Y] * inv_y,
+                    0.0,
+                    0.0,
+                    1.0,
+                ],
+            };
+            return if inv.values.iter().all(|v| v.is_finite()) {
+                Some(inv)
+            } else {
+                None
+            };
+        }
+
         // Compute the determinant in f64 to match Skia's precision.
         let det = f64::from(m[0])
             * (f64::from(m[4]) * f64::from(m[8]) - f64::from(m[5]) * f64::from(m[7]))
@@ -1637,10 +1674,11 @@ mod tests {
         let inv = small.invert().expect("det 1e-6 is above Skia's threshold");
         assert!((inv.values[0] - 1000.0).abs() < 1.0);
 
-        // A determinant below the cubed nearly-zero constant is singular.
+        // A determinant below the cubed nearly-zero constant is singular for
+        // a general (skewed) matrix.
         let singular = Matrix {
             values: [
-                1e-5, 0.0, 0.0, 0.0, 1e-7, 0.0, // det = 1e-12 < 1.45e-11
+                1e-5, 1e-9, 0.0, 1e-9, 1e-7, 0.0, // det ≈ 1e-12 < 1.45e-11
                 0.0, 0.0, 1.0,
             ],
         };
@@ -1648,6 +1686,37 @@ mod tests {
             singular.invert().is_none(),
             "det 1e-12 is below Skia's (1/4096)^3 threshold"
         );
+
+        // Skia inverts scale+translate matrices directly, bypassing the
+        // determinant tolerance: only a zero scale is singular.
+        let tiny_scale = Matrix {
+            values: [1e-6, 0.0, 3.0, 0.0, 1e-6, -2.0, 0.0, 0.0, 1.0],
+        };
+        let inv = tiny_scale
+            .invert()
+            .expect("scale+translate inverts unless a scale is zero");
+        assert!((inv.values[0] - 1e6).abs() < 1.0);
+        assert!((inv.values[2] + 3e6).abs() < 10.0);
+        assert!((inv.values[5] - 2e6).abs() < 10.0);
+        let zero_scale = Matrix {
+            values: [0.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        };
+        assert!(zero_scale.invert().is_none());
+    }
+
+    #[test]
+    fn test_irect_huge_span_is_empty_and_does_not_overflow() {
+        // Span exceeds i32: width wraps, and the rect reports empty (SkIRect::isEmpty).
+        let r = IRect::new(-2_147_483_520, 0, 2_147_483_520, 10);
+        assert!(r.is_empty());
+        let _ = r.width();
+        // Offsets and insets saturate instead of overflowing.
+        let o = IRect::new(0, 0, 10, 10).offset(i32::MAX, i32::MAX);
+        assert_eq!(o.right, i32::MAX);
+        let i = IRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX).inset(-1, -1);
+        assert_eq!(i.left, i32::MIN);
+        assert_eq!(IPoint::new(i32::MIN, 1).negate(), IPoint::new(i32::MIN, -1));
+        assert_eq!(IPoint::new(i32::MAX, 0).offset(1, 0).x, i32::MAX);
 
         // Well above threshold - should invert successfully.
         let invertible = Matrix {

@@ -154,8 +154,10 @@ impl Region {
     /// Returns true if the rectangle is completely contained in the region.
     #[must_use]
     pub fn contains_rect(&self, rect: &IRect) -> bool {
+        // Matches `SkRegion::contains(const SkIRect&)`: an empty rect is
+        // never contained.
         if rect.is_empty() {
-            return true;
+            return false;
         }
         if self.is_empty() {
             return false;
@@ -275,6 +277,9 @@ impl Region {
         for rect in &mut self.rects {
             *rect = rect.offset(dx, dy);
         }
+        // `offset` saturates, so rects pushed against the `i32` limits can
+        // collapse; drop them to keep the "no empty rects" invariant.
+        self.rects.retain(|r| !r.is_empty());
     }
 
     /// Returns a translated copy of this region.
@@ -802,5 +807,20 @@ mod tests {
         assert!(region.is_rect(), "intersection should be a single rect");
         assert_eq!(region.rect_count(), 1);
         assert_eq!(region.bounds(), IRect::new(0, 0, 10, 20));
+    }
+
+    #[test]
+    fn test_contains_rect_empty_is_false() {
+        assert!(!Region::new().contains_rect(&IRect::empty()));
+        let region = Region::from_rect(IRect::new(0, 0, 10, 10));
+        assert!(!region.contains_rect(&IRect::empty()));
+        assert!(region.contains_rect(&IRect::new(1, 1, 5, 5)));
+    }
+
+    #[test]
+    fn test_translate_saturates_and_drops_collapsed_rects() {
+        let mut region = Region::from_rect(IRect::new(0, 0, 10, 10));
+        region.translate(i32::MAX, 0);
+        assert!(region.is_empty());
     }
 }

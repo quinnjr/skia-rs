@@ -222,13 +222,21 @@ impl ImageInfo {
     #[must_use]
     #[expect(
         clippy::cast_sign_loss,
-        reason = "ImageInfo width is validated non-negative in ImageInfo::new; const fn cannot use TryFrom"
+        reason = "width is checked > 0 above, so the cast is non-negative; const fn cannot use TryFrom"
     )]
     pub const fn min_row_bytes(&self) -> usize {
-        self.width() as usize * self.bytes_per_pixel()
+        // `dimensions` is a public field, so do not trust it to be
+        // non-negative; saturate rather than overflow on huge widths.
+        if self.width() <= 0 {
+            return 0;
+        }
+        (self.width() as usize).saturating_mul(self.bytes_per_pixel())
     }
 
     /// Computes the byte size for the given row bytes.
+    ///
+    /// Saturates to `usize::MAX` when the size does not fit in `usize`,
+    /// matching `SkImageInfo::computeByteSize`'s overflow sentinel.
     #[inline]
     #[must_use]
     #[expect(
@@ -241,8 +249,36 @@ impl ImageInfo {
         }
         // Last row doesn't need full row_bytes, just the actual pixels
         let last_row = self.min_row_bytes();
-        let other_rows = row_bytes * (self.height() as usize - 1);
-        other_rows + last_row
+        let other_rows = row_bytes.saturating_mul(self.height() as usize - 1);
+        other_rows.saturating_add(last_row)
+    }
+
+    /// Computes the byte size for `row_bytes`, rejecting sizes that overflow
+    /// or exceed the maximum allocation size (`isize::MAX`).
+    fn checked_byte_size(&self, row_bytes: usize) -> Result<usize, PixelError> {
+        let size = self.compute_byte_size(row_bytes);
+        if isize::try_from(size).is_err() {
+            return Err(PixelError::InvalidDimensions {
+                width: self.width(),
+                height: self.height(),
+            });
+        }
+        Ok(size)
+    }
+
+    /// Allocates a zeroed pixel buffer for `row_bytes`, reporting an
+    /// oversized or failed allocation as an error instead of aborting.
+    fn try_alloc_pixels(&self, row_bytes: usize) -> Result<Vec<u8>, PixelError> {
+        let size = self.checked_byte_size(row_bytes)?;
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(size).is_err() {
+            return Err(PixelError::InvalidDimensions {
+                width: self.width(),
+                height: self.height(),
+            });
+        }
+        pixels.resize(size, 0u8);
+        Ok(pixels)
     }
 
     /// Returns the byte size using minimum row bytes.
@@ -430,9 +466,9 @@ impl<'a> Pixmap<'a> {
         if y < 0 || y >= self.height() {
             return None;
         }
-        let offset = usize::try_from(y).unwrap_or(0) * self.row_bytes;
-        let end = offset + self.info.min_row_bytes();
-        Some(&self.pixels[offset..end])
+        let offset = usize::try_from(y).ok()?.checked_mul(self.row_bytes)?;
+        let end = offset.checked_add(self.info.min_row_bytes())?;
+        self.pixels.get(offset..end)
     }
 
     /// Returns the address of a specific pixel.
@@ -481,12 +517,11 @@ impl Bitmap {
     ///
     /// # Errors
     ///
-    /// Currently always succeeds, but returns [`Result`] for forward
-    /// compatibility with allocation-failure reporting.
+    /// Returns [`PixelError::InvalidDimensions`] if the pixel storage size
+    /// overflows or the allocation fails.
     pub fn allocate(info: ImageInfo) -> Result<Self, PixelError> {
         let row_bytes = info.min_row_bytes();
-        let size = info.compute_byte_size(row_bytes);
-        let pixels = vec![0u8; size];
+        let pixels = info.try_alloc_pixels(row_bytes)?;
 
         Ok(Self {
             info,
@@ -500,11 +535,11 @@ impl Bitmap {
     /// # Errors
     ///
     /// Returns [`PixelError::RowBytesTooSmall`] if `row_bytes` is too small for
-    /// the image width.
+    /// the image width, or [`PixelError::InvalidDimensions`] if the pixel
+    /// storage size overflows or the allocation fails.
     pub fn allocate_with_row_bytes(info: ImageInfo, row_bytes: usize) -> Result<Self, PixelError> {
         info.validate_row_bytes(row_bytes)?;
-        let size = info.compute_byte_size(row_bytes);
-        let pixels = vec![0u8; size];
+        let pixels = info.try_alloc_pixels(row_bytes)?;
 
         Ok(Self {
             info,
@@ -568,9 +603,9 @@ impl Bitmap {
         if y < 0 || y >= self.height() {
             return None;
         }
-        let offset = usize::try_from(y).unwrap_or(0) * self.row_bytes;
-        let end = offset + self.info.min_row_bytes();
-        Some(&self.pixels[offset..end])
+        let offset = usize::try_from(y).ok()?.checked_mul(self.row_bytes)?;
+        let end = offset.checked_add(self.info.min_row_bytes())?;
+        self.pixels.get(offset..end)
     }
 
     /// Returns a mutable pointer to the start of a row.
@@ -579,10 +614,9 @@ impl Bitmap {
         if y < 0 || y >= self.height() {
             return None;
         }
-        let offset = usize::try_from(y).unwrap_or(0) * self.row_bytes;
-        let min_row = self.info.min_row_bytes();
-        let end = offset + min_row;
-        Some(&mut self.pixels[offset..end])
+        let offset = usize::try_from(y).ok()?.checked_mul(self.row_bytes)?;
+        let end = offset.checked_add(self.info.min_row_bytes())?;
+        self.pixels.get_mut(offset..end)
     }
 
     /// Returns a read-only pixmap view.
@@ -883,12 +917,13 @@ fn convert_row(
             }
         }
 
-        // Alpha8 -> RGBA8888 (white with alpha)
+        // Alpha8 -> RGBA8888: black with alpha, matching Skia's `load_a8`
+        // stage (r = g = b = 0). White would be an invalid premul pixel.
         (Alpha8, Rgba8888) => {
             for (&alpha, out) in src.iter().zip(dst.chunks_exact_mut(4)).take(width) {
-                out[0] = 255;
-                out[1] = 255;
-                out[2] = 255;
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
                 out[3] = alpha;
             }
         }
@@ -1323,7 +1358,7 @@ fn f16_to_bytes(v: f32) -> [u8; 2] {
 }
 
 #[inline]
-fn f32_from_le(bytes: &[u8]) -> f32 {
+const fn f32_from_le(bytes: &[u8]) -> f32 {
     f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
@@ -1834,5 +1869,45 @@ mod tests {
             AlphaConversion::Unpremultiply,
         );
         assert_eq!(u16::from_le_bytes(a16), 30000);
+    }
+
+    #[test]
+    fn test_oversized_bitmap_is_an_error_not_an_abort() {
+        let info =
+            ImageInfo::new(i32::MAX, i32::MAX, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        assert!(matches!(
+            Bitmap::allocate(info.clone()),
+            Err(PixelError::InvalidDimensions { .. })
+        ));
+        assert_eq!(info.compute_byte_size(usize::MAX), usize::MAX);
+        assert!(Bitmap::allocate_with_row_bytes(info, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn test_pixmap_rejects_overflowing_row_bytes() {
+        let info = ImageInfo::new(1, 3, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let buf = [0u8; 12];
+        assert!(Pixmap::new(info, &buf, 1 << (usize::BITS - 1)).is_err());
+    }
+
+    #[test]
+    fn test_pixmap_row_is_none_when_public_info_is_inconsistent() {
+        let info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let buf = [0u8; 4];
+        let mut pm = Pixmap::new(info, &buf, 4).unwrap();
+        pm.info.dimensions = ISize::new(100, 100);
+        assert!(pm.row(50).is_none());
+        pm.info.dimensions = ISize::new(-1, 5);
+        assert_eq!(pm.info.min_row_bytes(), 0);
+    }
+
+    #[test]
+    fn test_alpha8_to_rgba_is_black_with_alpha() {
+        let src = [64u8];
+        let mut dst = [9u8; 4];
+        let src_info = ImageInfo::new(1, 1, ColorType::Alpha8, AlphaType::Premul).unwrap();
+        let dst_info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        convert_pixels(&src, &src_info, 1, &mut dst, &dst_info, 4).unwrap();
+        assert_eq!(dst, [0, 0, 0, 64]);
     }
 }

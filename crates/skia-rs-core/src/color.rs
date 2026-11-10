@@ -181,6 +181,12 @@ impl Color {
     }
 
     fn parse_hex_color(hex: &str) -> Option<Self> {
+        // Reject anything but ASCII hex digits up front: the arms below slice
+        // by byte index (which would panic inside a multi-byte character) and
+        // `from_str_radix` would otherwise accept a leading `+`.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -511,6 +517,9 @@ impl Color {
             }
             "srgb-linear" => (r, g, b),
             "display-p3" => {
+                // Display P3 shares the sRGB transfer function: decode to
+                // linear light before applying the gamut matrix.
+                let (r, g, b) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
                 // P3 → linear sRGB matrix (approximate)
                 let lr = 1.2249 * r + -0.2247 * g + 0.0000 * b;
                 let lg = -0.0420 * r + 1.0419 * g + 0.0000 * b;
@@ -518,6 +527,10 @@ impl Color {
                 (lr, lg, lb)
             }
             "a98-rgb" => {
+                // Adobe RGB (1998) uses a pure 563/256 gamma: decode to
+                // linear light before applying the gamut matrix.
+                let decode = |x: f32| x.signum() * x.abs().powf(563.0 / 256.0);
+                let (r, g, b) = (decode(r), decode(g), decode(b));
                 // Adobe RGB → linear sRGB (approximate)
                 let lr = 1.04788 * r + -0.02908 * g + -0.00923 * b;
                 let lg = -0.01726 * r + 0.99835 * g + 0.00754 * b;
@@ -1922,9 +1935,12 @@ pub fn linear_to_color(color: &Color4f) -> Color {
 /// Returns (R, G, B) in [0, 1].
 #[must_use]
 pub fn hsl_to_rgb(h: Scalar, s: Scalar, l: Scalar) -> (Scalar, Scalar, Scalar) {
-    if s == 0.0 {
+    if s == 0.0 || !h.is_finite() {
         return (l, l, l);
     }
+    // Hue is periodic: fold any angle (negative or beyond one turn) into
+    // [0, 360) so the single-wrap logic below is sufficient.
+    let h = h.rem_euclid(360.0);
 
     let q = if l < 0.5 {
         l * (1.0 + s)
@@ -1998,11 +2014,12 @@ pub fn rgb_to_hsl(r: Scalar, g: Scalar, b: Scalar) -> (Scalar, Scalar, Scalar) {
 /// Returns (R, G, B) in [0, 1].
 #[must_use]
 pub fn hsv_to_rgb(h: Scalar, s: Scalar, v: Scalar) -> (Scalar, Scalar, Scalar) {
-    if s == 0.0 {
+    if s == 0.0 || !h.is_finite() {
         return (v, v, v);
     }
 
-    let h = h / 60.0;
+    // Hue is periodic: fold any angle into [0, 360) before picking a sector.
+    let h = h.rem_euclid(360.0) / 60.0;
     let i = h.floor();
     let f = h - i;
     let p = v * (1.0 - s);
@@ -2080,10 +2097,18 @@ pub fn xyz_to_rgb(x: Scalar, y: Scalar, z: Scalar) -> (Scalar, Scalar, Scalar) {
 pub fn rgb_to_lab(r: Scalar, g: Scalar, b: Scalar) -> (Scalar, Scalar, Scalar) {
     let (x, y, z) = rgb_to_xyz(r, g, b);
 
-    // D65 reference white
-    let ref_x = 0.95047;
+    // Bradford-adapt D65 XYZ → D50 XYZ so this is the exact inverse of
+    // `lab_to_rgb`, which uses the CSS Color 4 D50-referenced Lab.
+    let (x, y, z) = (
+        1.047_811_2 * x + 0.022_886_6 * y + -0.050_127_0 * z,
+        0.029_542_4 * x + 0.990_484_4 * y + -0.017_049_1 * z,
+        -0.009_234_5 * x + 0.015_043_6 * y + 0.752_131_6 * z,
+    );
+
+    // D50 reference white
+    let ref_x = 0.96422;
     let ref_y = 1.00000;
-    let ref_z = 1.08883;
+    let ref_z = 0.82521;
 
     let f = |t: Scalar| -> Scalar {
         if t > 0.008_856 {
@@ -2672,5 +2697,48 @@ mod tests {
         assert_eq!(ColorType::n32(), ColorType::Bgra8888);
         #[cfg(not(target_os = "windows"))]
         assert_eq!(ColorType::n32(), ColorType::Rgba8888);
+    }
+
+    #[test]
+    fn test_hex_color_rejects_non_ascii_and_signs() {
+        // Multi-byte characters must not panic on a byte-index slice.
+        assert_eq!(Color::from_css("#é1"), None);
+        assert_eq!(Color::from_css("#日本"), None);
+        assert_eq!(Color::from_css("#+f+f+f"), None);
+        assert_eq!(Color::from_css("#f00"), Some(Color::from_rgb(255, 0, 0)));
+    }
+
+    #[test]
+    fn test_hue_wraps_beyond_one_turn() {
+        let close = |a: (Scalar, Scalar, Scalar), b: (Scalar, Scalar, Scalar)| {
+            (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4 && (a.2 - b.2).abs() < 1e-4
+        };
+        assert!(close(hsl_to_rgb(720.0, 1.0, 0.5), (1.0, 0.0, 0.0)));
+        assert!(close(hsl_to_rgb(-480.0, 1.0, 0.5), (0.0, 0.0, 1.0)));
+        assert!(close(hsv_to_rgb(-120.0, 1.0, 1.0), (0.0, 0.0, 1.0)));
+        assert!(close(hsv_to_rgb(480.0, 1.0, 1.0), (0.0, 1.0, 0.0)));
+        assert!(close(hsl_to_rgb(Scalar::NAN, 1.0, 0.5), (0.5, 0.5, 0.5)));
+    }
+
+    #[test]
+    fn test_color_function_wide_gamut_mid_gray_is_decoded() {
+        // Neutral gray is the same in every RGB space: 0.5 encoded ≈ 128.
+        for space in ["display-p3", "a98-rgb"] {
+            let c = Color::from_css(&format!("color({space} 0.5 0.5 0.5)")).unwrap();
+            for ch in [c.red(), c.green(), c.blue()] {
+                assert!((126..=130).contains(&ch), "{space}: got {ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lab_round_trip() {
+        for &(r, g, b) in &[(1.0, 0.0, 0.0), (0.2, 0.6, 0.9), (1.0, 1.0, 1.0)] {
+            let (l, a, bb) = rgb_to_lab(r, g, b);
+            let (r2, g2, b2) = lab_to_rgb(l, a, bb);
+            assert!((r - r2).abs() < 2e-3, "r {r} vs {r2}");
+            assert!((g - g2).abs() < 2e-3, "g {g} vs {g2}");
+            assert!((b - b2).abs() < 2e-3, "b {b} vs {b2}");
+        }
     }
 }
