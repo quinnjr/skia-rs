@@ -87,6 +87,8 @@ skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true }
+# The workspace declares skia-rs-safe with default features off; every
+# skia-rs-safe feature is forwarded explicitly from `[features]` above.
 skia-rs-safe = { workspace = true }
 
 # Optional crates

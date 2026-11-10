@@ -9,22 +9,108 @@ use skia_rs_core::Scalar;
 
 /// Deserialize a Lottie flag that exporters write either as a JSON boolean
 /// (`true`/`false`) or as a `0`/`1` number (Bodymovin writes `"td": 1`).
-/// `null` reads as `false`.
+/// `null` and any other JSON type read as `false`.
 fn deserialize_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Flag {
-        Bool(bool),
-        Number(f64),
-    }
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
+        _ => false,
+    })
+}
 
-    Ok(match Option::<Flag>::deserialize(deserializer)? {
-        Some(Flag::Bool(b)) => b,
-        Some(Flag::Number(n)) => n != 0.0,
-        None => false,
+/// Read a JSON value as an `i32`: integers, floats (`1.0`, rounded) and
+/// booleans (`0`/`1`) are accepted; anything else, including values outside
+/// the `i32` range, is `None`.
+fn int_from_value(value: &serde_json::Value) -> Option<i32> {
+    match value {
+        serde_json::Value::Bool(b) => Some(i32::from(*b)),
+        serde_json::Value::Number(n) => n.as_i64().map_or_else(
+            || {
+                let rounded = n.as_f64()?.round();
+                let in_range = rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX);
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "the value was rounded and range-checked on the line above"
+                )]
+                in_range.then_some(rounded as i32)
+            },
+            |v| i32::try_from(v).ok(),
+        ),
+        _ => None,
+    }
+}
+
+/// Deserialize a required integer, tolerating the float (`4.0`) and boolean
+/// spellings some exporters use.
+fn deserialize_int<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    int_from_value(&value)
+        .ok_or_else(|| serde::de::Error::custom(format!("expected an integer, found {value}")))
+}
+
+/// Deserialize an optional integer leniently: a value of the wrong JSON
+/// type reads as `None` instead of failing the document.
+fn lenient_int<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(int_from_value(&serde_json::Value::deserialize(
+        deserializer,
+    )?))
+}
+
+/// Like [`lenient_int`], for integer fields that default to `0`.
+fn lenient_int_or_zero<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(lenient_int(deserializer)?.unwrap_or(0))
+}
+
+/// Deserialize an optional field leniently: a value that does not have the
+/// shape of `T` reads as `None` instead of failing the whole document.
+///
+/// Lottie overloads the same JSON key with different types depending on the
+/// item's `"ty"` (e.g. `"ml"` is a number on strokes but an animated
+/// property object on offset paths), and the data model is shared across
+/// all item types, so a mismatch must never be fatal.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).ok())
+}
+
+/// Like [`lenient`], falling back to `T::default()`.
+fn lenient_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(lenient(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize a list of shape items, skipping (rather than failing on)
+/// entries that are not well-formed shape items, such as an entry without a
+/// string `"ty"`. A value that is not an array reads as an empty list.
+fn deserialize_shape_items<'de, D>(deserializer: D) -> Result<Vec<ShapeModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| ShapeModel::deserialize(item).ok())
+            .collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -60,13 +146,13 @@ pub struct LottieModel {
     #[serde(default)]
     pub assets: Vec<AssetModel>,
     /// Fonts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub fonts: Option<FontList>,
     /// Characters (for text).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub chars: Option<Vec<CharModel>>,
     /// Markers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_or_default")]
     pub markers: Vec<MarkerModel>,
 }
 
@@ -88,16 +174,16 @@ impl LottieModel {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LayerModel {
     /// Layer name.
-    #[serde(rename = "nm", default)]
+    #[serde(rename = "nm", default, deserialize_with = "lenient_or_default")]
     pub name: String,
     /// Layer type.
-    #[serde(rename = "ty")]
+    #[serde(rename = "ty", deserialize_with = "deserialize_int")]
     pub layer_type: i32,
     /// Layer index.
-    #[serde(rename = "ind", default)]
+    #[serde(rename = "ind", default, deserialize_with = "lenient_int_or_zero")]
     pub index: i32,
     /// Parent layer index.
-    #[serde(rename = "parent", default)]
+    #[serde(rename = "parent", default, deserialize_with = "lenient_int")]
     pub parent: Option<i32>,
     /// In point.
     #[serde(rename = "ip")]
@@ -112,41 +198,45 @@ pub struct LayerModel {
     #[serde(rename = "ks", default)]
     pub transform: Option<TransformModel>,
     /// Auto-orient.
-    #[serde(rename = "ao", default)]
+    #[serde(rename = "ao", default, deserialize_with = "lenient_int_or_zero")]
     pub auto_orient: i32,
     /// Blend mode.
-    #[serde(rename = "bm", default)]
+    #[serde(rename = "bm", default, deserialize_with = "lenient_int_or_zero")]
     pub blend_mode: i32,
     /// 3D layer.
-    #[serde(rename = "ddd", default)]
+    #[serde(rename = "ddd", default, deserialize_with = "lenient_int_or_zero")]
     pub is_3d: i32,
     /// Hidden.
     #[serde(rename = "hd", default, deserialize_with = "deserialize_flag")]
     pub hidden: bool,
     /// Shapes (for shape layers).
-    #[serde(rename = "shapes", default)]
+    #[serde(
+        rename = "shapes",
+        default,
+        deserialize_with = "deserialize_shape_items"
+    )]
     pub shapes: Vec<ShapeModel>,
     /// Reference ID (for precomps/images).
-    #[serde(rename = "refId", default)]
+    #[serde(rename = "refId", default, deserialize_with = "lenient")]
     pub ref_id: Option<String>,
     /// Solid color (for solid layers).
-    #[serde(rename = "sc", default)]
+    #[serde(rename = "sc", default, deserialize_with = "lenient")]
     pub solid_color: Option<String>,
     /// Solid width.
-    #[serde(rename = "sw", default)]
+    #[serde(rename = "sw", default, deserialize_with = "lenient")]
     pub solid_width: Option<Scalar>,
     /// Solid height.
-    #[serde(rename = "sh", default)]
+    #[serde(rename = "sh", default, deserialize_with = "lenient")]
     pub solid_height: Option<Scalar>,
     /// Text data.
-    #[serde(rename = "t", default)]
+    #[serde(rename = "t", default, deserialize_with = "lenient")]
     pub text: Option<TextDataModel>,
     /// Masks.
     #[serde(rename = "masksProperties", default)]
     pub masks: Vec<MaskModel>,
     /// Track matte type (mode: 1=alpha, 2=alpha inverted, 3=luma, 4=luma
     /// inverted), set on the *consumer* layer.
-    #[serde(rename = "tt", default)]
+    #[serde(rename = "tt", default, deserialize_with = "lenient_int")]
     pub track_matte_type: Option<i32>,
     /// Legacy "track matte source" hidden flag, set on the *source* layer
     /// (Lottie < 1.0). Per upstream `Layer.cpp::is_hidden()`, only
@@ -158,10 +248,10 @@ pub struct LayerModel {
     /// Explicit track matte source layer index (`tp`). When absent, the
     /// matte source defaults to the layer immediately preceding this one
     /// in the layers array (legacy assets).
-    #[serde(rename = "tp", default)]
+    #[serde(rename = "tp", default, deserialize_with = "lenient_int")]
     pub track_matte_parent: Option<i32>,
     /// Effects.
-    #[serde(rename = "ef", default)]
+    #[serde(rename = "ef", default, deserialize_with = "lenient_or_default")]
     pub effects: Vec<EffectModel>,
     /// Time stretch factor (only meaningful for precomp layers; upstream
     /// `Layer.cpp`/`PrecompLayer.cpp` only reads this for precomps).
@@ -195,6 +285,11 @@ pub struct TransformModel {
     /// Rotation.
     #[serde(rename = "r", default)]
     pub rotation: Option<AnimatedValue>,
+    /// Z rotation (`rz`). Layers flagged 3D (`"ddd": 1`) store their
+    /// in-plane rotation here instead of under `r`; it is used when `r` is
+    /// absent, as upstream `TransformAdapter2D` does.
+    #[serde(rename = "rz", default)]
+    pub rotation_z: Option<AnimatedValue>,
     /// Opacity.
     #[serde(rename = "o", default)]
     pub opacity: Option<AnimatedValue>,
@@ -267,15 +362,16 @@ pub struct KeyframeModel {
     #[serde(rename = "o", default)]
     pub out_tangent: Option<TangentModel>,
     /// Hold keyframe.
-    #[serde(rename = "h", default)]
+    #[serde(rename = "h", default, deserialize_with = "lenient_int")]
     pub hold: Option<i32>,
-    /// Spatial in-tangent (position properties only): the tangent, relative
-    /// to the *next* keyframe's value, of the incoming bezier motion path.
+    /// Spatial in-tangent (position properties only) of the motion path
+    /// segment that *starts* at this keyframe: the second bezier control
+    /// point, relative to the *next* keyframe's value.
     #[serde(rename = "ti", default)]
     pub spatial_in_tangent: Option<Vec<Scalar>>,
-    /// Spatial out-tangent (position properties only): the tangent,
-    /// relative to *this* keyframe's value, of the outgoing bezier motion
-    /// path.
+    /// Spatial out-tangent (position properties only) of the motion path
+    /// segment that starts at this keyframe: the first bezier control
+    /// point, relative to *this* keyframe's value.
     #[serde(rename = "to", default)]
     pub spatial_out_tangent: Option<Vec<Scalar>>,
 }
@@ -317,16 +413,16 @@ pub struct ShapeModel {
     #[serde(rename = "ty")]
     pub shape_type: String,
     /// Shape name.
-    #[serde(rename = "nm", default)]
+    #[serde(rename = "nm", default, deserialize_with = "lenient_or_default")]
     pub name: String,
     /// Hidden.
     #[serde(rename = "hd", default, deserialize_with = "deserialize_flag")]
     pub hidden: bool,
     /// Match name.
-    #[serde(rename = "mn", default)]
+    #[serde(rename = "mn", default, deserialize_with = "lenient")]
     pub match_name: Option<String>,
     /// Items (for groups).
-    #[serde(rename = "it", default)]
+    #[serde(rename = "it", default, deserialize_with = "deserialize_shape_items")]
     pub items: Vec<Self>,
     /// Path data (for paths).
     #[serde(rename = "ks", default)]
@@ -350,16 +446,18 @@ pub struct ShapeModel {
     #[serde(rename = "w", default)]
     pub stroke_width: Option<AnimatedValue>,
     /// Line cap.
-    #[serde(rename = "lc", default)]
+    #[serde(rename = "lc", default, deserialize_with = "lenient_int")]
     pub line_cap: Option<i32>,
     /// Line join.
-    #[serde(rename = "lj", default)]
+    #[serde(rename = "lj", default, deserialize_with = "lenient_int")]
     pub line_join: Option<i32>,
-    /// Miter limit.
-    #[serde(rename = "ml", default)]
+    /// Miter limit of a stroke (a plain number). Offset paths (`"op"`)
+    /// reuse the key for an animated property object, which reads as
+    /// `None` here.
+    #[serde(rename = "ml", default, deserialize_with = "lenient")]
     pub miter_limit: Option<Scalar>,
     /// Gradient type.
-    #[serde(rename = "t", default)]
+    #[serde(rename = "t", default, deserialize_with = "lenient_int")]
     pub gradient_type: Option<i32>,
     /// Gradient start point under the non-standard `sp` key. Lottie itself
     /// stores the gradient start point under `s` (see `size`); this field
@@ -372,7 +470,7 @@ pub struct ShapeModel {
     #[serde(rename = "ep", default)]
     pub gradient_end: Option<AnimatedValue>,
     /// Gradient colors.
-    #[serde(rename = "g", default)]
+    #[serde(rename = "g", default, deserialize_with = "lenient")]
     pub gradient_colors: Option<GradientColorsModel>,
     /// Transform.
     #[serde(rename = "a", default)]
@@ -387,7 +485,7 @@ pub struct ShapeModel {
     #[serde(rename = "ir", default)]
     pub inner_radius: Option<AnimatedValue>,
     /// Star type (1=star, 2=polygon).
-    #[serde(rename = "sy", default)]
+    #[serde(rename = "sy", default, deserialize_with = "lenient_int")]
     pub star_type: Option<i32>,
     /// Trim end (0-100%); trim start reuses `size` ("s"), trim offset
     /// (degrees) reuses `opacity` ("o") — Lottie overloads those keys
@@ -395,11 +493,11 @@ pub struct ShapeModel {
     #[serde(rename = "e", default)]
     pub trim_end: Option<AnimatedValue>,
     /// Multiple shapes mode.
-    #[serde(rename = "m", default)]
+    #[serde(rename = "m", default, deserialize_with = "lenient_int")]
     pub trim_mode: Option<i32>,
     /// Direction (`rc`/`el`/`sh`/`sr`) or dash array (`st`/`gs`) — same
     /// JSON key ("d") is overloaded by shape type in the Lottie format.
-    #[serde(rename = "d", default)]
+    #[serde(rename = "d", default, deserialize_with = "lenient")]
     pub direction: Option<DirectionOrDash>,
     /// Skew (degrees); only meaningful for group transform ("tr") items.
     #[serde(rename = "sk", default)]
@@ -461,7 +559,7 @@ pub struct DashElementModel {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GradientColorsModel {
     /// Number of colors.
-    #[serde(rename = "p")]
+    #[serde(rename = "p", deserialize_with = "deserialize_int")]
     pub count: i32,
     /// Color values.
     #[serde(rename = "k")]
@@ -563,7 +661,7 @@ pub struct CharModel {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CharDataModel {
     /// Shapes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_shape_items")]
     pub shapes: Vec<ShapeModel>,
 }
 
@@ -711,6 +809,82 @@ mod tests {
         )
         .unwrap();
         assert!(mask.inverted);
+    }
+
+    /// Keys that another shape type overloads with a different JSON type
+    /// must not fail the item, let alone the file.
+    #[test]
+    fn test_overloaded_shape_keys_do_not_fail_the_item() {
+        // Offset path: "ml" is an animated property, not a number.
+        let offset: ShapeModel = serde_json::from_str(
+            r#"{"ty":"op","nm":"Offset","a":{"a":0,"k":4},"lj":1,"ml":{"a":0,"k":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(offset.shape_type, "op");
+        assert_eq!(offset.miter_limit, None);
+        assert_eq!(offset.line_join, Some(1));
+
+        // A stroke still reads its numeric miter limit.
+        let stroke: ShapeModel = serde_json::from_str(r#"{"ty":"st","ml":7.5,"lc":2.0}"#).unwrap();
+        assert_eq!(stroke.miter_limit, Some(7.5));
+        assert_eq!(stroke.line_cap, Some(2));
+
+        // Every strictly typed key at once, each with the wrong JSON type.
+        let odd: ShapeModel = serde_json::from_str(
+            r#"{"ty":"xx","nm":7,"mn":[],"hd":"no","lc":"round","lj":{},"ml":"4",
+                "t":[1],"sy":null,"m":{"a":0,"k":1},"d":"cw","g":5,
+                "it":"not a list"}"#,
+        )
+        .unwrap();
+        assert_eq!(odd.name, "");
+        assert!(!odd.hidden);
+        assert_eq!(
+            (
+                odd.line_cap,
+                odd.line_join,
+                odd.gradient_type,
+                odd.star_type,
+                odd.trim_mode
+            ),
+            (None, None, None, None, None)
+        );
+        assert!(odd.miter_limit.is_none() && odd.direction.is_none());
+        assert!(odd.gradient_colors.is_none() && odd.items.is_empty());
+
+        // Malformed entries in an item list are skipped; their well-formed
+        // neighbours survive.
+        let group: ShapeModel = serde_json::from_str(
+            r#"{"ty":"gr","it":[7,{"nm":"no type"},{"ty":5},{"ty":"rc"},null,{"ty":"fl"}]}"#,
+        )
+        .unwrap();
+        let types: Vec<&str> = group.items.iter().map(|i| i.shape_type.as_str()).collect();
+        assert_eq!(types, vec!["rc", "fl"]);
+    }
+
+    /// Layer-level data this crate does not render (text documents,
+    /// effects, markers, fonts, glyphs) must not fail the file when it has
+    /// an unexpected shape.
+    #[test]
+    fn test_unrendered_layer_and_root_data_is_lenient() {
+        let json = r#"{"fr":30,"ip":0,"op":60,"w":100,"h":100,
+            "markers":[{"cm":{"name":"m"},"tm":0}],
+            "fonts":{"list":[{"fName":"A","fWeight":400}]},
+            "chars":[{"ch":"a"}],
+            "layers":[
+              {"ty":4.0,"ind":1.0,"parent":null,"ip":0,"op":60,"ao":false,"ddd":true,"nm":3,
+               "t":{"d":{"k":[{"s":{"t":"hi"}}]}},
+               "ef":[{"nm":"no type"}],
+               "shapes":[{"ty":"rc"},"junk"]}]}"#;
+        let model: LottieModel = serde_json::from_str(json).unwrap();
+        assert!(model.markers.is_empty() && model.fonts.is_none() && model.chars.is_none());
+        let layer = &model.layers[0];
+        assert_eq!((layer.layer_type, layer.index, layer.parent), (4, 1, None));
+        assert_eq!((layer.auto_orient, layer.is_3d), (0, 1));
+        assert!(layer.text.is_none() && layer.effects.is_empty());
+        assert_eq!(layer.shapes.len(), 1);
+
+        // A layer without a usable type is still an error.
+        assert!(serde_json::from_str::<LayerModel>(r#"{"ty":"shape","ip":0,"op":1}"#).is_err());
     }
 
     #[test]

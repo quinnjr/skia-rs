@@ -110,7 +110,9 @@ impl Transform {
             transform.scale = AnimatedProperty::from_lottie(scale);
         }
 
-        if let Some(ref rotation) = model.rotation {
+        // 3D-flagged layers ("ddd": 1) store the in-plane rotation under
+        // "rz" instead of "r".
+        if let Some(rotation) = model.rotation.as_ref().or(model.rotation_z.as_ref()) {
             transform.rotation = AnimatedProperty::from_lottie(rotation);
         }
 
@@ -500,6 +502,25 @@ mod tests {
             .matrix_at(10.0)
             .map_point(skia_rs_core::Point::new(0.0, 0.0));
         assert_eq!([origin.x, origin.y], [110.0, 40.0]);
+    }
+
+    #[test]
+    fn test_3d_layer_z_rotation_is_used_when_r_is_absent() {
+        // A "ddd": 1 layer has rx/ry/rz instead of r.
+        let json = r#"{
+            "rx":{"a":0,"k":0},"ry":{"a":0,"k":0},
+            "rz":{"a":1,"k":[{"t":0,"s":[0]},{"t":10,"s":[90]}]}
+        }"#;
+        let model: TransformModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_lottie(&model);
+        assert!((transform.rotation_at(10.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((transform.rotation_at(5.0) - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+
+        // An explicit "r" wins.
+        let json = r#"{"r":{"a":0,"k":45},"rz":{"a":0,"k":90}}"#;
+        let model: TransformModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_lottie(&model);
+        assert!((transform.rotation_at(0.0) - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
     }
 
     #[test]

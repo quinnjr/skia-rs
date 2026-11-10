@@ -43,6 +43,108 @@ pub struct RenderContext<'a> {
     /// Whether an [`crate::Animation`] frame is in progress (the budget is
     /// then scoped to the whole frame rather than to one top-level layer).
     in_frame: bool,
+    /// Per-composition lookup state (layer index map and memoised world
+    /// matrices), keyed by the address and length of the composition's
+    /// layer list. Only valid while those lists are borrowed, so it is
+    /// dropped at every frame boundary.
+    compositions: HashMap<(usize, usize), CompositionCache>,
+}
+
+/// Lookup state for one composition (one layer list) within a frame.
+///
+/// Resolving a layer's `parent` chain by searching the layer list and
+/// re-multiplying every ancestor for every layer is cubic in the layer
+/// count for a long chain. The index map makes each parent lookup O(1) and
+/// the memoised world matrices make each layer's matrix cost one
+/// multiplication, so a frame is linear in the layer count.
+struct CompositionCache {
+    /// Bit pattern of the frame the `world` matrices were computed for.
+    frame_bits: u32,
+    /// Layer `ind` -> position of the first layer carrying it.
+    index: HashMap<i32, usize>,
+    /// Memoised world (ancestor-composed) matrix per layer position.
+    world: Vec<Option<Matrix>>,
+    /// Scratch marks for the chain being resolved (cycle detection).
+    visiting: Vec<bool>,
+}
+
+impl CompositionCache {
+    fn new(siblings: &[Layer], frame: Scalar) -> Self {
+        let mut index = HashMap::with_capacity(siblings.len());
+        for (position, layer) in siblings.iter().enumerate() {
+            index.entry(layer.index).or_insert(position);
+        }
+        Self {
+            frame_bits: frame.to_bits(),
+            index,
+            world: vec![None; siblings.len()],
+            visiting: vec![false; siblings.len()],
+        }
+    }
+
+    /// Position of the layer a `parent`/`tp` index refers to.
+    fn position_of(&self, index: i32) -> Option<usize> {
+        self.index.get(&index).copied()
+    }
+
+    /// World matrix of the layer at `position`: its own transform composed
+    /// with its ancestors' (`parent * ... * child`).
+    ///
+    /// A `parent` cycle is cut at the first layer that would be visited
+    /// twice, so every transform on the chain is applied exactly once.
+    fn world_matrix(&mut self, position: usize, frame: Scalar, siblings: &[Layer]) -> Matrix {
+        if let Some(matrix) = self.world[position] {
+            return matrix;
+        }
+
+        // Walk up to the nearest ancestor whose matrix is already known (or
+        // to a root, or to a cycle), then fill the chain in on the way
+        // back down. Iterative: a hostile chain may be very long.
+        let mut chain = vec![position];
+        self.visiting[position] = true;
+        let mut base: Option<Matrix> = None;
+        let mut current = position;
+        while let Some(parent) = siblings[current]
+            .parent
+            .and_then(|index| self.position_of(index))
+        {
+            if let Some(matrix) = self.world[parent] {
+                base = Some(matrix);
+                break;
+            }
+            if self.visiting[parent] {
+                break; // cycle guard
+            }
+            self.visiting[parent] = true;
+            chain.push(parent);
+            current = parent;
+        }
+
+        let mut matrix = base;
+        for &member in chain.iter().rev() {
+            let local = siblings[member].matrix_at(frame);
+            let world = matrix.map_or(local, |outer| outer.concat(&local));
+            self.world[member] = Some(world);
+            self.visiting[member] = false;
+            matrix = Some(world);
+        }
+        matrix.unwrap_or(Matrix::IDENTITY)
+    }
+}
+
+/// Position of `layer` within `siblings`, when it is an element of that
+/// slice (found by address, in constant time). `None` for a layer that
+/// lives elsewhere, e.g. a clone.
+fn layer_position(layer: &Layer, siblings: &[Layer]) -> Option<usize> {
+    let offset = std::ptr::from_ref(layer)
+        .addr()
+        .checked_sub(siblings.as_ptr().addr())?;
+    let size = std::mem::size_of::<Layer>();
+    if offset % size != 0 {
+        return None;
+    }
+    let position = offset / size;
+    (position < siblings.len()).then_some(position)
 }
 
 /// Maximum precomp nesting depth. A cyclic or self-referencing `refId`
@@ -112,19 +214,57 @@ impl<'a> RenderContext<'a> {
             precomp_stack: Vec::new(),
             precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
             in_frame: false,
+            compositions: HashMap::new(),
         }
     }
 
     /// Start a frame: resets the per-frame precomp budget and scopes it to
     /// everything rendered until [`RenderContext::end_frame`].
-    pub(crate) const fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.in_frame = true;
         self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+        self.compositions.clear();
     }
 
     /// End the frame started by [`RenderContext::begin_frame`].
-    pub(crate) const fn end_frame(&mut self) {
+    pub(crate) fn end_frame(&mut self) {
         self.in_frame = false;
+        self.compositions.clear();
+    }
+
+    /// Lookup state for the composition whose layer list is `siblings`,
+    /// with its memoised matrices valid for `frame`.
+    fn composition(&mut self, siblings: &[Layer], frame: Scalar) -> &mut CompositionCache {
+        let key = (siblings.as_ptr().addr(), siblings.len());
+        let cache = self
+            .compositions
+            .entry(key)
+            .or_insert_with(|| CompositionCache::new(siblings, frame));
+        // The same precomp can be instantiated at several content frames
+        // within one frame (time remap, start offsets).
+        if cache.frame_bits != frame.to_bits() {
+            cache.frame_bits = frame.to_bits();
+            cache.world.fill(None);
+        }
+        cache
+    }
+
+    /// A layer's own transform composed with its ancestor chain (`parent`
+    /// index references within `siblings`), guarded against cycles.
+    fn world_matrix(&mut self, layer: &Layer, frame: Scalar, siblings: &[Layer]) -> Matrix {
+        let cache = self.composition(siblings, frame);
+        if let Some(position) = layer_position(layer, siblings) {
+            return cache.world_matrix(position, frame, siblings);
+        }
+        // `layer` is not an element of `siblings` (e.g. a clone): compose
+        // its own transform onto its parent's world matrix.
+        let local = layer.matrix_at(frame);
+        layer
+            .parent
+            .and_then(|index| cache.position_of(index))
+            .map_or(local, |parent| {
+                cache.world_matrix(parent, frame, siblings).concat(&local)
+            })
     }
 
     /// Set the frame rate (fps) used for precomp `tm` remapping.
@@ -223,9 +363,12 @@ impl<'a> RenderContext<'a> {
         siblings: &[Layer],
     ) {
         // Called directly (outside `Animation::render_frame`) for a
-        // top-level layer: that call gets a fresh precomp budget.
+        // top-level layer: that call gets a fresh precomp budget, and no
+        // lookup state from an earlier call (whose layer lists may no
+        // longer exist) is trusted.
         if !self.in_frame && self.precomp_depth == 0 {
             self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+            self.compositions.clear();
         }
 
         // A legacy `td`-hidden matte source layer is excluded from the main
@@ -239,7 +382,11 @@ impl<'a> RenderContext<'a> {
             .matte_mode
             .filter(|m| *m != crate::layers::MatteMode::None)
         {
-            if let Some(source) = resolve_matte_source(layer, siblings) {
+            let source = {
+                let cache = self.composition(siblings, frame);
+                resolve_matte_source_with(layer, siblings, |index| cache.position_of(index))
+            };
+            if let Some(source) = source {
                 // Always composite through the matte, even when the source
                 // is not visible at this frame: per sksg::MaskEffect, an
                 // empty mask layer means zero coverage — the consumer is
@@ -270,7 +417,7 @@ impl<'a> RenderContext<'a> {
 
         // Apply layer transform, composed with the parent chain (guarded
         // against cycles).
-        let matrix = compose_ancestor_matrix(layer, frame, siblings);
+        let matrix = self.world_matrix(layer, frame, siblings);
         self.concat(&matrix);
         self.multiply_opacity(opacity);
 
@@ -697,49 +844,39 @@ fn resolve_shape_paint(
     Some((geometry, paint))
 }
 
-/// Compose a layer's own transform with its ancestor chain (`parent`
-/// index references within `siblings`), guarding against cycles.
-fn compose_ancestor_matrix(layer: &Layer, frame: Scalar, siblings: &[Layer]) -> Matrix {
-    let mut result = layer.matrix_at(frame);
-    let mut current_parent = layer.parent;
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(layer.index);
-
-    while let Some(parent_index) = current_parent {
-        if !visited.insert(parent_index) {
-            break; // cycle guard
-        }
-        let Some(parent) = siblings.iter().find(|l| l.index == parent_index) else {
-            break;
-        };
-        // Parent transforms are applied "outside" the child's own
-        // transform: total = parent_matrix * ... * child_matrix.
-        result = parent.matrix_at(frame).concat(&result);
-        current_parent = parent.parent;
-    }
-
-    result
-}
-
 /// Resolve a layer's track matte source, matching upstream
 /// `LayerBuilder::buildRenderTree` (`Layer.cpp`): the explicit `tp` index
 /// if present, otherwise the layer immediately preceding this one in the
 /// layers array (`siblings`) — *not* by `ind` value, by array position,
 /// matching upstream's `prev_layer_index`.
-fn resolve_matte_source<'s>(layer: &Layer, siblings: &'s [Layer]) -> Option<&'s Layer> {
+///
+/// `position_of_index` maps a layer `ind` to the position of the first
+/// layer carrying it.
+fn resolve_matte_source_with<'s>(
+    layer: &Layer,
+    siblings: &'s [Layer],
+    position_of_index: impl Fn(i32) -> Option<usize>,
+) -> Option<&'s Layer> {
     if let Some(explicit) = layer.matte_layer {
-        return siblings.iter().find(|l| l.index == explicit);
+        return position_of_index(explicit).and_then(|position| siblings.get(position));
     }
     // Locate the consumer by identity first: `ind` is optional in Lottie,
     // and when layers omit it (all default to 0) an index search would
     // always land on the first layer. The index search remains as a
     // fallback for a `layer` that is a copy rather than an element of
     // `siblings`.
-    let pos = siblings
-        .iter()
-        .position(|l| std::ptr::eq(l, layer))
-        .or_else(|| siblings.iter().position(|l| l.index == layer.index))?;
-    pos.checked_sub(1).map(|prev| &siblings[prev])
+    let position = layer_position(layer, siblings).or_else(|| position_of_index(layer.index))?;
+    position
+        .checked_sub(1)
+        .and_then(|previous| siblings.get(previous))
+}
+
+/// [`resolve_matte_source_with`] using a linear search of `siblings`.
+#[cfg(test)]
+fn resolve_matte_source<'s>(layer: &Layer, siblings: &'s [Layer]) -> Option<&'s Layer> {
+    resolve_matte_source_with(layer, siblings, |index| {
+        siblings.iter().position(|l| l.index == index)
+    })
 }
 
 /// `SkLumaColorFilter`: converts RGB to a single alpha channel via
@@ -804,15 +941,50 @@ fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
     }
 
     if inverted {
+        let head = if start > 0.0 {
+            measure.get_segment(0.0, start * len)
+        } else {
+            None
+        };
+        let tail = if stop < 1.0 {
+            measure.get_segment(stop * len, len)
+        } else {
+            None
+        };
         let mut builder = skia_rs_path::PathBuilder::new();
-        if start > 0.0 {
-            if let Some(seg) = measure.get_segment(0.0, start * len) {
-                builder.add_path(&seg);
+        match (tail, head) {
+            // On a closed contour the kept interval wraps through the start
+            // point: emit it as ONE contour (tail, then head continuing
+            // from the tail's end) so a stroke has no cap/seam there, as
+            // `SkTrimPathEffect` does for closed contours.
+            (Some(tail), Some(head)) if path.is_closed() && path.contour_count() == 1 => {
+                builder.add_path(&tail);
+                for element in &head {
+                    match element {
+                        // The head starts where the tail ended.
+                        skia_rs_path::PathElement::Move(_) | skia_rs_path::PathElement::Close => {}
+                        skia_rs_path::PathElement::Line(p) => {
+                            builder.line_to(p.x, p.y);
+                        }
+                        skia_rs_path::PathElement::Quad(c, p) => {
+                            builder.quad_to(c.x, c.y, p.x, p.y);
+                        }
+                        skia_rs_path::PathElement::Conic(c, p, w) => {
+                            builder.conic_to(c.x, c.y, p.x, p.y, w);
+                        }
+                        skia_rs_path::PathElement::Cubic(c1, c2, p) => {
+                            builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+                        }
+                    }
+                }
             }
-        }
-        if stop < 1.0 {
-            if let Some(seg) = measure.get_segment(stop * len, len) {
-                builder.add_path(&seg);
+            (tail, head) => {
+                if let Some(head) = head {
+                    builder.add_path(&head);
+                }
+                if let Some(tail) = tail {
+                    builder.add_path(&tail);
+                }
             }
         }
         builder.build()
@@ -1221,10 +1393,14 @@ mod tests {
         let child = layer_at(2, Some(1), 10.0, 10.0);
         let siblings = vec![parent, child.clone()];
 
-        let m = compose_ancestor_matrix(&child, 0.0, &siblings);
-        let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
-        assert_eq!(origin.x, 110.0);
-        assert_eq!(origin.y, 110.0);
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        // Both as an element of the layer list and as a detached copy.
+        for layer in [&siblings[1], &child] {
+            let m = ctx.world_matrix(layer, 0.0, &siblings);
+            let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
+            assert_eq!([origin.x, origin.y], [110.0, 110.0]);
+        }
     }
 
     #[test]
@@ -1232,12 +1408,25 @@ mod tests {
         // Two layers that (incorrectly) reference each other as parents.
         let a = layer_at(1, Some(2), 5.0, 0.0);
         let b = layer_at(2, Some(1), 0.0, 5.0);
-        let siblings = vec![a.clone(), b];
+        let siblings = vec![a, b];
 
         // Must terminate; each transform is applied exactly once.
-        let m = compose_ancestor_matrix(&a, 0.0, &siblings);
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        let m = ctx.world_matrix(&siblings[0], 0.0, &siblings);
         let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
         assert_eq!([origin.x, origin.y], [5.0, 5.0]);
+        // The cycle was cut at `b` (the layer whose parent closes it), so
+        // within this frame `b` acts as the chain's root.
+        let m = ctx.world_matrix(&siblings[1], 0.0, &siblings);
+        let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [0.0, 5.0]);
+
+        // A layer that is its own parent is just itself.
+        let own = vec![layer_at(1, Some(1), 3.0, 4.0)];
+        let m = ctx.world_matrix(&own[0], 0.0, &own);
+        let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [3.0, 4.0]);
     }
 
     // ---- Shape z-order -------------------------------------------------
@@ -1603,9 +1792,10 @@ mod tests {
         let asset = precomp_asset("c", &[&content], r#","w":50,"h":40"#);
         let json = animation(&[&precomp_layer("c", r#","w":60,"h":30"#)], &asset);
 
+        // clip_rects[0] is the root composition clip.
         let canvas = RecordingCanvas::render(&json, 0.0);
-        assert_eq!(canvas.clip_rects.len(), 1);
-        let (clip, _) = canvas.clip_rects[0];
+        assert_eq!(canvas.clip_rects.len(), 2);
+        let (clip, _) = canvas.clip_rects[1];
         assert_eq!(
             [clip.left, clip.top, clip.right, clip.bottom],
             [0.0, 0.0, 60.0, 30.0]
@@ -1627,7 +1817,7 @@ mod tests {
         // Without a size on the layer, the asset's size is used.
         let json = animation(&[&precomp_layer("c", "")], &asset);
         let canvas = RecordingCanvas::render(&json, 0.0);
-        let (clip, _) = canvas.clip_rects[0];
+        let (clip, _) = canvas.clip_rects[1];
         assert_eq!(
             [clip.left, clip.top, clip.right, clip.bottom],
             [0.0, 0.0, 50.0, 40.0]
@@ -1895,7 +2085,274 @@ mod tests {
         );
     }
 
+    // ---- Parent chains -------------------------------------------------
+
+    /// A long `parent` chain must render in linear time: resolving every
+    /// layer's ancestors by searching the layer list and re-multiplying the
+    /// whole chain was cubic in the layer count (minutes for this input).
+    #[test]
+    fn test_long_parent_chain_renders_in_linear_time() {
+        const LAYERS: u16 = 20_000;
+
+        // Layer k (ind k) is parented to layer k - 1; each moves 1px right.
+        // The deepest one is a solid, so its world matrix is observable.
+        let mut layers = Vec::with_capacity(usize::from(LAYERS));
+        layers.push(r#"{"ty":3,"ip":0,"op":60,"ind":1,"ks":{"p":{"a":0,"k":[1,0]}}}"#.to_string());
+        for ind in 2..LAYERS {
+            layers.push(format!(
+                r#"{{"ty":3,"ip":0,"op":60,"ind":{ind},"parent":{},"ks":{{"p":{{"a":0,"k":[1,0]}}}}}}"#,
+                ind - 1
+            ));
+        }
+        layers.push(format!(
+            r##"{{"ty":1,"ip":0,"op":60,"ind":{LAYERS},"parent":{},"sc":"#ff0000","sw":4,"sh":4,
+                "ks":{{"p":{{"a":0,"k":[1,2]}}}}}}"##,
+            LAYERS - 1
+        ));
+        let refs: Vec<&str> = layers.iter().map(String::as_str).collect();
+        let anim = Animation::from_json(&animation(&refs, "")).unwrap();
+
+        let mut canvas = RecordingCanvas::default();
+        let started = std::time::Instant::now();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, 0.0);
+            anim.render_frame(&mut ctx, 1.0);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "two frames of a {LAYERS}-layer parent chain took {elapsed:?}"
+        );
+
+        // Every ancestor's translation is applied exactly once.
+        assert_eq!(canvas.rects.len(), 2);
+        for (_, _, matrix) in &canvas.rects {
+            let origin = matrix.map_point(Point::new(0.0, 0.0));
+            assert_eq!([origin.x, origin.y], [Scalar::from(LAYERS), 2.0]);
+        }
+    }
+
+    /// Memoised world matrices are per frame: an animated ancestor moves
+    /// its descendants on the next frame, and the same precomp shown at two
+    /// different content frames in one frame gets two different results.
+    #[test]
+    fn test_world_matrices_follow_animated_ancestors_across_frames() {
+        let parent = r#"{"ty":3,"ip":0,"op":60,"ind":1,
+            "ks":{"p":{"a":1,"k":[{"t":0,"s":[0,0]},{"t":10,"s":[100,0]}]}}}"#;
+        let child = r##"{"ty":1,"ip":0,"op":60,"ind":2,"parent":1,
+            "sc":"#00ff00","sw":4,"sh":4,"ks":{"p":{"a":0,"k":[5,7]}}}"##;
+
+        let anim = Animation::from_json(&animation(&[parent, child], "")).unwrap();
+        let mut canvas = RecordingCanvas::default();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, 0.0);
+            anim.render_frame(&mut ctx, 5.0);
+        }
+        let origins: Vec<[Scalar; 2]> = canvas
+            .rects
+            .iter()
+            .map(|(_, _, m)| {
+                let p = m.map_point(Point::new(0.0, 0.0));
+                [p.x, p.y]
+            })
+            .collect();
+        assert_eq!(origins, vec![[5.0, 7.0], [55.0, 7.0]]);
+
+        // The same precomp at content frames 0 and 5 within ONE frame.
+        let asset = precomp_asset("c", &[parent, child], r#","w":200,"h":200"#);
+        let json = animation(
+            &[&precomp_layer("c", ""), &precomp_layer("c", r#","st":-5"#)],
+            &asset,
+        );
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        let mut xs: Vec<Scalar> = canvas
+            .rects
+            .iter()
+            .map(|(_, _, m)| m.map_point(Point::new(0.0, 0.0)).x)
+            .collect();
+        xs.sort_by(Scalar::total_cmp);
+        assert_eq!(xs, vec![5.0, 55.0]);
+    }
+
+    // ---- Root clip -----------------------------------------------------
+
+    /// The composition is clipped to its own bounds: content parked
+    /// off-stage must not show up in the letterbox margins.
+    #[test]
+    fn test_root_composition_is_clipped_to_its_bounds() {
+        // Red square inside the frame, blue square parked left of it.
+        let inside = shape_layer(&[&rc(50.0, 50.0, 20.0, 20.0, ""), RED], "");
+        let off_stage = shape_layer(&[&rc(-30.0, 50.0, 40.0, 40.0, ""), BLUE], "");
+        let json = animation(&[&inside, &off_stage], "");
+        let anim = Animation::from_json(&json).unwrap();
+        let target = Rect::from_xywh(0.0, 0.0, 400.0, 100.0);
+
+        let mut canvas = RecordingCanvas::default();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_to_rect(&mut ctx, &target);
+        }
+        assert_eq!(canvas.clip_rects.len(), 1);
+        let (clip, matrix) = canvas.clip_rects[0];
+        assert_eq!(
+            [clip.left, clip.top, clip.right, clip.bottom],
+            [0.0, 0.0, 100.0, 100.0]
+        );
+        // The 100x100 composition is centred in the 400x100 target.
+        let origin = matrix.map_point(Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [150.0, 0.0]);
+
+        let mut buffer = PixelBuffer::new(400, 100);
+        {
+            let mut raster = RasterCanvas::new_raster(&mut buffer);
+            let mut skia_canvas = SkiaCanvas::new(&mut raster);
+            let mut ctx = RenderContext::new(&mut skia_canvas);
+            anim.render_to_rect(&mut ctx, &target);
+        }
+        // Composition (50,50) is target (200,50).
+        let centre = buffer.get_pixel(200, 50).unwrap();
+        assert!(centre.red() > 200 && centre.alpha() > 200, "got {centre:?}");
+        // The off-stage square spans target x = 100..140: in the margin.
+        let margin = buffer.get_pixel(120, 50).unwrap();
+        assert_eq!(margin.alpha(), 0, "margin must stay empty, got {margin:?}");
+
+        // A zero-sized composition gets no (degenerate) clip.
+        let zero = r#"{"fr":30,"ip":0,"op":60,"w":0,"h":0,"layers":[]}"#;
+        assert_eq!(RecordingCanvas::render(zero, 0.0).clip_rects.len(), 0);
+    }
+
+    // ---- Every shape type ----------------------------------------------
+
+    /// One item of every Lottie shape type, with the fields exporters
+    /// write. Unsupported modifiers (and keys they overload with another
+    /// JSON type, e.g. the offset path's animated `ml`) must load and be
+    /// skipped rather than fail the file.
+    #[test]
+    fn test_shape_list_with_every_shape_type_loads_and_renders() {
+        const GRADIENT: &str = r#""s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[100,0]},
+            "g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100}"#;
+        let gradient_fill = format!(r#"{{"ty":"gf","nm":"Gradient Fill","r":1,"t":1,{GRADIENT}}}"#);
+        let gradient_stroke = format!(
+            r#"{{"ty":"gs","nm":"Gradient Stroke","t":2,"w":{{"a":0,"k":3}},"lc":1,"lj":2,"ml":4,
+                "h":{{"a":0,"k":0}},"a":{{"a":0,"k":0}},{GRADIENT}}}"#
+        );
+        let items = [
+            r#"{"ty":"rc","nm":"Rectangle","d":1,"s":{"a":0,"k":[40,40]},
+                "p":{"a":0,"k":[50,50]},"r":{"a":0,"k":4}}"#,
+            r#"{"ty":"el","nm":"Ellipse","d":1,"s":{"a":0,"k":[30,20]},"p":{"a":0,"k":[20,20]}}"#,
+            r#"{"ty":"sr","nm":"Star","sy":1,"d":1,"pt":{"a":0,"k":5},"p":{"a":0,"k":[70,30]},
+                "r":{"a":0,"k":0},"ir":{"a":0,"k":5},"is":{"a":0,"k":0},
+                "or":{"a":0,"k":10},"os":{"a":0,"k":0}}"#,
+            r#"{"ty":"sh","nm":"Path","ind":0,"ks":{"a":0,"k":{
+                "i":[[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0]],
+                "v":[[10,80],[30,60],[50,80]],"c":true}}}"#,
+            r#"{"ty":"tm","nm":"Trim Paths","s":{"a":0,"k":0},"e":{"a":0,"k":100},
+                "o":{"a":0,"k":0},"m":1}"#,
+            r#"{"ty":"rd","nm":"Round Corners","r":{"a":0,"k":5}}"#,
+            r#"{"ty":"pb","nm":"Pucker & Bloat","a":{"a":0,"k":10}}"#,
+            r#"{"ty":"mm","nm":"Merge Paths","mm":1}"#,
+            r#"{"ty":"tw","nm":"Twist","a":{"a":0,"k":30},"c":{"a":0,"k":[0,0]}}"#,
+            r#"{"ty":"op","nm":"Offset Path","a":{"a":0,"k":4},"lj":1,"ml":{"a":0,"k":4}}"#,
+            r#"{"ty":"zz","nm":"Zig Zag","r":{"a":0,"k":10},"s":{"a":0,"k":5},"pt":{"a":0,"k":1}}"#,
+            r#"{"ty":"rp","nm":"Repeater","c":{"a":0,"k":3},"o":{"a":0,"k":0},"m":1,
+                "tr":{"ty":"tr","p":{"a":0,"k":[10,0]},"a":{"a":0,"k":[0,0]},
+                      "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},
+                      "so":{"a":0,"k":100},"eo":{"a":0,"k":100}}}"#,
+            r#"{"ty":"fl","nm":"Fill","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100},"r":1,"bm":0}"#,
+            r#"{"ty":"st","nm":"Stroke","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100},
+                "w":{"a":0,"k":2},"lc":2,"lj":1,"ml":4,"ml2":{"a":0,"k":4},"bm":0,
+                "d":[{"n":"d","nm":"dash","v":{"a":0,"k":5}},
+                     {"n":"g","nm":"gap","v":{"a":0,"k":5}},
+                     {"n":"o","nm":"offset","v":{"a":0,"k":0}}]}"#,
+            gradient_fill.as_str(),
+            gradient_stroke.as_str(),
+            r#"{"ty":"no","nm":"No Style","o":{"a":0,"k":100}}"#,
+            r#"{"ty":"tr","nm":"Transform","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},
+                "s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100},
+                "sk":{"a":0,"k":0},"sa":{"a":0,"k":0}}"#,
+        ];
+        let group = format!(
+            r#"{{"ty":"gr","nm":"Group","np":{},"it":[{}]}}"#,
+            items.len(),
+            items.join(",")
+        );
+        let json = shapes_animation(&[&group]);
+
+        let anim = Animation::from_json(&json).unwrap();
+        // The group plus the twelve item types this crate models (the
+        // group transform is folded into the group; `no`, `pb`, `tw`, `op`
+        // and `zz` are skipped).
+        assert_eq!(anim.stats().total_shapes, 13);
+
+        // Four geometries under four paints, painted bottom-up.
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        let styles: Vec<Style> = canvas.draws.iter().map(|d| d.paint.style()).collect();
+        assert_eq!(
+            styles,
+            vec![Style::Stroke, Style::Fill, Style::Stroke, Style::Fill]
+        );
+        assert!(canvas.draws[0].paint.has_shader() && canvas.draws[1].paint.has_shader());
+        assert_eq!(canvas.draws[3].rgb(), [1.0, 0.0, 0.0]);
+        // Each fill covers all four merged geometries.
+        assert_eq!(canvas.draws[3].path.contour_count(), 4);
+        assert_eq!(canvas.draws[2].paint.stroke_width(), 2.0);
+        assert_eq!(canvas.draws[0].paint.stroke_width(), 3.0);
+    }
+
     // ---- Trim ----------------------------------------------------------
+
+    /// An inverted (wrap-around) trim of a closed contour is ONE contour
+    /// running through the start point, not two pieces with a seam there.
+    #[test]
+    fn test_wrapping_trim_of_closed_contour_is_one_continuous_contour() {
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(10.0, 0.0);
+        b.line_to(10.0, 10.0);
+        b.line_to(0.0, 10.0);
+        b.close();
+        let square = b.build();
+
+        // Keep [0.75, 1] U [0, 0.25] of the 40-unit perimeter.
+        let trimmed = trim_path(&square, 0.25, 0.75, true);
+        assert_eq!(trimmed.contour_count(), 1);
+        assert!((PathMeasure::new(&trimmed).length() - 20.0).abs() < 0.01);
+        let points: Vec<[Scalar; 2]> = trimmed
+            .iter()
+            .filter_map(|e| match e {
+                skia_rs_path::PathElement::Move(p) | skia_rs_path::PathElement::Line(p) => {
+                    Some([p.x, p.y])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points.first(), Some(&[0.0, 10.0]));
+        assert_eq!(points.last(), Some(&[10.0, 0.0]));
+        assert!(points.contains(&[0.0, 0.0]), "must pass through the start");
+
+        // An open path has no wrap-around: the two pieces stay separate.
+        let open = trim_path(&horizontal_line(0.0), 0.25, 0.75, true);
+        assert_eq!(open.contour_count(), 2);
+        assert!((PathMeasure::new(&open).length() - 50.0).abs() < 0.01);
+
+        // End to end: a 50% trim offset by 270 degrees on an ellipse wraps
+        // through its start point.
+        let trim = r#"{"ty":"tm","s":{"a":0,"k":0},"e":{"a":0,"k":50},"o":{"a":0,"k":270}}"#;
+        let ellipse = r#"{"ty":"el","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[40,40]}}"#;
+        let json = shapes_animation(&[&group(&[ellipse, BLUE_STROKE, trim])]);
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert_eq!(canvas.draws[0].path.contour_count(), 1);
+        let full = PathMeasure::new(
+            &crate::shapes::EllipseShape::from_lottie(&serde_json::from_str(ellipse).unwrap())
+                .to_path(0.0)
+                .unwrap(),
+        )
+        .length();
+        assert!((canvas.draws[0].length() - full / 2.0).abs() < 0.5);
+    }
 
     #[test]
     fn test_trim_path_extracts_partial_segment() {

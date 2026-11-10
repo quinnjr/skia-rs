@@ -242,8 +242,23 @@ impl Animation {
     pub fn seek_frame(&mut self, frame: Scalar) {
         // Not `f32::clamp`: that panics when the range is inverted or NaN,
         // which a hostile or zero-length animation can produce.
-        let last = (self.out_point - 0.001).max(self.in_point);
-        self.current_frame = frame.max(self.in_point).min(last);
+        self.current_frame = frame.max(self.in_point).min(self.last_frame());
+    }
+
+    /// The last seekable frame: just below `out_point` (which is
+    /// exclusive), never below `in_point`.
+    fn last_frame(&self) -> Scalar {
+        // A fixed 0.001 margin is absorbed by rounding once `out_point`
+        // exceeds 2^14 frames (the spacing of `f32` there is larger), which
+        // would pin to `out_point` itself, where no layer is visible. Fall
+        // back to the nearest representable frame below it.
+        let margin = self.out_point - 0.001;
+        let below = if margin < self.out_point {
+            margin
+        } else {
+            next_below(self.out_point)
+        };
+        below.max(self.in_point)
     }
 
     /// Wrap `frame` into `[in_point, out_point)`. Falls back to `in_point`
@@ -308,6 +323,18 @@ impl Animation {
         ctx.set_bounds(Rect::from_xywh(0.0, 0.0, self.width, self.height));
         ctx.begin_frame();
         ctx.save();
+
+        // Clip to the composition, as upstream `Animation::render` does:
+        // content parked outside the frame (e.g. waiting to animate in)
+        // must not spill onto a larger canvas or into the letterbox margins
+        // of `render_to_rect`.
+        if self.width > 0.0
+            && self.height > 0.0
+            && self.width.is_finite()
+            && self.height.is_finite()
+        {
+            ctx.clip_rect(&Rect::from_xywh(0.0, 0.0, self.width, self.height));
+        }
 
         // Render layers in reverse order (bottom to top)
         for layer in self.layers.iter().rev() {
@@ -398,6 +425,19 @@ impl Animation {
             asset_count: self.assets.len(),
         }
     }
+}
+
+/// The largest `f32` strictly below `value` (`f32::next_down`, which is
+/// newer than this crate's MSRV). Non-finite input is returned unchanged.
+fn next_below(value: Scalar) -> Scalar {
+    if !value.is_finite() {
+        return value;
+    }
+    if value == 0.0 {
+        return -Scalar::from_bits(1);
+    }
+    let bits = value.to_bits();
+    Scalar::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
 }
 
 fn count_shapes(shapes: &[crate::shapes::Shape]) -> usize {
@@ -626,6 +666,31 @@ mod tests {
         anim.seek_frame(55.0);
         anim.advance_with_loop(0.5, false);
         assert!(anim.current_frame() < 60.0 && anim.current_frame() > 59.9);
+    }
+
+    /// Above 2^14 frames a 0.001 margin is below `f32` resolution; seeking
+    /// to the end must still land strictly inside `[in_point, out_point)`.
+    #[test]
+    fn test_seek_to_end_of_long_animation_stays_below_out_point() {
+        let json = r##"{"fr":30,"ip":0,"op":100000,"w":10,"h":10,"layers":[
+            {"ty":1,"ip":0,"op":100000,"sc":"#ff0000","sw":10,"sh":10}]}"##;
+        let mut anim = Animation::from_json(json).unwrap();
+
+        for seek in [
+            Animation::seek as fn(&mut Animation, Scalar),
+            |a, _| a.seek_frame(1.0e9),
+            |a, _| a.advance_with_loop(1.0e9, false),
+        ] {
+            anim.seek_frame(0.0);
+            seek(&mut anim, 1.0);
+            assert_eq!(anim.current_frame(), 99_999.99);
+            assert!(anim.current_frame() < anim.out_point());
+            assert!(anim.layers()[0].is_visible_at(anim.current_frame()));
+        }
+
+        assert_eq!(next_below(1.0), 1.0 - Scalar::EPSILON / 2.0);
+        assert_eq!(next_below(-1.0), -1.0 - Scalar::EPSILON);
+        assert!(next_below(0.0) < 0.0);
     }
 
     #[test]

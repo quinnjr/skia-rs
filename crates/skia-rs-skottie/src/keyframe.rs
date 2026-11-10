@@ -159,12 +159,15 @@ pub struct Keyframe {
     /// Easing to next keyframe.
     pub easing: Easing,
     /// Spatial out-tangent (`to`), relative to this keyframe's value —
-    /// only meaningful for `Vec2`/`Vec3` position properties. Per
-    /// upstream `Vec2KeyframeAnimator`, the bezier motion path segment
-    /// from this keyframe to the next is
-    /// `cubicTo(value + spatial_out, next.value + next.spatial_in, next.value)`.
+    /// only meaningful for `Vec2`/`Vec3` position properties. Lottie stores
+    /// both tangents of a motion path segment on the keyframe that *starts*
+    /// it, so (as in upstream `Vec2KeyframeAnimator` and lottie-web's
+    /// `buildBezierData(kf.s, next.s, kf.to, kf.ti)`) the segment from
+    /// this keyframe to the next is
+    /// `cubicTo(value + spatial_out, next.value + spatial_in, next.value)`.
     pub spatial_out: Option<[Scalar; 2]>,
-    /// Spatial in-tangent (`ti`), relative to this keyframe's value.
+    /// Spatial in-tangent (`ti`) of the segment that starts at this
+    /// keyframe, relative to the *next* keyframe's value.
     pub spatial_in: Option<[Scalar; 2]>,
 }
 
@@ -454,7 +457,7 @@ impl AnimatedProperty {
         match (&prev.value, &next.value) {
             (KeyframeValue::Vec2(v0), KeyframeValue::Vec2(v1)) => {
                 if let Some(pos) =
-                    spatial_bezier_at(*v0, prev.spatial_out, *v1, next.spatial_in, eased_t)
+                    spatial_bezier_at(*v0, prev.spatial_out, *v1, prev.spatial_in, eased_t)
                 {
                     return KeyframeValue::Vec2(pos);
                 }
@@ -467,7 +470,7 @@ impl AnimatedProperty {
                     [v0[0], v0[1]],
                     prev.spatial_out,
                     [v1[0], v1[1]],
-                    next.spatial_in,
+                    prev.spatial_in,
                     eased_t,
                 ) {
                     let z = (v1[2] - v0[2]).mul_add(eased_t, v0[2]);
@@ -837,8 +840,8 @@ mod tests {
         // between (0,0) and (100,0). A plain linear lerp at the midpoint
         // would land on y=0; the spatial bezier should not.
         let json = r#"{"a":1,"k":[
-            {"t":0,"s":[0,0],"to":[20,-40],"ti":[0,0]},
-            {"t":10,"s":[100,0],"to":[0,0],"ti":[-20,-40]}
+            {"t":0,"s":[0,0],"to":[20,-40],"ti":[-20,-40]},
+            {"t":10,"s":[100,0]}
         ]}"#;
         let av: AnimatedValue = serde_json::from_str(json).unwrap();
         let prop = AnimatedProperty::from_lottie(&av);
@@ -856,6 +859,70 @@ mod tests {
         assert!((end[0] - 100.0).abs() < 1e-6 && (end[1] - 0.0).abs() < 1e-6);
     }
 
+    /// Both spatial tangents of a segment live on its START keyframe: `to`
+    /// relative to that keyframe's value, `ti` relative to the next one's.
+    /// Tangents on the following keyframe belong to the following segment.
+    #[test]
+    fn test_spatial_tangents_are_read_from_the_segment_start_keyframe() {
+        use crate::model::AnimatedValue;
+
+        let parse = |json: &str| -> AnimatedProperty {
+            let av: AnimatedValue = serde_json::from_str(json).unwrap();
+            AnimatedProperty::from_lottie(&av)
+        };
+
+        // Symmetric arc (0,0) (0,-60) (100,-60) (100,0): by symmetry the
+        // half-way point is the curve's t = 0.5, i.e. (50, -45).
+        let arc = parse(
+            r#"{"a":1,"k":[
+                {"t":0,"s":[0,0],"to":[0,-60],"ti":[0,-60]},
+                {"t":10,"s":[100,0]}]}"#,
+        );
+        let mid = arc.value_at(5.0).as_vec2().unwrap();
+        assert!((mid[0] - 50.0).abs() < 0.5, "got {mid:?}");
+        assert!((mid[1] + 45.0).abs() < 0.5, "got {mid:?}");
+
+        // Only `ti` present on the start keyframe: still a curve.
+        let in_tangent_only = parse(
+            r#"{"a":1,"k":[
+                {"t":0,"s":[0,0],"ti":[0,-60]},
+                {"t":10,"s":[100,0]}]}"#,
+        );
+        let mid = in_tangent_only.value_at(5.0).as_vec2().unwrap();
+        assert!(mid[1] < -10.0, "ti alone must bend the path, got {mid:?}");
+
+        // Only `to` present.
+        let out_tangent_only = parse(
+            r#"{"a":1,"k":[
+                {"t":0,"s":[0,0],"to":[0,-60]},
+                {"t":10,"s":[100,0]}]}"#,
+        );
+        let mid = out_tangent_only.value_at(5.0).as_vec2().unwrap();
+        assert!(mid[1] < -10.0, "to alone must bend the path, got {mid:?}");
+
+        // Tangents on the END keyframe describe the next segment (there is
+        // none here), so this segment is a straight line.
+        let end_only = parse(
+            r#"{"a":1,"k":[
+                {"t":0,"s":[0,0]},
+                {"t":10,"s":[100,0],"to":[0,-60],"ti":[0,-60]}]}"#,
+        );
+        assert_eq!(end_only.value_at(5.0).as_vec2(), Some([50.0, 0.0]));
+
+        // Three keyframes: each segment uses its own start keyframe's pair.
+        // The first segment is straight, the second is the arc.
+        let chain = parse(
+            r#"{"a":1,"k":[
+                {"t":0,"s":[-100,0]},
+                {"t":10,"s":[0,0],"to":[0,-60],"ti":[0,-60]},
+                {"t":20,"s":[100,0]}]}"#,
+        );
+        assert_eq!(chain.value_at(5.0).as_vec2(), Some([-50.0, 0.0]));
+        let mid = chain.value_at(15.0).as_vec2().unwrap();
+        assert!((mid[0] - 50.0).abs() < 0.5, "got {mid:?}");
+        assert!((mid[1] + 45.0).abs() < 0.5, "got {mid:?}");
+    }
+
     #[test]
     fn test_spatial_bezier_applies_to_vec3_positions() {
         use crate::model::AnimatedValue;
@@ -865,8 +932,8 @@ mod tests {
         // Same geometry as the Vec2 test: the motion path bows upward
         // (negative y) away from the straight line.
         let json = r#"{"a":1,"k":[
-            {"t":0,"s":[0,0,0],"to":[20,-40,0],"ti":[0,0,0]},
-            {"t":10,"s":[100,0,0],"to":[0,0,0],"ti":[-20,-40,0]}
+            {"t":0,"s":[0,0,0],"to":[20,-40,0],"ti":[-20,-40,0]},
+            {"t":10,"s":[100,0,0]}
         ]}"#;
         let av: AnimatedValue = serde_json::from_str(json).unwrap();
         let prop = AnimatedProperty::from_lottie(&av);

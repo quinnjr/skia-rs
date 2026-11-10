@@ -31,8 +31,6 @@
 //! surface.save_png("output.png")
 //! ```
 
-#[cfg(feature = "png")]
-use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -81,6 +79,24 @@ fn encode_png(surface: &RsSurface) -> Result<Vec<u8>, String> {
     PngEncoder::new()
         .encode_bytes(&image)
         .map_err(|e| e.to_string())
+}
+
+/// Why [`save_png_file`] failed.
+#[cfg(feature = "png")]
+#[derive(Debug)]
+enum SavePngError {
+    /// The pixels could not be encoded (raised as `ValueError`).
+    Encode(String),
+    /// The file could not be written (raised as the matching `OSError`
+    /// subclass, with the original `errno`).
+    Io(std::io::Error),
+}
+
+/// Encode `surface` as PNG and write it to `path`.
+#[cfg(feature = "png")]
+fn save_png_file(surface: &RsSurface, path: &std::path::Path) -> Result<(), SavePngError> {
+    let data = encode_png(surface).map_err(SavePngError::Encode)?;
+    std::fs::write(path, data).map_err(SavePngError::Io)
 }
 
 // =============================================================================
@@ -744,13 +760,25 @@ impl Surface {
 
     /// Save the surface to a PNG file.
     ///
-    /// Raises `ValueError` if the pixels cannot be encoded and `OSError` if
-    /// the file cannot be written.
+    /// `path` may be a `str` or any `os.PathLike` (e.g. `pathlib.Path`).
+    ///
+    /// Raises `ValueError` if the pixels cannot be encoded and `OSError`
+    /// (the subclass matching the failure, e.g. `FileNotFoundError`, with
+    /// its `errno`) if the file cannot be written.
     #[cfg(feature = "png")]
-    fn save_png(&self, path: &str) -> PyResult<()> {
-        let data = encode_png(&self.inner).map_err(PyValueError::new_err)?;
-        std::fs::write(path, data)
-            .map_err(|e| PyOSError::new_err(format!("Failed to write {path}: {e}")))
+    // pyo3 extracts `str`/`os.PathLike` arguments into an owned `PathBuf`;
+    // there is no borrowed `&Path` extraction.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "pyo3 argument extraction yields an owned PathBuf"
+    )]
+    fn save_png(&self, path: std::path::PathBuf) -> PyResult<()> {
+        save_png_file(&self.inner, &path).map_err(|e| match e {
+            SavePngError::Encode(message) => PyValueError::new_err(message),
+            // `From<io::Error> for PyErr` keeps the OS error code and picks
+            // the matching `OSError` subclass.
+            SavePngError::Io(error) => PyErr::from(error),
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -908,6 +936,35 @@ mod tests {
         assert_eq!(png[24], 8);
         assert_eq!(png[25], 6);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[cfg(feature = "png")]
+    #[test]
+    fn save_png_file_writes_the_file_and_preserves_os_errors() {
+        let mut surface = RsSurface::new_raster_n32_premul(3, 2).unwrap();
+        surface.raster_canvas().clear(Color(0xFF11_2233));
+
+        let dir = std::env::temp_dir().join(format!("skia-rs-python-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `PathBuf` (what a `str` or `pathlib.Path` argument extracts to).
+        let file = dir.join("out.png");
+        save_png_file(&surface, &file).expect("writing into an existing directory succeeds");
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(written, encode_png(&surface).unwrap());
+        assert_eq!(&written[..8], b"\x89PNG\r\n\x1a\n");
+
+        // The OS error survives intact rather than being flattened to text.
+        let missing = dir.join("no-such-dir").join("out.png");
+        match save_png_file(&surface, &missing) {
+            Err(SavePngError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                assert!(error.raw_os_error().is_some());
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Alpha bridge: Paint::alpha()/set_alpha() convert between a 0-255 u8
