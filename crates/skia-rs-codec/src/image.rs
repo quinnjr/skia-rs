@@ -1654,6 +1654,13 @@ mod tests {
     /// process). Vertical-first needs 512 samples.
     #[test]
     fn test_cubic_scale_of_tall_strip_uses_small_intermediate() {
+        // Pin the pass order this test is about: the vertical-first plan
+        // needs a 512-sample intermediate; horizontal-first would need
+        // 200000 * 512 samples and must not be chosen.
+        assert_eq!(
+            separable_plan(1, 200_000, 512, 512, 1),
+            Some((PassOrder::VerticalFirst, 512))
+        );
         let info = ImageInfo::new(1, 200_000, ColorType::Alpha8, AlphaType::Premul);
         let image = Image::from_raster_data_owned(info, vec![200u8; 200_000], 1).unwrap();
         for sampling in [SamplingOptions::Mitchell, SamplingOptions::Lanczos3] {

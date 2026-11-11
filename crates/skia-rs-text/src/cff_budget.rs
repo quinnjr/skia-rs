@@ -28,7 +28,10 @@ use std::collections::{HashMap, HashSet};
 
 /// Largest number of charstring tokens a single glyph may execute.
 ///
-/// Counts operands and operators across all nested subroutines. Real
+/// Counts operands and operators across all nested subroutines, plus the
+/// per-glyph lookups the parser repeats for every outline: `FDSelect`
+/// range records scanned, Font / Private DICT bytes re-parsed (CID-keyed
+/// fonts) and charset entries searched (`seac`). Real
 /// glyphs use a few hundred; the most complex CJK and emoji outlines a
 /// few thousand.
 pub const MAX_CHARSTRING_STEPS: u32 = 1 << 18;
@@ -43,10 +46,14 @@ pub const MAX_FONT_CHARSTRING_STEPS: u64 = 1 << 26;
 
 /// `ttf-parser`'s subroutine nesting limit (`STACK_LIMIT`).
 const STACK_LIMIT: u8 = 10;
-/// `ttf-parser`'s argument stack size (`MAX_ARGUMENTS_STACK_LEN`).
-const MAX_STACK: usize = 48;
-/// `ttf-parser`'s DICT operand limit (`MAX_OPERANDS_LEN`).
-const MAX_OPERANDS: usize = 48;
+/// `ttf-parser`'s CFF1 argument stack size (`cff1::MAX_ARGUMENTS_STACK_LEN`).
+const CFF1_MAX_STACK: usize = 48;
+/// `ttf-parser`'s CFF2 argument stack size (`cff2::MAX_ARGUMENTS_STACK_LEN`).
+const CFF2_MAX_STACK: usize = 513;
+/// `ttf-parser`'s CFF1 DICT operand limit (`cff1::MAX_OPERANDS_LEN`).
+const CFF1_MAX_OPERANDS: usize = 48;
+/// `ttf-parser`'s CFF2 DICT operand limit (`cff2::MAX_OPERANDS_LEN`).
+const CFF2_MAX_OPERANDS: usize = 513;
 /// `ttf-parser`'s blend region limit (`SCALARS_MAX`).
 const MAX_BLEND_REGIONS: usize = 64;
 
@@ -142,7 +149,9 @@ impl<'a> Index<'a> {
         if !(1..=4).contains(&offset_size) {
             return None;
         }
-        let offsets_len = to_usize(count + 1).checked_mul(offset_size)?;
+        // The parser multiplies in `u32`: an overflow there is a parse
+        // failure, not a larger INDEX.
+        let offsets_len = to_usize((count + 1).checked_mul(u32::try_from(offset_size).ok()?)?);
         let mut index = Self {
             data: &[],
             offsets: r.bytes(offsets_len)?,
@@ -173,7 +182,7 @@ impl<'a> Index<'a> {
         if !(1..=4).contains(&offset_size) {
             return None;
         }
-        let offsets_len = to_usize(count + 1).checked_mul(offset_size)?;
+        let offsets_len = to_usize((count + 1).checked_mul(u32::try_from(offset_size).ok()?)?);
         let probe = Self {
             data: &[],
             offsets: r.bytes(offsets_len)?,
@@ -311,14 +320,17 @@ struct Dict<'a> {
     data: &'a [u8],
     offset: usize,
     operands_offset: usize,
+    /// Size of the parser's operand buffer (per table flavor).
+    max_operands: usize,
 }
 
 impl<'a> Dict<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    const fn new(data: &'a [u8], max_operands: usize) -> Self {
         Self {
             data,
             offset: 0,
             operands_offset: 0,
+            max_operands,
         }
     }
 
@@ -352,7 +364,7 @@ impl<'a> Dict<'a> {
                 break;
             }
             out.push(parse_dict_number(b, &mut r)?);
-            if out.len() >= MAX_OPERANDS {
+            if out.len() >= self.max_operands {
                 break;
             }
         }
@@ -550,30 +562,38 @@ enum FdSelect<'a> {
 }
 
 impl FdSelect<'_> {
-    /// `FDSelect::font_dict_index`.
-    fn font_dict_index(&self, glyph: u16) -> Option<u8> {
+    /// `FDSelect::font_dict_index`, plus the number of range records the
+    /// lookup read (the parser scans format 3 linearly for every glyph).
+    fn font_dict_index(&self, glyph: u16) -> (Option<u8>, u32) {
         match *self {
-            Self::Format0(d) => d.get(usize::from(glyph)).copied(),
+            Self::Format0(d) => (d.get(usize::from(glyph)).copied(), 1),
             Self::Format3(d) => {
-                let mut r = Reader::new(d);
-                let ranges = r.u16()?;
-                if ranges == 0 {
-                    return None;
-                }
-                let ranges = ranges.checked_add(1)?;
-                let mut prev_first = r.u16()?;
-                let mut prev_index = r.u8()?;
-                for _ in 1..ranges {
-                    let first = r.u16()?;
-                    if (prev_first..first).contains(&glyph) {
-                        return Some(prev_index);
-                    }
-                    prev_index = r.u8()?;
-                    prev_first = first;
-                }
-                None
+                let mut scanned = 1u32;
+                let found = Self::scan_format3(d, glyph, &mut scanned);
+                (found, scanned)
             }
         }
+    }
+
+    fn scan_format3(d: &[u8], glyph: u16, scanned: &mut u32) -> Option<u8> {
+        let mut r = Reader::new(d);
+        let ranges = r.u16()?;
+        if ranges == 0 {
+            return None;
+        }
+        let ranges = ranges.checked_add(1)?;
+        let mut prev_first = r.u16()?;
+        let mut prev_index = r.u8()?;
+        for _ in 1..ranges {
+            *scanned += 1;
+            let first = r.u16()?;
+            if (prev_first..first).contains(&glyph) {
+                return Some(prev_index);
+            }
+            prev_index = r.u8()?;
+            prev_first = first;
+        }
+        None
     }
 }
 
@@ -620,7 +640,7 @@ impl<'a> Cff1<'a> {
         let mut has_ros = false;
         let mut fd_array_offset = None;
         let mut fd_select_offset = None;
-        let mut dict = Dict::new(top);
+        let mut dict = Dict::new(top, CFF1_MAX_OPERANDS);
         while let Some(operator) = dict.next_operator() {
             match operator {
                 15 => charset_offset = dict.offset_operand(),
@@ -701,7 +721,7 @@ impl<'a> Cff1<'a> {
     /// `cff1::parse_private_dict`: the *last* `Subrs` operator wins.
     fn private_subrs_offset(private: &[u8]) -> Option<usize> {
         let mut offset = None;
-        let mut dict = Dict::new(private);
+        let mut dict = Dict::new(private, CFF1_MAX_OPERANDS);
         while let Some(operator) = dict.next_operator() {
             if operator == 19 {
                 offset = dict.offset_operand();
@@ -710,17 +730,32 @@ impl<'a> Cff1<'a> {
         offset
     }
 
-    /// `cff1::parse_cid_local_subrs` for Font DICT `fd`.
-    fn font_dict_local_subrs(&self, fd_array: &Index<'a>, fd: u8) -> Option<Index<'a>> {
+    /// `cff1::parse_cid_local_subrs` for Font DICT `fd`, plus the number
+    /// of DICT bytes the parser scans to get there — it repeats this for
+    /// every glyph that calls a local subroutine.
+    fn font_dict_local_subrs(&self, fd_array: &Index<'a>, fd: u8) -> (Option<Index<'a>>, u32) {
+        let mut work = 1u32;
+        let subrs = self.font_dict_local_subrs_impl(fd_array, fd, &mut work);
+        (subrs, work)
+    }
+
+    fn font_dict_local_subrs_impl(
+        &self,
+        fd_array: &Index<'a>,
+        fd: u8,
+        work: &mut u32,
+    ) -> Option<Index<'a>> {
         let font_dict = fd_array.get(u32::from(fd))?;
+        *work = work.saturating_add(u32::try_from(font_dict.len()).unwrap_or(u32::MAX));
         // `cff1::parse_font_dict`: the first Private operator decides.
-        let mut dict = Dict::new(font_dict);
+        let mut dict = Dict::new(font_dict, CFF1_MAX_OPERANDS);
         let (start, end) = loop {
             if dict.next_operator()? == 18 {
                 break dict.range_operand()?;
             }
         };
         let private = self.data.get(start..end)?;
+        *work = work.saturating_add(u32::try_from(private.len()).unwrap_or(u32::MAX));
         let subrs_offset = Self::private_subrs_offset(private)?;
         let begin = start.checked_add(subrs_offset)?;
         Index::parse(&mut Reader::new(self.data.get(begin..)?), false)
@@ -754,7 +789,7 @@ impl<'a> Cff2<'a> {
         let mut char_strings_offset = 0usize;
         let mut fd_array_offset = None;
         let mut vstore_offset = None;
-        let mut dict = Dict::new(top);
+        let mut dict = Dict::new(top, CFF2_MAX_OPERANDS);
         while let Some(operator) = dict.next_operator() {
             match operator {
                 17 => char_strings_offset = dict.offset_operand()?,
@@ -788,15 +823,27 @@ impl<'a> Cff2<'a> {
         let mut local_subrs = Index::default();
         if let Some(offset) = fd_array_offset {
             let fd_array = Index::parse(&mut Reader::new_at(data, offset)?, true)?;
+            // INDEX items may alias each other, so the DICT bytes scanned
+            // here are not bounded by the table size. Give up (the caller
+            // then refuses every glyph) rather than scan without limit.
+            let mut work = 0u64;
             for i in 0..fd_array.len() {
                 // The parser's iterator stops at the first unreadable item.
                 let Some(font_dict) = fd_array.get(i) else {
                     break;
                 };
+                work = work.saturating_add(1 + font_dict.len() as u64);
+                if work > MAX_FONT_CHARSTRING_STEPS {
+                    return None;
+                }
                 let Some((start, end)) = Self::font_dict_private_range(font_dict) else {
                     continue;
                 };
                 let private = data.get(start..end)?;
+                work = work.saturating_add(private.len() as u64);
+                if work > MAX_FONT_CHARSTRING_STEPS {
+                    return None;
+                }
                 let Some(subrs_offset) = Self::private_subrs_offset(private) else {
                     continue;
                 };
@@ -818,7 +865,7 @@ impl<'a> Cff2<'a> {
 
     /// `cff2::parse_font_dict`: the first Private operator decides.
     fn font_dict_private_range(font_dict: &[u8]) -> Option<(usize, usize)> {
-        let mut dict = Dict::new(font_dict);
+        let mut dict = Dict::new(font_dict, CFF2_MAX_OPERANDS);
         while let Some(operator) = dict.next_operator() {
             if operator == 18 {
                 return dict.range_operand();
@@ -829,7 +876,7 @@ impl<'a> Cff2<'a> {
 
     /// `cff2::parse_private_dict`: the first `Subrs` operator decides.
     fn private_subrs_offset(private: &[u8]) -> Option<usize> {
-        let mut dict = Dict::new(private);
+        let mut dict = Dict::new(private, CFF2_MAX_OPERANDS);
         while let Some(operator) = dict.next_operator() {
             if operator == 19 {
                 return dict.offset_operand();
@@ -922,11 +969,18 @@ struct DryRun<'f, 'a> {
     /// Argument stack values; `None` is a value this mirror cannot know
     /// (the result of a `blend`).
     stack: Vec<Option<f32>>,
+    /// The parser's argument stack size for this flavor.
+    max_stack: usize,
     stems: u32,
     steps: u32,
-    /// Per-FD local subroutine cache for CID fonts.
-    fd_cache: &'f mut HashMap<u8, Option<Index<'a>>>,
+    /// Per-FD local subroutine cache for CID fonts, with the parser's
+    /// per-glyph cost of resolving that Font DICT.
+    fd_cache: &'f mut FdCache<'a>,
 }
+
+/// Font DICT index -> its local subroutines and the DICT bytes the parser
+/// scans to find them.
+type FdCache<'a> = HashMap<u8, (Option<Index<'a>>, u32)>;
 
 impl<'a> DryRun<'_, 'a> {
     const fn step(&mut self, cost: u32) -> Result<(), Stop> {
@@ -939,7 +993,7 @@ impl<'a> DryRun<'_, 'a> {
     }
 
     fn push(&mut self, value: f32) -> Result<(), Stop> {
-        if self.stack.len() == MAX_STACK {
+        if self.stack.len() == self.max_stack {
             return Err(Stop::ParserError);
         }
         self.stack.push(Some(value));
@@ -964,35 +1018,45 @@ impl<'a> DryRun<'_, 'a> {
     }
 
     /// The local subroutine INDEX in effect, resolving a CID font's
-    /// per-glyph Font DICT on first use exactly as the parser does.
-    fn local_subrs(&mut self) -> Option<Index<'a>> {
-        match &mut self.flavor {
-            Flavor::Cff2 { font, .. } => Some(font.local_subrs),
+    /// per-glyph Font DICT on first use exactly as the parser does. The
+    /// parser's `FDSelect` scan and DICT parsing are charged to the glyph.
+    fn local_subrs(&mut self) -> Result<Option<Index<'a>>, Stop> {
+        let (font, glyph) = match &self.flavor {
+            Flavor::Cff2 { font, .. } => return Ok(Some(font.local_subrs)),
             Flavor::Cff1 {
-                font,
+                resolved: true,
                 local_subrs,
-                resolved,
-                glyph,
                 ..
+            } => return Ok(*local_subrs),
+            Flavor::Cff1 { font, glyph, .. } => (*font, *glyph),
+        };
+        let (subrs, work) = match &font.local_subrs {
+            LocalSubrs::Shared(index) => (Some(*index), 0),
+            LocalSubrs::PerFontDict {
+                fd_array,
+                fd_select,
             } => {
-                if !*resolved {
-                    *resolved = true;
-                    *local_subrs = match &font.local_subrs {
-                        LocalSubrs::Shared(index) => Some(*index),
-                        LocalSubrs::PerFontDict {
-                            fd_array,
-                            fd_select,
-                        } => fd_select.font_dict_index(*glyph).and_then(|fd| {
-                            *self
-                                .fd_cache
-                                .entry(fd)
-                                .or_insert_with(|| font.font_dict_local_subrs(fd_array, fd))
-                        }),
-                    };
-                }
-                *local_subrs
+                let (fd, scanned) = fd_select.font_dict_index(glyph);
+                fd.map_or((None, scanned), |fd| {
+                    let (subrs, dict_work) = *self
+                        .fd_cache
+                        .entry(fd)
+                        .or_insert_with(|| font.font_dict_local_subrs(fd_array, fd));
+                    (subrs, scanned.saturating_add(dict_work))
+                })
             }
+        };
+        if let Flavor::Cff1 {
+            resolved,
+            local_subrs,
+            ..
+        } = &mut self.flavor
+        {
+            *resolved = true;
+            *local_subrs = subrs;
         }
+        self.step(work)?;
+        Ok(subrs)
     }
 
     /// Note that an odd operand count carried the glyph width (CFF1).
@@ -1011,7 +1075,7 @@ impl<'a> DryRun<'_, 'a> {
             return Err(Stop::ParserError);
         }
         let subrs = if local {
-            self.local_subrs().ok_or(Stop::ParserError)?
+            self.local_subrs()?.ok_or(Stop::ParserError)?
         } else {
             self.global_subrs()
         };
@@ -1295,7 +1359,8 @@ impl CffBudget {
                     has_endchar: false,
                     has_seac: false,
                 },
-                stack: Vec::with_capacity(MAX_STACK),
+                stack: Vec::with_capacity(CFF1_MAX_STACK),
+                max_stack: CFF1_MAX_STACK,
                 stems: 0,
                 steps: 0,
                 fd_cache: &mut fd_cache,
@@ -1328,7 +1393,8 @@ impl CffBudget {
                     had_vsindex: false,
                     had_blend: false,
                 },
-                stack: Vec::with_capacity(MAX_STACK),
+                stack: Vec::with_capacity(CFF2_MAX_STACK),
+                max_stack: CFF2_MAX_STACK,
                 stems: 0,
                 steps: 0,
                 fd_cache: &mut fd_cache,
@@ -1435,6 +1501,7 @@ mod tests {
                     has_seac: false,
                 },
                 stack: Vec::new(),
+                max_stack: CFF1_MAX_STACK,
                 stems: 0,
                 steps: 0,
                 fd_cache: &mut fd_cache,
@@ -1496,7 +1563,7 @@ mod tests {
 
         // DICT: `1000 17`, then `-1000 2.5 18`.
         let data = [0xFA, 0x7C, 17, 0xFE, 0x7C, 30, 0x2A, 0x5F, 18];
-        let mut dict = Dict::new(&data);
+        let mut dict = Dict::new(&data, CFF1_MAX_OPERANDS);
         assert_eq!(dict.next_operator(), Some(17));
         assert_eq!(dict.offset_operand(), Some(1000));
         assert_eq!(dict.next_operator(), Some(18));

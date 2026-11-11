@@ -22,6 +22,8 @@ pub mod text_blob;
 pub mod typeface;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod test_fonts;
 
 pub use font::*;

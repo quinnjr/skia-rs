@@ -547,3 +547,679 @@ pub fn cff1_font() -> Vec<u8> {
 pub fn cff2_font() -> Vec<u8> {
     cff_sfnt(*b"CFF2", cff2_table(), 4)
 }
+
+// =============================================================================
+// Spec-driven builders for the budget differential tests
+// =============================================================================
+
+/// Composite flag: arguments are 16-bit.
+pub const ARG_WORDS: u16 = 0x0001;
+/// Composite flag: arguments are x/y offsets (present in the record).
+pub const ARGS_XY: u16 = 0x0002;
+/// Composite flag: one F2DOT14 scale follows.
+pub const HAVE_SCALE: u16 = 0x0008;
+/// Composite flag: another component follows.
+pub const MORE: u16 = 0x0020;
+/// Composite flag: x and y scales follow.
+pub const HAVE_XY_SCALE: u16 = 0x0040;
+/// Composite flag: a 2x2 matrix follows.
+pub const HAVE_2X2: u16 = 0x0080;
+
+/// One glyph of a spec-built `glyf` font.
+#[derive(Debug, Clone)]
+pub enum GlyphSpec {
+    /// Zero-length glyph (no outline).
+    Empty,
+    /// The triangle.
+    Simple,
+    /// `(child, flags)` components; `MORE` is added by the builder. The
+    /// record is laid out the way `ttf-parser` reads it: argument bytes
+    /// only with [`ARGS_XY`].
+    Composite(Vec<(u16, u16)>),
+}
+
+fn spec_glyph(spec: &GlyphSpec) -> Vec<u8> {
+    match spec {
+        GlyphSpec::Empty => Vec::new(),
+        GlyphSpec::Simple => triangle_glyph(),
+        GlyphSpec::Composite(components) => {
+            let mut g = Vec::new();
+            push_i16(&mut g, -1);
+            g.extend_from_slice(&[0; 8]);
+            for (i, &(child, flags)) in components.iter().enumerate() {
+                let more = if i + 1 < components.len() { MORE } else { 0 };
+                push_u16(&mut g, (flags & !MORE) | more);
+                push_u16(&mut g, child);
+                if flags & ARGS_XY != 0 {
+                    let len = if flags & ARG_WORDS == 0 { 2 } else { 4 };
+                    g.extend(std::iter::repeat_n(0u8, len));
+                }
+                let identity = 0x4000u16; // 1.0 as F2DOT14
+                if flags & HAVE_2X2 != 0 {
+                    for v in [identity, 0, 0, identity] {
+                        push_u16(&mut g, v);
+                    }
+                } else if flags & HAVE_XY_SCALE != 0 {
+                    push_u16(&mut g, identity);
+                    push_u16(&mut g, identity);
+                } else if flags & HAVE_SCALE != 0 {
+                    push_u16(&mut g, identity);
+                }
+            }
+            g
+        }
+    }
+}
+
+/// `(glyf, loca)` (long `loca`) for `specs`.
+pub fn spec_glyf_and_loca(specs: &[GlyphSpec]) -> (Vec<u8>, Vec<u8>) {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for spec in specs {
+        push_u32(&mut loca, u32::try_from(glyf.len()).unwrap());
+        glyf.extend(spec_glyph(spec));
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+    }
+    push_u32(&mut loca, u32::try_from(glyf.len()).unwrap());
+    (glyf, loca)
+}
+
+/// A TrueType font from raw `glyf`/`loca` tables plus extra tables.
+pub fn truetype_font(
+    glyf: Vec<u8>,
+    loca: Vec<u8>,
+    num_glyphs: u16,
+    extra: Vec<(&'static [u8; 4], Vec<u8>)>,
+) -> Vec<u8> {
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"head", head_table()),
+        (b"hhea", hhea_table(1)),
+        (b"maxp", maxp_table(num_glyphs)),
+        (b"hmtx", hmtx_table(1)),
+        (b"loca", loca),
+        (b"glyf", glyf),
+    ];
+    tables.extend(extra);
+    build_sfnt(&tables)
+}
+
+/// A TrueType font whose glyphs are `specs`.
+pub fn spec_glyf_font(specs: &[GlyphSpec]) -> Vec<u8> {
+    let (glyf, loca) = spec_glyf_and_loca(specs);
+    truetype_font(glyf, loca, u16::try_from(specs.len()).unwrap(), Vec::new())
+}
+
+/// A `cmap` with one format 12 subtable mapping `pairs` (sorted by code
+/// point) to glyph ids.
+pub fn cmap_table(pairs: &[(u32, u16)]) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u16(&mut t, 0); // version
+    push_u16(&mut t, 1); // numTables
+    push_u16(&mut t, 3); // platform: Windows
+    push_u16(&mut t, 10); // encoding: UCS-4
+    push_u32(&mut t, 12); // subtable offset
+    push_u16(&mut t, 12); // format
+    push_u16(&mut t, 0); // reserved
+    push_u32(&mut t, 16 + 12 * u32::try_from(pairs.len()).unwrap()); // length
+    push_u32(&mut t, 0); // language
+    push_u32(&mut t, u32::try_from(pairs.len()).unwrap());
+    for &(code, glyph) in pairs {
+        push_u32(&mut t, code);
+        push_u32(&mut t, code);
+        push_u32(&mut t, u32::from(glyph));
+    }
+    t
+}
+
+/// A simple glyph whose bounding box spans `y = -32768..=16384`: taller
+/// than an `i16` can express as a difference.
+pub fn overflowing_bbox_glyph() -> Vec<u8> {
+    let mut g = Vec::new();
+    push_i16(&mut g, 1);
+    for v in [0i16, i16::MIN, 100, 16384] {
+        push_i16(&mut g, v);
+    }
+    push_u16(&mut g, 3); // endPtsOfContours[0]
+    push_u16(&mut g, 0);
+    g.extend_from_slice(&[0x01; 4]);
+    for dx in [0i16, 100, 0, -100] {
+        push_i16(&mut g, dx);
+    }
+    // y: -32768, -16384, 0, 16384.
+    for dy in [i16::MIN, 16384, 16384, 16384] {
+        push_i16(&mut g, dy);
+    }
+    g
+}
+
+// ---- CFF --------------------------------------------------------------------
+
+/// One charstring token of a spec-built CFF font.
+#[derive(Debug, Clone, Copy)]
+pub enum Tok {
+    /// Integer operand.
+    Num(i16),
+    /// Any one-byte operator.
+    Op(u8),
+    /// `index callsubr` (operand biased by the builder).
+    Local(usize),
+    /// `index callgsubr`.
+    Global(usize),
+}
+
+/// How a spec-built CFF1 font selects local subroutines.
+#[derive(Debug, Clone)]
+pub enum FdSelectSpec {
+    /// Name-keyed font: `fds[0]` are the only local subroutines.
+    NameKeyed,
+    /// CID-keyed, `FDSelect` format 0: one FD index per glyph.
+    Format0(Vec<u8>),
+    /// CID-keyed, `FDSelect` format 3: `(first glyph, fd)` ranges; the
+    /// sentinel is written by the builder.
+    Format3(Vec<(u16, u8)>, u16),
+}
+
+/// A CFF / CFF2 font description.
+#[derive(Debug, Clone)]
+pub struct CffSpec {
+    /// Build a `CFF2` table instead of `CFF `.
+    pub cff2: bool,
+    /// Charstring per glyph.
+    pub glyphs: Vec<Vec<Tok>>,
+    /// Global subroutines.
+    pub globals: Vec<Vec<Tok>>,
+    /// Local subroutines per Font DICT (`CFF2` and name-keyed: one).
+    pub fds: Vec<Vec<Vec<Tok>>>,
+    /// `FDSelect` layout (`CFF ` only).
+    pub fd_select: FdSelectSpec,
+}
+
+/// `cff::calc_subroutine_bias`.
+pub fn subr_bias(len: usize) -> i32 {
+    if len < 1240 {
+        107
+    } else if len < 33900 {
+        1131
+    } else {
+        32768
+    }
+}
+
+fn encode_program(tokens: &[Tok], locals: usize, globals: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let num = |out: &mut Vec<u8>, v: i32| {
+        if (-107..=107).contains(&v) {
+            out.push(u8::try_from(v + 139).unwrap());
+        } else {
+            out.push(28);
+            push_i16(out, i16::try_from(v).unwrap());
+        }
+    };
+    for token in tokens {
+        match *token {
+            Tok::Num(v) => num(&mut out, i32::from(v)),
+            Tok::Op(op) => out.push(op),
+            Tok::Local(i) => {
+                num(&mut out, i32::try_from(i).unwrap() - subr_bias(locals));
+                out.push(10);
+            }
+            Tok::Global(i) => {
+                num(&mut out, i32::try_from(i).unwrap() - subr_bias(globals));
+                out.push(29);
+            }
+        }
+    }
+    out
+}
+
+/// A CFF INDEX with 3-byte offsets.
+pub fn cff_index3(items: &[Vec<u8>], wide: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if wide {
+        push_u32(&mut out, u32::try_from(items.len()).unwrap());
+    } else {
+        push_u16(&mut out, u16::try_from(items.len()).unwrap());
+    }
+    if items.is_empty() {
+        return out;
+    }
+    out.push(3);
+    let mut offset = 1u32;
+    push_u24(&mut out, offset);
+    for item in items {
+        offset += u32::try_from(item.len()).unwrap();
+        push_u24(&mut out, offset);
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// `Subrs` operator + the local subroutine INDEX right behind a 6-byte
+/// Private DICT.
+fn private_with_subrs(local_index: &[u8]) -> Vec<u8> {
+    let mut out = dict_int(CFF1_PRIVATE_LEN);
+    out.push(19);
+    out.extend_from_slice(local_index);
+    out
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear table layout; splitting it would scatter the offset bookkeeping"
+)]
+fn spec_cff1_table(spec: &CffSpec) -> Vec<u8> {
+    let globals: Vec<Vec<u8>> = spec
+        .globals
+        .iter()
+        .map(|p| encode_program(p, 0, spec.globals.len()))
+        .collect();
+    let local_indexes: Vec<Vec<u8>> = spec
+        .fds
+        .iter()
+        .map(|subrs| {
+            let items: Vec<Vec<u8>> = subrs
+                .iter()
+                .map(|p| encode_program(p, subrs.len(), spec.globals.len()))
+                .collect();
+            cff_index3(&items, false)
+        })
+        .collect();
+    let fd_of = |glyph: usize| -> usize {
+        match &spec.fd_select {
+            FdSelectSpec::NameKeyed => 0,
+            FdSelectSpec::Format0(fds) => usize::from(fds[glyph]),
+            FdSelectSpec::Format3(ranges, _) => ranges
+                .iter()
+                .rev()
+                .find(|(first, _)| usize::from(*first) <= glyph)
+                .map_or(0, |(_, fd)| usize::from(*fd)),
+        }
+    };
+    let glyphs: Vec<Vec<u8>> = spec
+        .glyphs
+        .iter()
+        .enumerate()
+        .map(|(g, p)| {
+            let locals = spec.fds.get(fd_of(g)).map_or(0, Vec::len);
+            encode_program(p, locals, spec.globals.len())
+        })
+        .collect();
+    let num_glyphs = u16::try_from(glyphs.len()).unwrap();
+
+    let name_index = cff_index3(&[b"A".to_vec()], false);
+    let string_index = cff_index3(&[], false);
+    let global_index = cff_index3(&globals, false);
+    let char_strings = cff_index3(&glyphs, false);
+    let cid = !matches!(spec.fd_select, FdSelectSpec::NameKeyed);
+    let top_len = if cid {
+        5 + (5 + 1) + (5 + 1) + (5 + 2) + (5 + 2)
+    } else {
+        CFF1_TOP_DICT_LEN
+    };
+    let top_index_len = 2 + 1 + 6 + top_len;
+    let char_strings_offset = CFF1_HEADER_LEN
+        + name_index.len()
+        + top_index_len
+        + string_index.len()
+        + global_index.len();
+    let after_char_strings = char_strings_offset + char_strings.len();
+
+    let mut tail = Vec::new();
+    let mut top = Vec::new();
+    if cid {
+        let charset_offset = after_char_strings;
+        tail.push(2); // charset format 2: one range covering every glyph
+        push_u16(&mut tail, 1);
+        push_u16(&mut tail, num_glyphs.saturating_sub(2));
+        let fd_select_offset = after_char_strings + tail.len();
+        match &spec.fd_select {
+            FdSelectSpec::Format0(fds) => {
+                tail.push(0);
+                tail.extend_from_slice(fds);
+            }
+            FdSelectSpec::Format3(ranges, sentinel) => {
+                tail.push(3);
+                push_u16(&mut tail, u16::try_from(ranges.len()).unwrap());
+                for &(first, fd) in ranges {
+                    push_u16(&mut tail, first);
+                    tail.push(fd);
+                }
+                push_u16(&mut tail, *sentinel);
+            }
+            FdSelectSpec::NameKeyed => unreachable!(),
+        }
+        let fd_array_offset = after_char_strings + tail.len();
+        let font_dict_len = 5 + 5 + 1;
+        let fd_array_len = 2 + 1 + 3 * (spec.fds.len() + 1) + font_dict_len * spec.fds.len();
+        let mut private_offset = fd_array_offset + fd_array_len;
+        let mut font_dicts = Vec::new();
+        let mut privates = Vec::new();
+        for local_index in &local_indexes {
+            let mut font_dict = dict_int(CFF1_PRIVATE_LEN);
+            font_dict.extend(dict_int(private_offset));
+            font_dict.push(18);
+            font_dicts.push(font_dict);
+            let private = private_with_subrs(local_index);
+            private_offset += private.len();
+            privates.extend(private);
+        }
+        tail.extend(cff_index3(&font_dicts, false));
+        tail.extend(privates);
+
+        top.extend([139, 139, 139, 12, 30]); // ROS
+        top.extend(dict_int(charset_offset));
+        top.push(15);
+        top.extend(dict_int(char_strings_offset));
+        top.push(17);
+        top.extend(dict_int(fd_array_offset));
+        top.extend([12, 36]);
+        top.extend(dict_int(fd_select_offset));
+        top.extend([12, 37]);
+    } else {
+        top.extend(dict_int(char_strings_offset));
+        top.push(17);
+        top.extend(dict_int(CFF1_PRIVATE_LEN));
+        top.extend(dict_int(after_char_strings));
+        top.push(18);
+        tail.extend(private_with_subrs(&local_indexes[0]));
+    }
+    assert_eq!(top.len(), top_len);
+
+    let mut t = vec![1, 0, 4, 2];
+    t.extend(name_index);
+    t.extend(cff_index3(&[top], false));
+    t.extend(string_index);
+    t.extend(global_index);
+    assert_eq!(t.len(), char_strings_offset);
+    t.extend(char_strings);
+    t.extend(tail);
+    t
+}
+
+fn spec_cff2_table(spec: &CffSpec) -> Vec<u8> {
+    let locals = &spec.fds[0];
+    let globals: Vec<Vec<u8>> = spec
+        .globals
+        .iter()
+        .map(|p| encode_program(p, 0, spec.globals.len()))
+        .collect();
+    let local_items: Vec<Vec<u8>> = locals
+        .iter()
+        .map(|p| encode_program(p, locals.len(), spec.globals.len()))
+        .collect();
+    let glyphs: Vec<Vec<u8>> = spec
+        .glyphs
+        .iter()
+        .map(|p| encode_program(p, locals.len(), spec.globals.len()))
+        .collect();
+    let global_index = cff_index3(&globals, true);
+    let char_strings = cff_index3(&glyphs, true);
+    let local_index = cff_index3(&local_items, true);
+
+    let fd_array_len = 4 + 1 + 6 + CFF2_FONT_DICT_LEN;
+    let char_strings_offset = CFF2_HEADER_LEN + CFF2_TOP_DICT_LEN + global_index.len();
+    let fd_array_offset = char_strings_offset + char_strings.len();
+    let private_offset = fd_array_offset + fd_array_len;
+    let vstore_offset = private_offset + CFF2_PRIVATE_LEN + local_index.len();
+
+    let mut top = dict_int(char_strings_offset);
+    top.push(17);
+    top.extend(dict_int(fd_array_offset));
+    top.extend([12, 36]);
+    top.extend(dict_int(vstore_offset));
+    top.push(24);
+    let mut font_dict = dict_int(CFF2_PRIVATE_LEN);
+    font_dict.extend(dict_int(private_offset));
+    font_dict.push(18);
+
+    let mut t = vec![2, 0, 5];
+    push_u16(&mut t, u16::try_from(CFF2_TOP_DICT_LEN).unwrap());
+    t.extend(top);
+    t.extend(global_index);
+    assert_eq!(t.len(), char_strings_offset);
+    t.extend(char_strings);
+    t.extend(cff_index3(&[font_dict], true));
+    assert_eq!(t.len(), private_offset);
+    t.extend(private_with_subrs(&local_index));
+    assert_eq!(t.len(), vstore_offset);
+    push_u16(&mut t, 22);
+    push_u16(&mut t, 1);
+    push_u32(&mut t, 12);
+    push_u16(&mut t, 1);
+    push_u32(&mut t, 16);
+    for _ in 0..5 {
+        push_u16(&mut t, 0);
+    }
+    t
+}
+
+/// The raw `CFF ` / `CFF2` table for `spec`.
+pub fn spec_cff_table(spec: &CffSpec) -> Vec<u8> {
+    if spec.cff2 {
+        spec_cff2_table(spec)
+    } else {
+        spec_cff1_table(spec)
+    }
+}
+
+/// A complete OpenType font for `spec`.
+pub fn spec_cff_font(spec: &CffSpec) -> Vec<u8> {
+    let tag = if spec.cff2 { *b"CFF2" } else { *b"CFF " };
+    let num_glyphs = u16::try_from(spec.glyphs.len()).unwrap();
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+    build_sfnt(&[
+        (b"head", head_table()),
+        (b"hhea", hhea_table(1)),
+        (b"maxp", maxp),
+        (b"hmtx", hmtx_table(1)),
+        (&tag, spec_cff_table(spec)),
+    ])
+}
+
+// ---- COLR -------------------------------------------------------------------
+
+/// One paint table of a spec-built `COLR` v1 table. Children are indices
+/// into [`ColrSpec::paints`] and must be larger than the paint's own
+/// index (paint offsets are unsigned).
+#[derive(Debug, Clone)]
+pub enum PaintSpec {
+    /// `PaintColrLayers`.
+    Layers(Vec<usize>),
+    /// `PaintSolid` (palette entry 0).
+    Solid,
+    /// `PaintLinearGradient` with this many colour stops.
+    Linear(u16),
+    /// `PaintGlyph(TRIANGLE)` over a child.
+    Glyph(usize),
+    /// `PaintColrGlyph`.
+    ColrGlyph(u16),
+    /// `PaintTranslate` over a child.
+    Translate(usize),
+    /// `PaintComposite(source, backdrop)`.
+    Composite(usize, usize),
+}
+
+/// A `COLR` table description.
+#[derive(Debug, Clone, Default)]
+pub struct ColrSpec {
+    /// Paint tables.
+    pub paints: Vec<PaintSpec>,
+    /// v1 base glyphs: `(glyph, root paint)`, in table order.
+    pub v1: Vec<(u16, usize)>,
+    /// v0 base glyph records: `(glyph, layer count)`, in table order.
+    pub v0: Vec<(u16, u16)>,
+    /// Number of `ClipList` records (each matching no glyph).
+    pub clips: u32,
+}
+
+/// The raw `COLR` v1 table for `spec`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear table layout; splitting it would scatter the offset bookkeeping"
+)]
+pub fn spec_colr_table(spec: &ColrSpec) -> Vec<u8> {
+    const HEADER_LEN: usize = 34;
+    let paint_len = |p: &PaintSpec| match p {
+        PaintSpec::Layers(_) | PaintSpec::Glyph(_) => 6,
+        PaintSpec::Solid => 5,
+        PaintSpec::Linear(stops) => 16 + 3 + 6 * usize::from(*stops),
+        PaintSpec::ColrGlyph(_) => 3,
+        PaintSpec::Translate(_) | PaintSpec::Composite(..) => 8,
+    };
+    let v0_layers_total: usize = spec.v0.iter().map(|&(_, n)| usize::from(n)).sum();
+    let v0_layer_count = v0_layers_total.min(usize::from(u16::MAX));
+    let v0_records = HEADER_LEN;
+    let v0_layers = v0_records + 6 * spec.v0.len();
+    let base_list = v0_layers + 4 * v0_layer_count;
+    let layer_list = base_list + 4 + 6 * spec.v1.len();
+    let layer_entries: usize = spec
+        .paints
+        .iter()
+        .map(|p| match p {
+            PaintSpec::Layers(children) => children.len(),
+            _ => 0,
+        })
+        .sum();
+    let paints_start = layer_list + 4 + 4 * layer_entries;
+    let mut paint_at = Vec::new();
+    let mut at = paints_start;
+    for paint in &spec.paints {
+        paint_at.push(at);
+        at += paint_len(paint);
+    }
+    let clip_list = at;
+    let rel = |from: usize, to: usize| u32::try_from(to - from).unwrap();
+
+    let mut t = Vec::new();
+    push_u16(&mut t, 1);
+    push_u16(&mut t, u16::try_from(spec.v0.len()).unwrap());
+    push_u32(&mut t, u32::try_from(v0_records).unwrap());
+    push_u32(&mut t, u32::try_from(v0_layers).unwrap());
+    push_u16(&mut t, u16::try_from(v0_layer_count).unwrap());
+    push_u32(&mut t, u32::try_from(base_list).unwrap());
+    push_u32(&mut t, u32::try_from(layer_list).unwrap());
+    push_u32(
+        &mut t,
+        if spec.clips == 0 {
+            0
+        } else {
+            u32::try_from(clip_list).unwrap()
+        },
+    );
+    push_u32(&mut t, 0);
+    push_u32(&mut t, 0);
+    assert_eq!(t.len(), HEADER_LEN);
+
+    // v0 records share the layer array from index 0 (duplicates overlap).
+    for &(glyph, layers) in &spec.v0 {
+        push_u16(&mut t, glyph);
+        push_u16(&mut t, 0);
+        push_u16(&mut t, layers.min(u16::try_from(v0_layer_count).unwrap()));
+    }
+    for _ in 0..v0_layer_count {
+        push_u16(&mut t, TRIANGLE);
+        push_u16(&mut t, 0);
+    }
+    assert_eq!(t.len(), base_list);
+    push_u32(&mut t, u32::try_from(spec.v1.len()).unwrap());
+    for &(glyph, root) in &spec.v1 {
+        push_u16(&mut t, glyph);
+        push_u32(&mut t, rel(base_list, paint_at[root]));
+    }
+    assert_eq!(t.len(), layer_list);
+    push_u32(&mut t, u32::try_from(layer_entries).unwrap());
+    for paint in &spec.paints {
+        if let PaintSpec::Layers(children) = paint {
+            for &child in children {
+                push_u32(&mut t, rel(layer_list, paint_at[child]));
+            }
+        }
+    }
+    assert_eq!(t.len(), paints_start);
+    let mut next_layer = 0u32;
+    for (i, paint) in spec.paints.iter().enumerate() {
+        let here = paint_at[i];
+        assert_eq!(t.len(), here);
+        let child_offset = |child: usize| {
+            assert!(child > i, "paint children must come later in the table");
+            rel(here, paint_at[child])
+        };
+        match paint {
+            PaintSpec::Layers(children) => {
+                t.push(1);
+                t.push(u8::try_from(children.len()).unwrap());
+                push_u32(&mut t, next_layer);
+                next_layer += u32::try_from(children.len()).unwrap();
+            }
+            PaintSpec::Solid => {
+                t.push(2);
+                push_u16(&mut t, 0);
+                push_u16(&mut t, 0x4000);
+            }
+            PaintSpec::Linear(stops) => {
+                t.push(4);
+                push_u24(&mut t, 16);
+                for v in [0i16, 0, 100, 0, 0, 100] {
+                    push_i16(&mut t, v);
+                }
+                t.push(0); // extend: pad
+                push_u16(&mut t, *stops);
+                for _ in 0..*stops {
+                    push_u16(&mut t, 0);
+                    push_u16(&mut t, 0);
+                    push_u16(&mut t, 0x4000);
+                }
+            }
+            PaintSpec::Glyph(child) => {
+                t.push(10);
+                push_u24(&mut t, child_offset(*child));
+                push_u16(&mut t, TRIANGLE);
+            }
+            PaintSpec::ColrGlyph(glyph) => {
+                t.push(11);
+                push_u16(&mut t, *glyph);
+            }
+            PaintSpec::Translate(child) => {
+                t.push(14);
+                push_u24(&mut t, child_offset(*child));
+                push_i16(&mut t, 1);
+                push_i16(&mut t, 1);
+            }
+            PaintSpec::Composite(source, backdrop) => {
+                t.push(32);
+                push_u24(&mut t, child_offset(*source));
+                t.push(3); // SrcOver
+                push_u24(&mut t, child_offset(*backdrop));
+            }
+        }
+    }
+    assert_eq!(t.len(), clip_list);
+    if spec.clips > 0 {
+        t.push(1);
+        push_u32(&mut t, spec.clips);
+        // startGlyphID > endGlyphID: matches no glyph, so every lookup
+        // scans the whole list.
+        let record = [0u8, 1, 0, 0, 0, 0, 0];
+        t.reserve(7 * usize::try_from(spec.clips).unwrap());
+        for _ in 0..spec.clips {
+            t.extend_from_slice(&record);
+        }
+    }
+    t
+}
+
+/// A TrueType font with `num_glyphs` triangles and the `COLR` of `spec`.
+pub fn spec_colr_font(spec: &ColrSpec, num_glyphs: u16) -> Vec<u8> {
+    let specs = vec![GlyphSpec::Simple; usize::from(num_glyphs)];
+    let (glyf, loca) = spec_glyf_and_loca(&specs);
+    truetype_font(
+        glyf,
+        loca,
+        num_glyphs,
+        vec![(b"CPAL", cpal_table()), (b"COLR", spec_colr_table(spec))],
+    )
+}

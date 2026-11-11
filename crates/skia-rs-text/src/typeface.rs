@@ -606,7 +606,12 @@ impl Typeface {
                 let colr = face
                     .raw_face()
                     .table(ttf_parser::Tag::from_bytes(b"COLR"))?;
-                Some(ColrBudget::compute(colr))
+                // Variation deltas are only read (and only cost anything)
+                // for a face that has variation axes.
+                Some(ColrBudget::compute_for_axes(
+                    colr,
+                    face.variation_axes().len(),
+                ))
             })
             .as_ref()
     }
@@ -618,8 +623,11 @@ impl Typeface {
     /// outline has billions of components in under a kilobyte. This
     /// returns `false` for such glyphs (more than
     /// [`MAX_COMPOSITE_GLYPH_VISITS`](crate::glyph_budget::MAX_COMPOSITE_GLYPH_VISITS)
-    /// glyph visits, a component cycle, or nesting deeper than the parser
-    /// supports); every outline/bounds accessor on [`crate::Font`] treats
+    /// glyph visits and component records, a component cycle, or nesting
+    /// deeper than the parser supports, and any glyph the analysis could
+    /// not reach within its own work budget
+    /// ([`MAX_FONT_COMPOSITE_WORK`](crate::glyph_budget::MAX_FONT_COMPOSITE_WORK)));
+    /// every outline/bounds accessor on [`crate::Font`] treats
     /// them as having no outline. Callers that hand
     /// [`Self::font_data`] to their own parser should check this first.
     ///
@@ -653,7 +661,10 @@ impl Typeface {
     /// memoisation; this returns `false` for a glyph whose graph expands
     /// to more than
     /// [`MAX_COLR_PAINT_NODES`](crate::glyph_budget::MAX_COLR_PAINT_NODES)
-    /// paints, contains a cycle, or nests deeper than the parser supports.
+    /// paints (or the equivalent work in clip-list scans, gradient stops
+    /// and variation deltas, see
+    /// [`MAX_COLR_PAINT_WORK`](crate::glyph_budget::MAX_COLR_PAINT_WORK)),
+    /// contains a cycle, or nests deeper than the parser supports.
     /// [`crate::Font::glyph_color_layers`] returns `None` for such glyphs.
     /// Computed once per typeface and cached; always `true` for fonts
     /// without a `COLR` table.
