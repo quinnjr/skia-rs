@@ -39,6 +39,7 @@ jobs:
   # ==========================================================================
   fmt:
     name: Format
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +56,7 @@ jobs:
   # ==========================================================================
   clippy:
     name: Clippy
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +83,7 @@ jobs:
   # ==========================================================================
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -111,12 +114,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Includes the Node and Python binding crates, i.e. this links their
+      # cdylibs on every platform (on macOS that needs the
+      # `-undefined dynamic_lookup` arguments their build scripts emit).
       - name: Build
         run: cargo build --workspace
 
       # Runs unit, integration and doc tests.
       - name: Run tests
+        if: runner.os != 'macOS'
         run: cargo test --workspace
+
+      # The binding crates are extension modules: their `Py*` / `napi_*`
+      # symbols are provided by the host interpreter at load time. The
+      # dynamic-lookup link arguments apply to the cdylib only, so on macOS
+      # (whose linker rejects undefined symbols) their unit-test executables
+      # cannot be relied on to link. They are therefore tested on Linux and
+      # Windows above; here their tests are type-checked and everything else
+      # is tested.
+      - name: Run tests (macOS, bindings excluded)
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --exclude skia-rs-python --exclude skia-rs-node
+
+      - name: Check binding tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo check --tests --package skia-rs-python --package skia-rs-node
 
   # ==========================================================================
   # MSRV Check (Minimum Supported Rust Version)
@@ -125,6 +147,7 @@ jobs:
   # check that cannot fail does not keep it.
   msrv:
     name: MSRV (1.88)
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,6 +170,7 @@ jobs:
   # ==========================================================================
   docs:
     name: Documentation
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,6 +194,7 @@ jobs:
   # ==========================================================================
   bench:
     name: Benchmarks
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       # LFS: the text benchmarks embed the demo.ttf font fixture.
@@ -195,6 +220,7 @@ jobs:
   # ==========================================================================
   coverage:
     name: Code Coverage
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

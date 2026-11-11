@@ -36,6 +36,7 @@ jobs:
   audit:
     name: cargo audit (${{ matrix.lockfile }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +49,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
+      # `cargo audit` fails on vulnerabilities. "unmaintained" and "unsound"
+      # advisories (currently rustybuzz, ttf-parser, paste, anyhow, memmap2,
+      # rand) are informational: they are printed as warnings and do not
+      # fail the job.
+      #
+      # Ignored vulnerability:
+      #   RUSTSEC-2022-0040 (owning_ref, no fixed release exists) - only in
+      #   the dependency graph through avif-decode 1.x, i.e. only when
+      #   skia-rs-codec's optional, off-by-default `avif` feature is enabled.
+      #   avif-decode 3.x no longer depends on owning_ref; remove this ignore
+      #   when skia-rs-codec moves to it.
       - name: Run security audit
         env:
           LOCKFILE: ${{ matrix.lockfile }}
-        run: cargo audit --file "$LOCKFILE"
+        run: cargo audit --file "$LOCKFILE" --ignore RUSTSEC-2022-0040

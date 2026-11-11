@@ -27,6 +27,7 @@ jobs:
   benchmark:
     name: Performance Benchmarks
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     env:
       # Branch whose stored results this run is compared against: the target
       # branch for a pull request, the branch itself for a push.
@@ -165,6 +166,7 @@ jobs:
   comment:
     name: Comment on PR
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: benchmark
     if: >-
       github.event_name == 'pull_request' &&

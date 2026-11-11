@@ -1038,9 +1038,13 @@ impl DmReport {
     }
 
     /// Check if all tests passed
+    ///
+    /// Returns `false` when no test passed at all - no sources, a filter
+    /// that matched nothing, or every test skipped - so that a run which
+    /// checked nothing cannot be mistaken for a successful one.
     #[must_use]
     pub const fn all_passed(&self) -> bool {
-        self.stats.failed == 0 && self.stats.crashed == 0
+        self.stats.passed > 0 && self.stats.failed == 0 && self.stats.crashed == 0
     }
 }
 
@@ -1058,6 +1062,29 @@ mod tests {
 
         assert!(report.stats.total > 0);
         assert!(report.stats.passed > 0);
+    }
+
+    #[test]
+    fn test_run_that_checked_nothing_is_not_a_pass() {
+        // No sources at all.
+        let report = DmRunner::new().run();
+        assert_eq!(report.stats.total, 0);
+        assert!(!report.all_passed());
+
+        // A filter that matches no source.
+        let mut runner = DmRunner::new();
+        runner.add_sources(StandardGms::all());
+        runner.set_filter("no-such-gm");
+        let report = runner.run();
+        assert_eq!(report.stats.total, 0);
+        assert!(!report.all_passed());
+
+        // Every test skipped (the surface cannot be created).
+        let mut runner = DmRunner::new();
+        runner.add_source(Arc::new(Gm::new("unrenderable", 0, 0, |_| {})));
+        let report = runner.run();
+        assert_eq!(report.stats.skipped, report.stats.total);
+        assert!(!report.all_passed());
     }
 
     /// A fresh, empty scratch directory unique to one test.

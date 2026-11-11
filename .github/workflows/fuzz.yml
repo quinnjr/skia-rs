@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_time:
-        description: 'Fuzzing duration per target (seconds)'
+        description: 'Fuzzing duration per target (seconds, 1-3600)'
         required: false
         default: '60'
       targets:
@@ -34,6 +34,7 @@ jobs:
   targets:
     name: Select targets
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       fuzz_time: ${{ steps.select.outputs.fuzz_time }}
@@ -98,10 +99,13 @@ jobs:
           fi
 
           fuzz_time="${REQUESTED_TIME:-60}"
-          if [[ ! "$fuzz_time" =~ ^[0-9]{1,5}$ ]] || [[ "$fuzz_time" -eq 0 ]]; then
-            echo "::error::fuzz_time must be a positive number of seconds, got '${fuzz_time}'"
+          # Capped at one hour so a run always fits the fuzz job's timeout.
+          # (`10#` keeps a leading zero from being read as octal.)
+          if [[ ! "$fuzz_time" =~ ^[0-9]{1,4}$ ]] || (( 10#$fuzz_time < 1 || 10#$fuzz_time > 3600 )); then
+            echo "::error::fuzz_time must be a number of seconds between 1 and 3600, got '${fuzz_time}'"
             exit 1
           fi
+          fuzz_time=$((10#$fuzz_time))
 
           matrix=$(printf '%s\n' "${selected[@]}" | jq -R . | jq -cs '{target: .}')
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
@@ -114,6 +118,9 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    # Build (about 15 minutes cold) plus the longest accepted fuzz_time (one
+    # hour, enforced by the `targets` job).
+    timeout-minutes: 100
     needs: targets
     strategy:
       fail-fast: false
@@ -146,6 +153,13 @@ jobs:
       # A crash, a failed assertion, a timeout or an out-of-memory makes
       # libFuzzer exit non-zero. That must fail this job: it is the only
       # signal the fuzzers produce.
+      #
+      # `-O`: without it cargo-fuzz turns debug assertions and overflow
+      # checks on for every crate, third-party dependencies included, and a
+      # wrapping subtraction inside e.g. rustybuzz aborts the run. With `-O`
+      # the `[profile.release]` tables in fuzz/Cargo.toml decide: checks stay
+      # on for the fuzz crate and all skia-rs crates, and dependencies are
+      # built the way a release build compiles them.
       - name: Run fuzzer
         working-directory: fuzz
         shell: bash
@@ -154,7 +168,7 @@ jobs:
           FUZZ_TIME: ${{ needs.targets.outputs.fuzz_time }}
         run: |
           set -euo pipefail
-          cargo +nightly fuzz run "$FUZZ_TARGET" -- \
+          cargo +nightly fuzz run -O "$FUZZ_TARGET" -- \
             -max_total_time="$FUZZ_TIME" \
             -max_len=65536 \
             -timeout=30
@@ -183,6 +197,7 @@ jobs:
   report:
     name: Fuzzing Report
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [targets, fuzz]
     if: always()
     steps:
