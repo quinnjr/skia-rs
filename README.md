@@ -26,7 +26,7 @@
 
 ### Why skia-rs?
 
-- **Pure Rust** — No C/C++ dependencies, easy to build and deploy
+- **Pure Rust** — No C/C++ dependencies with the default features, easy to build and deploy
 - **Memory Safe** — Leverage Rust's ownership system, no use-after-free or buffer overflows
 - **Fast** — Optimized software rasterizer, competitive with native Skia
 - **Portable** — Works anywhere Rust compiles: desktop, mobile, WASM
@@ -113,8 +113,8 @@ cargo run --example animation --release
 ### Image Codecs
 - ✅ **PNG** — Read/write support
 - ✅ **JPEG** — Read/write support
-- ✅ **GIF** — Read/write support
-- ✅ **WebP** — Read/write support
+- ✅ **GIF** — Read support (including animation frames)
+- ✅ **WebP** — Read/write support (opt-in `codec-webp` feature; links libwebp)
 
 ### Effects
 - ✅ **Shaders** — Linear, radial, sweep gradients, image shaders
@@ -151,14 +151,17 @@ The `skia-rs-safe` crate supports feature flags:
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `codec` | ✅ | Image encoding/decoding (PNG, JPEG, GIF, WebP) |
+| `codec` | ✅ | Image codecs: PNG and JPEG read/write, GIF read |
+| `codec-webp` | ❌ | WebP read/write (links the libwebp C library) |
 | `svg`   | ✅ | SVG parsing and rendering |
+| `text`  | ❌ | Fonts, shaping and text layout |
 | `pdf`   | ❌ | PDF document generation |
-| `gpu`   | ❌ | GPU backends (wgpu) |
+| `gpu`   | ❌ | GPU support types only; no backend is enabled |
+| `wgpu-backend` | ❌ | The wgpu backend (implies `gpu`) |
 
 ```toml
-# All features
-skia-rs-safe = { version = "0.4", features = ["codec", "svg", "pdf", "gpu"] }
+# Defaults plus WebP, PDF and the wgpu backend
+skia-rs-safe = { version = "0.4", features = ["codec-webp", "pdf", "wgpu-backend"] }
 
 # Minimal (no codecs or extras)
 skia-rs-safe = { version = "0.4", default-features = false }
@@ -296,27 +299,53 @@ To draw a decoded image onto a canvas, enable the `codec` feature of
 skia-rs provides C bindings for use from other languages:
 
 ```c
-#include "skia-rs.h"
+#include <stdbool.h>
+#include "skia_rs.h"
 
-sk_surface_t* surface = sk_surface_new_raster_n32_premul(800, 600);
-sk_canvas_t* canvas = sk_surface_get_canvas(surface);
+int main(void) {
+    /* Check the ABI before any other sk_* call. */
+    if (!sk_init(SK_ABI_VERSION_MAJOR, SK_ABI_VERSION_MINOR)) {
+        return 1;
+    }
 
-sk_paint_t* paint = sk_paint_new();
-sk_paint_set_color(paint, 0xFFFF6B35);
-sk_paint_set_antialias(paint, true);
+    /* 800x600 premultiplied RGBA surface. */
+    sk_surface_t *surface = sk_surface_new_raster(800, 600);
+    sk_paint_t *paint = sk_paint_new();
+    if (!surface || !paint) {
+        sk_paint_unref(paint);
+        sk_surface_unref(surface);
+        return 1;
+    }
 
-sk_rect_t rect = { 100, 100, 700, 500 };
-sk_canvas_draw_rect(canvas, &rect, paint);
+    sk_paint_set_color(paint, 0xFFFF6B35);
+    sk_paint_set_antialias(paint, true);
 
-sk_paint_delete(paint);
-sk_surface_delete(surface);
+    /* Draw through a canvas borrowed from the surface. */
+    struct sk_canvas_t *canvas = sk_surface_lock_canvas(surface);
+    if (canvas) {
+        sk_rect_t rect = { 100.0f, 100.0f, 700.0f, 500.0f };
+        sk_canvas_draw_rect(canvas, &rect, paint);
+        sk_canvas_release(canvas);
+    }
+
+    /* Objects are reference counted; unref accepts NULL. */
+    sk_paint_unref(paint);
+    sk_surface_unref(surface);
+    return 0;
+}
 ```
 
-Build the FFI library:
+The header is [`crates/skia-rs-ffi/include/skia_rs.h`](crates/skia-rs-ffi/include/skia_rs.h)
+(a copy is kept at `include/skia-rs.h`). Build the library and compile
+against it:
 
 ```bash
 cargo build -p skia-rs-ffi --release
+cc -I crates/skia-rs-ffi/include example.c -L target/release -lskia_rs_ffi -lm -lpthread -ldl -o example
 ```
+
+A complete program is in
+[`crates/skia-rs-ffi/examples/draw_rect.c`](crates/skia-rs-ffi/examples/draw_rect.c).
 
 ## Contributing
 
@@ -339,8 +368,8 @@ cargo test --workspace
 # Run benchmarks
 cargo bench -p skia-rs-bench
 
-# Run fuzzing (requires nightly and cargo-fuzz)
-cargo +nightly fuzz run fuzz_path
+# Run fuzzing (requires nightly and cargo-fuzz; see fuzz/README.md for `-O`)
+cargo +nightly fuzz run -O fuzz_path
 ```
 
 ## Roadmap
@@ -353,7 +382,7 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Full paint/shader/filter stack ✅
 - Software rasterizer with AA ✅
 - Text shaping ✅
-- Image codecs (PNG, JPEG, GIF, WebP) ✅
+- Image codecs (PNG, JPEG, WebP read/write; GIF read) ✅
 - C FFI bindings ✅
 
 **Planned**:

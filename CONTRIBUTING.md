@@ -10,9 +10,11 @@ This project adheres to the [Rust Code of Conduct](https://www.rust-lang.org/pol
 
 ### Prerequisites
 
-- Rust 1.88 or later (stable)
+- Rust 1.88 or later (stable). CI runs rustfmt and clippy with a pinned toolchain (`LINT_TOOLCHAIN` in `.github/workflows/ci.yml`); clippy's pedantic and nursery groups change between releases, so use that version (`cargo +<version> clippy ...`) if your local clippy and CI disagree. The git hooks print both versions.
 - Git with [Git LFS](https://git-lfs.com/) (`git lfs install`): test fixtures such as fonts and images are stored in LFS
 - For fuzzing: Rust nightly and cargo-fuzz
+- For `--all-features` builds (and the `avif` / `codec-avif` / `codec-all` / `full` features): CMake and [NASM](https://www.nasm.us/), which `libaom-sys` needs to build libaom. With CMake 4 or newer also set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment, or libaom's CMake project is rejected as too old. The default features need none of this.
+- For the binding crates (`skia-rs-python`, `skia-rs-node`, part of `cargo build --workspace`): Python 3.9+ and Node.js
 
 ### Setup
 
@@ -64,7 +66,16 @@ Types:
 - `refactor` - Code restructuring
 - `test` - Adding tests
 - `perf` - Performance improvement
+- `build` - Build system, dependencies, manifests
+- `ci` - CI workflows and git hooks
 - `chore` - Maintenance tasks
+- `revert` - Reverting an earlier commit
+
+A scope may list several areas (`fix(svg,pdf): ...`), and `!` before the colon
+marks a breaking change (`feat(core)!: ...`). The `commit-msg` hook checks the
+subject line: it must match this format and be at most 100 characters (72 or
+fewer is recommended). Merge commits, `git revert` subjects and
+`fixup!`/`squash!` commits are accepted.
 
 Examples:
 ```
@@ -187,8 +198,11 @@ cargo bench -p skia-rs-bench
 Run fuzz tests for robustness:
 
 ```bash
-cargo +nightly fuzz run fuzz_path -- -max_total_time=60
+cargo +nightly fuzz run -O fuzz_path -- -max_total_time=60
 ```
+
+`-O` keeps debug assertions and overflow checks on for the skia-rs crates
+only; see [fuzz/README.md](fuzz/README.md).
 
 ## Documentation
 
@@ -226,7 +240,7 @@ Releases are managed by maintainers. The process:
 1. Create a `release/x.y.z` branch from `develop`
 2. Update version in `Cargo.toml` (workspace) and `CHANGELOG.md`
 3. Open the release PR against `main`
-4. Tag after merge: `git tag -a vx.y.z -m "Release vx.y.z"` (the tag must match the workspace version; the release workflow checks this)
+4. Tag the merge commit on `main` and push the tag: `git tag -a vx.y.z -m "Release vx.y.z"` (the release workflow checks that the tag matches the workspace version and that the tagged commit is on `main`)
 5. Publish to crates.io from the tagged commit: `./scripts/publish.sh --execute`
 6. Merge `main` back into `develop`
 
