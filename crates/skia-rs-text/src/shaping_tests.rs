@@ -972,9 +972,9 @@ fn shaped_count(runs: &[crate::ShapedRun]) -> usize {
 #[test]
 fn a_plan_just_under_the_cap_is_shaped_by_default() {
     // Four doublings and 16 000 lookups over the sixteen glyphs each
-    // character becomes: 513 000 units per character, the weight class
-    // of the heaviest real plan (Noto Nastaliq Urdu: 238 000 for a
-    // sentence) and just under `MAX_SHAPE_UNIT_WORK`.
+    // character becomes: 513 000 units per character, ten times the
+    // heaviest real plan (Noto Nastaliq Urdu: 55 000 for a sentence)
+    // and just under `MAX_SHAPE_UNIT_WORK`.
     let mut multiple = be(&[1, 8, 1, 14]);
     multiple.extend(coverage(&[1]));
     multiple.extend(be(&[2, 1, 1]));
@@ -1185,5 +1185,470 @@ fn the_default_budget_has_a_ceiling_and_trust_lifts_it() {
     assert_eq!(
         crate::GlyphWorkBudget::for_glyphs(usize::MAX).remaining(),
         crate::MAX_TEXT_WORK_CEILING
+    );
+}
+
+// =============================================================================
+// Substitutions that hand a glyph on under another id
+// =============================================================================
+
+/// A `GSUB` of `k` chained-context lookups, the `i`-th covering only
+/// glyph `1 + i` and comparing `b` backtrack glyphs (class 0: any) before
+/// it matches, each followed by a Single substitution that turns every
+/// glyph `g` of `1..=k` into `g + 1` (one `Lookup` table, `k` times in
+/// the list). A buffer of glyph 1 is thereby walked through the coverage
+/// of every one of the `k` heavy lookups, although each glyph id is in
+/// the coverage of only one.
+fn staggered_gsub(k: usize, b: usize) -> Vec<u8> {
+    let w = |t: &mut Vec<u8>, values: &[usize]| {
+        for &value in values {
+            t.extend_from_slice(&u16::try_from(value).unwrap().to_be_bytes());
+        }
+    };
+    let mut scripts = Vec::new();
+    w(&mut scripts, &[1]);
+    scripts.extend_from_slice(b"DFLT");
+    w(&mut scripts, &[8, 4, 0, 0, 0xFFFF, 1, 0]);
+    let mut features = Vec::new();
+    w(&mut features, &[1]);
+    features.extend_from_slice(b"liga");
+    w(&mut features, &[8, 0, 2 * k]);
+    w(&mut features, &(0..2 * k).collect::<Vec<_>>());
+
+    // The lookup list: offsets, the Single lookup, the `k` chained
+    // lookups (as Extension lookups, so that their subtables may lie
+    // anywhere), the subtables, then what the subtables share.
+    let single_at = 2 + 4 * k;
+    let chained_at = |i: usize| single_at + 24 + 16 * i;
+    let subtable_at = |i: usize| chained_at(k) + 20 * i;
+    let shared_at = subtable_at(k);
+    let mut list = Vec::new();
+    w(&mut list, &[2 * k]);
+    for i in 0..k {
+        w(&mut list, &[chained_at(i), single_at]);
+    }
+    // Single format 1 over the range 1..=k, delta 1.
+    w(&mut list, &[1, 0, 1, 8, 1, 6, 1, 2, 1, 1, k, 0]);
+    for i in 0..k {
+        w(&mut list, &[7, 0, 1, 8, 1, 6]);
+        let offset = u32::try_from(subtable_at(i) - (chained_at(i) + 8)).unwrap();
+        list.extend_from_slice(&offset.to_be_bytes());
+    }
+    for i in 0..k {
+        // ChainContext format 2: coverage, three class definitions (all
+        // the empty one), one rule set; then the coverage: glyph 1 + i.
+        let shared = shared_at - subtable_at(i);
+        w(
+            &mut list,
+            &[2, 14, shared, shared, shared, 1, shared + 4, 1, 1, 1 + i],
+        );
+    }
+    assert_eq!(list.len(), shared_at);
+    // ClassDef format 2 without ranges; a set of one rule: `b` backtrack
+    // classes (0), one input glyph, no lookahead, no lookup records.
+    w(&mut list, &[2, 0, 1, 4, b]);
+    w(&mut list, &vec![0; b]);
+    w(&mut list, &[1, 0, 0]);
+
+    let mut t = Vec::new();
+    let features_at = 10 + scripts.len();
+    w(
+        &mut t,
+        &[1, 0, 10, features_at, features_at + features.len()],
+    );
+    t.extend(scripts);
+    t.extend(features);
+    t.extend(list);
+    t
+}
+
+/// A glyph that substitutions move from the coverage of one heavy lookup
+/// into that of the next is charged every one of them — not, per glyph
+/// id, the one lookup that covers the id. (Before, 3000 such lookups
+/// held a call on 4096 characters for 34 seconds on a tenth of the
+/// budget.)
+#[test]
+fn relabelled_glyphs_are_charged_every_heavy_lookup_they_reach() {
+    let latin = Some(*b"Latn");
+    let font_with = |k: usize, b: usize| {
+        let glyphs = u16::try_from(k + 2).unwrap();
+        mapped_font(
+            glyphs,
+            &[(u32::from(b'a'), 1)],
+            vec![(b"GSUB", staggered_gsub(k, b))],
+        )
+    };
+
+    // What the shaper really does per buffer glyph, from the font's
+    // construction: each of the `k` chained lookups finds the glyph in
+    // its coverage (1), tries its one rule (1) and compares the input
+    // glyph and `b` backtrack glyphs (1 + b); each of the `k` Single
+    // lookups searches its coverage (1).
+    let (k, b) = (40usize, 30usize);
+    let data = font_with(k, b);
+    let font = font_of(data.clone());
+    let cost = font.typeface_ref().shape_cost(latin, false);
+    assert_eq!(cost.refusal(), None);
+    let attempts = (k * (3 + b) + k) as u64;
+    assert!(
+        cost.lin >= attempts,
+        "{} charged for {attempts} attempts",
+        cost.lin
+    );
+    // Every glyph of the text does end up `k` ids on, as the shaper has
+    // it: all `k` lookups ran on it.
+    let text = "a".repeat(200);
+    let (glyphs, chunks) = shape_checked(&data, &font, &text);
+    assert!(chunks.iter().all(|chunk| chunk.shaped));
+    assert!(glyphs.iter().all(|g| usize::from(g.glyph_id.0) == 1 + k));
+
+    // Heavier than a unit may cost: the plan is refused, at once.
+    let font = font_of(font_with(600, 1000));
+    let cost = font.typeface_ref().shape_cost(latin, false);
+    assert!(cost.lin >= 600 * 1003, "{cost:?}");
+    assert_eq!(cost.refusal(), Some(PlanRefusal::UnitWork));
+    let started = Instant::now();
+    let text = "a".repeat(20_000);
+    assert!(
+        Shaper::new()
+            .shape(&text, &font, TextDirection::Ltr, Script::LATIN, None)
+            .is_none()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Within the cap: the budget covers what the plan can really cost,
+    // and the call ends when it is spent.
+    let font = font_of(font_with(300, 1000));
+    let cost = font.typeface_ref().shape_cost(latin, false);
+    assert_eq!(cost.refusal(), None);
+    assert!(cost.lin >= 300 * 1003, "{cost:?}");
+    let mut budget = crate::ShapeBudget::for_text(&text);
+    let started = Instant::now();
+    let runs = Shaper::new()
+        .shape_with_budget(
+            &text,
+            &font,
+            TextDirection::Ltr,
+            Script::LATIN,
+            None,
+            &mut budget,
+        )
+        .expect("laid out");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(budget.was_exceeded());
+    assert_eq!(runs[0].glyphs.len(), 20_000);
+}
+
+/// A substitution subtable for the small fonts below.
+fn subst_lookup(lookup_type: u16, subtable: &[u8]) -> Vec<u8> {
+    aliased_lookup(lookup_type, 1, subtable)
+}
+
+/// `SingleSubstFormat2`: `from[i]` becomes `to[i]` (`from` ascending).
+fn single_subst_to(from: &[u16], to: &[u16]) -> Vec<u8> {
+    let mut t = be(&[2, 6 + 2 * u16::try_from(to.len()).unwrap()]);
+    t.extend(be(&[u16::try_from(to.len()).unwrap()]));
+    t.extend(be(to));
+    t.extend(coverage(from));
+    t
+}
+
+/// `MultipleSubstFormat1`: `from` becomes the sequence `to`.
+fn multiple_subst(from: u16, to: &[u16]) -> Vec<u8> {
+    let mut t = be(&[1, 8, 1, 14]);
+    t.extend(coverage(&[from]));
+    t.extend(be(&[u16::try_from(to.len()).unwrap()]));
+    t.extend(be(to));
+    t
+}
+
+/// Context format 3 over one input glyph of `covered`, applying lookup
+/// `child` to it.
+fn context_subst(covered: &[u16], child: u16) -> Vec<u8> {
+    let mut t = be(&[3, 1, 1, 12, 0, child]);
+    t.extend(coverage(covered));
+    t
+}
+
+/// `LigatureSubstFormat1`: `first` followed by `second` becomes
+/// `ligature`.
+fn pair_ligature_subst(first: u16, second: u16, ligature: u16) -> Vec<u8> {
+    // format, coverage, one set; the set: one ligature; the ligature:
+    // glyph, two components, the second.
+    let mut t = be(&[1, 18, 1, 8, 1, 4, ligature, 2, second]);
+    t.extend(coverage(&[first]));
+    t
+}
+
+/// A glyph a contextual rule replaces through a nested Single
+/// substitution is counted as what a *later* lookup makes of the
+/// replacement. (Before, only rules that applied a Multiple substitution
+/// were followed: the glyph counted as one, the shaper returned five,
+/// and the chunk was laid out without shaping.)
+#[test]
+fn nested_substitutions_hand_their_glyph_on_to_later_lookups() {
+    // a = 1, b = 2. Lookup 0: in context, a → b (through lookup 2);
+    // lookup 1: b → b b b b b; lookup 2: a → b.
+    let gsub = layout_table_of(
+        &[
+            subst_lookup(5, &context_subst(&[1], 2)),
+            subst_lookup(2, &multiple_subst(2, &[2; 5])),
+            subst_lookup(1, &single_subst_to(&[1], &[2])),
+        ],
+        *b"liga",
+    );
+    let data = mapped_font(
+        3,
+        &[(u32::from(b'a'), 1), (u32::from(b'b'), 2)],
+        vec![(b"GSUB", gsub)],
+    );
+    let font = font_of(data.clone());
+    let typeface = font.typeface_ref();
+    let latin = Some(*b"Latn");
+    let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
+    for (letter, glyph) in [("a", 1), ("b", 2)] {
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(letter);
+        let shaped = rustybuzz::shape(&face, &[], buffer).len();
+        assert_eq!(shaped, 5);
+        assert_eq!(
+            typeface.shape_glyph_growth(latin, false, glyph),
+            shaped as u64,
+            "{letter}"
+        );
+    }
+    let text = "ab a ".repeat(400);
+    let (glyphs, chunks) = shape_checked(&data, &font, &text);
+    assert!(chunks.iter().all(|chunk| chunk.shaped));
+    // Shaped, not laid out from `cmap`: five glyphs a letter.
+    assert_eq!(glyphs.len(), 400 * (3 * 5 + 2));
+    assert!(glyphs.iter().all(|g| g.glyph_id.0 != 1));
+}
+
+/// One lookup of a random plan.
+#[derive(Debug, Clone)]
+enum PlanLookup {
+    Single(Vec<(u16, u16)>),
+    Multiple(u16, Vec<u16>),
+    Ligature(u16, u16, u16),
+    /// The glyphs covered and the lookup applied to them.
+    Context(Vec<u16>, u16),
+}
+
+/// Apply the non-contextual `lookup` at `at`; returns how many glyphs
+/// are there afterwards, and counts what the attempt cost: one for the
+/// coverage search, and for a ligature that is tried one more and one
+/// per component.
+fn apply_at(lookup: &PlanLookup, glyphs: &mut Vec<u16>, at: usize, attempts: &mut u64) -> usize {
+    match lookup {
+        PlanLookup::Single(map) => {
+            *attempts += 1;
+            if let Some(&(_, to)) = map.iter().find(|&&(from, _)| from == glyphs[at]) {
+                glyphs[at] = to;
+            }
+            1
+        }
+        PlanLookup::Multiple(from, to) => {
+            *attempts += 1;
+            if glyphs[at] == *from {
+                glyphs.splice(at..=at, to.iter().copied());
+                to.len()
+            } else {
+                1
+            }
+        }
+        PlanLookup::Ligature(first, second, ligature) => {
+            *attempts += 1;
+            if glyphs[at] == *first {
+                // The ligature is tried: one attempt, two components.
+                *attempts += 3;
+                if glyphs.get(at + 1) == Some(second) {
+                    glyphs.splice(at..=at + 1, [*ligature]);
+                }
+            }
+            1
+        }
+        PlanLookup::Context(..) => unreachable!("rules apply plain lookups"),
+    }
+}
+
+/// What `rustybuzz` does with `lookups`, applied in order as one feature
+/// to `glyphs` — for the lookup shapes of [`PlanLookup`] — counting the
+/// application attempts in the model's units: per lookup and buffer
+/// glyph one for the lookup (its digest test) and one for the coverage
+/// search of its subtable; where the coverage has the glyph, one per
+/// ligature tried and per component of it, and for a context one per
+/// input glyph and lookup record plus what the lookup it applies costs
+/// there.
+fn run_plan(lookups: &[PlanLookup], glyphs: &mut Vec<u16>) -> u64 {
+    let mut attempts = 0u64;
+    for lookup in lookups {
+        let mut at = 0;
+        while at < glyphs.len() {
+            at += match lookup {
+                PlanLookup::Context(covered, child) => {
+                    attempts += 2;
+                    if covered.contains(&glyphs[at]) {
+                        // Its one input glyph and its one lookup record,
+                        // then the lookup it applies.
+                        attempts += 2;
+                        apply_at(&lookups[usize::from(*child)], glyphs, at, &mut attempts)
+                    } else {
+                        1
+                    }
+                }
+                plain => {
+                    attempts += 1;
+                    apply_at(plain, glyphs, at, &mut attempts)
+                }
+            };
+        }
+    }
+    attempts
+}
+
+/// Small random plans — Single, Multiple, Ligature and Context lookups
+/// over six glyph ids, in any order — against the shaper: the model's
+/// growth of each glyph bounds what the shaper returns, and its cost per
+/// glyph the application attempts an independent run of the plan counts.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "generate, build, shape and compare: one case from end to end"
+)]
+fn random_plans_never_outgrow_or_outwork_the_model() {
+    const GLYPHS: u16 = 6;
+    let state = std::cell::Cell::new(0x9E37_79B9_7F4A_7C15_u64);
+    let random = |below: u64| {
+        let mut next = state.get();
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        state.set(next);
+        next % below
+    };
+    let chars: Vec<(u32, u16)> = (1..=GLYPHS)
+        .map(|glyph| (u32::from(b'a') + u32::from(glyph) - 1, glyph))
+        .collect();
+    let latin = Some(*b"Latn");
+    let (mut shaped_plans, mut grown, mut relabelled) = (0, 0, 0);
+    for _ in 0..400 {
+        let glyph = || 1 + u16::try_from(random(u64::from(GLYPHS))).unwrap();
+        let count = 3 + usize::try_from(random(8)).unwrap();
+        let mut lookups: Vec<PlanLookup> = Vec::new();
+        for _ in 0..count {
+            let kind = random(20);
+            lookups.push(match kind {
+                0..7 => {
+                    let mut map: Vec<(u16, u16)> =
+                        (0..=random(3)).map(|_| (glyph(), glyph())).collect();
+                    map.sort_unstable();
+                    map.dedup_by_key(|pair| pair.0);
+                    PlanLookup::Single(map)
+                }
+                7..10 => {
+                    let from = glyph();
+                    let to = (0..=random(3)).map(|_| glyph()).collect();
+                    PlanLookup::Multiple(from, to)
+                }
+                10..15 => PlanLookup::Ligature(glyph(), glyph(), glyph()),
+                _ => {
+                    let mut covered: Vec<u16> = (0..=random(3)).map(|_| glyph()).collect();
+                    covered.sort_unstable();
+                    covered.dedup();
+                    PlanLookup::Context(covered, 0)
+                }
+            });
+        }
+        // A rule applies one of the plain lookups (there is always one:
+        // otherwise the rule becomes a Single substitution).
+        let plain: Vec<u16> = (0..lookups.len())
+            .filter(|&i| !matches!(lookups[i], PlanLookup::Context(..)))
+            .map(|i| u16::try_from(i).unwrap())
+            .collect();
+        for lookup in &mut lookups {
+            if let PlanLookup::Context(covered, child) = lookup {
+                if plain.is_empty() {
+                    *lookup =
+                        PlanLookup::Single(covered.iter().map(|&g| (g, g % GLYPHS + 1)).collect());
+                } else {
+                    *child = plain[usize::try_from(random(plain.len() as u64)).unwrap()];
+                }
+            }
+        }
+        let tables: Vec<Vec<u8>> = lookups
+            .iter()
+            .map(|lookup| match lookup {
+                PlanLookup::Single(map) => {
+                    let (from, to): (Vec<u16>, Vec<u16>) = map.iter().copied().unzip();
+                    subst_lookup(1, &single_subst_to(&from, &to))
+                }
+                PlanLookup::Multiple(from, to) => subst_lookup(2, &multiple_subst(*from, to)),
+                PlanLookup::Ligature(first, second, ligature) => {
+                    subst_lookup(4, &pair_ligature_subst(*first, *second, *ligature))
+                }
+                PlanLookup::Context(covered, child) => {
+                    subst_lookup(5, &context_subst(covered, *child))
+                }
+            })
+            .collect();
+        let data = mapped_font(
+            GLYPHS + 1,
+            &chars,
+            vec![(b"GSUB", layout_table_of(&tables, *b"liga"))],
+        );
+        let typeface = Typeface::from_data(data.clone()).expect("admitted");
+        let cost = typeface.shape_cost(latin, false);
+        assert_eq!(cost.refusal(), None, "{lookups:?}");
+        let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
+        shaped_plans += 1;
+        for _ in 0..8 {
+            let input: Vec<u16> = (0..=random(8))
+                .map(|_| 1 + u16::try_from(random(u64::from(GLYPHS))).unwrap())
+                .collect();
+            let text: String = input
+                .iter()
+                .map(|&glyph| char::from(b'a' + u8::try_from(glyph).unwrap() - 1))
+                .collect();
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(&text);
+            buffer.set_script(rustybuzz::script::LATIN);
+            let shaped: Vec<u16> = rustybuzz::shape(&face, &[], buffer)
+                .glyph_infos()
+                .iter()
+                .map(|info| u16::try_from(info.glyph_id).unwrap())
+                .collect();
+            // The independent run is the shaper's, glyph for glyph.
+            let mut glyphs = input.clone();
+            let attempts = run_plan(&lookups, &mut glyphs);
+            assert_eq!(glyphs, shaped, "{lookups:?} on {input:?}");
+
+            let bound: u64 = input
+                .iter()
+                .map(|&glyph| typeface.shape_glyph_growth(latin, false, glyph))
+                .sum();
+            assert!(
+                shaped.len() as u64 <= bound,
+                "{} glyphs, bound {bound}: {lookups:?} on {input:?}",
+                shaped.len()
+            );
+            // (64 units a glyph are the shaper's own work, not lookups.)
+            assert!(
+                attempts <= bound * (cost.lin - 64),
+                "{attempts} attempts, {bound} glyphs at {}: {lookups:?} on {input:?}",
+                cost.lin - 64
+            );
+            grown += usize::from(shaped.len() > input.len());
+            relabelled += usize::from(shaped.len() == input.len() && shaped != input);
+        }
+    }
+    // The plans do exercise both: growth and plain relabelling.
+    assert!(
+        shaped_plans == 400 && grown > 200 && relabelled > 200,
+        "{grown} {relabelled}"
     );
 }

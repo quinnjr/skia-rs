@@ -173,8 +173,9 @@ impl Features {
 /// The default budget has a ceiling. **With it, text beyond a certain
 /// length in one call or paragraph loses shaping** — measured, in one
 /// call: after about 1.4 million characters of a typical Latin text
-/// font, 137 000 of the heaviest Latin plan of the font corpus (Noto
-/// Sans), 4000 to 6000 of Noto Nastaliq Urdu. To shape more, declare the
+/// font, 132 000 of the heaviest Latin plan of the font corpus (Noto
+/// Sans 2), 51 000 of Devanagari or Thai, 13 000 to 16 000 of Noto
+/// Nastaliq Urdu. To shape more, declare the
 /// typeface [trusted](crate::Typeface::set_trusted) (shaping with it is
 /// then not charged at all) or pass [`Self::unlimited`].
 #[derive(Debug, Clone, PartialEq, Eq)]
