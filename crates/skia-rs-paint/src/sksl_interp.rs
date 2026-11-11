@@ -63,9 +63,10 @@ pub const MAX_CALL_DEPTH: usize = 32;
 ///
 /// Twice [`crate::sksl::MAX_AST_HEIGHT`]: a function of the maximum height
 /// can still call another one. Measured in unoptimised builds
-/// (`opt-level = 0`) the walk needs about 2 KiB of stack per level, so the
-/// deepest evaluation costs roughly 380 KiB — well under half of a 1 MiB
-/// stack.
+/// (`opt-level = 0`) the walk needs about 2 KiB of stack per expression
+/// level and about 2.5 KiB per arm of an `else if` chain, so the deepest
+/// evaluation (two functions that are each one long chain) costs roughly
+/// 490 KiB — under half of a 1 MiB stack.
 pub const MAX_EVAL_DEPTH: usize = 192;
 
 /// The part of an interpreter's resource budget that is handed on to

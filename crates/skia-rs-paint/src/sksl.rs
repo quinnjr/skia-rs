@@ -1117,21 +1117,34 @@ pub struct Parser<'a> {
 
 /// Maximum recursion depth of the parser itself.
 ///
-/// Every nested statement and every nested expression context (a
-/// parenthesised sub-expression, a call or constructor argument, an index,
-/// the right-hand side of an assignment, a ternary arm) recurses in the
-/// parser and counts as one level, which keeps hostile source (thousands of
-/// `(`) from overflowing the stack while parsing. Operator, prefix and
-/// postfix chains are parsed iteratively and are bounded by
-/// [`MAX_AST_HEIGHT`] instead.
+/// Exactly these constructs recurse in the parser and count as one level
+/// each:
+///
+/// - every statement, *except* the braced block that is the body of an
+///   `if`, `else`, `for`, `while` or `do` (the block is parsed as part of
+///   that statement, so `if (c) { ... }` nested `n` deep costs `n` levels,
+///   not `2 * n`), and *except* the `if` of an `else if` (a chain of
+///   `else if` arms is parsed in a loop and costs no levels however long
+///   it is). A braced block in any other position — a bare `{ ... }`
+///   statement — is a statement like any other and counts;
+/// - every nested expression context: a parenthesised sub-expression, a
+///   call or constructor argument, an index, the right-hand side of an
+///   assignment, a ternary arm.
+///
+/// This keeps hostile source (thousands of `(` or `{`) from overflowing the
+/// stack while parsing. Operator, prefix and postfix chains and `else if`
+/// chains are parsed iteratively and are bounded by [`MAX_AST_HEIGHT`]
+/// instead: each link or arm still makes the tree one level taller.
 ///
 /// The value is derived from stack usage measured in unoptimised builds
 /// (`opt-level = 0`), where frames are largest: one level of expression
 /// nesting costs about 13 KiB of parser stack there (the chain
-/// assignment -> ternary -> binary -> unary -> postfix -> primary), so the
-/// deepest accepted nesting needs roughly 420 KiB — under half of a 1 MiB
-/// stack, the smallest default among supported platforms. Optimised builds
-/// use a small fraction of that.
+/// assignment -> ternary -> binary -> unary -> postfix -> primary) and one
+/// level of statement nesting at most about 11 KiB (statement -> `if` ->
+/// body block; loops are cheaper), so the deepest accepted nesting needs
+/// roughly 420 KiB — under half of a 1 MiB stack, the smallest default
+/// among supported platforms. Optimised builds use a small fraction of
+/// that.
 pub const MAX_NESTING_DEPTH: usize = 32;
 
 /// Maximum height of a function body's syntax tree (statements and
@@ -1148,11 +1161,13 @@ pub const MAX_NESTING_DEPTH: usize = 32;
 ///
 /// The value is derived from stack usage measured in unoptimised builds
 /// (`opt-level = 0`), where the frames are largest: the most expensive
-/// per-level consumer, the validator's type check, needs about 3.2 KiB of
-/// stack per tree level, so a tree of this height costs roughly 310 KiB —
-/// under a third of a 1 MiB stack (the smallest default among supported
-/// platforms). The interpreter, which can stack several function bodies on
-/// top of each other, is bounded separately by its evaluation-depth limit.
+/// per-level consumer, the validator, needs about 3.3 KiB of stack per
+/// expression level and about 4.2 KiB per arm of an `else if` chain (the
+/// tallest statement tree the parser produces), so a tree of this height
+/// costs at most roughly 415 KiB — under half of a 1 MiB stack (the
+/// smallest default among supported platforms). The interpreter, which can
+/// stack several function bodies on top of each other, is bounded
+/// separately by its evaluation-depth limit.
 pub const MAX_AST_HEIGHT: usize = 96;
 
 /// A prefix operator awaiting its operand in [`Parser::parse_unary`].
@@ -1596,30 +1611,84 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Expr(expr))
     }
 
-    fn parse_if(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::If)?;
-        self.expect(&Token::LParen)?;
-        let cond = self.parse_expression()?;
-        let mut tallest = self.last_height;
-        self.expect(&Token::RParen)?;
-        let then_branch = Box::new(self.parse_statement()?);
-        tallest = tallest.max(self.last_height);
-
-        let else_branch = if self.check(&Token::Else) {
-            self.advance();
-            let else_branch = Box::new(self.parse_statement()?);
-            tallest = tallest.max(self.last_height);
-            Some(else_branch)
+    /// Parse the body of an `if`, `else` or loop: a braced block or a
+    /// single statement.
+    ///
+    /// A braced body is parsed as part of the statement it belongs to and
+    /// is not charged a nesting level of its own (the statements inside it
+    /// are), so ordinary block nesting costs one level per `if`/loop. A
+    /// body that is any other statement is charged as usual, which keeps
+    /// every recursion cycle of the parser bounded by
+    /// [`MAX_NESTING_DEPTH`].
+    fn parse_body(&mut self) -> Result<Stmt, String> {
+        if self.check(&Token::LBrace) {
+            self.parse_block()
         } else {
-            None
-        };
+            self.parse_statement()
+        }
+    }
 
-        self.node(tallest)?;
-        Ok(Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-        })
+    /// Parse an `if` statement together with its whole `else if` chain.
+    ///
+    /// The arms of the chain are collected in a loop — no parser recursion
+    /// and no nesting level per arm — and then folded, last arm first, into
+    /// the nested `Stmt::If` tree (`if a {..} else if b {..}` is an `If`
+    /// whose `else` branch is an `If`). Each arm therefore still makes the
+    /// tree one level taller and is checked against [`MAX_AST_HEIGHT`],
+    /// which is what bounds every recursive walk over the result.
+    fn parse_if(&mut self) -> Result<Stmt, String> {
+        // (condition, then-branch, height of the taller of the two)
+        let mut arms: Vec<(Expr, Stmt, usize)> = Vec::new();
+        // The final plain `else` branch and its height, if any.
+        let mut tail: Option<(Stmt, usize)> = None;
+
+        loop {
+            // A chain this long cannot fit the height limit; fail before
+            // buffering an unbounded number of arms.
+            if arms.len() >= MAX_AST_HEIGHT {
+                return Err(too_deep());
+            }
+            self.expect(&Token::If)?;
+            self.expect(&Token::LParen)?;
+            let cond = self.parse_expression()?;
+            let cond_height = self.last_height;
+            self.expect(&Token::RParen)?;
+            let then_branch = self.parse_body()?;
+            arms.push((cond, then_branch, cond_height.max(self.last_height)));
+
+            if !self.check(&Token::Else) {
+                break;
+            }
+            self.advance();
+            if self.check(&Token::If) {
+                continue;
+            }
+            let else_branch = self.parse_body()?;
+            tail = Some((else_branch, self.last_height));
+            break;
+        }
+
+        while let Some((cond, then_branch, mut tallest)) = arms.pop() {
+            let else_branch = match tail.take() {
+                Some((stmt, height)) => {
+                    tallest = tallest.max(height);
+                    Some(Box::new(stmt))
+                }
+                None => None,
+            };
+            self.node(tallest)?;
+            tail = Some((
+                Stmt::If {
+                    cond,
+                    then_branch: Box::new(then_branch),
+                    else_branch,
+                },
+                self.last_height,
+            ));
+        }
+
+        tail.map(|(stmt, _)| stmt)
+            .ok_or_else(|| "Malformed if statement".to_string())
     }
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
@@ -1654,7 +1723,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(&Token::RParen)?;
 
-        let body = Box::new(self.parse_statement()?);
+        let body = Box::new(self.parse_body()?);
         tallest = tallest.max(self.last_height);
 
         self.node(tallest)?;
@@ -1672,7 +1741,7 @@ impl<'a> Parser<'a> {
         let cond = self.parse_expression()?;
         let cond_height = self.last_height;
         self.expect(&Token::RParen)?;
-        let body = Box::new(self.parse_statement()?);
+        let body = Box::new(self.parse_body()?);
 
         self.node(cond_height.max(self.last_height))?;
         Ok(Stmt::While { cond, body })
@@ -1680,7 +1749,7 @@ impl<'a> Parser<'a> {
 
     fn parse_do_while(&mut self) -> Result<Stmt, String> {
         self.expect(&Token::Do)?;
-        let body = Box::new(self.parse_statement()?);
+        let body = Box::new(self.parse_body()?);
         let body_height = self.last_height;
         self.expect(&Token::While)?;
         self.expect(&Token::LParen)?;
@@ -2430,6 +2499,149 @@ mod tests {
             let err = on_small_stack(move || parse_main(&body).unwrap_err());
             assert!(err.contains("Nesting too deep"), "{open}: {err}");
         }
+    }
+
+    /// `if (k == 0) { r = 0.0; } else if (k == 1) { r = 1.0; } ...` with
+    /// `arms` arms.
+    fn else_if_chain(arms: usize) -> String {
+        use std::fmt::Write as _;
+
+        let mut body = String::from("float r = 0.0; int k = 3; if (k == 0) { r = 0.0; }");
+        for arm in 1..arms {
+            let _ = write!(body, " else if (k == {arm}) {{ r = {arm}.0; }}");
+        }
+        body.push_str(" return half4(r);");
+        body
+    }
+
+    /// `open` repeated `depth` times around `x = 1.0;`, closed with `close`.
+    fn nested(open: &str, close: &str, depth: usize) -> String {
+        format!(
+            "float x = 0.0; {} x = 1.0; {} return half4(x);",
+            open.repeat(depth),
+            close.repeat(depth)
+        )
+    }
+
+    #[test]
+    fn else_if_chains_cost_height_but_no_nesting_levels() {
+        // Regression: every `else if` arm used to be charged one nesting
+        // level, so a flat chain of 29 arms was "nested too deep".
+        let program = parse_main(&else_if_chain(60)).unwrap();
+        let Stmt::Block(stmts) = &program.functions[0].body else {
+            panic!("function body is a block");
+        };
+        // The chain is the usual nested tree: each `else` holds the next
+        // `if`, and the last arm has no `else`.
+        let mut arms = 0;
+        let mut current = Some(&stmts[2]);
+        while let Some(stmt) = current {
+            let Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } = stmt
+            else {
+                panic!("arm {arms} is not an `if`: {stmt:?}");
+            };
+            assert!(matches!(then_branch.as_ref(), Stmt::Block(b) if b.len() == 1));
+            arms += 1;
+            current = else_branch.as_deref();
+        }
+        assert_eq!(arms, 60);
+
+        // The chain is bounded by the tree height instead, exactly: the
+        // body block, one level per arm, and the last arm's block,
+        // statement, assignment and literal.
+        let longest = MAX_AST_HEIGHT - 5;
+        assert!(parse_main(&else_if_chain(longest)).is_ok());
+        let err = parse_main(&else_if_chain(longest + 1)).unwrap_err();
+        assert!(err.contains("Nesting too deep"), "{err}");
+        // A final plain `else` is one more level, like one more arm.
+        let with_else =
+            |arms: usize| else_if_chain(arms).replace(" return", " else { r = -1.0; } return");
+        assert!(parse_main(&with_else(longest - 1)).is_ok());
+        assert!(parse_main(&with_else(longest)).is_err());
+
+        // A dangling `else` still binds to the nearest `if`.
+        let program =
+            parse_main("float x; if (c.x > 0.0) if (c.y > 0.0) x = 1.0; else x = 2.0;").unwrap();
+        let Stmt::Block(stmts) = &program.functions[0].body else {
+            panic!("function body is a block");
+        };
+        let Stmt::If {
+            then_branch,
+            else_branch: None,
+            ..
+        } = &stmts[1]
+        else {
+            panic!("outer `if` must have no else: {:?}", stmts[1]);
+        };
+        assert!(matches!(
+            then_branch.as_ref(),
+            Stmt::If {
+                else_branch: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn braced_bodies_cost_one_nesting_level_per_statement() {
+        // Regression: `if (c) { ... }` used to cost two levels (the `if`
+        // and its block), which capped ordinary block nesting at 14.
+        for (open, close) in [
+            ("if (c.x > 0.0) {", "}"),
+            ("if (c.x > 0.0) { } else {", "}"),
+            ("for (int i = 0; i < 1; i++) {", "}"),
+            ("while (x < 1.0) {", "}"),
+            ("do {", "} while (x < 1.0);"),
+        ] {
+            assert!(parse_main(&nested(open, close, 25)).is_ok(), "{open}");
+            // Exact: the innermost `x = 1.0;` needs three levels (the
+            // statement, the assignment and its right-hand side).
+            let deepest = nested(open, close, MAX_NESTING_DEPTH - 3);
+            assert!(
+                on_small_stack(move || parse_main(&deepest).is_ok()),
+                "{open}"
+            );
+            let err = parse_main(&nested(open, close, MAX_NESTING_DEPTH - 2)).unwrap_err();
+            assert!(err.contains("Nesting too deep"), "{open}: {err}");
+        }
+        // A bare block is a statement of its own and still counts, as does
+        // an unbraced body.
+        assert!(parse_main(&nested("{", "}", MAX_NESTING_DEPTH - 3)).is_ok());
+        assert!(parse_main(&nested("{", "}", MAX_NESTING_DEPTH - 2)).is_err());
+        assert!(parse_main(&nested("if (c.x > 0.0) ", "", MAX_NESTING_DEPTH - 3)).is_ok());
+        assert!(parse_main(&nested("if (c.x > 0.0) ", "", MAX_NESTING_DEPTH - 2)).is_err());
+    }
+
+    #[test]
+    fn statement_bombs_are_clean_errors_on_a_small_stack() {
+        // None of the statement forms offers a way around the limits:
+        // unbalanced on purpose, like hostile input would be.
+        for open in [
+            "if (c.x > 0.0) {",
+            "if (c.x > 0.0) ",
+            "if (c.x > 0.0) { } else {",
+            "if (c.x > 0.0) { } else ",
+            "if (c.x > 0.0) { } else if (c.y > 0.0) {",
+            "for (;;) {",
+            "for (;;) ",
+            "while (true) {",
+            "while (true) ",
+            "do {",
+            "do ",
+            "{",
+        ] {
+            let body = open.repeat(20_000);
+            let err = on_small_stack(move || parse_main(&body).unwrap_err());
+            assert!(err.contains("Nesting too deep"), "{open}: {err}");
+        }
+        // A flat chain far longer than the height limit.
+        let body = else_if_chain(20_000);
+        let err = on_small_stack(move || parse_main(&body).unwrap_err());
+        assert!(err.contains("Nesting too deep"), "{err}");
     }
 
     #[test]

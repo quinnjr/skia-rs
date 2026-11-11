@@ -45,12 +45,46 @@ pub struct RenderContext<'a> {
     in_frame: bool,
     /// Per-composition lookup state (layer index map and memoised world
     /// matrices), keyed by the address and length of the composition's
-    /// layer list. Only valid while those lists are borrowed, so it is
-    /// dropped at every frame boundary.
+    /// layer list. Inside an [`crate::Animation`] frame the lists are
+    /// borrowed for the whole frame and the state is dropped at both frame
+    /// boundaries. Between direct [`RenderContext::render_layer`] calls
+    /// nothing is borrowed, so state carried from one call to the next is
+    /// only reused after it has been checked against the list it is used
+    /// with (see [`CompositionCache::position_of`]).
     compositions: HashMap<(usize, usize), CompositionCache>,
+    /// Bumped whenever the layer lists may have changed behind the caches:
+    /// at each frame boundary and at each direct top-level
+    /// [`RenderContext::render_layer`] call. A cache trusts its index map
+    /// and its memoised matrices only for the generation it synchronised
+    /// with.
+    generation: u64,
+    /// Layer list (address, length) and frame of the latest direct
+    /// top-level [`RenderContext::render_layer`] call. While consecutive
+    /// direct calls agree on it the caches are kept, so rendering a layer
+    /// list by calling `render_layer` once per layer does not rebuild the
+    /// index map for every layer.
+    direct_key: Option<(usize, usize, u32)>,
 }
 
-/// Lookup state for one composition (one layer list) within a frame.
+#[cfg(test)]
+thread_local! {
+    /// Number of index maps built on this thread (to pin down that direct
+    /// `render_layer` calls reuse them).
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Layer `ind` -> position of the first layer carrying it.
+fn build_layer_index(siblings: &[Layer]) -> HashMap<i32, usize> {
+    #[cfg(test)]
+    INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+    let mut index = HashMap::with_capacity(siblings.len());
+    for (position, layer) in siblings.iter().enumerate() {
+        index.entry(layer.index).or_insert(position);
+    }
+    index
+}
+
+/// Lookup state for one composition (one layer list).
 ///
 /// Resolving a layer's `parent` chain by searching the layer list and
 /// re-multiplying every ancestor for every layer is cubic in the layer
@@ -62,29 +96,81 @@ struct CompositionCache {
     frame_bits: u32,
     /// Layer `ind` -> position of the first layer carrying it.
     index: HashMap<i32, usize>,
-    /// Memoised world (ancestor-composed) matrix per layer position.
-    world: Vec<Option<Matrix>>,
+    /// [`RenderContext::generation`] in which `index` was built from (or
+    /// rebuilt against) the layer list; in any later generation its answers
+    /// are verified before use.
+    index_generation: u64,
+    /// Memoised world (ancestor-composed) matrix per layer position, each
+    /// stamped with the `epoch` it was computed in.
+    world: Vec<(u64, Matrix)>,
+    /// Stamp of the currently valid `world` entries. Bumping it invalidates
+    /// all of them in constant time.
+    epoch: u64,
+    /// [`RenderContext::generation`] the current `epoch` belongs to.
+    world_generation: u64,
     /// Scratch marks for the chain being resolved (cycle detection).
     visiting: Vec<bool>,
 }
 
 impl CompositionCache {
-    fn new(siblings: &[Layer], frame: Scalar) -> Self {
-        let mut index = HashMap::with_capacity(siblings.len());
-        for (position, layer) in siblings.iter().enumerate() {
-            index.entry(layer.index).or_insert(position);
-        }
+    fn new(siblings: &[Layer], frame: Scalar, generation: u64) -> Self {
         Self {
             frame_bits: frame.to_bits(),
-            index,
-            world: vec![None; siblings.len()],
+            index: build_layer_index(siblings),
+            index_generation: generation,
+            // No entry carries stamp 1 yet.
+            world: vec![(0, Matrix::IDENTITY); siblings.len()],
+            epoch: 1,
+            world_generation: generation,
             visiting: vec![false; siblings.len()],
         }
     }
 
-    /// Position of the layer a `parent`/`tp` index refers to.
-    fn position_of(&self, index: i32) -> Option<usize> {
-        self.index.get(&index).copied()
+    /// Make the memoised matrices valid for `frame` in `generation`,
+    /// discarding them if either differs from what they were computed for.
+    const fn sync(&mut self, frame: Scalar, generation: u64) {
+        if self.frame_bits != frame.to_bits() || self.world_generation != generation {
+            self.frame_bits = frame.to_bits();
+            self.world_generation = generation;
+            self.epoch += 1;
+        }
+    }
+
+    /// The memoised world matrix of the layer at `position`, if current.
+    fn memoised(&self, position: usize) -> Option<Matrix> {
+        let (stamp, matrix) = self.world[position];
+        (stamp == self.epoch).then_some(matrix)
+    }
+
+    /// Position of the layer a `parent`/`tp` index refers to: the first
+    /// layer of `siblings` carrying `index`.
+    ///
+    /// An index map built in the current `generation` is trusted. One
+    /// carried over from an earlier direct `render_layer` call may describe
+    /// a list that has since been modified or replaced by another one at
+    /// the same address, so its answer is confirmed against `siblings`: a
+    /// hit must point at a layer that carries `index`, and a miss is
+    /// re-checked with a search. On any disagreement the map is rebuilt
+    /// (and is then trusted for the rest of the generation). The one case
+    /// this cannot see is a changed list in which the remembered position
+    /// still carries `index` but an earlier duplicate of that `ind` has
+    /// appeared in front of it.
+    fn position_of(&mut self, index: i32, siblings: &[Layer], generation: u64) -> Option<usize> {
+        let cached = self.index.get(&index).copied();
+        if self.index_generation == generation {
+            return cached;
+        }
+        if let Some(position) = cached
+            && siblings.get(position).is_some_and(|l| l.index == index)
+        {
+            return cached;
+        }
+        let actual = siblings.iter().position(|l| l.index == index);
+        if actual != cached {
+            self.index = build_layer_index(siblings);
+            self.index_generation = generation;
+        }
+        actual
     }
 
     /// World matrix of the layer at `position`: its own transform composed
@@ -92,8 +178,14 @@ impl CompositionCache {
     ///
     /// A `parent` cycle is cut at the first layer that would be visited
     /// twice, so every transform on the chain is applied exactly once.
-    fn world_matrix(&mut self, position: usize, frame: Scalar, siblings: &[Layer]) -> Matrix {
-        if let Some(matrix) = self.world[position] {
+    fn world_matrix(
+        &mut self,
+        position: usize,
+        frame: Scalar,
+        siblings: &[Layer],
+        generation: u64,
+    ) -> Matrix {
+        if let Some(matrix) = self.memoised(position) {
             return matrix;
         }
 
@@ -106,9 +198,9 @@ impl CompositionCache {
         let mut current = position;
         while let Some(parent) = siblings[current]
             .parent
-            .and_then(|index| self.position_of(index))
+            .and_then(|index| self.position_of(index, siblings, generation))
         {
-            if let Some(matrix) = self.world[parent] {
+            if let Some(matrix) = self.memoised(parent) {
                 base = Some(matrix);
                 break;
             }
@@ -124,7 +216,7 @@ impl CompositionCache {
         for &member in chain.iter().rev() {
             let local = siblings[member].matrix_at(frame);
             let world = matrix.map_or(local, |outer| outer.concat(&local));
-            self.world[member] = Some(world);
+            self.world[member] = (self.epoch, world);
             self.visiting[member] = false;
             matrix = Some(world);
         }
@@ -215,6 +307,8 @@ impl<'a> RenderContext<'a> {
             precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
             in_frame: false,
             compositions: HashMap::new(),
+            generation: 0,
+            direct_key: None,
         }
     }
 
@@ -223,47 +317,56 @@ impl<'a> RenderContext<'a> {
     pub(crate) fn begin_frame(&mut self) {
         self.in_frame = true;
         self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
-        self.compositions.clear();
+        self.forget_compositions();
     }
 
     /// End the frame started by [`RenderContext::begin_frame`].
     pub(crate) fn end_frame(&mut self) {
         self.in_frame = false;
+        self.forget_compositions();
+    }
+
+    /// Drop all per-composition lookup state.
+    fn forget_compositions(&mut self) {
         self.compositions.clear();
+        self.direct_key = None;
+        self.generation += 1;
     }
 
     /// Lookup state for the composition whose layer list is `siblings`,
     /// with its memoised matrices valid for `frame`.
     fn composition(&mut self, siblings: &[Layer], frame: Scalar) -> &mut CompositionCache {
         let key = (siblings.as_ptr().addr(), siblings.len());
+        let generation = self.generation;
         let cache = self
             .compositions
             .entry(key)
-            .or_insert_with(|| CompositionCache::new(siblings, frame));
+            .or_insert_with(|| CompositionCache::new(siblings, frame, generation));
         // The same precomp can be instantiated at several content frames
-        // within one frame (time remap, start offsets).
-        if cache.frame_bits != frame.to_bits() {
-            cache.frame_bits = frame.to_bits();
-            cache.world.fill(None);
-        }
+        // within one frame (time remap, start offsets), and matrices
+        // memoised during an earlier direct call are not reused.
+        cache.sync(frame, generation);
         cache
     }
 
     /// A layer's own transform composed with its ancestor chain (`parent`
     /// index references within `siblings`), guarded against cycles.
     fn world_matrix(&mut self, layer: &Layer, frame: Scalar, siblings: &[Layer]) -> Matrix {
+        let generation = self.generation;
         let cache = self.composition(siblings, frame);
         if let Some(position) = layer_position(layer, siblings) {
-            return cache.world_matrix(position, frame, siblings);
+            return cache.world_matrix(position, frame, siblings, generation);
         }
         // `layer` is not an element of `siblings` (e.g. a clone): compose
         // its own transform onto its parent's world matrix.
         let local = layer.matrix_at(frame);
         layer
             .parent
-            .and_then(|index| cache.position_of(index))
+            .and_then(|index| cache.position_of(index, siblings, generation))
             .map_or(local, |parent| {
-                cache.world_matrix(parent, frame, siblings).concat(&local)
+                cache
+                    .world_matrix(parent, frame, siblings, generation)
+                    .concat(&local)
             })
     }
 
@@ -363,12 +466,22 @@ impl<'a> RenderContext<'a> {
         siblings: &[Layer],
     ) {
         // Called directly (outside `Animation::render_frame`) for a
-        // top-level layer: that call gets a fresh precomp budget, and no
-        // lookup state from an earlier call (whose layer lists may no
-        // longer exist) is trusted.
+        // top-level layer: that call gets a fresh precomp budget. Lookup
+        // state is kept while consecutive calls render the same layer list
+        // at the same frame (the usual loop over a composition's layers),
+        // but the lists are not borrowed between calls, so the new
+        // generation makes every cache verify its index map before relying
+        // on it and recompute its matrices.
         if !self.in_frame && self.precomp_depth == 0 {
             self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
-            self.compositions.clear();
+            let key = (siblings.as_ptr().addr(), siblings.len(), frame.to_bits());
+            if self.direct_key != Some(key)
+                || self.compositions.len() > MAX_PRECOMP_INSTANCES_PER_FRAME as usize
+            {
+                self.compositions.clear();
+                self.direct_key = Some(key);
+            }
+            self.generation += 1;
         }
 
         // A legacy `td`-hidden matte source layer is excluded from the main
@@ -383,8 +496,11 @@ impl<'a> RenderContext<'a> {
             .filter(|m| *m != crate::layers::MatteMode::None)
         {
             let source = {
+                let generation = self.generation;
                 let cache = self.composition(siblings, frame);
-                resolve_matte_source_with(layer, siblings, |index| cache.position_of(index))
+                resolve_matte_source_with(layer, siblings, |index| {
+                    cache.position_of(index, siblings, generation)
+                })
             };
             if let Some(source) = source {
                 // Always composite through the matte, even when the source
@@ -855,7 +971,7 @@ fn resolve_shape_paint(
 fn resolve_matte_source_with<'s>(
     layer: &Layer,
     siblings: &'s [Layer],
-    position_of_index: impl Fn(i32) -> Option<usize>,
+    mut position_of_index: impl FnMut(i32) -> Option<usize>,
 ) -> Option<&'s Layer> {
     if let Some(explicit) = layer.matte_layer {
         return position_of_index(explicit).and_then(|position| siblings.get(position));
@@ -1427,6 +1543,89 @@ mod tests {
         let m = ctx.world_matrix(&own[0], 0.0, &own);
         let origin = m.map_point(skia_rs_core::Point::new(0.0, 0.0));
         assert_eq!([origin.x, origin.y], [3.0, 4.0]);
+    }
+
+    /// Rendering a layer list by calling `render_layer` once per layer
+    /// (outside `Animation::render_frame`) must not rebuild the list's
+    /// index map for every layer — that was quadratic in the layer count.
+    #[test]
+    fn test_direct_render_layer_calls_reuse_the_composition_index() {
+        const LAYERS: i32 = 2_000;
+
+        // A parent chain, so every layer needs the index map.
+        let mut layers = vec![layer_at(1, None, 1.0, 0.0)];
+        for ind in 2..=LAYERS {
+            layers.push(layer_at(ind, Some(ind - 1), 1.0, 0.0));
+        }
+        let assets = HashMap::new();
+
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        let builds = || INDEX_BUILDS.get();
+        let before = builds();
+        for layer in layers.iter().rev() {
+            ctx.render_layer(layer, 0.0, &assets, &layers);
+        }
+        assert_eq!(builds() - before, 1, "one index map for the whole list");
+        // The deepest layer still composes its whole chain.
+        let m = ctx.world_matrix(&layers[layers.len() - 1], 0.0, &layers);
+        assert_eq!(m.map_point(Point::new(0.0, 0.0)).x, 2_000.0);
+
+        // Another frame of the same list starts over, once.
+        for layer in &layers {
+            ctx.render_layer(layer, 1.0, &assets, &layers);
+        }
+        assert_eq!(builds() - before, 2);
+    }
+
+    /// State kept between direct `render_layer` calls is never trusted
+    /// blindly: nothing is borrowed between the calls, so the layer list
+    /// may have been modified, or replaced by another one that happens to
+    /// live at the same address.
+    #[test]
+    fn test_direct_render_layer_calls_notice_changed_layer_lists() {
+        // A solid parented to a null layer; the solid's rect records the
+        // world matrix.
+        let solid = |index: i32, parent: i32| -> Layer {
+            let json = format!(
+                r##"{{"ty":1,"ind":{index},"parent":{parent},"ip":0,"op":100,
+                    "sc":"#ff0000","sw":4,"sh":4,"ks":{{"p":{{"a":0,"k":[1,2]}}}}}}"##
+            );
+            Layer::from_lottie(&serde_json::from_str(&json).unwrap())
+        };
+        let assets = HashMap::new();
+        let mut canvas = RecordingCanvas::default();
+        {
+            let mut ctx = RenderContext::new(&mut canvas);
+
+            let mut layers = vec![layer_at(1, None, 100.0, 0.0), solid(2, 1)];
+            ctx.render_layer(&layers[1], 0.0, &assets, &layers);
+
+            // Same list, same frame, parent moved: the matrix follows.
+            layers[0] = layer_at(1, None, 200.0, 0.0);
+            ctx.render_layer(&layers[1], 0.0, &assets, &layers);
+
+            // The parent now carries another `ind` and the solid refers to
+            // that one: a remembered "1 -> position 0" must not be used,
+            // and "7" must be found although the old map never had it.
+            layers[0] = layer_at(7, None, 300.0, 0.0);
+            layers[1] = solid(2, 7);
+            ctx.render_layer(&layers[1], 0.0, &assets, &layers);
+
+            // The parent moved to another position.
+            layers.swap(0, 1);
+            ctx.render_layer(&layers[0], 0.0, &assets, &layers);
+
+            // The remembered parent is gone: the layer stands alone.
+            layers[1] = layer_at(9, None, 400.0, 0.0);
+            ctx.render_layer(&layers[0], 0.0, &assets, &layers);
+        }
+        let xs: Vec<Scalar> = canvas
+            .rects
+            .iter()
+            .map(|(_, _, m)| m.map_point(Point::new(0.0, 0.0)).x)
+            .collect();
+        assert_eq!(xs, vec![101.0, 201.0, 301.0, 301.0, 1.0]);
     }
 
     // ---- Shape z-order -------------------------------------------------

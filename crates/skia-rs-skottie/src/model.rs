@@ -98,6 +98,32 @@ where
     Ok(lenient(deserializer)?.unwrap_or_default())
 }
 
+/// Deserialize the overloaded `"d"` key of a shape item leniently.
+///
+/// - A number is a drawing direction (`rc`/`el`/`sh`/`sr`); exporters write
+///   it as an integer or as a float (`3.0`), and both read as the integer.
+/// - An array is a stroke dash pattern (`st`/`gs`). Entries that are not
+///   well-formed dash elements (not an object, or without a value `"v"`)
+///   are skipped, like malformed entries of a shape item list, and the
+///   remaining ones are kept.
+/// - Anything else reads as `None`.
+fn deserialize_direction_or_dash<'de, D>(
+    deserializer: D,
+) -> Result<Option<DirectionOrDash>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => Some(DirectionOrDash::Dashes(
+            items
+                .into_iter()
+                .filter_map(|item| DashElementModel::deserialize(item).ok())
+                .collect(),
+        )),
+        other => int_from_value(&other).map(DirectionOrDash::Direction),
+    })
+}
+
 /// Deserialize a list of shape items, skipping (rather than failing on)
 /// entries that are not well-formed shape items, such as an entry without a
 /// string `"ty"`. A value that is not an array reads as an empty list.
@@ -497,7 +523,11 @@ pub struct ShapeModel {
     pub trim_mode: Option<i32>,
     /// Direction (`rc`/`el`/`sh`/`sr`) or dash array (`st`/`gs`) — same
     /// JSON key ("d") is overloaded by shape type in the Lottie format.
-    #[serde(rename = "d", default, deserialize_with = "lenient")]
+    #[serde(
+        rename = "d",
+        default,
+        deserialize_with = "deserialize_direction_or_dash"
+    )]
     pub direction: Option<DirectionOrDash>,
     /// Skew (degrees); only meaningful for group transform ("tr") items.
     #[serde(rename = "sk", default)]
@@ -859,6 +889,47 @@ mod tests {
         .unwrap();
         let types: Vec<&str> = group.items.iter().map(|i| i.shape_type.as_str()).collect();
         assert_eq!(types, vec!["rc", "fl"]);
+    }
+
+    /// `"d"` is a direction on geometry and a dash array on strokes; both
+    /// spellings are read leniently but never silently lost.
+    #[test]
+    fn test_direction_or_dash_key_is_lenient_but_correct() {
+        let direction = |json: &str| -> Option<i32> {
+            serde_json::from_str::<ShapeModel>(json)
+                .unwrap()
+                .direction
+                .as_ref()
+                .and_then(DirectionOrDash::as_direction)
+        };
+        assert_eq!(direction(r#"{"ty":"el","d":3}"#), Some(3));
+        // Regression: a float direction read as "no direction".
+        assert_eq!(direction(r#"{"ty":"el","d":3.0}"#), Some(3));
+        assert_eq!(direction(r#"{"ty":"el","d":1.0}"#), Some(1));
+        assert_eq!(direction(r#"{"ty":"el","d":"cw"}"#), None);
+        assert_eq!(direction(r#"{"ty":"el","d":null}"#), None);
+        assert_eq!(direction(r#"{"ty":"el"}"#), None);
+
+        // Regression: one malformed dash element dropped the whole array
+        // (and with it the stroke's dashing). It is skipped instead.
+        let stroke: ShapeModel = serde_json::from_str(
+            r#"{"ty":"st","d":[
+                {"n":"d","nm":"dash","v":{"a":0,"k":5}},
+                {"n":"g","nm":"gap"},
+                7,
+                {"n":"g","nm":"gap","v":{"a":0,"k":3}},
+                {"n":"o","nm":"offset","v":{"a":0,"k":1}}]}"#,
+        )
+        .unwrap();
+        let dashes = stroke.direction.as_ref().unwrap().as_dashes().unwrap();
+        let kinds: Vec<&str> = dashes.iter().map(|d| d.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["d", "g", "o"]);
+        assert!(stroke.direction.as_ref().unwrap().as_direction().is_none());
+
+        // The field still round-trips through serialization.
+        let json = serde_json::to_string(&stroke).unwrap();
+        let again: ShapeModel = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.direction.unwrap().as_dashes().unwrap().len(), 3);
     }
 
     /// Layer-level data this crate does not render (text documents,

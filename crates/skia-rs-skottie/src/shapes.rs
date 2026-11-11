@@ -756,31 +756,60 @@ impl StrokeShape {
         }
     }
 
-    /// Parse the dash intervals from the "d" array (excluding the trailing
-    /// offset element), matching upstream `DashAdapter`
-    /// (`FillStroke.cpp`): an arbitrary number of on/off intervals followed
-    /// by a single trailing offset entry.
+    /// Parse the dash intervals from the "d" array (excluding the offset
+    /// element), matching upstream `DashAdapter` (`FillStroke.cpp`): an
+    /// arbitrary number of on/off intervals and a single offset entry (see
+    /// [`Self::split_dashes`]).
     fn parse_dashes(model: &ShapeModel) -> Vec<AnimatedProperty> {
-        let Some(elems) = model.direction.as_ref().and_then(|d| d.as_dashes()) else {
-            return Vec::new();
-        };
-        if elems.len() <= 1 {
-            return Vec::new();
-        }
-        elems[..elems.len() - 1]
+        Self::split_dashes(model)
+            .0
             .iter()
             .map(|e| AnimatedProperty::from_lottie(&e.value))
             .collect()
     }
 
-    /// Parse the trailing dash offset element.
+    /// Parse the dash offset element.
     fn parse_dash_offset(model: &ShapeModel) -> AnimatedProperty {
+        Self::split_dashes(model)
+            .1
+            .map_or_else(AnimatedProperty::default, |e| {
+                AnimatedProperty::from_lottie(&e.value)
+            })
+    }
+
+    /// Split a stroke's dash array into its on/off interval elements and
+    /// its offset element.
+    ///
+    /// When the elements are tagged (`"n"` is `"d"`, `"g"` or `"o"` for
+    /// dash, gap and offset, as every exporter writes them), the tags
+    /// decide: the offset is the element tagged `"o"` and all others are
+    /// intervals. The pattern then stays correct if a malformed element
+    /// was skipped while loading — a lost offset must not turn the last
+    /// gap into the offset. Without any tag the layout is positional, as
+    /// in upstream `DashAdapter`: the last element is the offset, and a
+    /// single element is no pattern at all.
+    fn split_dashes(
+        model: &ShapeModel,
+    ) -> (
+        Vec<&crate::model::DashElementModel>,
+        Option<&crate::model::DashElementModel>,
+    ) {
         let Some(elems) = model.direction.as_ref().and_then(|d| d.as_dashes()) else {
-            return AnimatedProperty::default();
+            return (Vec::new(), None);
         };
-        match elems.last() {
-            Some(last) if elems.len() > 1 => AnimatedProperty::from_lottie(&last.value),
-            _ => AnimatedProperty::default(),
+        if elems
+            .iter()
+            .any(|e| matches!(e.kind.as_str(), "d" | "g" | "o"))
+        {
+            let intervals = elems.iter().filter(|e| e.kind != "o").collect();
+            let offset = elems.iter().rfind(|e| e.kind == "o");
+            return (intervals, offset);
+        }
+        match elems.split_last() {
+            Some((last, intervals)) if !intervals.is_empty() => {
+                (intervals.iter().collect(), Some(last))
+            }
+            _ => (Vec::new(), None),
         }
     }
 
@@ -1526,6 +1555,50 @@ mod tests {
         let intervals = stroke.dash_intervals_at(0.0).unwrap();
         assert_eq!(intervals, vec![10.0, 5.0]);
         assert_eq!(stroke.dash_offset_at(0.0), 3.0);
+    }
+
+    #[test]
+    fn test_stroke_dash_array_survives_malformed_elements() {
+        let stroke = |d: &str| -> StrokeShape {
+            let json = format!(r#"{{"ty":"st","w":{{"a":0,"k":2}},"d":{d}}}"#);
+            StrokeShape::from_lottie(&serde_json::from_str(&json).unwrap())
+        };
+
+        // A malformed gap is skipped; the rest of the pattern and the
+        // offset are kept (the whole array used to be dropped).
+        let s = stroke(
+            r#"[{"n":"d","v":{"a":0,"k":5}},{"n":"g"},{"n":"g","v":{"a":0,"k":3}},
+                {"n":"o","v":{"a":0,"k":1}}]"#,
+        );
+        assert_eq!(s.dash_intervals_at(0.0), Some(vec![5.0, 3.0]));
+        assert_eq!(s.dash_offset_at(0.0), 1.0);
+
+        // A malformed offset must not turn the last gap into the offset.
+        let s = stroke(r#"[{"n":"d","v":{"a":0,"k":5}},{"n":"g","v":{"a":0,"k":3}},{"n":"o"}]"#);
+        assert_eq!(s.dash_intervals_at(0.0), Some(vec![5.0, 3.0]));
+        assert_eq!(s.dash_offset_at(0.0), 0.0);
+
+        // The tags decide wherever the offset is written.
+        let s = stroke(
+            r#"[{"n":"o","v":{"a":0,"k":2}},{"n":"d","v":{"a":0,"k":5}},
+                {"n":"g","v":{"a":0,"k":3}}]"#,
+        );
+        assert_eq!(s.dash_intervals_at(0.0), Some(vec![5.0, 3.0]));
+        assert_eq!(s.dash_offset_at(0.0), 2.0);
+
+        // Untagged elements keep the positional layout: last is the offset.
+        let s = stroke(r#"[{"v":{"a":0,"k":5}},{"v":{"a":0,"k":3}},{"v":{"a":0,"k":1}}]"#);
+        assert_eq!(s.dash_intervals_at(0.0), Some(vec![5.0, 3.0]));
+        assert_eq!(s.dash_offset_at(0.0), 1.0);
+
+        // Nothing usable: an undashed stroke.
+        for d in [
+            r#"[{"n":"d"},7,null]"#,
+            "[]",
+            r#"[{"n":"o","v":{"a":0,"k":1}}]"#,
+        ] {
+            assert_eq!(stroke(d).dash_intervals_at(0.0), None, "{d}");
+        }
     }
 
     #[test]

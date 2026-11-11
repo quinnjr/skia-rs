@@ -3057,6 +3057,7 @@ mod tests {
     fn test_deepest_accepted_programs_run_on_a_small_stack() {
         use crate::sksl::{MAX_AST_HEIGHT, MAX_NESTING_DEPTH};
         use crate::sksl_interp::MAX_EVAL_DEPTH;
+        use std::fmt::Write as _;
 
         // Compile (parse + validate), evaluate, generate code for and drop
         // `src`, all on a 1 MiB thread.
@@ -3129,6 +3130,96 @@ mod tests {
             run(chain(n + 1)),
             Err(RuntimeEffectError::ValidationFailed(m)) if m.contains("nests too deeply")
         ));
+
+        // Tallest statement tree: an `else if` chain. The body block, one
+        // level per arm, and the last arm's block, statement, assignment
+        // and literal. The last arm is the one taken, so evaluation walks
+        // the whole chain.
+        let else_if = |arms: usize, last: &str, result: &str| {
+            let mut body = format!(
+                "float r = 0.0; int k = {}; if (k == 0) {{ r = 0.0; }}",
+                arms - 1
+            );
+            for arm in 1..arms - 1 {
+                let _ = write!(body, " else if (k == {arm}) {{ r = {arm}.0; }}");
+            }
+            let _ = write!(
+                body,
+                " else if (k == {}) {{ r = {last}; }} return {result};",
+                arms - 1
+            );
+            body
+        };
+        let arms = MAX_AST_HEIGHT - 5;
+        assert_eq!(
+            run(main(&else_if(arms, "0.5", "half4(r)"))).unwrap(),
+            [0.5; 4]
+        );
+        assert!(matches!(
+            run(main(&else_if(arms + 1, "0.5", "half4(r)"))),
+            Err(RuntimeEffectError::ParseError(m)) if m.contains("Nesting too deep")
+        ));
+
+        // Deepest evaluation through statements: a chain whose last arm
+        // calls a function that is itself one long chain. Each body is
+        // arms + 6 levels (block, the arms, block, statement, assignment,
+        // binary or call, operand) and main is 5.
+        let nested_chains = |arms: usize| {
+            format!(
+                "float f0(float x) {{ {} }} float f1(float x) {{ {} }} \
+                 half4 main(float2 c) {{ return half4(f1(0.25)); }}",
+                else_if(arms, "x + 7.0", "r"),
+                else_if(arms, "f0(x)", "r")
+            )
+        };
+        let arms = (MAX_EVAL_DEPTH - 17) / 2;
+        assert!(2 * (arms + 6) + 5 <= MAX_EVAL_DEPTH && 2 * (arms + 7) + 5 > MAX_EVAL_DEPTH);
+        assert_eq!(run(nested_chains(arms)).unwrap(), [7.25; 4]);
+        assert!(matches!(
+            run(nested_chains(arms + 1)),
+            Err(RuntimeEffectError::ValidationFailed(m)) if m.contains("nests too deeply")
+        ));
+    }
+
+    #[test]
+    fn test_long_else_if_chains_and_nested_blocks_compile_and_evaluate() {
+        use std::fmt::Write as _;
+
+        // Regression: a flat chain of 29 `else if` arms, or 15 nested
+        // braced blocks, was rejected as "nested too deep".
+        let mut body = String::from("int k = int(c.x); float r = -1.0; if (k == 0) { r = 100.0; }");
+        for arm in 1..60 {
+            let _ = write!(body, " else if (k == {arm}) {{ r = {}.0; }}", 100 + arm);
+        }
+        body.push_str(" else { r = 7.0; } return half4(r);");
+        let shader = shader_from(&format!("half4 main(float2 c) {{ {body} }}"));
+        for (x, expected) in [
+            (0.0, 100.0),
+            (1.0, 101.0),
+            (37.0, 137.0),
+            (59.0, 159.0),
+            (60.0, 7.0),
+        ] {
+            assert_eq!(rgba(shader.sample(x, 0.0)), [expected; 4], "k = {x}");
+        }
+
+        // 25 nested braced `if`s, the innermost reached only when every
+        // condition holds.
+        let nested = format!(
+            "half4 main(float2 c) {{ float r = 0.0; {} r = 1.0; {} return half4(r); }}",
+            "if (c.x > 0.0) {".repeat(25),
+            "}".repeat(25)
+        );
+        let shader = shader_from(&nested);
+        assert_eq!(rgba(shader.sample(1.0, 0.0)), [1.0; 4]);
+        assert_eq!(rgba(shader.sample(-1.0, 0.0)), [0.0; 4]);
+        // Mixed loops and branches, 25 deep.
+        let mixed = format!(
+            "half4 main(float2 c) {{ float r = 0.0; {} r += 1.0; {} return half4(r); }}",
+            "for (int i = 0; i < 1; i++) { if (c.x > 0.0) {".repeat(12),
+            "} }".repeat(12)
+        );
+        assert_eq!(rgba(shader_from(&mixed).sample(1.0, 0.0)), [1.0; 4]);
     }
 
     #[test]
