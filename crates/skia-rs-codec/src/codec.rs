@@ -973,7 +973,7 @@ impl ImageDecoder for WebpDecoder {
         } else {
             // Expand RGB -> RGBA with opaque alpha.
             let mut rgba = Vec::with_capacity(width_usize * height_usize * 4);
-            for chunk in src.chunks_exact(3) {
+            for chunk in src.as_chunks::<3>().0 {
                 rgba.push(chunk[0]);
                 rgba.push(chunk[1]);
                 rgba.push(chunk[2]);
@@ -2040,9 +2040,7 @@ impl ImageDecoder for AvifDecoder {
         use avif_decode::{Decoder, Image as AvifImage};
 
         let mut data = Vec::new();
-        reader
-            .read_to_end(&mut data)
-            .map_err(|e| CodecError::Io(e))?;
+        reader.read_to_end(&mut data).map_err(CodecError::Io)?;
 
         // `Decoder::from_avif` already runs the AV1 decode, so the size
         // must be bounded before it is called. Two independent headers
@@ -2065,25 +2063,25 @@ impl ImageDecoder for AvifDecoder {
         )?;
 
         let decoder = Decoder::from_avif(&data)
-            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {:?}", e)))?;
+            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
 
-        let decoded = decoder
+        let avif_image = decoder
             .to_image()
-            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {:?}", e)))?;
+            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
 
         // Extract dimensions and pixels based on the image variant
-        let (width, height, pixels) = match decoded {
+        let (decoded_width, decoded_height, pixels) = match avif_image {
             AvifImage::Rgb8(img) => {
                 let w = img.width();
                 let h = img.height();
                 let rgba: Vec<u8> = img.pixels().flat_map(|p| [p.r, p.g, p.b, 255]).collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
             AvifImage::Rgba8(img) => {
                 let w = img.width();
                 let h = img.height();
                 let rgba: Vec<u8> = img.pixels().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
             AvifImage::Rgb16(img) => {
                 let w = img.width();
@@ -2093,7 +2091,7 @@ impl ImageDecoder for AvifDecoder {
                     .pixels()
                     .flat_map(|p| [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, 255])
                     .collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
             AvifImage::Rgba16(img) => {
                 let w = img.width();
@@ -2110,7 +2108,7 @@ impl ImageDecoder for AvifDecoder {
                         ]
                     })
                     .collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
             AvifImage::Gray8(img) => {
                 let w = img.width();
@@ -2122,7 +2120,7 @@ impl ImageDecoder for AvifDecoder {
                         [v, v, v, 255]
                     })
                     .collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
             AvifImage::Gray16(img) => {
                 let w = img.width();
@@ -2134,9 +2132,19 @@ impl ImageDecoder for AvifDecoder {
                         [g8, g8, g8, 255]
                     })
                     .collect();
-                (w as i32, h as i32, rgba)
+                (w, h, rgba)
             }
         };
+
+        // The decoder reports its output size as `usize`; `ImageInfo` takes
+        // `i32`, so reject anything that does not fit rather than wrapping.
+        let width = i32::try_from(decoded_width)
+            .map_err(|_| CodecError::InvalidData("AVIF width exceeds i32 range".into()))?;
+        let height = i32::try_from(decoded_height)
+            .map_err(|_| CodecError::InvalidData("AVIF height exceeds i32 range".into()))?;
+        let row_bytes = decoded_width
+            .checked_mul(4)
+            .ok_or_else(|| CodecError::InvalidData("AVIF row size overflows".into()))?;
 
         let info = crate::ImageInfo::new(
             width,
@@ -2145,7 +2153,7 @@ impl ImageDecoder for AvifDecoder {
             skia_rs_core::AlphaType::Unpremul,
         );
 
-        Image::from_raster_data_owned(info, pixels, width as usize * 4)
+        Image::from_raster_data_owned(info, pixels, row_bytes)
             .ok_or_else(|| CodecError::DecodingError("Failed to create image".into()))
     }
 
@@ -2215,23 +2223,25 @@ impl ImageEncoder for AvifEncoder {
         // Convert to RGBA pixels for ravif
         let rgba_pixels: Vec<RGBA8> = source
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| RGBA8::new(c[0], c[1], c[2], c[3]))
             .collect();
 
         let img = Img::new(rgba_pixels.as_slice(), width, height);
 
         let encoder = Encoder::new()
-            .with_quality(self.quality as f32)
+            .with_quality(f32::from(self.quality))
             .with_speed(self.speed);
 
         let result = encoder
             .encode_rgba(img)
-            .map_err(|e| CodecError::EncodingError(format!("AVIF encode error: {:?}", e)))?;
+            .map_err(|e| CodecError::EncodingError(format!("AVIF encode error: {e:?}")))?;
 
         writer
             .write_all(&result.avif_file)
-            .map_err(|e| CodecError::Io(e))?;
+            .map_err(CodecError::Io)?;
 
         Ok(())
     }
@@ -2315,10 +2325,10 @@ fn get_avif_coded_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
 fn get_avif_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
     use avif_decode::{Decoder, Image as AvifImage};
     let decoder = Decoder::from_avif(data)
-        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {:?}", e)))?;
+        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
     let image = decoder
         .to_image()
-        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {:?}", e)))?;
+        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
 
     let (w, h) = match image {
         AvifImage::Rgb8(img) => (img.width(), img.height()),
@@ -2328,7 +2338,10 @@ fn get_avif_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
         AvifImage::Gray8(img) => (img.width(), img.height()),
         AvifImage::Gray16(img) => (img.width(), img.height()),
     };
-    Ok((w as i32, h as i32))
+    Ok((
+        i32::try_from(w).unwrap_or(i32::MAX),
+        i32::try_from(h).unwrap_or(i32::MAX),
+    ))
 }
 
 #[cfg(not(feature = "avif"))]
@@ -2432,11 +2445,17 @@ fn bayer_clamp_fetch(raw: &[u16], x: isize, y: isize, w: usize, h: usize) -> u32
     convention used throughout the demosaic literature and is clearer than verbose aliases"
 )]
 pub fn demosaic_bayer(raw: &[u16], width: usize, height: usize, pattern: BayerPattern) -> Vec<u8> {
-    if width == 0 || height == 0 || raw.len() != width * height {
+    // Checked: the dimensions are the caller's, and a product that
+    // overflows can never equal the sample count.
+    let Some(out_len) = width
+        .checked_mul(height)
+        .filter(|&samples| samples != 0 && samples == raw.len())
+        .and_then(|samples| samples.checked_mul(3))
+    else {
         return Vec::new();
-    }
+    };
 
-    let mut out = vec![0u8; width * height * 3];
+    let mut out = vec![0u8; out_len];
 
     for y in 0..height {
         let yi = bayer_to_isize(y);
@@ -2542,9 +2561,7 @@ impl ImageDecoder for RawDecoder {
         use std::io::Cursor;
 
         let mut data = Vec::new();
-        reader
-            .read_to_end(&mut data)
-            .map_err(|e| CodecError::Io(e))?;
+        reader.read_to_end(&mut data).map_err(CodecError::Io)?;
 
         // Bound the header-declared sensor size before the real decode:
         // `rawloader::decode` allocates `width * height` samples straight
@@ -2555,15 +2572,22 @@ impl ImageDecoder for RawDecoder {
 
         let mut cursor = Cursor::new(&data);
         let raw_image = rawloader::decode(&mut cursor)
-            .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
+            .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))?;
 
         // The real decode re-reads the header; check what it produced too
         // before the demosaic stage allocates its buffers from it.
         check_decode_budget("RAW", raw_image.width, raw_image.height)?;
 
-        // Get dimensions
-        let width = raw_image.width as i32;
-        let height = raw_image.height as i32;
+        // Get dimensions. The budget check above bounds both well inside
+        // `i32`, so these conversions only fail if that invariant is broken.
+        let width = i32::try_from(raw_image.width)
+            .map_err(|_| CodecError::InvalidData("RAW width exceeds i32 range".into()))?;
+        let height = i32::try_from(raw_image.height)
+            .map_err(|_| CodecError::InvalidData("RAW height exceeds i32 range".into()))?;
+        let row_bytes = raw_image
+            .width
+            .checked_mul(4)
+            .ok_or_else(|| CodecError::InvalidData("RAW row size overflows".into()))?;
 
         // Convert RAW data to RGB
         // RAW images are typically in a Bayer pattern, we need to demosaic
@@ -2576,7 +2600,7 @@ impl ImageDecoder for RawDecoder {
             skia_rs_core::AlphaType::Opaque,
         );
 
-        Image::from_raster_data_owned(info, pixels, width as usize * 4)
+        Image::from_raster_data_owned(info, pixels, row_bytes)
             .ok_or_else(|| CodecError::DecodingError("Failed to create image".into()))
     }
 
@@ -2620,6 +2644,11 @@ fn detect_bayer_pattern(cfa: &rawloader::CFA) -> Option<BayerPattern> {
 /// so unusual sensors still decode rather than erroring.
 #[cfg(feature = "raw")]
 fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
+    // Color indices reported by `rawloader::CFA::color_at`.
+    const RED: usize = 0;
+    const GREEN: usize = 1;
+    const BLUE: usize = 2;
+
     let width = raw.width;
     let height = raw.height;
 
@@ -2633,14 +2662,22 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
         }
     };
 
+    // The demosaic loops index one sample per sensor pixel; a decoder that
+    // hands back fewer samples than its header declared must not panic.
+    if width.checked_mul(height) != Some(data.len()) || data.is_empty() {
+        return Err(CodecError::InvalidData(
+            "RAW sample count does not match the sensor dimensions".into(),
+        ));
+    }
+
     if let Some(pattern) = detect_bayer_pattern(&raw.cfa) {
         // Fast path: bilinear demosaic via the public helper. Produces
         // an RGB buffer we expand to RGBA with opaque alpha. Normalize
         // each sample into the 0..65535 range first so the demosaic
         // helper sees a consistent scale regardless of the sensor's
         // native bit depth.
-        let black = raw.blacklevels[0] as f32;
-        let white = raw.whitelevels[0] as f32;
+        let black = f32::from(raw.blacklevels[0]);
+        let white = f32::from(raw.whitelevels[0]);
         let range = if white > black {
             white - black
         } else {
@@ -2648,7 +2685,12 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
         };
         let normalized: Vec<u16> = data
             .iter()
-            .map(|&v| (((v as f32 - black) / range * 65535.0).clamp(0.0, 65535.0)) as u16)
+            // `floor` keeps the truncating conversion: the helper rounds.
+            .map(|&v| {
+                skia_rs_core::cast::f32_to_u16_sat(
+                    ((f32::from(v) - black) / range * 65535.0).floor(),
+                )
+            })
             .collect();
         let rgb = demosaic_bayer(&normalized, width, height, pattern);
         if rgb.len() != width * height * 3 {
@@ -2674,18 +2716,21 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
     // Simple demosaicing - convert to grayscale for simplicity
     // A full implementation would do proper Bayer demosaicing
     let cfa = &raw.cfa;
-    let black = raw.blacklevels[0] as f32;
-    let white = raw.whitelevels[0] as f32;
+    let black = f32::from(raw.blacklevels[0]);
+    let white = f32::from(raw.whitelevels[0]);
     let range = if white > black {
         white - black
     } else {
         65535.0
     };
-
-    // Color indices: 0=Red, 1=Green, 2=Blue
-    const RED: usize = 0;
-    const GREEN: usize = 1;
-    const BLUE: usize = 2;
+    let samples = RawCfaSamples {
+        data,
+        width,
+        height,
+        cfa,
+        black,
+        range,
+    };
 
     for y in 0..height {
         for x in 0..width {
@@ -2696,36 +2741,26 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
             let color = cfa.color_at(y, x);
 
             // Get raw value normalized to 0-255
-            let raw_val = data[idx] as f32;
-            let normalized = ((raw_val - black) / range * 255.0).clamp(0.0, 255.0) as u8;
+            let raw_val = f32::from(data[idx]);
+            // `floor` keeps the truncating conversion: the helper rounds.
+            let normalized =
+                skia_rs_core::cast::f32_to_u8_sat(((raw_val - black) / range * 255.0).floor());
 
             // Simple nearest-neighbor for demo purposes
             match color {
                 RED => {
                     output[out_idx] = normalized;
-                    output[out_idx + 1] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, GREEN, black, range,
-                    );
-                    output[out_idx + 2] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, BLUE, black, range,
-                    );
+                    output[out_idx + 1] = samples.neighbor_avg(x, y, GREEN);
+                    output[out_idx + 2] = samples.neighbor_avg(x, y, BLUE);
                 }
                 GREEN => {
-                    output[out_idx] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, RED, black, range,
-                    );
+                    output[out_idx] = samples.neighbor_avg(x, y, RED);
                     output[out_idx + 1] = normalized;
-                    output[out_idx + 2] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, BLUE, black, range,
-                    );
+                    output[out_idx + 2] = samples.neighbor_avg(x, y, BLUE);
                 }
                 BLUE => {
-                    output[out_idx] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, RED, black, range,
-                    );
-                    output[out_idx + 1] = get_neighbor_avg_by_color(
-                        data, x, y, width, height, cfa, GREEN, black, range,
-                    );
+                    output[out_idx] = samples.neighbor_avg(x, y, RED);
+                    output[out_idx + 1] = samples.neighbor_avg(x, y, GREEN);
                     output[out_idx + 2] = normalized;
                 }
                 _ => {
@@ -2742,46 +2777,53 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
     Ok(output)
 }
 
-/// Get average of neighboring pixels of a specific color index.
+/// The sensor samples and normalization parameters shared by every
+/// neighborhood lookup of the legacy (non-Bayer) RAW demosaic path.
 #[cfg(feature = "raw")]
-fn get_neighbor_avg_by_color(
-    data: &[u16],
-    x: usize,
-    y: usize,
+struct RawCfaSamples<'a> {
+    /// Sensor samples in row-major order, `width * height` long.
+    data: &'a [u16],
+    /// Sensor width in samples.
     width: usize,
+    /// Sensor height in samples.
     height: usize,
-    cfa: &rawloader::CFA,
-    target_color: usize,
+    /// Color filter array layout of the sensor.
+    cfa: &'a rawloader::CFA,
+    /// Black level subtracted from every sample.
     black: f32,
+    /// White level minus black level.
     range: f32,
-) -> u8 {
-    let mut sum = 0.0;
-    let mut count = 0;
+}
 
-    // Check 3x3 neighborhood
-    for dy in -1i32..=1 {
-        for dx in -1i32..=1 {
-            let nx = x as i32 + dx;
-            let ny = y as i32 + dy;
+#[cfg(feature = "raw")]
+impl RawCfaSamples<'_> {
+    /// Average, scaled to 0-255, of the samples of color index
+    /// `target_color` in the 3x3 neighborhood of `(x, y)`, clipped to the
+    /// image. Returns mid-gray when the neighborhood holds no such sample.
+    fn neighbor_avg(&self, x: usize, y: usize, target_color: usize) -> u8 {
+        let mut sum = 0.0;
+        // At most nine neighbors, so the count converts to `f32` losslessly.
+        let mut count = 0u8;
 
-            if nx >= 0 && nx < width as i32 && ny >= 0 && ny < height as i32 {
-                let nx = nx as usize;
-                let ny = ny as usize;
-
-                if cfa.color_at(ny, nx) == target_color {
-                    let idx = ny * width + nx;
-                    let raw_val = data[idx] as f32;
-                    sum += (raw_val - black) / range * 255.0;
+        // Check the 3x3 neighborhood, rows first, clipped to the image.
+        let last_x = (x + 1).min(self.width.saturating_sub(1));
+        let last_y = (y + 1).min(self.height.saturating_sub(1));
+        for ny in y.saturating_sub(1)..=last_y {
+            for nx in x.saturating_sub(1)..=last_x {
+                if self.cfa.color_at(ny, nx) == target_color {
+                    let raw_val = f32::from(self.data[ny * self.width + nx]);
+                    sum = ((raw_val - self.black) / self.range).mul_add(255.0, sum);
                     count += 1;
                 }
             }
         }
-    }
 
-    if count > 0 {
-        (sum / count as f32).clamp(0.0, 255.0) as u8
-    } else {
-        128 // Fallback if no neighbors found
+        if count > 0 {
+            // `floor` keeps the truncating conversion: the helper rounds.
+            skia_rs_core::cast::f32_to_u8_sat((sum / f32::from(count)).floor())
+        } else {
+            128 // Fallback if no neighbors found
+        }
     }
 }
 
@@ -2791,7 +2833,7 @@ fn get_neighbor_avg_by_color(
 fn probe_raw_dimensions(data: &[u8]) -> CodecResult<(usize, usize)> {
     let mut cursor = std::io::Cursor::new(data);
     let raw = rawloader::decode_dummy(&mut cursor)
-        .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {:?}", e)))?;
+        .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))?;
     Ok((raw.width, raw.height))
 }
 
@@ -3348,6 +3390,16 @@ mod tests {
         assert!(rgb[goff] > 0xF0, "G pixel R should be close to 0xFF");
         assert_eq!(rgb[goff + 1], 0);
         assert_eq!(rgb[goff + 2], 0);
+    }
+
+    #[test]
+    fn test_demosaic_bayer_overflowing_dimensions_return_empty() {
+        // `width * height` overflows `usize`: no panic, no output.
+        let raw = [0u16; 4];
+        for width in [usize::MAX, usize::MAX / 2 + 1] {
+            let rgb = demosaic_bayer(&raw, width, 2, BayerPattern::Rggb);
+            assert_eq!(rgb, [] as [u8; 0]);
+        }
     }
 
     #[test]
