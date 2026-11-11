@@ -1223,3 +1223,230 @@ pub fn spec_colr_font(spec: &ColrSpec, num_glyphs: u16) -> Vec<u8> {
         vec![(b"CPAL", cpal_table()), (b"COLR", spec_colr_table(spec))],
     )
 }
+
+// ---- Variable fonts ---------------------------------------------------------
+
+/// An `fvar` table with `axes` axes and no named instances.
+pub fn fvar_table(axes: u16) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u16(&mut t, 1);
+    push_u16(&mut t, 0);
+    push_u16(&mut t, 16); // axesArrayOffset
+    push_u16(&mut t, 2);
+    push_u16(&mut t, axes);
+    push_u16(&mut t, 20); // axisSize
+    push_u16(&mut t, 0); // instanceCount
+    push_u16(&mut t, 0); // instanceSize
+    for i in 0..axes {
+        t.extend_from_slice(b"ax");
+        push_u16(&mut t, 0x3030 + i);
+        for value in [0u32, 0x0001_0000, 0x0002_0000] {
+            push_u32(&mut t, value); // min 0, default 1, max 2
+        }
+        push_u16(&mut t, 0);
+        push_u16(&mut t, 256);
+    }
+    t
+}
+
+/// A simple glyph with one contour per entry of `contours` (its point
+/// count), every point at the origin: flags are run-length encoded and
+/// there are no coordinate bytes, so 65535 points take ~500 bytes.
+pub fn many_point_glyph(contours: &[u16]) -> Vec<u8> {
+    let mut g = Vec::new();
+    push_i16(&mut g, i16::try_from(contours.len()).unwrap());
+    for v in [0i16, 0, 1000, 1000] {
+        push_i16(&mut g, v);
+    }
+    let mut total = 0u32;
+    for &len in contours {
+        total += u32::from(len);
+        push_u16(&mut g, u16::try_from(total - 1).unwrap());
+    }
+    push_u16(&mut g, 0); // instructionLength
+    // ON_CURVE | REPEAT | X_SAME | Y_SAME.
+    let mut left = total;
+    while left > 0 {
+        let run = left.min(256);
+        g.push(0x39);
+        g.push(u8::try_from(run - 1).unwrap());
+        left -= run;
+    }
+    g
+}
+
+/// A simple one-contour glyph with `n` distinct on-curve points (a
+/// zigzag), like an ordinary outline.
+pub fn zigzag_glyph(n: u16) -> Vec<u8> {
+    let mut g = Vec::new();
+    push_i16(&mut g, 1);
+    for v in [0i16, 0, 10 * i16::try_from(n).unwrap(), 50] {
+        push_i16(&mut g, v);
+    }
+    push_u16(&mut g, n - 1);
+    push_u16(&mut g, 0);
+    g.extend(std::iter::repeat_n(0x01u8, usize::from(n)));
+    for _ in 0..n {
+        push_i16(&mut g, 10);
+    }
+    for i in 0..n {
+        push_i16(&mut g, if i % 2 == 0 { 50 } else { -50 });
+    }
+    g
+}
+
+/// The points a `gvar` tuple lists.
+#[derive(Debug, Clone)]
+pub enum TuplePoints {
+    /// No point numbers: deltas for every point.
+    All,
+    /// Private point numbers (ascending).
+    Private(Vec<u16>),
+    /// The glyph's shared point numbers.
+    Shared,
+}
+
+/// One tuple of a glyph's variation data. `peak` is the F2DOT14 peak on
+/// every axis: 0 applies at the default instance, anything else does not.
+#[derive(Debug, Clone)]
+pub struct TupleSpec {
+    /// Peak coordinate on every axis.
+    pub peak: i16,
+    /// Points the tuple has deltas for.
+    pub points: TuplePoints,
+}
+
+/// The variation data of one glyph.
+#[derive(Debug, Clone)]
+pub struct GvarGlyph {
+    /// Number of points (components, for a composite) of the glyph.
+    pub points: u16,
+    /// Shared point numbers, if any tuple uses them.
+    pub shared: Option<Vec<u16>>,
+    /// The tuples.
+    pub tuples: Vec<TupleSpec>,
+}
+
+fn packed_points(points: &[u16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let count = u16::try_from(points.len()).unwrap();
+    if count < 128 {
+        out.push(u8::try_from(count).unwrap());
+    } else {
+        push_u16(&mut out, 0x8000 | count);
+    }
+    let mut previous = 0u16;
+    for run in points.chunks(128) {
+        out.push(0x80 | u8::try_from(run.len() - 1).unwrap());
+        for &point in run {
+            push_u16(&mut out, point - previous);
+            previous = point;
+        }
+    }
+    out
+}
+
+/// `pairs` zero (x, y) deltas, run-length encoded.
+fn packed_zero_deltas(pairs: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut left = 2 * pairs;
+    while left > 0 {
+        let run = left.min(64);
+        out.push(0x80 | u8::try_from(run - 1).unwrap());
+        left -= run;
+    }
+    out
+}
+
+fn glyph_variation_data(glyph: &GvarGlyph, axes: u16) -> Vec<u8> {
+    let mut headers = Vec::new();
+    let mut serialized = glyph
+        .shared
+        .as_deref()
+        .map(packed_points)
+        .unwrap_or_default();
+    for tuple in &glyph.tuples {
+        let mut data = Vec::new();
+        let mut index = 0x8000u16; // embedded peak
+        let pairs = match &tuple.points {
+            TuplePoints::All => usize::from(glyph.points) + 4,
+            TuplePoints::Private(points) => {
+                index |= 0x2000;
+                data.extend(packed_points(points));
+                points.len()
+            }
+            TuplePoints::Shared => glyph.shared.as_ref().map_or(0, Vec::len),
+        };
+        data.extend(packed_zero_deltas(pairs));
+        push_u16(&mut headers, u16::try_from(data.len()).unwrap());
+        push_u16(&mut headers, index);
+        for _ in 0..axes {
+            push_i16(&mut headers, tuple.peak);
+        }
+        serialized.extend(data);
+    }
+    let mut out = Vec::new();
+    let shared_flag = if glyph.shared.is_some() { 0x8000 } else { 0 };
+    push_u16(
+        &mut out,
+        shared_flag | u16::try_from(glyph.tuples.len()).unwrap(),
+    );
+    push_u16(&mut out, u16::try_from(4 + headers.len()).unwrap());
+    out.extend(headers);
+    out.extend(serialized);
+    out
+}
+
+/// A `gvar` table (long offsets) for `glyphs`, indexed by glyph id.
+pub fn gvar_table(glyphs: &[Option<GvarGlyph>], axes: u16) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for glyph in glyphs {
+        push_u32(&mut offsets, u32::try_from(data.len()).unwrap());
+        if let Some(glyph) = glyph {
+            data.extend(glyph_variation_data(glyph, axes));
+        }
+    }
+    push_u32(&mut offsets, u32::try_from(data.len()).unwrap());
+    let data_offset = 20 + u32::try_from(offsets.len()).unwrap();
+
+    let mut t = Vec::new();
+    push_u32(&mut t, 0x0001_0000);
+    push_u16(&mut t, axes);
+    push_u16(&mut t, 0); // sharedTupleCount
+    push_u32(&mut t, data_offset); // sharedTuplesOffset (empty)
+    push_u16(&mut t, u16::try_from(glyphs.len()).unwrap());
+    push_u16(&mut t, 1); // long offsets
+    push_u32(&mut t, data_offset);
+    t.extend(offsets);
+    t.extend(data);
+    t
+}
+
+/// An `HVAR` table whose only `ItemVariationData` references `regions`
+/// region indices (one axis, one region, one delta-set row).
+pub fn hvar_table(regions: u16) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u32(&mut t, 0x0001_0000);
+    push_u32(&mut t, 20); // itemVariationStoreOffset
+    push_u32(&mut t, 0); // advanceWidthMappingOffset
+    push_u32(&mut t, 0); // lsbMappingOffset
+    push_u32(&mut t, 0); // rsbMappingOffset
+    // ItemVariationStore.
+    push_u16(&mut t, 1); // format
+    push_u32(&mut t, 12); // variationRegionListOffset
+    push_u16(&mut t, 1); // itemVariationDataCount
+    push_u32(&mut t, 22); // itemVariationDataOffsets[0]
+    push_u16(&mut t, 1); // axisCount
+    push_u16(&mut t, 1); // regionCount
+    for _ in 0..3 {
+        push_i16(&mut t, 0); // start, peak, end
+    }
+    // ItemVariationData.
+    push_u16(&mut t, 1); // itemCount
+    push_u16(&mut t, 0); // wordDeltaCount
+    push_u16(&mut t, regions);
+    t.extend(std::iter::repeat_n(0u8, 2 * usize::from(regions))); // indices
+    t.extend(std::iter::repeat_n(0u8, usize::from(regions))); // one row of i8
+    t
+}

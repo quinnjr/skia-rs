@@ -39,7 +39,27 @@ pub const MAX_COMPOSITE_GLYPH_VISITS: u32 = 4096;
 /// exhausted, every glyph not yet examined is reported over budget. Real
 /// fonts need one step per glyph plus one per component record (well
 /// under a million).
-pub const MAX_FONT_COMPOSITE_WORK: u64 = 1 << 24;
+pub const MAX_FONT_COMPOSITE_WORK: u64 = 1 << 26;
+
+/// Largest number of point steps a single `glyf` outline may cost.
+///
+/// One step per outline point of every simple glyph the expansion visits
+/// and two per component record, plus — when the face is variable and has
+/// a `gvar` table — everything `ttf-parser`'s `gvar` path does on top:
+/// decoding the glyph's tuple headers, point numbers and deltas, one step
+/// per point and active tuple, and the quadratic delta inference a tuple
+/// with explicit point numbers can trigger (`gvar::infer_deltas` rescans
+/// the contour, and on its restart path the whole glyph, for every point
+/// without an explicit delta). Real glyphs cost a few thousand steps.
+pub const MAX_GLYPH_OUTLINE_WORK: u32 = 1 << 22;
+
+/// Largest acceptable cost of reading one metric variation delta.
+///
+/// The cost is that of `ItemVariationStore::parse_delta` (region indices
+/// times axes); above it, per-glyph variation lookups (`HVAR` advances,
+/// `GDEF` positioning deltas) are considered too expensive to run for
+/// every glyph.
+pub const MAX_VARIATION_DELTA_WORK: u32 = 1 << 15;
 
 /// Largest number of paint nodes a single `COLR` v1 glyph may expand to.
 /// Complex real colour glyphs use a few thousand.
@@ -110,6 +130,34 @@ const fn add_cost(total: u32, child: u32, limit: u32) -> u32 {
 // glyf composites
 // =============================================================================
 
+/// Worst-case cost of reading one delta from the `ItemVariationStore`
+/// at `store_offset` of `table`, for a face with `axis_count` axes.
+///
+/// `ttf-parser` evaluates every region index of the addressed
+/// `ItemVariationData` against every axis, so the cost is the largest
+/// `regionIndexCount` in the store times `axis_count`. Returns 0 for a
+/// static face (`axis_count == 0`), where no delta is ever read, and for
+/// an unreadable store.
+#[must_use]
+pub fn item_variation_delta_cost(table: &[u8], store_offset: usize, axis_count: u16) -> u32 {
+    if axis_count == 0 {
+        return 0;
+    }
+    // ItemVariationStore: format u16, regionListOffset u32, count u16,
+    // offsets u32[count]. ItemVariationData: itemCount u16,
+    // wordDeltaCount u16, regionIndexCount u16.
+    let count = be_u16(table, off(store_offset, 6)).unwrap_or(0);
+    let mut regions = 0u32;
+    for i in 0..usize::from(count) {
+        let Some(sub) = be_u32(table, off(store_offset, 8 + i * 4)) else {
+            break;
+        };
+        let n = be_u16(table, off(off(store_offset, sub), 4)).unwrap_or(0);
+        regions = regions.max(u32::from(n));
+    }
+    regions.saturating_mul(u32::from(axis_count.min(MAX_VAR_COORDS)))
+}
+
 /// The set of `glyf` glyphs whose composite expansion is over budget.
 #[derive(Debug, Clone)]
 pub struct GlyfBudget {
@@ -141,11 +189,47 @@ impl GlyfBudget {
     /// not get to are over budget.
     #[must_use]
     pub fn compute(glyf: &[u8], loca: &[u8], long_loca: bool, num_glyphs: u16) -> Self {
+        Self::compute_with_gvar(glyf, loca, long_loca, num_glyphs, None, 0)
+    }
+
+    /// [`Self::compute`] for a face that may be variable.
+    ///
+    /// `gvar` is the raw `gvar` table, if the font has one, and
+    /// `axis_count` the number of variation axes of the face (`fvar`; 0
+    /// for a static font). `ttf-parser` routes every outline through its
+    /// `gvar` code when the table is present, and applies the glyph's
+    /// variation tuples when the axis counts agree; that work is charged
+    /// to the glyph's [`MAX_GLYPH_OUTLINE_WORK`] budget for the default
+    /// instance (the only one this crate outlines):
+    ///
+    /// - decoding: every tuple header, the shared and private point
+    ///   numbers and the delta run setup of every active tuple;
+    /// - one step per point for an active tuple that covers all points;
+    /// - `3 * points + deltas + 2` steps per point for an active tuple
+    ///   with explicit point numbers — the worst case of the parser's
+    ///   delta inference, charged whether or not the points are actually
+    ///   sparse, so such a tuple on a glyph with more than about a
+    ///   thousand points is refused.
+    ///
+    /// Tuples that do not apply at the default instance (any non-zero
+    /// peak, which is every tuple of an ordinary font) cost only their
+    /// header.
+    #[must_use]
+    pub fn compute_with_gvar(
+        glyf: &[u8],
+        loca: &[u8],
+        long_loca: bool,
+        num_glyphs: u16,
+        gvar: Option<&[u8]>,
+        axis_count: u16,
+    ) -> Self {
         let mut walker = GlyfWalker {
             glyf,
             loca,
             long_loca,
             costs: vec![UNKNOWN; usize::from(num_glyphs)],
+            points: vec![0; usize::from(num_glyphs)],
+            gvar: gvar.and_then(|table| Gvar::parse(table, axis_count)),
             work: 0,
             depth_cut: false,
         };
@@ -182,6 +266,11 @@ struct GlyfWalker<'a> {
     long_loca: bool,
     /// Memoised cost per glyph id ([`UNKNOWN`] until computed).
     costs: Vec<u32>,
+    /// Memoised point steps per glyph id, children included; meaningful
+    /// once `costs` holds a verdict other than [`OVER`].
+    points: Vec<u32>,
+    /// The `gvar` table, when the parser applies it to this face.
+    gvar: Option<Gvar<'a>>,
     /// Steps spent on this font so far.
     work: u64,
     /// Set when a walk ran into the nesting limit: the resulting verdict
@@ -259,13 +348,24 @@ impl<'a> GlyfWalker<'a> {
             return 1;
         };
         // numberOfContours is an i16: the sign bit marks a composite.
-        let is_composite = be_u16(data, 0).is_some_and(|n| n & 0x8000 != 0);
-        if !is_composite {
-            return 1;
+        let contours = be_u16(data, 0).unwrap_or(0);
+        if contours & 0x8000 == 0 {
+            // Simple glyph: endPtsOfContours[last] + 1 points (an upper
+            // bound if the flag or coordinate arrays are cut short).
+            let points = if contours == 0 {
+                0
+            } else {
+                be_u16(data, 10 + 2 * (usize::from(contours) - 1))
+                    .map_or(0, |end| u32::from(end) + 1)
+            };
+            let own = u64::from(points).saturating_add(self.var_work(glyph, points, false));
+            return self.settle_points(idx, 1, own);
         }
 
         self.costs[idx] = IN_PROGRESS;
         let mut total = 1u32;
+        let mut records = 0u32;
+        let mut child_points = 0u64;
         let mut at = 10usize;
         while let (Some(flags), Some(child)) = (be_u16(data, at), be_u16(data, off(at, 2))) {
             // The parser reads the two arguments only when they are x/y
@@ -294,6 +394,7 @@ impl<'a> GlyfWalker<'a> {
             // One unit for reading the record — charged even when the
             // child is not a glyph of the font, so a long run of skipped
             // components cannot hide from the budget.
+            records += 1;
             total = add_cost(total, 1, MAX_COMPOSITE_GLYPH_VISITS);
             if total != OVER {
                 total = add_cost(
@@ -302,15 +403,311 @@ impl<'a> GlyfWalker<'a> {
                     MAX_COMPOSITE_GLYPH_VISITS,
                 );
             }
+            if total != OVER {
+                // The child has a verdict, so its point steps are known
+                // (zero for an id that is not a glyph of the font).
+                let child = self.points.get(usize::from(child)).copied().unwrap_or(0);
+                child_points = child_points.saturating_add(u64::from(child));
+            }
             if total == OVER || flags & MORE_COMPONENTS == 0 {
                 break;
             }
             at = off(at, len);
         }
-        if self.exhausted() {
+        if self.exhausted() || total == OVER {
             return OVER;
         }
-        total
+        // The gvar path counts the records (one pass) before walking them
+        // (another), and applies the glyph's tuples once per component.
+        let own = u64::from(records)
+            .saturating_mul(2)
+            .saturating_add(self.var_work(glyph, records, true));
+        self.settle_points(idx, total, child_points.saturating_add(own))
+    }
+
+    /// Record `points` point steps for glyph `idx`; `cost` if they fit
+    /// the per-glyph budget, [`OVER`] otherwise.
+    fn settle_points(&mut self, idx: usize, cost: u32, points: u64) -> u32 {
+        if points > u64::from(MAX_GLYPH_OUTLINE_WORK) || self.exhausted() {
+            return OVER;
+        }
+        self.points[idx] = u32::try_from(points).unwrap_or(u32::MAX);
+        cost
+    }
+
+    /// Steps `gvar::Table::parse_variation_data` and the per-point tuple
+    /// application cost for `glyph` at the default instance, on top of
+    /// walking its `points` points (component records for a composite).
+    fn var_work(&mut self, glyph: u16, points: u32, composite: bool) -> u64 {
+        let Some(gvar) = self.gvar else {
+            return 0;
+        };
+        let Some(data) = gvar.glyph_data(glyph) else {
+            return 0;
+        };
+        let (Some(raw_count), Some(data_offset)) = (be_u16(data, 0), be_u16(data, 2)) else {
+            return 0;
+        };
+        // The parser gives up on more tuples than it has room for (32
+        // without its `gvar-alloc` feature); all 4095 are assumed usable.
+        let count = raw_count & 0x0FFF;
+        if count == 0 {
+            return 0;
+        }
+        let mut decode = 4u64;
+        let mut serialized = usize::from(data_offset);
+        let mut shared = PointNumbers::All;
+        if raw_count & 0x8000 != 0 {
+            let Some((numbers, len)) = self.packed_points(data, serialized) else {
+                return decode;
+            };
+            shared = numbers;
+            serialized = off(serialized, len);
+            decode += len as u64;
+        }
+
+        let axes = gvar.axes;
+        let mut main = 4usize;
+        // Steps per point, summed over the active tuples.
+        let mut per_point = 0u64;
+        for _ in 0..count {
+            self.work += 1 + axes as u64;
+            if self.exhausted() {
+                return u64::MAX;
+            }
+            let Some(header) = gvar.tuple_header(data, main) else {
+                // The parser abandons the glyph's variations here; the
+                // tuples counted so far stay charged.
+                break;
+            };
+            main = off(main, header.len);
+            decode += 4 + 3 * axes as u64;
+            let tuple_start = serialized;
+            let tuple_end = off(tuple_start, usize::from(header.data_len));
+            if header.active {
+                let numbers = if header.private_points {
+                    let Some((numbers, len)) = self.packed_points(data, serialized) else {
+                        break;
+                    };
+                    // Decoded once, then counted.
+                    decode += 2 * len as u64;
+                    numbers
+                } else {
+                    if let PointNumbers::Some(n) = shared {
+                        decode += u64::from(n);
+                    }
+                    shared
+                };
+                let deltas = match numbers {
+                    PointNumbers::All => u64::from(points) + 4,
+                    PointNumbers::Some(n) => u64::from(n),
+                };
+                // `PackedDeltasIter::new` skips the x deltas once.
+                decode += deltas;
+                per_point += match numbers {
+                    PointNumbers::All => 1,
+                    // Composites only step the iterators (`apply_null`).
+                    PointNumbers::Some(_) if composite => 2,
+                    // `infer_deltas`: up to three scans of the glyph's
+                    // points and a delta-iterator restart, per point.
+                    PointNumbers::Some(_) => 3 * u64::from(points) + deltas + 2,
+                };
+            }
+            if tuple_end > data.len() {
+                break;
+            }
+            serialized = tuple_end;
+        }
+        decode.saturating_add(u64::from(points).saturating_mul(per_point))
+    }
+
+    /// Mirror of `gvar::PackedPointsIter::new` at `data[at..]`: the point
+    /// numbers and the number of bytes they occupy.
+    fn packed_points(&mut self, data: &[u8], at: usize) -> Option<(PointNumbers, usize)> {
+        let b1 = *data.get(at)?;
+        let mut pos = off(at, 1);
+        let mut count = u32::from(b1);
+        if b1 & 0x80 != 0 {
+            count = (u32::from(b1 & 0x7F) << 8) | u32::from(*data.get(pos)?);
+            pos = off(pos, 1);
+        }
+        if count == 0 {
+            return Some((PointNumbers::All, pos - at));
+        }
+        let mut seen = 0u32;
+        while seen < count {
+            self.work += 1;
+            let control = *data.get(pos)?;
+            let run = u32::from(control & 0x7F) + 1;
+            let width = if control & 0x80 == 0 { 1 } else { 2 };
+            pos = off(pos, 1 + width * usize::try_from(run).ok()?);
+            if pos > data.len() {
+                return None;
+            }
+            seen += run;
+        }
+        // The parser rejects a run that overshoots the count and more
+        // than 64 KiB of point data.
+        if seen > count || pos - at > usize::from(u16::MAX) + 2 {
+            return None;
+        }
+        Some((PointNumbers::Some(seen), pos - at))
+    }
+}
+
+/// The point numbers a `gvar` tuple applies to.
+#[derive(Clone, Copy)]
+enum PointNumbers {
+    /// Every point of the glyph (no packed point numbers).
+    All,
+    /// This many explicitly listed points.
+    Some(u32),
+}
+
+/// One `TupleVariationHeader`, as far as the cost model needs it.
+struct TupleHeader {
+    /// Size of the header in the tuple stream.
+    len: usize,
+    /// Size of the tuple's serialized data.
+    data_len: u16,
+    private_points: bool,
+    /// Whether the tuple's scalar is positive at the default instance.
+    active: bool,
+}
+
+/// The parts of a `gvar` table the cost model reads (`gvar::Table`).
+#[derive(Clone, Copy)]
+struct Gvar<'a> {
+    axes: usize,
+    shared_tuples: &'a [u8],
+    offsets: &'a [u8],
+    long_offsets: bool,
+    data: &'a [u8],
+}
+
+impl<'a> Gvar<'a> {
+    /// `gvar::Table::parse`. `None` when the parser rejects the table, or
+    /// when its axis count differs from the face's — the parser then
+    /// never reads any glyph variation data.
+    fn parse(table: &'a [u8], face_axes: u16) -> Option<Self> {
+        if be_u32(table, 0)? != 0x0001_0000 {
+            return None;
+        }
+        let axes = be_u16(table, 4)?;
+        let shared_count = be_u16(table, 6)?;
+        let shared_offset = be_u32(table, 8)?;
+        let glyph_count = be_u16(table, 12)?;
+        let long_offsets = be_u16(table, 14)? & 1 == 1;
+        let data_offset = be_u32(table, 16)?;
+        if axes == 0 || axes != face_axes.min(MAX_VAR_COORDS) {
+            return None;
+        }
+        let shared_len = usize::from(shared_count.checked_mul(axes)?) * 2;
+        let shared_tuples = table.get(shared_offset..shared_offset.checked_add(shared_len)?)?;
+        let data = table.get(data_offset..)?;
+        let entry = if long_offsets { 4 } else { 2 };
+        let offsets_len = usize::from(glyph_count.checked_add(1)?) * entry;
+        let offsets = table.get(20..20 + offsets_len)?;
+        Some(Self {
+            axes: usize::from(axes),
+            shared_tuples,
+            offsets,
+            long_offsets,
+            data,
+        })
+    }
+
+    /// The `GlyphVariationData` of `glyph`, if it has any.
+    fn glyph_data(&self, glyph: u16) -> Option<&'a [u8]> {
+        let i = usize::from(glyph);
+        let (start, end) = if self.long_offsets {
+            (
+                be_u32(self.offsets, i * 4)?,
+                be_u32(self.offsets, i * 4 + 4)?,
+            )
+        } else {
+            (
+                usize::from(be_u16(self.offsets, i * 2)?) * 2,
+                usize::from(be_u16(self.offsets, i * 2 + 2)?) * 2,
+            )
+        };
+        if start == end {
+            return None;
+        }
+        self.data.get(start..end)
+    }
+
+    /// `gvar::parse_tuple_variation_header` at `data[at..]`, with every
+    /// normalized coordinate zero (the default instance).
+    fn tuple_header(&self, data: &[u8], at: usize) -> Option<TupleHeader> {
+        const EMBEDDED_PEAK_TUPLE: u16 = 0x8000;
+        const INTERMEDIATE_REGION: u16 = 0x4000;
+        const PRIVATE_POINT_NUMBERS: u16 = 0x2000;
+
+        let data_len = be_u16(data, at)?;
+        let index = be_u16(data, off(at, 2))?;
+        let tuple_bytes = self.axes * 2;
+        let mut pos = off(at, 4);
+        let peaks = if index & EMBEDDED_PEAK_TUPLE != 0 {
+            let peaks = data.get(pos..pos.checked_add(tuple_bytes)?)?;
+            pos = off(pos, tuple_bytes);
+            peaks
+        } else {
+            let start = usize::from(index & 0x0FFF).checked_mul(tuple_bytes)?;
+            self.shared_tuples
+                .get(start..start.checked_add(tuple_bytes)?)?
+        };
+        let intermediate = index & INTERMEDIATE_REGION != 0;
+        let bounds = if intermediate {
+            let both = data.get(pos..pos.checked_add(2 * tuple_bytes)?)?;
+            pos = off(pos, 2 * tuple_bytes);
+            Some(both.split_at(tuple_bytes))
+        } else {
+            None
+        };
+
+        let value = |tuple: &[u8], axis: usize| {
+            be_u16(tuple, axis * 2).map_or(0, |v| i32::from(v.cast_signed()))
+        };
+        let mut scalar = 1.0f32;
+        for axis in 0..self.axes {
+            let peak = value(peaks, axis);
+            if peak == 0 {
+                continue;
+            }
+            let Some((starts, ends)) = bounds else {
+                // A plain region with a non-zero peak does not reach the
+                // default instance.
+                scalar = 0.0;
+                break;
+            };
+            let (start, end) = (value(starts, axis), value(ends, axis));
+            if start > peak || peak > end || (start < 0 && end > 0) {
+                continue;
+            }
+            if 0 < start || 0 > end {
+                scalar = 0.0;
+                break;
+            }
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "F2DOT14 values: exact in f32, as in the parser"
+            )]
+            if 0 < peak {
+                if peak != start {
+                    scalar *= (-start) as f32 / (peak - start) as f32;
+                }
+            } else if peak != end {
+                scalar *= end as f32 / (end - peak) as f32;
+            }
+        }
+        Some(TupleHeader {
+            len: pos - at,
+            data_len,
+            private_points: index & PRIVATE_POINT_NUMBERS != 0,
+            // The parser skips a tuple unless `scalar > 0.0`.
+            active: scalar > 0.0,
+        })
     }
 }
 

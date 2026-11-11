@@ -224,6 +224,12 @@ impl Shaper {
         if typeface.has_unbounded_glyph_outlines() {
             return None;
         }
+        // Likewise a variable font whose advance / positioning deltas are
+        // too expensive to evaluate per glyph (see
+        // `Typeface::has_costly_metric_variations`).
+        if typeface.has_costly_metric_variations() {
+            return None;
+        }
 
         // Try to create a rustybuzz face from the typeface data
         let face = Self::create_face(typeface)?;

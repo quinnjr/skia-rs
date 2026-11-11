@@ -1166,3 +1166,514 @@ fn shaper_overflow_panic_in_mark_fallback_is_contained() {
     assert_eq!(glyph_count, 2, "cmap fallback lays out both glyphs");
     assert!(font.measure_text(text).is_finite());
 }
+
+// =============================================================================
+// gvar
+// =============================================================================
+
+/// Exact number of iterator steps `gvar::VariationTuples::apply` spends on
+/// one simple glyph at the default instance, following
+/// `gvar::infer_deltas` loop by loop (every listed point has a delta).
+///
+/// `contours` are the contour lengths; each active tuple is `None` (all
+/// points) or the sorted list of points it has deltas for.
+fn exact_gvar_apply_steps(contours: &[u16], tuples: &[Option<Vec<u16>>]) -> u64 {
+    let total: usize = contours.iter().map(|&c| usize::from(c)).sum();
+    // Per point: its contour and whether it ends it.
+    let mut contour_of = Vec::with_capacity(total);
+    let mut is_last = Vec::with_capacity(total);
+    for (c, &len) in contours.iter().enumerate() {
+        for i in 0..len {
+            contour_of.push(c);
+            is_last.push(i + 1 == len);
+        }
+    }
+    let mut steps = 0u64;
+    for tuple in tuples {
+        let Some(listed) = tuple else {
+            steps += total as u64; // one delta per point
+            continue;
+        };
+        let mut set = vec![false; total];
+        for &p in listed {
+            if let Some(slot) = set.get_mut(usize::from(p)) {
+                *slot = true;
+            }
+        }
+        // `tuple.prev_point`: a point of the current contour got a delta.
+        let mut have_prev = false;
+        for i in 0..total {
+            steps += 1; // set_points.next()
+            if set[i] {
+                steps += 1; // deltas.next()
+                have_prev = true;
+            } else {
+                let inferable = if have_prev {
+                    true
+                } else {
+                    // Scan the points after `i` (to the end of whatever
+                    // contour they are in) for the last one with a delta.
+                    let mut found = false;
+                    for j in i + 1..total {
+                        steps += 1;
+                        found |= set[j];
+                        if is_last[j] {
+                            break;
+                        }
+                    }
+                    found
+                };
+                if inferable {
+                    let mut next = false;
+                    if !is_last[i] {
+                        for j in i + 1..total {
+                            steps += 1;
+                            if set[j] {
+                                next = true;
+                                break;
+                            }
+                            if is_last[j] {
+                                break;
+                            }
+                        }
+                    }
+                    if !next {
+                        // Restart: rebuild the delta iterator, then walk
+                        // from the first point of the glyph.
+                        steps += listed.len() as u64;
+                        let mut contour = 0;
+                        for j in 0..total {
+                            steps += 1;
+                            if contour != contour_of[i] {
+                                contour = contour_of.get(j + 1).copied().unwrap_or(usize::MAX);
+                                if is_last[j] && contour == usize::MAX {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if set[j] || is_last[j] {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_last[i] {
+                have_prev = false;
+            }
+        }
+    }
+    steps
+}
+
+/// The documented upper bound the budget charges for applying `tuples`
+/// to `points` points (see `GlyfBudget::compute_with_gvar`).
+fn charged_gvar_apply_steps(points: u64, tuples: &[Option<Vec<u16>>]) -> u64 {
+    tuples
+        .iter()
+        .map(|tuple| {
+            tuple.as_ref().map_or(points, |listed| {
+                points * (3 * points + listed.len() as u64 + 2)
+            })
+        })
+        .sum()
+}
+
+/// A font with glyph 0 (triangle) and glyph 1 (`contours`, all points at
+/// the origin) whose `gvar` data is `variations`; returns the raw tables
+/// too.
+fn variable_font(
+    glyphs: &[Vec<u8>],
+    variations: &[Option<crate::test_fonts::GvarGlyph>],
+    axes: u16,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for glyph in glyphs {
+        loca.extend_from_slice(&u32::try_from(glyf.len()).unwrap().to_be_bytes());
+        glyf.extend_from_slice(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+    }
+    loca.extend_from_slice(&u32::try_from(glyf.len()).unwrap().to_be_bytes());
+    let gvar = crate::test_fonts::gvar_table(variations, axes);
+    let mut extra: Vec<(&'static [u8; 4], Vec<u8>)> = vec![(b"gvar", gvar.clone())];
+    if axes > 0 {
+        extra.push((b"fvar", crate::test_fonts::fvar_table(axes)));
+    }
+    let font = truetype_font(
+        glyf.clone(),
+        loca.clone(),
+        u16::try_from(glyphs.len()).unwrap(),
+        extra,
+    );
+    (font, glyf, loca, gvar)
+}
+
+/// Regression (adversarial review): a tuple that applies at the default
+/// instance and lists only the last point makes `gvar::infer_deltas`
+/// rescan the whole glyph for every other point — 4.6 s for one 50000-
+/// point glyph in a font of under a kilobyte, with the budget saying
+/// "bounded".
+#[test]
+fn gvar_sparse_tuple_quadratic_bomb_is_refused() {
+    use crate::test_fonts::{GvarGlyph, TuplePoints, TupleSpec, many_point_glyph};
+    let points: u16 = 50_000;
+    let variations = [
+        None,
+        Some(GvarGlyph {
+            points,
+            shared: None,
+            tuples: vec![TupleSpec {
+                peak: 0,
+                points: TuplePoints::Private(vec![points - 1]),
+            }],
+        }),
+    ];
+    let glyphs = || {
+        vec![
+            crate::test_fonts::spec_glyf_and_loca(&[GlyphSpec::Simple]).0,
+            many_point_glyph(&[points]),
+        ]
+    };
+    let (data, ..) = variable_font(&glyphs(), &variations, 1);
+    assert!(data.len() < 1500, "{} bytes", data.len());
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    assert!(face.tables().gvar.is_some() && face.is_variable());
+
+    let started = Instant::now();
+    let font = font_of(data);
+    let tf = font.typeface_ref();
+    assert!(!tf.is_glyph_outline_bounded(1), "50000^2 point rescans");
+    assert!(tf.is_glyph_outline_bounded(0));
+    assert!(tf.has_unbounded_glyph_outlines());
+    assert!(font.glyph_path(1).is_none());
+    assert_eq!(font.glyph_bounds(1), skia_rs_core::Rect::EMPTY);
+    let origin = [skia_rs_core::Point::new(0.0, 0.0)];
+    assert_eq!(
+        font.glyph_intercepts(&[1], &origin, -10.0, 10.0),
+        Vec::<f32>::new()
+    );
+    assert!(font.glyph_paths(&[1])[0].is_none());
+    // The advance of a refused glyph comes straight from `hmtx`: the
+    // parser's phantom-point path walks the same tuples.
+    assert_eq!(font.glyph_advance(1), 500.0);
+    assert!(
+        crate::Shaper::new()
+            .shape(
+                "A",
+                &font,
+                crate::TextDirection::Ltr,
+                crate::Script::LATIN,
+                None
+            )
+            .is_none(),
+        "the shaper never sees the font"
+    );
+    assert!(started.elapsed() < TIME_BOUND, "the tuple was applied");
+
+    // Without `fvar` the parser has no coordinates and never reads the
+    // glyph's variation data: nothing to refuse.
+    let (data, ..) = variable_font(&glyphs(), &variations, 0);
+    let font = font_of(data);
+    assert!(font.typeface_ref().is_glyph_outline_bounded(1));
+    assert!(!font.typeface_ref().has_unbounded_glyph_outlines());
+}
+
+/// `(name, shared point numbers, tuples as (peak, points))`.
+type TupleCase = (
+    &'static str,
+    Option<Vec<u16>>,
+    Vec<(i16, crate::test_fonts::TuplePoints)>,
+);
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one corpus loop; the cases read best next to the assertions they feed"
+)]
+fn gvar_budget_bounds_exact_infer_deltas_work() {
+    use crate::glyph_budget::MAX_GLYPH_OUTLINE_WORK;
+    use crate::test_fonts::{GvarGlyph, TuplePoints, TupleSpec, many_point_glyph};
+    let limit = u64::from(MAX_GLYPH_OUTLINE_WORK);
+    let triangle = crate::test_fonts::spec_glyf_and_loca(&[GlyphSpec::Simple]).0;
+
+    for total in [8u16, 60, 300, 700, 1000, 1500, 4000, 20_000] {
+        for layout in 0..3 {
+            let contours: Vec<u16> = match layout {
+                0 => vec![total],
+                1 => vec![total / 4; 4],
+                _ => std::iter::repeat_n(8, usize::from(total / 8)).collect(),
+            };
+            let points: u16 = contours.iter().sum();
+            let every = |step: usize| -> Vec<u16> { (0..points).step_by(step).collect() };
+            // (name, shared point numbers, tuples as (peak, points)).
+            let private = |listed: Vec<u16>| (0i16, TuplePoints::Private(listed));
+            let cases: Vec<TupleCase> = vec![
+                ("dense", None, vec![(0, TuplePoints::All)]),
+                ("first point", None, vec![private(vec![0])]),
+                ("last point", None, vec![private(vec![points - 1])]),
+                ("middle point", None, vec![private(vec![points / 2])]),
+                ("every third", None, vec![private(every(3))]),
+                ("every point listed", None, vec![private(every(1))]),
+                (
+                    "three sparse",
+                    None,
+                    vec![
+                        private(vec![1]),
+                        private(every(7)),
+                        private(vec![points - 2]),
+                    ],
+                ),
+                (
+                    "shared numbers, dense and sparse",
+                    Some(every(5)),
+                    vec![
+                        (0, TuplePoints::Shared),
+                        (0, TuplePoints::All),
+                        (0, TuplePoints::Shared),
+                    ],
+                ),
+                (
+                    "twelve tuples away from the default instance",
+                    Some(vec![points - 1]),
+                    (0..12)
+                        .map(|i| {
+                            let points = if i % 2 == 0 {
+                                TuplePoints::Shared
+                            } else {
+                                TuplePoints::Private(vec![0])
+                            };
+                            (0x4000, points)
+                        })
+                        .collect(),
+                ),
+            ];
+            for (name, shared, tuples) in cases {
+                // What the parser applies at the default instance.
+                let active: Vec<Option<Vec<u16>>> = tuples
+                    .iter()
+                    .filter(|(peak, _)| *peak == 0)
+                    .map(|(_, listed)| match listed {
+                        TuplePoints::All => None,
+                        TuplePoints::Private(listed) => Some(listed.clone()),
+                        TuplePoints::Shared => shared.clone(),
+                    })
+                    .collect();
+                let glyph = GvarGlyph {
+                    points,
+                    shared: shared.clone(),
+                    tuples: tuples
+                        .iter()
+                        .map(|(peak, listed)| TupleSpec {
+                            peak: *peak,
+                            points: listed.clone(),
+                        })
+                        .collect(),
+                };
+                let (font, glyf, loca, gvar) = variable_font(
+                    &[triangle.clone(), many_point_glyph(&contours)],
+                    &[None, Some(glyph)],
+                    2,
+                );
+                let budget = GlyfBudget::compute_with_gvar(&glyf, &loca, true, 2, Some(&gvar), 2);
+                let bounded = budget.is_bounded(1);
+                let what = format!("{points} points, layout {layout}, {name}");
+
+                let charged = charged_gvar_apply_steps(u64::from(points), &active);
+                // Decoding and walking the points: a few steps per point
+                // and listed point number, far below the tolerance.
+                let overhead = 64 * (u64::from(points) + 64);
+                if 2 * (charged + overhead) < limit {
+                    assert!(bounded, "{what}: charged {charged} steps, refused");
+                }
+                if active.is_empty() {
+                    assert!(bounded, "{what}: no tuple applies");
+                }
+                // The exact count is quadratic to compute: skip it where
+                // the verdict is already decided by the size alone.
+                if points <= 4000 {
+                    let exact = exact_gvar_apply_steps(&contours, &active);
+                    assert!(
+                        exact <= charged + u64::from(points),
+                        "{what}: exact {exact} steps exceed the charged {charged}"
+                    );
+                    if bounded {
+                        assert!(exact <= limit, "{what}: bounded, exact {exact} steps");
+                    }
+                } else if !active.iter().all(Option::is_none) {
+                    assert!(!bounded, "{what}: quadratic in {points} points");
+                }
+
+                if bounded {
+                    // The parser walks the glyph the model describes.
+                    let face = ttf_parser::Face::parse(&font, 0).unwrap();
+                    let mut counter = OutlineCounter::default();
+                    face.outline_glyph(ttf_parser::GlyphId(1), &mut counter);
+                    assert_eq!(counter.moves, contours.len() as u64, "{what}: contours");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gvar_budget_charges_composites_through_their_components() {
+    use crate::test_fonts::{GvarGlyph, TuplePoints, TupleSpec, many_point_glyph};
+    let triangle = crate::test_fonts::spec_glyf_and_loca(&[GlyphSpec::Simple]).0;
+    let composite = |child: u16, count: usize| {
+        crate::test_fonts::spec_glyf_and_loca(&[GlyphSpec::Composite(vec![
+            (child, ARGS_XY);
+            count
+        ])])
+        .0
+    };
+    let sparse = |points: u16, listed: u16| GvarGlyph {
+        points,
+        shared: None,
+        tuples: vec![TupleSpec {
+            peak: 0,
+            points: TuplePoints::Private(vec![listed]),
+        }],
+    };
+    // Glyph 1: 600 points with a sparse tuple (about 1.1M steps: fine on
+    // its own). Glyph 2: three of them (fine). Glyph 3: eight of them
+    // (over). Glyph 4: components of the triangle with their own sparse
+    // tuple (composites only step the iterators: fine).
+    let glyphs = vec![
+        triangle,
+        many_point_glyph(&[600]),
+        composite(1, 3),
+        composite(1, 8),
+        composite(0, 5),
+    ];
+    let variations = [None, Some(sparse(600, 599)), None, None, Some(sparse(5, 4))];
+    let (data, glyf, loca, gvar) = variable_font(&glyphs, &variations, 1);
+    let budget = GlyfBudget::compute_with_gvar(&glyf, &loca, true, 5, Some(&gvar), 1);
+    assert!(budget.is_bounded(1));
+    assert!(budget.is_bounded(2), "3 x 1.1M steps");
+    assert!(!budget.is_bounded(3), "8 x 1.1M steps");
+    assert!(budget.is_bounded(4));
+    // Without the gvar table (or with a different axis count) the same
+    // glyphs are plain composites.
+    let plain = GlyfBudget::compute(&glyf, &loca, true, 5);
+    assert!(plain.is_bounded(3));
+    let mismatched = GlyfBudget::compute_with_gvar(&glyf, &loca, true, 5, Some(&gvar), 3);
+    assert!(mismatched.is_bounded(3));
+
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    for (glyph, moves) in [(2u16, 3u64), (4, 5)] {
+        let mut counter = OutlineCounter::default();
+        face.outline_glyph(ttf_parser::GlyphId(glyph), &mut counter);
+        assert_eq!(counter.moves, moves, "glyph {glyph}");
+    }
+    let font = font_of(data);
+    assert!(font.glyph_path(3).is_none());
+    assert!(font.glyph_path(4).is_some());
+}
+
+#[test]
+fn ordinary_variable_glyph_is_not_refused_and_matches_parser() {
+    use crate::test_fonts::{GvarGlyph, TuplePoints, TupleSpec, zigzag_glyph};
+    let points: u16 = 300;
+    // A dozen dense tuples away from the default instance, two dense ones
+    // that apply there, and — as real fonts have — sparse tuples that do
+    // not apply at the default instance.
+    let mut tuples: Vec<TupleSpec> = (0..12)
+        .map(|i| TupleSpec {
+            peak: 0x1000 * (i % 4 + 1),
+            points: TuplePoints::All,
+        })
+        .collect();
+    tuples.extend((0..2).map(|_| TupleSpec {
+        peak: 0,
+        points: TuplePoints::All,
+    }));
+    tuples.extend((0..6).map(|i| TupleSpec {
+        peak: -0x4000,
+        points: TuplePoints::Private((i..points).step_by(9).collect()),
+    }));
+    let variations = [
+        None,
+        Some(GvarGlyph {
+            points,
+            shared: None,
+            tuples,
+        }),
+    ];
+    let glyphs = vec![
+        crate::test_fonts::spec_glyf_and_loca(&[GlyphSpec::Simple]).0,
+        zigzag_glyph(points),
+    ];
+    let (data, ..) = variable_font(&glyphs, &variations, 3);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    assert!(face.tables().gvar.is_some() && face.is_variable());
+    let mut counter = OutlineCounter::default();
+    let bbox = face
+        .outline_glyph(ttf_parser::GlyphId(1), &mut counter)
+        .expect("parser outlines the glyph");
+    assert_eq!((counter.moves, counter.lines), (1, 300));
+
+    let font = font_of(data);
+    let tf = font.typeface_ref();
+    assert!(tf.is_glyph_outline_bounded(1));
+    assert!(!tf.has_unbounded_glyph_outlines());
+    assert!(!tf.has_costly_metric_variations());
+    let path = font.glyph_path(1).expect("outline");
+    // move + 300 lines (the last one closes the zigzag) + close.
+    assert_eq!(path.verb_count(), 302);
+    let expected = skia_rs_core::Rect::new(
+        f32::from(bbox.x_min),
+        -f32::from(bbox.y_max),
+        f32::from(bbox.x_max),
+        -f32::from(bbox.y_min),
+    );
+    assert_eq!(path.bounds(), expected);
+    assert_eq!(font.glyph_bounds(1), expected);
+    assert_eq!(font.glyph_advance(1), 500.0);
+}
+
+/// A variation store whose delta sets reference tens of thousands of
+/// regions makes every advance / positioning delta that expensive; such
+/// a font keeps its `hmtx` advances and is not shaped.
+#[test]
+fn costly_metric_variation_store_disables_per_glyph_deltas() {
+    use crate::test_fonts::{fvar_table, hvar_table};
+    let build = |regions: u16| {
+        let (glyf, loca) = spec_glyf_and_loca(&[GlyphSpec::Simple, GlyphSpec::Simple]);
+        truetype_font(
+            glyf,
+            loca,
+            2,
+            vec![
+                (b"cmap", cmap_table(&[(0x61, 1)])),
+                (b"fvar", fvar_table(1)),
+                (b"HVAR", hvar_table(regions)),
+            ],
+        )
+    };
+    let shape = |font: &Font| {
+        crate::Shaper::new().shape(
+            "a",
+            font,
+            crate::TextDirection::Ltr,
+            crate::Script::LATIN,
+            None,
+        )
+    };
+
+    let started = Instant::now();
+    let data = build(60_000);
+    let face = ttf_parser::Face::parse(&data, 0).unwrap();
+    assert!(face.tables().hvar.is_some() && face.is_variable());
+    let font = font_of(data);
+    assert!(font.typeface_ref().has_costly_metric_variations());
+    assert_eq!(font.glyph_advance(1), 500.0);
+    assert!(font.measure_text("aaaa").is_finite());
+    assert!(shape(&font).is_none());
+    assert!(started.elapsed() < TIME_BOUND);
+
+    let font = font_of(build(8));
+    assert!(!font.typeface_ref().has_costly_metric_variations());
+    assert_eq!(font.glyph_advance(1), 500.0);
+    assert!(shape(&font).is_some());
+}

@@ -242,6 +242,8 @@ pub struct Typeface {
     colr_budget: OnceLock<Option<ColrBudget>>,
     /// Cached charstring budget (`None` without `CFF `/`CFF2`).
     cff_budget: OnceLock<Option<CffBudget>>,
+    /// Cached answer of [`Typeface::has_costly_metric_variations`].
+    costly_metric_variations: OnceLock<bool>,
 }
 
 /// Largest font file handed to the parsers. Every offset in the format is
@@ -347,6 +349,7 @@ impl Typeface {
             glyf_budget: OnceLock::new(),
             colr_budget: OnceLock::new(),
             cff_budget: OnceLock::new(),
+            costly_metric_variations: OnceLock::new(),
         }
     }
 
@@ -439,6 +442,7 @@ impl Typeface {
             glyf_budget: OnceLock::new(),
             colr_budget: OnceLock::new(),
             cff_budget: OnceLock::new(),
+            costly_metric_variations: OnceLock::new(),
         })
     }
 
@@ -562,11 +566,16 @@ impl Typeface {
                 let head = raw.table(ttf_parser::Tag::from_bytes(b"head"))?;
                 // head.indexToLocFormat: 0 = short offsets, 1 = long.
                 let long_loca = head.get(50..52)? != [0, 0];
-                Some(GlyfBudget::compute(
+                // With a `gvar` table every outline goes through the
+                // parser's variation code; its cost depends on the face's
+                // axis count (the parser tracks at most 64).
+                Some(GlyfBudget::compute_with_gvar(
                     glyf,
                     loca,
                     long_loca,
                     face.number_of_glyphs(),
+                    raw.table(ttf_parser::Tag::from_bytes(b"gvar")),
+                    face.variation_axes().len(),
                 ))
             })
             .as_ref()
@@ -640,10 +649,70 @@ impl Typeface {
     /// [`Self::face_index`]) and cached: in time linear in the `glyf`
     /// table, and for `CFF` by one bounded dry run over every charstring.
     /// Always `true` for fonts with neither table.
+    ///
+    /// For a variable TrueType font (`gvar`) the budget also covers the
+    /// parser's variation code at the default instance, including the
+    /// quadratic delta inference of tuples with explicit point numbers
+    /// (see
+    /// [`MAX_GLYPH_OUTLINE_WORK`](crate::glyph_budget::MAX_GLYPH_OUTLINE_WORK)
+    /// and [`GlyfBudget::compute_with_gvar`]).
     #[must_use]
     pub fn is_glyph_outline_bounded(&self, glyph: u16) -> bool {
         self.glyf_budget().is_none_or(|b| b.is_bounded(glyph))
             && self.cff_budget().is_none_or(|b| b.is_bounded(glyph))
+    }
+
+    /// Whether reading one per-glyph metric variation delta of this
+    /// typeface is too expensive to do for every glyph.
+    ///
+    /// For a variable font the parser adjusts advances (`HVAR`, `VVAR`),
+    /// font-wide metrics (`MVAR`) and shaping positions (`GDEF` variation
+    /// store) by evaluating every region index of an
+    /// `ItemVariationStore` subtable against every axis — up to 65535
+    /// regions times 64 axes per lookup, whatever the size of the text.
+    /// This is `true` when any of those stores can cost more than
+    /// [`MAX_VARIATION_DELTA_WORK`](crate::glyph_budget::MAX_VARIATION_DELTA_WORK)
+    /// per delta; [`crate::Font::glyph_advance`] then uses the unvaried
+    /// `hmtx` advance and [`crate::Shaper`] refuses the font. Always
+    /// `false` for a static font. Computed once and cached.
+    #[must_use]
+    pub fn has_costly_metric_variations(&self) -> bool {
+        *self.costly_metric_variations.get_or_init(|| {
+            let Some(face) = self.face() else {
+                return false;
+            };
+            let axes = face.variation_axes().len();
+            if axes == 0 {
+                return false;
+            }
+            let raw = face.raw_face();
+            let be = |table: &[u8], at: usize, len: usize| -> Option<usize> {
+                let bytes = table.get(at..at + len)?;
+                Some(bytes.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b)))
+            };
+            // (table, offset of the ItemVariationStore offset, its size).
+            let stores: [(&[u8; 4], usize, usize); 4] = [
+                (b"HVAR", 4, 4),
+                (b"VVAR", 4, 4),
+                (b"MVAR", 10, 2),
+                (b"GDEF", 14, 4),
+            ];
+            stores.iter().any(|&(tag, at, len)| {
+                let Some(table) = raw.table(ttf_parser::Tag::from_bytes(tag)) else {
+                    return false;
+                };
+                // GDEF only has the field from version 1.3 on.
+                if tag == b"GDEF" && be(table, 0, 4).is_none_or(|version| version < 0x0001_0003) {
+                    return false;
+                }
+                be(table, at, len)
+                    .filter(|&offset| offset != 0)
+                    .is_some_and(|offset| {
+                        crate::glyph_budget::item_variation_delta_cost(table, offset, axes)
+                            > crate::glyph_budget::MAX_VARIATION_DELTA_WORK
+                    })
+            })
+        })
     }
 
     /// Whether any glyph of this typeface fails

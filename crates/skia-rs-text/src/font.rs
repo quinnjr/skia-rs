@@ -655,8 +655,22 @@ impl Font {
         // up space). Do not special-case it to zero.
         if let Some(face) = self.typeface.face() {
             let upem = face.units_per_em();
+            let gid = ttf_parser::GlyphId(glyph);
+            // For a variable font the parser varies the advance: through
+            // `HVAR` (one variation-store delta) or, without it, through
+            // the glyph's `gvar` data (every tuple, every point). Both
+            // are skipped — leaving the plain `hmtx` advance — when their
+            // cost is not bounded for this glyph.
+            let varied = !face.is_variable()
+                || (!self.typeface.has_costly_metric_variations()
+                    && self.typeface.is_glyph_outline_bounded(glyph));
+            let advance = if varied {
+                face.glyph_hor_advance(gid)
+            } else {
+                face.tables().hmtx.and_then(|hmtx| hmtx.advance(gid))
+            };
             if upem > 0
-                && let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph))
+                && let Some(adv) = advance
             {
                 return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
             }
