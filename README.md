@@ -342,6 +342,8 @@ against it:
 ```bash
 cargo build -p skia-rs-ffi --release
 cc -I crates/skia-rs-ffi/include example.c -L target/release -lskia_rs_ffi -lm -lpthread -ldl -o example
+# The shared library is not on the default search path:
+LD_LIBRARY_PATH=target/release ./example
 ```
 
 A complete program is in

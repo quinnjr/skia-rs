@@ -100,7 +100,7 @@ cargo +nightly fuzz run -O fuzz_point fuzz/artifacts/fuzz_point/<crash_file>
 To generate coverage reports:
 
 ```bash
-cargo +nightly fuzz coverage fuzz_point
+cargo +nightly fuzz coverage -O fuzz_point
 ```
 
 ## Writing New Fuzz Targets
