@@ -7,7 +7,7 @@ use crate::{
     FillType, Path, PathBuilder, PathElement,
     flatten::{eval_conic, flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive},
 };
-use skia_rs_core::cast::{ceil_to_i32, round_to_i32, scalar_from_i32};
+use skia_rs_core::cast::{ceil_to_i32, scalar_from_i32};
 use skia_rs_core::{Point, Scalar};
 use std::sync::Arc;
 
@@ -1361,11 +1361,13 @@ fn lattice_spans(path: &Path) -> Option<Vec<LatticeSpan>> {
         return None;
     }
     let bounds = flattened.bounds();
-    let left = round_to_i32(bounds.left);
-    let right = round_to_i32(bounds.right);
-    let top = round_to_i32(bounds.top);
-    let bottom = round_to_i32(bounds.bottom);
-    // `round_to_i32` saturates: an edge at either `i32` limit means the path
+    // The same half-open rule as the spans themselves, so a cell or row
+    // centred exactly on the path's leading edge is not clipped away.
+    let left = lattice_first_cell(bounds.left);
+    let right = lattice_first_cell(bounds.right);
+    let top = lattice_first_cell(bounds.top);
+    let bottom = lattice_first_cell(bounds.bottom);
+    // `lattice_first_cell` saturates: an edge at either `i32` limit means the path
     // reaches beyond the representable cell grid, and scanning the clamped
     // bounds would silently truncate (or overflow) its spans.
     if [left, right, top, bottom]
@@ -2264,6 +2266,33 @@ mod tests {
         let rect = b.build();
         assert_eq!(lattice_crossing_count(&lattice_edges(&rect), 0, 100), 200);
         assert_eq!(lattice_spans(&rect).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn test_lattice_bounds_keep_cells_centred_on_the_path_edge() {
+        // The scan bounds use the same half-open rule as the spans: a cell
+        // or row whose centre lies exactly on the path's leading edge is
+        // inside, one on the trailing edge is outside.
+        let rect = |l: Scalar, t: Scalar, r: Scalar, b: Scalar| {
+            let mut builder = PathBuilder::new();
+            builder.add_rect(&skia_rs_core::Rect::new(l, t, r, b));
+            lattice_spans(&builder.build()).unwrap()
+        };
+        let span = |x, y, count| LatticeSpan { x, y, count };
+
+        // Left edge on the centre of cell 0, right edge on the centre of 10.
+        assert_eq!(
+            rect(0.5, 0.0, 10.5, 2.0),
+            vec![span(0, 0, 10), span(0, 1, 10)]
+        );
+        assert_eq!(rect(-0.5, 0.0, 9.5, 1.0), vec![span(-1, 0, 10)]);
+        // A unit rect centred on a lattice corner still covers one cell.
+        assert_eq!(rect(0.5, 0.5, 1.5, 1.5), vec![span(0, 0, 1)]);
+        // The same rule vertically: rows 0..=3 for y in [0.5, 4.5).
+        assert_eq!(
+            rect(0.0, 0.5, 2.0, 4.5),
+            vec![span(0, 0, 2), span(0, 1, 2), span(0, 2, 2), span(0, 3, 2)]
+        );
     }
 
     #[test]
