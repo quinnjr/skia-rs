@@ -21,6 +21,10 @@ rustybuzz = { workspace = true }
 fontdb = { workspace = true }
 ttf-parser = { workspace = true }
 self_cell = "1.2"
+unicode-bidi-mirroring = "0.3"
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
+unicode-segmentation = "1"
 unicode-bidi = "0.3"
 thiserror = { workspace = true }
 

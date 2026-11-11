@@ -66,7 +66,7 @@ impl GlyphRun {
         let mut min_y = self.positions[0].y;
         let mut max_y = min_y;
 
-        let mut budget = crate::GlyphWorkBudget::new();
+        let mut budget = self.font.work_budget();
         for (i, pos) in self.positions.iter().enumerate() {
             let x = self.origin.x + pos.x;
             left = left.min(x);

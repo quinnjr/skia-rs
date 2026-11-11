@@ -161,10 +161,9 @@ pub struct PdfFont {
     pub subset_tag: Option<String>,
     /// The embedded font data parsed once, when the font was created:
     /// character-to-glyph lookups and `.notdef` metrics reuse it instead
-    /// of re-parsing `font_data` for every character. `None` for fonts
-    /// without data and for data the text stack's admission checks
-    /// reject (such a font is embedded, but its glyph usage is not
-    /// tracked).
+    /// of re-parsing `font_data` for every character. `None` only for
+    /// fonts without data: font data is embedded only once the text
+    /// stack has admitted it as this typeface.
     typeface: Option<std::sync::Arc<skia_rs_text::Typeface>>,
 }
 
@@ -228,18 +227,24 @@ impl PdfFont {
     /// # Errors
     ///
     /// Returns [`PdfError::Unsupported`] when `data` is not a single-face
-    /// TrueType font with `glyf`/`loca`/`head`/`maxp` tables that
-    /// `ttf-parser` can parse.
+    /// TrueType font with `glyf`/`loca`/`head`/`maxp` tables, or is a
+    /// font `skia_rs_text::Typeface::from_data` does not admit (see
+    /// `skia_rs_text::admission`): every metric, width and character
+    /// map read goes through that typeface and its budgets.
     pub fn try_truetype(name: &str, data: Vec<u8>) -> Result<Self, PdfError> {
-        validate_font_data(name, &data)?;
-        Ok(Self::truetype_unchecked(name, data))
+        let typeface = validate_font_data(name, &data)?;
+        Ok(Self::truetype_admitted(name, data, typeface))
     }
 
-    /// Build a simple TrueType font from data already known to be valid.
-    fn truetype_unchecked(name: &str, data: Vec<u8>) -> Self {
-        let metrics = parse_truetype_metrics(&data);
+    /// Build a simple TrueType font from data admitted as `typeface`.
+    fn truetype_admitted(
+        name: &str,
+        data: Vec<u8>,
+        typeface: std::sync::Arc<skia_rs_text::Typeface>,
+    ) -> Self {
+        let metrics = truetype_metrics(&typeface);
         let subset_tag = subset_tag_for(&data, name);
-        let typeface = parse_typeface(&data);
+        let typeface = Some(typeface);
 
         Self {
             font_type: PdfFontType::TrueType,
@@ -307,15 +312,19 @@ impl PdfFont {
     /// TrueType font with `glyf`/`loca`/`head`/`maxp` tables that
     /// `ttf-parser` can parse.
     pub fn try_truetype_cid(name: &str, data: Vec<u8>) -> Result<Self, PdfError> {
-        validate_font_data(name, &data)?;
-        Ok(Self::truetype_cid_unchecked(name, data))
+        let typeface = validate_font_data(name, &data)?;
+        Ok(Self::truetype_cid_admitted(name, data, typeface))
     }
 
-    /// Build a Type0 font from data already known to be valid.
-    fn truetype_cid_unchecked(name: &str, data: Vec<u8>) -> Self {
-        let metrics = parse_truetype_metrics(&data);
+    /// Build a Type0 font from data admitted as `typeface`.
+    fn truetype_cid_admitted(
+        name: &str,
+        data: Vec<u8>,
+        typeface: std::sync::Arc<skia_rs_text::Typeface>,
+    ) -> Self {
+        let metrics = truetype_metrics(&typeface);
         let subset_tag = subset_tag_for(&data, name);
-        let typeface = parse_typeface(&data);
+        let typeface = Some(typeface);
 
         Self {
             font_type: PdfFontType::Type0,
@@ -460,17 +469,19 @@ impl PdfFont {
     /// less compact than a contiguous-run encoding, but always correct
     /// regardless of how the used-glyph set is distributed.
     fn cid_width_array(&self) -> String {
-        let Some(ref data) = self.font_data else {
+        // The typeface the font was admitted as: its advances are read
+        // through the text stack's gates (a variation delta that is too
+        // expensive per glyph is skipped), and the whole array shares one
+        // work budget.
+        let Some(typeface) = self.typeface.as_ref().filter(|_| self.font_data.is_some()) else {
             return "[]".to_string();
         };
-        let Ok(face) = ttf_parser::Face::parse(data, 0) else {
-            return "[]".to_string();
-        };
-        let upem = face.units_per_em();
+        let upem = typeface.units_per_em();
         if upem == 0 {
             return "[]".to_string();
         }
         let scale = 1000.0 / Scalar::from(upem);
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
 
         let mut gids: Vec<u16> = self.used_glyphs.clone();
         gids.sort_unstable();
@@ -478,8 +489,8 @@ impl PdfFont {
 
         let mut out = String::from("[");
         for gid in gids {
-            let w = face
-                .glyph_hor_advance(ttf_parser::GlyphId(gid))
+            let w = typeface
+                .glyph_advance_units_with_budget(gid, &mut budget)
                 .map_or(0, |a| {
                     u32::try_from(floor_to_i32(Scalar::from(a) * scale)).unwrap_or(0)
                 });
@@ -668,16 +679,16 @@ struct TrueTypeMetrics {
     last_char: u16,
 }
 
-/// Parse real metrics and widths from TrueType/OpenType font data.
-///
-/// Reads:
-/// - `head` bounding box
-/// - `hhea`/`OS/2` ascent, descent, italic angle
-/// - `post` italic angle (fallback)
+/// Real metrics and widths of an admitted TrueType font, read through
+/// its typeface (never by parsing the font data again):
+/// - the global bounding box,
+/// - `hhea`/`OS/2` ascent, descent, cap height, x-height,
+/// - `post` italic angle and fixed-pitch flag,
 /// - `hmtx` per-glyph advance, converted to PDF glyph units (1/1000 em)
+///   and, for a variable font, varied only when that is affordable,
 /// - `cmap` character → glyph mapping, used to populate the `widths` map
-///   keyed by `WinAnsi` character code
-fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
+///   keyed by `WinAnsi` character code.
+fn truetype_metrics(typeface: &skia_rs_text::Typeface) -> TrueTypeMetrics {
     let mut metrics = TrueTypeMetrics {
         flags: 0,
         italic_angle: 0.0,
@@ -691,36 +702,36 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
         last_char: 126,
     };
 
-    let Ok(face) = ttf_parser::Face::parse(data, 0) else {
+    let Some(raw) = typeface.raw_metrics() else {
         return metrics;
     };
 
-    let upem = face.units_per_em();
+    let upem = raw.units_per_em;
     if upem == 0 {
         return metrics;
     }
     // Convert font-units to PDF glyph units (1/1000 em).
     let scale = 1000.0 / Scalar::from(upem);
 
-    metrics.ascender = Scalar::from(face.ascender()) * scale;
-    metrics.descender = Scalar::from(face.descender()) * scale;
-    metrics.italic_angle = face.italic_angle().unwrap_or(0.0) as Scalar;
-    metrics.cap_height = face
-        .capital_height()
+    metrics.ascender = Scalar::from(raw.ascender) * scale;
+    metrics.descender = Scalar::from(raw.descender) * scale;
+    metrics.italic_angle = raw.italic_angle;
+    metrics.cap_height = raw
+        .cap_height
         .map_or(metrics.ascender * 0.875, |v| Scalar::from(v) * scale);
 
-    let gbox = face.global_bounding_box();
+    let (x_min, y_min, x_max, y_max) = raw.bbox;
     metrics.bbox = [
-        Scalar::from(gbox.x_min) * scale,
-        Scalar::from(gbox.y_min) * scale,
-        Scalar::from(gbox.x_max) * scale,
-        Scalar::from(gbox.y_max) * scale,
+        Scalar::from(x_min) * scale,
+        Scalar::from(y_min) * scale,
+        Scalar::from(x_max) * scale,
+        Scalar::from(y_max) * scale,
     ];
 
     // Heuristic StemV: a function of x-height works well for most text
     // fonts. Fall back to 80 when no x-height is declared.
-    metrics.stem_v = face
-        .x_height()
+    metrics.stem_v = raw
+        .x_height
         .map_or(80.0, |xh| (Scalar::from(xh) * scale) * 0.12);
 
     // Flags bits (PDF 9.8.2):
@@ -729,10 +740,12 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
     //   bit 6 (Nonsymbolic) = 32
     //   bit 7 (Italic)      = 64
     let mut flags = 0u32;
-    if face.is_monospaced() {
+    if raw.is_monospaced {
         flags |= 1;
     }
-    if face.is_italic() || metrics.italic_angle.abs() > 0.01 {
+    if typeface.style().slant == skia_rs_text::FontSlant::Italic
+        || metrics.italic_angle.abs() > 0.01
+    {
         flags |= 64;
     }
     // Default to non-symbolic unless the font is clearly symbolic.
@@ -746,6 +759,7 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
     // code is resolved through `winansi_char` — in particular 0x80..=0x9F
     // are the CP1252 punctuation block (€, curly quotes, dashes, …), not
     // the C1 control characters of the same numeric value.
+    let mut budget = skia_rs_text::GlyphWorkBudget::new();
     for code in 32u16..=255u16 {
         let Some(ch) = u8::try_from(code)
             .ok()
@@ -753,8 +767,8 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
         else {
             continue;
         };
-        if let Some(gid) = face.glyph_index(ch)
-            && let Some(adv) = face.glyph_hor_advance(gid)
+        if let Some(gid) = typeface.lookup_glyph(ch)
+            && let Some(adv) = typeface.glyph_advance_units_with_budget(gid, &mut budget)
         {
             metrics.widths.insert(
                 code,
@@ -775,17 +789,21 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
     metrics
 }
 
-/// Parse `data` once into the typeface the font's per-character lookups
-/// go through.
-fn parse_typeface(data: &[u8]) -> Option<std::sync::Arc<skia_rs_text::Typeface>> {
-    skia_rs_text::Typeface::from_data(data.to_vec()).map(std::sync::Arc::new)
-}
-
-/// Validate caller-supplied font bytes for `FontFile2` embedding.
-fn validate_font_data(name: &str, data: &[u8]) -> Result<(), PdfError> {
-    subset::validate_truetype(data).map_err(|e| {
-        PdfError::Unsupported(format!("font '{name}' cannot be embedded as TrueType: {e}"))
-    })
+/// Validate caller-supplied font bytes for `FontFile2` embedding and
+/// admit them as a typeface.
+///
+/// Everything the PDF backend later reads from the font — metrics,
+/// widths, the character map — goes through the returned typeface, so a
+/// font the text stack's admission checks reject is not embedded at all.
+fn validate_font_data(
+    name: &str,
+    data: &[u8],
+) -> Result<std::sync::Arc<skia_rs_text::Typeface>, PdfError> {
+    subset::admit_truetype(data)
+        .map(std::sync::Arc::new)
+        .map_err(|e| {
+            PdfError::Unsupported(format!("font '{name}' cannot be embedded as TrueType: {e}"))
+        })
 }
 
 /// Deterministically derive a 6-character subset tag from the font data and
@@ -984,6 +1002,156 @@ mod tests {
     use super::*;
 
     const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+
+    /// The tables of the demo font, with `changed` replacing or added
+    /// to them, written out as a new font.
+    fn demo_with(changed: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        let u16_at = |at: usize| usize::from(u16::from_be_bytes([DEMO_TTF[at], DEMO_TTF[at + 1]]));
+        let u32_at =
+            |at: usize| u32::from_be_bytes(DEMO_TTF[at..at + 4].try_into().unwrap()) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..u16_at(4))
+            .map(|i| {
+                let record = 12 + i * 16;
+                let (offset, length) = (u32_at(record + 8), u32_at(record + 12));
+                let tag: [u8; 4] = DEMO_TTF[record..record + 4].try_into().unwrap();
+                (tag, DEMO_TTF[offset..offset + length].to_vec())
+            })
+            .filter(|(tag, _)| changed.iter().all(|(other, _)| other != tag))
+            .collect();
+        tables.extend(changed);
+        tables.sort();
+        let mut font = DEMO_TTF[..4].to_vec();
+        font.extend(u16::try_from(tables.len()).unwrap().to_be_bytes());
+        font.extend([0u8; 6]);
+        let offset = 12 + tables.len() * 16;
+        let mut body = Vec::new();
+        for (tag, data) in &tables {
+            font.extend(tag);
+            font.extend([0u8; 4]);
+            font.extend(u32::try_from(offset + body.len()).unwrap().to_be_bytes());
+            font.extend(u32::try_from(data.len()).unwrap().to_be_bytes());
+            body.extend(data);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        font.extend(body);
+        font
+    }
+
+    fn demo_table(tag: [u8; 4]) -> Vec<u8> {
+        let face = ttf_parser::Face::parse(DEMO_TTF, 0).unwrap();
+        face.raw_face()
+            .table(ttf_parser::Tag::from_bytes(&tag))
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_font_the_text_stack_rejects_is_not_registered() {
+        // A `cmap` with more encoding records than any font has (they
+        // all name the demo font's own subtable): the font parser reads
+        // it, the text stack does not admit it. Registration used to
+        // hand such a font to the parser directly — 9 s for a `cmap`
+        // built to be scanned.
+        let cmap = demo_table(*b"cmap");
+        let records = usize::from(u16::from_be_bytes([cmap[2], cmap[3]]));
+        let flood =
+            usize::try_from(skia_rs_text::admission::MAX_CMAP_ENCODING_RECORDS).unwrap() + 1;
+        let shift = u32::try_from((flood - records) * 8).unwrap();
+        let first: [u8; 8] = cmap[4..12].try_into().unwrap();
+        let offset = u32::from_be_bytes(first[4..8].try_into().unwrap()) + shift;
+        let mut flooded = vec![0, 0];
+        flooded.extend(u16::try_from(flood).unwrap().to_be_bytes());
+        for _ in 0..flood {
+            flooded.extend(&first[..4]);
+            flooded.extend(offset.to_be_bytes());
+        }
+        flooded.extend(&cmap[4 + records * 8..]);
+        let data = demo_with(vec![(*b"cmap", flooded)]);
+        let parsed = ttf_parser::Face::parse(&data, 0).expect("the parser reads the font");
+        assert!(parsed.glyph_index('A').is_some());
+        assert!(skia_rs_text::Typeface::from_data(data.clone()).is_none());
+
+        let started = std::time::Instant::now();
+        assert!(PdfFont::try_truetype("Flood", data.clone()).is_err());
+        assert!(PdfFont::try_truetype_cid("Flood", data.clone()).is_err());
+        let mut manager = PdfFontManager::new();
+        assert!(
+            manager
+                .try_register_truetype("Flood", data.clone())
+                .is_err()
+        );
+        assert!(manager.try_register_truetype_cid("Flood", data).is_err());
+        assert!(manager.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        // The unchanged tables, rewritten the same way, are admitted.
+        assert!(PdfFont::try_truetype("Demo", demo_with(Vec::new())).is_ok());
+    }
+
+    #[test]
+    fn widths_of_a_font_with_costly_metric_variations_come_from_hmtx() {
+        // `fvar` with 64 axes and an `HVAR` whose one delta set sums one
+        // region 65 535 times: every varied advance costs four million
+        // steps (0.8 s to register the font, 4 ms per used glyph for the
+        // width array). The text stack flags the font and never
+        // evaluates the deltas; the PDF backend reads its widths through
+        // it.
+        let axes = 64u16;
+        let mut fvar = Vec::new();
+        fvar.extend(0x0001_0000u32.to_be_bytes());
+        for v in [16u16, 2, axes, 20, 0, 4 * axes + 4] {
+            fvar.extend(v.to_be_bytes());
+        }
+        for i in 0..axes {
+            let (high, low) = (u8::try_from(i / 26).unwrap(), u8::try_from(i % 26).unwrap());
+            fvar.extend([b'A', b'0' + high, b'a' + low, b' ']);
+            fvar.extend(0u32.to_be_bytes());
+            fvar.extend(0u32.to_be_bytes());
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend([0, 0, 1, 0]);
+        }
+        let indices = u16::MAX;
+        let region_list = 4 + usize::from(axes) * 6;
+        let mut store = vec![0, 1];
+        store.extend(12u32.to_be_bytes());
+        store.extend(1u16.to_be_bytes());
+        store.extend(u32::try_from(12 + region_list).unwrap().to_be_bytes());
+        store.extend(axes.to_be_bytes());
+        store.extend(1u16.to_be_bytes());
+        store.extend(std::iter::repeat_n(0u8, region_list - 4));
+        store.extend([0, 1, 0, 0]);
+        store.extend(indices.to_be_bytes());
+        store.extend(std::iter::repeat_n(0u8, usize::from(indices) * 2));
+        store.extend(std::iter::repeat_n(1u8, usize::from(indices)));
+        let mut hvar = Vec::new();
+        hvar.extend(0x0001_0000u32.to_be_bytes());
+        hvar.extend(20u32.to_be_bytes());
+        hvar.extend(u32::try_from(20 + store.len()).unwrap().to_be_bytes());
+        hvar.extend([0u8; 8]);
+        hvar.extend(&store);
+        hvar.extend([0, 0, 0, 1, 0]);
+        let data = demo_with(vec![(*b"fvar", fvar), (*b"HVAR", hvar)]);
+
+        let typeface = skia_rs_text::Typeface::from_data(data.clone()).expect("admitted");
+        assert!(typeface.has_costly_metric_variations());
+        let started = std::time::Instant::now();
+        let plain = PdfFont::try_truetype_cid("Demo", DEMO_TTF.to_vec()).unwrap();
+        let mut font = PdfFont::try_truetype_cid("Varied", data.clone()).expect("registered");
+        let mut reference = plain;
+        for c in ('A'..='Z').chain('a'..='z') {
+            font.record_char(c);
+            reference.record_char(c);
+        }
+        assert_eq!(font.cid_width_array(), reference.cid_width_array());
+        assert!(font.cid_width_array().contains('['));
+        let simple = PdfFont::try_truetype("Varied", data).expect("registered");
+        let simple_reference = PdfFont::try_truetype("Demo", DEMO_TTF.to_vec()).unwrap();
+        assert_eq!(simple.widths, simple_reference.widths);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn test_standard_font() {

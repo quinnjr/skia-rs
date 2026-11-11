@@ -1419,7 +1419,7 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
-        let mut budget = skia_rs_text::GlyphWorkBudget::new();
+        let mut budget = font.work_budget();
         for (i, &glyph) in glyph_ids.iter().enumerate() {
             if budget.is_exhausted() {
                 break;
@@ -1468,9 +1468,13 @@ impl<'a> Canvas<'a> {
     /// with no outline (space, non-printing, dataless default typeface) are
     /// silently skipped.
     ///
-    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]: the
-    /// outlines and colour layers of all its glyphs together may cost
-    /// what the budget allows, and glyphs past its end are not drawn.
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`] made
+    /// [for the text](skia_rs_text::GlyphWorkBudget::for_text): text of
+    /// ordinary glyphs is drawn whatever its length; with a font whose
+    /// glyphs are individually expensive, the glyphs past the budget are
+    /// not drawn ([`Self::draw_string_with_budget`] tells). Long text is
+    /// shaped in chunks; see [`skia_rs_text::Shaper::shape_with_budget`]
+    /// for what that means at a chunk boundary.
     #[cfg(feature = "text")]
     pub fn draw_string(
         &mut self,
@@ -1480,23 +1484,39 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        let mut budget = font.work_budget_for(text);
+        self.draw_string_with_budget(text, x, y, font, paint, &mut budget);
+    }
+
+    /// [`Self::draw_string`], charging the outlines and colour layers of
+    /// the glyphs to `budget`. Returns `false` when the budget ran out
+    /// and the glyphs past that point were not drawn.
+    #[cfg(feature = "text")]
+    pub fn draw_string_with_budget(
+        &mut self,
+        text: &str,
+        x: Scalar,
+        y: Scalar,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
         let shaper = skia_rs_text::Shaper::new();
-        let mut budget = skia_rs_text::GlyphWorkBudget::new();
         if let Some(runs) = shaper.shape_auto(text, font) {
             let mut pen_x = x;
             let mut pen_y = y;
             for run in runs {
                 for g in run.glyphs {
                     if budget.is_exhausted() {
-                        return;
+                        return false;
                     }
                     let glyph_x = pen_x + g.x_offset;
                     let glyph_y = pen_y + g.y_offset;
                     let at = Point::new(glyph_x, glyph_y);
-                    if !self.draw_color_glyph_budgeted(g.glyph_id.0, at, font, paint, &mut budget)
-                        && let Some(path) = font.glyph_path_with_budget(g.glyph_id.0, &mut budget)
+                    if !self.draw_color_glyph_budgeted(g.glyph_id.0, at, font, paint, budget)
+                        && let Some(path) = font.glyph_path_with_budget(g.glyph_id.0, budget)
                     {
                         let m = skia_rs_core::Matrix::translate(glyph_x, glyph_y);
                         let transformed = path.transformed(&m);
@@ -1506,7 +1526,7 @@ impl<'a> Canvas<'a> {
                     pen_y += g.y_advance;
                 }
             }
-            return;
+            return !budget.is_exhausted();
         }
 
         // Fallback path: no shape output (dataless typeface). Walk the
@@ -1514,19 +1534,20 @@ impl<'a> Canvas<'a> {
         let mut pen_x = x;
         for c in text.chars() {
             if budget.is_exhausted() {
-                return;
+                return false;
             }
             let glyph = font.char_to_glyph(c);
             let at = Point::new(pen_x, y);
-            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget)
-                && let Some(path) = font.glyph_path_with_budget(glyph, &mut budget)
+            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, budget)
+                && let Some(path) = font.glyph_path_with_budget(glyph, budget)
             {
                 let m = skia_rs_core::Matrix::translate(pen_x, y);
                 let transformed = path.transformed(&m);
                 self.draw_path(&transformed, paint);
             }
-            pen_x += font.glyph_advance_with_budget(glyph, &mut budget);
+            pen_x += font.glyph_advance_with_budget(glyph, budget);
         }
+        !budget.is_exhausted()
     }
 
     /// Draw a color glyph if the font carries color data for it.
@@ -2297,7 +2318,17 @@ impl Canvas<'_> {
         y: Scalar,
         paint: &Paint,
     ) {
-        let mut budget = skia_rs_text::GlyphWorkBudget::new();
+        // Unlimited when every font of the blob is trusted.
+        let trusted = |run: &skia_rs_text::GlyphRun| {
+            run.font
+                .typeface()
+                .is_some_and(skia_rs_text::Typeface::is_trusted)
+        };
+        let mut budget = if blob.runs().iter().all(trusted) {
+            skia_rs_text::GlyphWorkBudget::unlimited()
+        } else {
+            skia_rs_text::GlyphWorkBudget::new()
+        };
         for run in blob.runs() {
             let font = &run.font;
             for (i, &glyph) in run.glyphs.iter().enumerate() {
@@ -5197,12 +5228,27 @@ mod tests {
         let mut canvas = Canvas::new_null(64, 64);
         let paint = Paint::new();
         canvas.draw_string(&text, 8.0, 32.0, &font, &paint);
+        // The budgeted variant says whether everything was drawn: not
+        // these fifty glyphs of 200 heavy layers each, but a short string
+        // of plain glyphs.
+        let mut budget = GlyphWorkBudget::for_text(&text);
+        assert!(!canvas.draw_string_with_budget(&text, 8.0, 32.0, &font, &paint, &mut budget));
+        assert!(budget.is_exhausted());
+        let mut budget = GlyphWorkBudget::for_text("\u{1}\u{1}");
+        assert!(canvas.draw_string_with_budget(
+            "\u{1}\u{1}",
+            8.0,
+            32.0,
+            &font,
+            &paint,
+            &mut budget
+        ));
         canvas.draw_glyphs(&[2; 50], &[Point::zero(); 50], Point::zero(), &font, &paint);
         let blob = skia_rs_text::TextBlob::from_text(&text, &font, Point::zero());
         canvas.draw_text_blob(&blob, 0.0, 0.0, &paint);
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
+            elapsed < std::time::Duration::from_secs(3),
             "drawing took {elapsed:?}"
         );
     }

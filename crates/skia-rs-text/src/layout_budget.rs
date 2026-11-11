@@ -27,49 +27,108 @@
 //! `None`, which every caller treats as "lay the text out through `cmap`
 //! and `hmtx` only".
 //!
-//! For a shapeable font, [`LayoutBudget::shape_work`] estimates what one
-//! shaping call costs for a text of a given length; callers compare it
-//! with [`MAX_SHAPE_WORK`] before each call.
+//! # What a shaping call may cost
 //!
-//! # What the estimate covers
+//! For a shapeable font, the cost of a shaping call depends on the plan
+//! `rustybuzz` compiles for the text's script: [`ShapeCost`]
+//! ([`crate::Typeface::shape_cost`]) is its worst case, computed once
+//! per script from the raw tables. With `G` the number of glyphs a chunk
+//! of text can become, one call costs at most
 //!
-//! The estimate is linear in the text: plan compilation, plus a weight
-//! per buffer glyph that has two parts.
+//! ```text
+//! call_work + G * lin + G * G * span / 8  (+ 1024 per character with state machines)
+//! ```
 //!
-//! - Every lookup of the plan is *tried* at every glyph: a digest test
-//!   and, at worst, one coverage search per subtable. This "light"
-//!   weight is summed over the lookups of every feature of the heaviest
-//!   language system (a plan uses the features of exactly one).
-//! - Everything else a subtable can do — compare every rule of a rule
-//!   set, every ligature of a ligature set, apply the lookups its
-//!   heaviest rule names, recursively — only happens for a glyph its
-//!   coverage contains. This "heavy" weight is added up per glyph id,
-//!   each subtable counting as often as the language system referring to
-//!   its lookup most often does, and the largest sum over all glyph ids
-//!   is used.
+//! application attempts ("units"; 3 to 7 ns each on fonts built to make
+//! every unit count).
 //!
-//! One unit is one such attempt or comparison. Measured on fonts built
-//! to make every unit count — 16 000 single-substitution lookups all
-//! applying to every glyph, and chained contexts with a thousand
-//! matching backtrack and lookahead coverages — a call at
-//! [`MAX_SHAPE_WORK`] takes 0.5 to 0.7 seconds (5 to 7 ns per unit).
+//! - **`lin`** — per glyph. Every lookup of the plan is *tried* at every
+//!   glyph: a digest test and, at worst, one coverage search per
+//!   subtable (summed over the features the plan selects: the script's
+//!   language system, its required feature, and of the listed features
+//!   the first with each tag the shaper asks for,
+//!   `REQUESTED_FEATURE_TAGS`; a feature a `FeatureVariations` record
+//!   can replace counts with all its alternates). Everything else a
+//!   subtable can do — compare every rule of a rule set, every ligature
+//!   of a ligature set, apply the lookups its heaviest rule names — only
+//!   happens for a glyph its coverage contains: that is added up per
+//!   glyph id and the largest sum is used. `kern`, `kerx` and `morx`
+//!   subtables are one pass each; the shaper's own passes count 64;
+//!   `cmap` format 13 groups and default-variation ranges, which the
+//!   shaper scans per character, are added.
+//! - **`span`** — range operations per glyph. Some steps flag, merge or
+//!   scan a *range* of the buffer (`unsafe_to_break`, `unsafe_to_concat`,
+//!   `merge_clusters`, a scan over skipped glyphs), and a font decides
+//!   how long the range is: a mark attaches to a base thousands of
+//!   glyphs back, a `morx` contextual subtable marks the first glyph and
+//!   flags from it at every later one. Each such step counts one `span`
+//!   and is charged as touching the whole chunk. The call sites behind
+//!   each lookup type are listed at `Walk::subtable`; the AAT ones are
+//!   `aat_layout_morx_table.rs:72/292/479/480/579/684/865`,
+//!   `aat_layout_kerx_table.rs:53/105/158/197/253/270` and
+//!   `kerning.rs:70/123/196/211` (one per subtable); the shaper's own —
+//!   `ot_shape_normalize.rs:459`, `ot_shape.rs:564-712`,
+//!   `ot_shape_fallback.rs:256`, the syllable reordering, sorting and
+//!   merging of `ot_shaper_{arabic,hangul,hebrew,indic,khmer,myanmar,thai,use}.rs`
+//!   — count 16 together.
+//! - **growth** — how many glyphs one glyph can become. The plan's
+//!   substitution lookups are followed backwards through the order the
+//!   shaper applies them in (`StageOrder`: features in stages, lookups
+//!   of a stage in lookup-list order, a contextual rule's lookups in
+//!   record order), keeping per glyph id what it will still become
+//!   (`TableModel::growth`). [`ShapeCost::growth`] is the largest value;
+//!   [`crate::Typeface::shape_glyph_growth`] the one of a glyph.
 //!
-//! The buffer is assumed to grow by the font's largest `Multiple`
-//! substitution. A font whose expanding lookups feed each other can grow
-//! the buffer further, up to `rustybuzz`'s own limit of 64 glyphs per
-//! character; for such a font the estimate is low by up to that factor
-//! over the declared growth. The complex-script machinery of the shaper
-//! (normalisation, reordering, syllable handling) is linear in the buffer
-//! and not part of the estimate.
+//! # Chunks
+//!
+//! [`crate::Shaper`] never hands the shaper more than a plan can afford:
+//! a chunk of text is shaped in one call only if the glyphs it can
+//! become stay within the plan's limit ([`MAX_CHUNK_GLYPHS`];
+//! [`MAX_CURSIVE_CHUNK_GLYPHS`] when attachments chain, which the shaper
+//! resolves by recursion; [`MAX_INDIC_CHUNK_GLYPHS`] in the scripts of
+//! the Indic shaper, whose syllable counter is eight bits wide) and its
+//! worst case within [`MAX_SHAPE_UNIT_WORK`] per input unit
+//! ([`ShapeCost::affords`]). Longer text is cut — after whitespace where
+//! possible, else between grapheme clusters — and the pieces are shaped
+//! one by one; a quadratic term is then quadratic in the chunk, and the
+//! total linear in the text. What a character can become is taken from
+//! the glyph `cmap` gives it; a character the shaper may map otherwise
+//! (it decomposes, composes, or belongs to a script with a shaper table
+//! of its own) is assumed to grow as far as any glyph of the font.
+//!
+//! A long text is cut into chunks of about [`ShapeCost::chunk_target`]
+//! glyphs — where the quadratic term costs what the linear one does —
+//! after whitespace; an unbroken run is cut between clusters once it is
+//! longer than [`MAX_WHOLE_TEXT_GLYPHS`]. A text (a word, a sentence) of
+//! up to that many glyphs is shaped whole whenever the plan affords it.
+//!
+//! The work is budgeted per text ([`crate::ShapeBudget::for_text`]):
+//! [`MAX_SHAPE_CALL_WORK`] per call plus [`MAX_SHAPE_UNIT_WORK`] per
+//! input unit, up to the ceiling [`MAX_TEXT_SHAPE_WORK`] — about two
+//! seconds for a font that realises the model exactly. Text past the
+//! ceiling is laid out without shaping; that is some hundred thousand to
+//! a million characters for text fonts and a few thousand for the
+//! heaviest font of the corpus (see [`MAX_TEXT_SHAPE_WORK`]). A caller
+//! that trusts a font lifts the ceiling for it
+//! ([`crate::Typeface::set_trusted`]) or passes
+//! [`crate::ShapeBudget::unlimited`].
 //!
 //! # Caps
 //!
 //! Every cap was chosen from the corpus described in
-//! [`crate::admission`] (2434 faces); none of its fonts is refused. With
-//! [`MAX_SHAPE_WORK`], 2393 of them can be shaped at the full
-//! [`MAX_SHAPE_TEXT_CHARS`] in one call; the heaviest (a pan-script
-//! collection font) is good for 1700 characters per call, Noto Nastaliq
-//! Urdu for 3400, Calibri for 8000.
+//! [`crate::admission`] (2434 faces); none of its fonts is refused as a
+//! whole, none of their plans for 28 scripts (with and without a
+//! language) is refused, and every sample text is shaped exactly as
+//! `rustybuzz` shapes it.
+//!
+//! # What is not modelled
+//!
+//! `rustybuzz` evaluates `GPOS` device and anchor deltas of a variable
+//! font even at the default instance. This crate's shaping face has no
+//! variation tables (it shapes the default instance), so that work does
+//! not exist; the one visible difference is a font whose variation
+//! regions name no axis at all, whose "deltas" `rustybuzz` would add as
+//! constants.
 
 use crate::sfnt::TableDirectory;
 
@@ -116,41 +175,16 @@ pub const MAX_LAYOUT_NESTING: u8 = 8;
 /// `morx` feature flags compiled. Corpus maximum: 7279.
 pub const MAX_LAYOUT_PLAN_WORK: u64 = 1 << 16;
 
-/// Largest estimated cost ([`LayoutBudget::shape_work`]) of one shaping
-/// call, and of all the shaping calls of one paragraph layout.
+/// The fixed allowance of [`crate::ShapeBudget::new`]: a budget that
+/// does not depend on the text, for callers that want an absolute bound
+/// on the shaping work of one operation (about half a second at worst).
 ///
 /// One unit is one application attempt (a coverage search, a glyph
-/// comparison); see the [module documentation](self) for what a unit
-/// costs and how far real fonts are from the limit.
+/// comparison); see the [module documentation](self).
 pub const MAX_SHAPE_WORK: u64 = 1 << 27;
-
-/// Longest text, in characters, handed to the shaper in one call.
-///
-/// `rustybuzz` lets the glyph buffer grow to 64 glyphs per character, and
-/// a few of its internal invariants (attachment offsets are 16 bits wide)
-/// only hold for buffers of some ten thousand glyphs; longer texts are
-/// laid out without shaping. Callers with more text shape it in pieces —
-/// paragraphs, lines, words — as [`crate::Paragraph`] does.
-pub const MAX_SHAPE_TEXT_CHARS: usize = 1 << 14;
-
-/// Longest text, in characters, shaped in one call with a font that can
-/// build attachment chains.
-///
-/// `GPOS` cursive attachment and cross-stream kerning attach each glyph
-/// to its neighbour; `rustybuzz` resolves such a chain by recursion, one
-/// stack frame per attached glyph, without a depth limit. These calls
-/// run on a thread whose stack is sized for the largest buffer the text
-/// can produce (64 glyphs per character), which this limit keeps to some
-/// tens of megabytes of address space.
-pub const MAX_ATTACHMENT_SHAPE_CHARS: usize = 1 << 10;
 
 /// `rustybuzz`'s context length limit (`MAX_CONTEXT_LENGTH`).
 const MAX_CONTEXT_LENGTH: u64 = 64;
-/// `rustybuzz`'s buffer growth limit: glyphs per input character
-/// (`hb_buffer_t::MAX_LEN_FACTOR`).
-const MAX_LEN_FACTOR: u64 = 64;
-/// `rustybuzz`'s buffer growth floor (`hb_buffer_t::MAX_LEN_MIN`).
-const MAX_LEN_MIN: u64 = 16384;
 /// Feature tags a shaping plan may ask a table for (the built-in shapers
 /// request fewer than this; no user features are passed).
 const PLAN_FEATURE_TAGS: u64 = 64;
@@ -254,12 +288,19 @@ impl LayoutBudget {
     /// [module documentation](self).
     #[must_use]
     pub fn analyse(tables: &TableDirectory<'_>) -> Self {
+        Self::analyse_with_model(tables).0
+    }
+
+    /// [`Self::analyse`], also returning what the per-plan cost model
+    /// ([`ShapeCost`]) needs of the tables.
+    pub(crate) fn analyse_with_model(tables: &TableDirectory<'_>) -> (Self, LayoutModel) {
         let mut walk = Walk {
             work: 0,
             stats: LayoutStats {
                 max_expansion: 1,
                 ..LayoutStats::default()
             },
+            model: LayoutModel::default(),
         };
         let result = walk.analyse(tables);
         walk.stats.walk_work = walk.work;
@@ -276,7 +317,7 @@ impl LayoutBudget {
             None
         };
         let refusal = result.err().or(over_cap);
-        Self { refusal, stats }
+        (Self { refusal, stats }, walk.model)
     }
 
     /// Whether the font may be handed to the shaper at all.
@@ -297,48 +338,12 @@ impl LayoutBudget {
         &self.stats
     }
 
-    /// Whether shaping must run with a stack sized for long attachment
-    /// chains (see [`MAX_ATTACHMENT_SHAPE_CHARS`]).
+    /// Whether any lookup or subtable of the font chains glyph
+    /// attachments (`GPOS` cursive attachment, cross-stream `kern` /
+    /// `kerx`); see [`MAX_CURSIVE_CHUNK_GLYPHS`].
     #[must_use]
     pub const fn has_attachment_chains(&self) -> bool {
         self.stats.attachment_chains
-    }
-
-    /// Largest number of glyphs the shaper's buffer can hold for a text
-    /// of `chars` characters (`rustybuzz`'s `max_len`).
-    #[must_use]
-    pub fn max_buffer_glyphs(chars: usize) -> u64 {
-        (chars as u64)
-            .saturating_mul(MAX_LEN_FACTOR)
-            .max(MAX_LEN_MIN)
-    }
-
-    /// Estimated cost of one shaping call for a text of `chars`
-    /// characters, in application attempts (compare with
-    /// [`MAX_SHAPE_WORK`]). `u64::MAX` for a font that is not shapeable.
-    ///
-    /// `plan_work + glyphs * (glyph_weight + aat_subtables + 1)`, where
-    /// `glyphs` is the text length times the font's largest `Multiple`
-    /// substitution (at most `rustybuzz`'s buffer limit).
-    #[must_use]
-    pub fn shape_work(&self, chars: usize) -> u64 {
-        if self.refusal.is_some() {
-            return u64::MAX;
-        }
-        let chars = chars as u64;
-        let stats = &self.stats;
-        let glyphs = chars
-            .saturating_mul(stats.max_expansion.min(MAX_LEN_FACTOR))
-            .min(Self::max_buffer_glyphs(
-                usize::try_from(chars).unwrap_or(usize::MAX),
-            ));
-        let per_glyph = stats
-            .glyph_weight
-            .saturating_add(stats.aat_subtables)
-            .saturating_add(1);
-        stats
-            .plan_work
-            .saturating_add(glyphs.saturating_mul(per_glyph))
     }
 }
 
@@ -383,10 +388,16 @@ fn coverage_len(data: &[u8]) -> Option<u64> {
 }
 
 /// The effective type of a lookup subtable.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// One coverage search per attempt.
+    /// One coverage search per attempt (`GSUB` Single, `GPOS` Single).
     Simple,
+    /// `GSUB` Alternate substitution.
+    Alternate,
+    /// `GPOS` pair adjustment.
+    Pair,
+    /// `GPOS` mark-to-base, mark-to-ligature, mark-to-mark attachment.
+    MarkAttach,
     /// `GSUB` Multiple substitution.
     Multiple,
     /// `GSUB` Ligature substitution.
@@ -407,7 +418,10 @@ enum Kind {
 
 const fn kind_of(gpos: bool, lookup_type: u16) -> Kind {
     match (gpos, lookup_type) {
-        (false, 1 | 3) | (true, 1 | 2 | 4 | 5 | 6) => Kind::Simple,
+        (_, 1) => Kind::Simple,
+        (false, 3) => Kind::Alternate,
+        (true, 2) => Kind::Pair,
+        (true, 4..=6) => Kind::MarkAttach,
         (false, 2) => Kind::Multiple,
         (false, 4) => Kind::Ligature,
         (true, 3) => Kind::Cursive,
@@ -419,15 +433,45 @@ const fn kind_of(gpos: bool, lookup_type: u16) -> Kind {
     }
 }
 
+/// What applying a lookup (or one of its subtables) at one buffer
+/// position can cost the shaper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    /// Application attempts and glyph comparisons, nested lookups
+    /// included.
+    lin: u64,
+    /// Range operations: scans over skipped glyphs and cluster / flag
+    /// updates over a span of the buffer, each of which can touch every
+    /// glyph of the buffer (see the module documentation).
+    span: u64,
+    /// Largest factor by which the application can multiply the glyphs
+    /// it touches (at least 1).
+    growth: u64,
+}
+
+impl Cost {
+    /// A cost without range operations or growth.
+    const fn flat(lin: u64) -> Self {
+        Self {
+            lin,
+            span: 0,
+            growth: 1,
+        }
+    }
+}
+
+/// Largest growth factor tracked; anything above is far over every cap.
+const GROWTH_LIMIT: u64 = 1 << 20;
+
 /// Memoised weight of one lookup.
 #[derive(Clone, Copy)]
 enum Memo {
     Unknown,
     /// The lookup is being weighed further up the call chain.
     InProgress,
-    /// Application attempts of the lookup at one buffer position, nested
-    /// lookups included, and how deep those nest below it.
-    Done(u64, u8),
+    /// What one application of the lookup costs, nested lookups
+    /// included, and how deep those nest below it.
+    Done(Cost, u8),
 }
 
 /// The `LookupList` of one table and the weight of each lookup.
@@ -439,8 +483,18 @@ struct Lookups<'a> {
     subtable_counts: Vec<u32>,
     /// Every subtable that costs more than a coverage search: the lookup
     /// it belongs to, its primary coverage table (the one tested against
-    /// the current glyph before anything else happens) and its weight.
-    heavy: Vec<(u16, &'a [u8], u64)>,
+    /// the current glyph before anything else happens) and its cost.
+    heavy: Vec<(u16, &'a [u8], Cost)>,
+    /// Whether each lookup attaches glyphs (`GPOS` mark or cursive
+    /// attachment) and whether it attaches them cursively.
+    attach: Vec<(bool, bool)>,
+    /// Every `GSUB` subtable that replaces glyphs by itself (Single,
+    /// Multiple, Alternate, Ligature, `ReverseChainSingle`), with its
+    /// lookup.
+    substitutions: Vec<(u16, Kind, &'a [u8])>,
+    /// For every contextual rule with sequence-lookup records: the
+    /// lookup the rule belongs to and the lookups it applies, in order.
+    rules: Vec<(u16, Vec<u16>)>,
 }
 
 /// The coverage table a subtable tests the current glyph against before
@@ -507,6 +561,8 @@ impl Refs {
 /// chain found below it so far.
 struct Nested<'l, 'a> {
     lookups: &'l mut Lookups<'a>,
+    /// The lookup being walked.
+    index: u16,
     depth: u8,
     nesting: &'l mut u8,
 }
@@ -514,6 +570,7 @@ struct Nested<'l, 'a> {
 struct Walk {
     work: u64,
     stats: LayoutStats,
+    model: LayoutModel,
 }
 
 type Checked<T> = Result<T, LayoutRefusal>;
@@ -576,6 +633,9 @@ impl Walk {
             memo: vec![Memo::Unknown; usize::from(count)],
             subtable_counts: vec![0; usize::from(count)],
             heavy: Vec::new(),
+            attach: vec![(false, false); usize::from(count)],
+            substitutions: Vec::new(),
+            rules: Vec::new(),
         };
         for index in 0..count {
             self.lookup_weight(&mut lookups, index, 0)?;
@@ -613,6 +673,12 @@ impl Walk {
             }
         }
         let heavy = self.heaviest_glyph(&lookups, &refs.most)?;
+        let model = TableModel::new(table, &lookups);
+        if gpos {
+            self.model.gpos = Some(model);
+        } else {
+            self.model.gsub = Some(model);
+        }
         self.stats.plan_work = self.stats.plan_work.saturating_add(plan);
         self.stats.glyph_weight = self
             .stats
@@ -634,7 +700,8 @@ impl Walk {
         let mut added: Vec<u128> = Vec::new();
         let mut removed: Vec<u128> = Vec::new();
         let mut touched = (usize::MAX, 0usize);
-        for &(lookup, coverage, weight) in &lookups.heavy {
+        for &(lookup, coverage, cost) in &lookups.heavy {
+            let weight = cost.lin;
             let refs = refs.get(usize::from(lookup)).copied().unwrap_or(0);
             if refs == 0 {
                 continue;
@@ -687,14 +754,14 @@ impl Walk {
     /// `PositioningLookup::parse` materialise is charged to the
     /// statistics then); `depth` is the number of lookups above it in the
     /// current chain of sequence-lookup records.
-    fn lookup_weight(&mut self, lookups: &mut Lookups<'_>, index: u16, depth: u8) -> Checked<u64> {
+    fn lookup_weight(&mut self, lookups: &mut Lookups<'_>, index: u16, depth: u8) -> Checked<Cost> {
         let list = lookups.list;
         self.step(1)?;
         let slot = usize::from(index);
         let nesting_of = |nesting: u8| depth.saturating_add(nesting);
         match lookups.memo.get(slot).copied() {
             // Not a lookup of the table: the shaper skips the record.
-            None => return Ok(0),
+            None => return Ok(Cost::flat(0)),
             Some(Memo::InProgress) => return Err(LayoutRefusal::RecursiveLookups),
             Some(Memo::Done(weight, nesting)) => {
                 if nesting_of(nesting) > MAX_LAYOUT_NESTING {
@@ -716,7 +783,7 @@ impl Walk {
         let mut nesting = 0u8;
         let weight = match at_offset16(list, 2 + slot * 2) {
             Some(lookup) => self.lookup(lookup, index, lookups, depth, &mut nesting)?,
-            None => 0,
+            None => Cost::flat(0),
         };
         lookups.memo[slot] = Memo::Done(weight, nesting);
         Ok(weight)
@@ -732,12 +799,12 @@ impl Walk {
         lookups: &mut Lookups<'a>,
         depth: u8,
         nesting: &mut u8,
-    ) -> Checked<u64> {
+    ) -> Checked<Cost> {
         let (Some(lookup_type), Some(count)) = (be_u16(lookup, 0), be_u16(lookup, 4)) else {
-            return Ok(0);
+            return Ok(Cost::flat(0));
         };
         let declared = kind_of(lookups.gpos, lookup_type);
-        let mut weight = 0u64;
+        let mut weight = Cost::flat(0);
         let mut resolved: Option<Kind> = None;
         for i in 0..usize::from(count) {
             self.step(1)?;
@@ -778,18 +845,39 @@ impl Walk {
             let subtable_weight = {
                 let mut nested = Nested {
                     lookups: &mut *lookups,
+                    index,
                     depth,
                     nesting: &mut *nesting,
                 };
                 self.subtable(subtable, kind, &mut nested)?
             };
             lookups.subtable_counts[usize::from(index)] += 1;
-            if subtable_weight > 1
+            if !lookups.gpos
+                && matches!(
+                    kind,
+                    Kind::Simple
+                        | Kind::Multiple
+                        | Kind::Alternate
+                        | Kind::Ligature
+                        | Kind::ReverseChain
+                )
+            {
+                lookups.substitutions.push((index, kind, subtable));
+            }
+            if matches!(kind, Kind::MarkAttach | Kind::Cursive) {
+                lookups.attach[usize::from(index)].0 = true;
+                lookups.attach[usize::from(index)].1 |= kind == Kind::Cursive;
+            }
+            if (subtable_weight.lin > 1 || subtable_weight.span > 0)
                 && let Some(coverage) = primary_coverage(subtable, kind)
             {
                 lookups.heavy.push((index, coverage, subtable_weight));
             }
-            weight = weight.saturating_add(subtable_weight);
+            // Subtables are tried in turn until one applies: every one
+            // may be attempted, at most one grows the buffer.
+            weight.lin = weight.lin.saturating_add(subtable_weight.lin);
+            weight.span = weight.span.saturating_add(subtable_weight.span);
+            weight.growth = weight.growth.max(subtable_weight.growth);
         }
         Ok(weight)
     }
@@ -806,31 +894,75 @@ impl Walk {
     }
 
     /// One lookup subtable: its construction cost is charged to the
-    /// statistics, its application weight returned.
-    fn subtable(&mut self, data: &[u8], kind: Kind, nested: &mut Nested<'_, '_>) -> Checked<u64> {
+    /// statistics, its application cost returned.
+    ///
+    /// The `span` of each kind counts the range operations of one
+    /// application attempt in `rustybuzz` 0.18, each of which can run
+    /// over every glyph of the buffer:
+    ///
+    /// - `GSUB` Single, Multiple and `GPOS` Single touch only the current
+    ///   glyph: 0.
+    /// - `GSUB` Alternate with the `rand` feature flags the whole buffer
+    ///   (`alternate_set.rs:24`, `unsafe_to_break(0, len)`): 1.
+    /// - `GPOS` Pair scans forward over skipped glyphs to the second
+    ///   glyph and flags that range (`pair_pos.rs:16/29/39/47/79`): 1.
+    /// - `GPOS` Cursive scans to the neighbouring glyph and flags the
+    ///   range (`cursive_pos.rs:22/31/40`): 1.
+    /// - `GPOS` Mark-to-base / -ligature / -mark scan back to the glyph
+    ///   they attach to and flag everything in between
+    ///   (`mark_array.rs:35`, `mark_base_pos.rs:53/65`,
+    ///   `mark_lig_pos.rs:39/50/59`, `mark_mark_pos.rs:23/30/51`): 1.
+    /// - `GSUB` Ligature tries every ligature of the set; each attempt
+    ///   scans the input sequence over skipped glyphs and flags or merges
+    ///   it (`ligature.rs:44`, `ot_layout_gsubgpos.rs:1269`): the number
+    ///   of ligatures in the heaviest set.
+    /// - Context tries every rule of the set, each scanning its input
+    ///   (`ot_layout_gsubgpos.rs:467/478/760`): 1 per rule; chained
+    ///   context also scans lookahead and backtrack
+    ///   (`ot_layout_gsubgpos.rs:646/654/659/818/826/831`): 3 per rule;
+    ///   both plus the range operations of the lookups the heaviest rule
+    ///   applies.
+    /// - `GSUB` `ReverseChainSingle` scans backtrack and lookahead
+    ///   (`reverse_chain_single_subst.rs:53/64`): 2.
+    fn subtable(&mut self, data: &[u8], kind: Kind, nested: &mut Nested<'_, '_>) -> Checked<Cost> {
         let format = be_u16(data, 0).unwrap_or(0);
+        let ranged = |lin: u64, span: u64| Cost {
+            lin,
+            span,
+            growth: 1,
+        };
         match kind {
-            Kind::Simple | Kind::Cursive => {
+            Kind::Simple => {
+                self.digest_coverage(data, 2);
+                Ok(Cost::flat(1))
+            }
+            Kind::Alternate | Kind::Pair | Kind::MarkAttach | Kind::Cursive => {
                 self.digest_coverage(data, 2);
                 if kind == Kind::Cursive {
                     self.stats.attachment_chains = true;
                 }
-                Ok(1)
+                Ok(ranged(1, 1))
             }
             Kind::Multiple => {
                 self.digest_coverage(data, 2);
                 // coverage, sequenceCount u16, Sequence Offset16s; a
                 // Sequence is glyphCount u16 + glyph ids.
                 let count = be_u16(data, 4).unwrap_or(0);
+                let mut longest = 1u64;
                 for i in 0..usize::from(count) {
                     self.step(1)?;
                     if let Some(glyphs) =
                         at_offset16(data, 6 + i * 2).and_then(|sequence| be_u16(sequence, 0))
                     {
-                        self.stats.max_expansion = self.stats.max_expansion.max(u64::from(glyphs));
+                        longest = longest.max(u64::from(glyphs));
                     }
                 }
-                Ok(1)
+                self.stats.max_expansion = self.stats.max_expansion.max(longest);
+                Ok(Cost {
+                    lin: 1,
+                    span: 0,
+                    growth: longest,
+                })
             }
             Kind::Ligature => {
                 self.digest_coverage(data, 2);
@@ -852,9 +984,13 @@ impl Walk {
                     self.digest_coverage(data, 6);
                     self.coverage_array(data, 8, glyphs.saturating_sub(1))?;
                     let applied = self.lookup_records(data, 6 + glyphs * 2, records, nested)?;
-                    Ok((1 + glyphs as u64).saturating_add(applied))
+                    Ok(Cost {
+                        lin: (1 + glyphs as u64).saturating_add(applied.lin),
+                        span: applied.span.saturating_add(1),
+                        growth: applied.growth,
+                    })
                 }
-                _ => Ok(0),
+                _ => Ok(Cost::flat(0)),
             },
             Kind::ChainContext => match format {
                 1 => {
@@ -867,11 +1003,11 @@ impl Walk {
                     self.rule_sets(data, 10, true, nested)
                 }
                 3 => self.chain_context3(data, nested),
-                _ => Ok(0),
+                _ => Ok(Cost::flat(0)),
             },
             Kind::ReverseChain => {
                 if format != 1 {
-                    return Ok(0);
+                    return Ok(Cost::flat(0));
                 }
                 // coverage, backtrackGlyphCount + offsets,
                 // lookaheadGlyphCount + offsets, glyphCount + glyphs.
@@ -881,15 +1017,15 @@ impl Walk {
                 let at = 6 + backtrack * 2;
                 let lookahead = usize::from(be_u16(data, at).unwrap_or(0));
                 self.coverage_array(data, at + 2, lookahead)?;
-                Ok(1 + backtrack as u64 + lookahead as u64)
+                Ok(ranged(1 + backtrack as u64 + lookahead as u64, 2))
             }
-            Kind::Extension | Kind::Unknown => Ok(0),
+            Kind::Extension | Kind::Unknown => Ok(Cost::flat(0)),
         }
     }
 
     /// `ChainContext` format 3: backtrack, input and lookahead coverage
     /// arrays, then the sequence-lookup records.
-    fn chain_context3(&mut self, data: &[u8], nested: &mut Nested<'_, '_>) -> Checked<u64> {
+    fn chain_context3(&mut self, data: &[u8], nested: &mut Nested<'_, '_>) -> Checked<Cost> {
         let backtrack = usize::from(be_u16(data, 2).unwrap_or(0));
         self.coverage_array(data, 4, backtrack)?;
         let mut at = 4 + backtrack * 2;
@@ -903,7 +1039,11 @@ impl Walk {
         at += 2 + lookahead * 2;
         let records = usize::from(be_u16(data, at).unwrap_or(0));
         let applied = self.lookup_records(data, at + 2, records, nested)?;
-        Ok((1 + (backtrack + input + lookahead) as u64).saturating_add(applied))
+        Ok(Cost {
+            lin: (1 + (backtrack + input + lookahead) as u64).saturating_add(applied.lin),
+            span: applied.span.saturating_add(3),
+            growth: applied.growth,
+        })
     }
 
     /// `count` coverage offsets at `data[at..]` that the shaper unwraps
@@ -928,37 +1068,50 @@ impl Walk {
     }
 
     /// `count` sequence-lookup records (sequenceIndex u16,
-    /// lookupListIndex u16) at `data[at..]`: the summed weight of the
-    /// lookups they apply.
+    /// lookupListIndex u16) at `data[at..]`: the summed cost of the
+    /// lookups they apply. Each record applies its lookup at one position
+    /// of the matched sequence, so the growth factors multiply.
     fn lookup_records(
         &mut self,
         data: &[u8],
         at: usize,
         count: usize,
         nested: &mut Nested<'_, '_>,
-    ) -> Checked<u64> {
-        let mut applied = 0u64;
+    ) -> Checked<Cost> {
+        let mut applied = Cost::flat(0);
+        let mut sequence: Vec<u16> = Vec::new();
         for i in 0..count {
             self.step(1)?;
             let Some(index) = be_u16(data, at + i * 4 + 2) else {
                 break;
             };
+            sequence.push(index);
             // One operation of the shaper's own budget, plus the lookup.
             let weight = self.lookup_weight(nested.lookups, index, nested.depth + 1)?;
             if let Some(Memo::Done(_, below)) = nested.lookups.memo.get(usize::from(index)) {
                 *nested.nesting = (*nested.nesting).max(below.saturating_add(1));
             }
-            self.stats.nested_weight = self.stats.nested_weight.max(weight);
-            applied = applied.saturating_add(1).saturating_add(weight);
+            self.stats.nested_weight = self.stats.nested_weight.max(weight.lin);
+            applied.lin = applied.lin.saturating_add(1).saturating_add(weight.lin);
+            applied.span = applied.span.saturating_add(weight.span);
+            applied.growth = applied
+                .growth
+                .saturating_mul(weight.growth)
+                .min(GROWTH_LIMIT);
+        }
+        if !sequence.is_empty() {
+            nested.lookups.rules.push((nested.index, sequence));
         }
         Ok(applied)
     }
 
     /// Ligature substitution: the heaviest ligature set, each ligature
-    /// costing one attempt plus its (context-length limited) components.
-    fn ligature_sets(&mut self, data: &[u8]) -> Checked<u64> {
+    /// costing one attempt plus its (context-length limited) components,
+    /// and one range operation.
+    fn ligature_sets(&mut self, data: &[u8]) -> Checked<Cost> {
         let sets = usize::from(be_u16(data, 4).unwrap_or(0));
         let mut heaviest = 0u64;
+        let mut most = 0u64;
         for i in 0..sets {
             self.step(1)?;
             let Some(set) = at_offset16(data, 6 + i * 2) else {
@@ -975,22 +1128,30 @@ impl Walk {
                 weight += 1 + components.min(MAX_CONTEXT_LENGTH);
             }
             heaviest = heaviest.max(weight);
+            most = most.max(ligatures as u64);
         }
-        Ok(1 + heaviest)
+        Ok(Cost {
+            lin: 1 + heaviest,
+            span: most,
+            growth: 1,
+        })
     }
 
     /// `Context` / `ChainContext` formats 1 and 2: the heaviest rule set.
-    /// Every rule of the set may be compared against the buffer; only
-    /// the first one that matches applies its lookups.
+    /// Every rule of the set may be compared against the buffer (one
+    /// range operation per scan: one for a context rule, three for a
+    /// chained one); only the first rule that matches applies its
+    /// lookups.
     fn rule_sets(
         &mut self,
         data: &[u8],
         at: usize,
         chained: bool,
         nested: &mut Nested<'_, '_>,
-    ) -> Checked<u64> {
+    ) -> Checked<Cost> {
+        let scans = if chained { 3 } else { 1 };
         let sets = usize::from(be_u16(data, at).unwrap_or(0));
-        let mut heaviest = 0u64;
+        let mut heaviest = Cost::flat(0);
         for i in 0..sets {
             self.step(1)?;
             let Some(set) = at_offset16(data, at + 2 + i * 2) else {
@@ -998,7 +1159,7 @@ impl Walk {
             };
             let rules = usize::from(be_u16(set, 0).unwrap_or(0));
             let mut compared = 0u64;
-            let mut applied = 0u64;
+            let mut applied = Cost::flat(0);
             for j in 0..rules {
                 self.step(1)?;
                 let Some(rule) = at_offset16(set, 2 + j * 2) else {
@@ -1006,21 +1167,28 @@ impl Walk {
                 };
                 let (rule_compared, rule_applied) = self.rule(rule, chained, nested)?;
                 compared = compared.saturating_add(1 + rule_compared);
-                applied = applied.max(rule_applied);
+                applied.lin = applied.lin.max(rule_applied.lin);
+                applied.span = applied.span.max(rule_applied.span);
+                applied.growth = applied.growth.max(rule_applied.growth);
             }
-            heaviest = heaviest.max(compared.saturating_add(applied));
+            heaviest.lin = heaviest.lin.max(compared.saturating_add(applied.lin));
+            heaviest.span = heaviest
+                .span
+                .max((rules as u64 * scans).saturating_add(applied.span));
+            heaviest.growth = heaviest.growth.max(applied.growth);
         }
-        Ok(1 + heaviest)
+        heaviest.lin = heaviest.lin.saturating_add(1);
+        Ok(heaviest)
     }
 
     /// One (chained) sequence rule: the glyphs it may compare, and the
-    /// weight of the lookups its sequence-lookup records apply.
+    /// cost of the lookups its sequence-lookup records apply.
     fn rule(
         &mut self,
         rule: &[u8],
         chained: bool,
         nested: &mut Nested<'_, '_>,
-    ) -> Checked<(u64, u64)> {
+    ) -> Checked<(u64, Cost)> {
         if chained {
             // backtrackGlyphCount + glyphs, inputGlyphCount + glyphs
             // (count - 1), lookaheadGlyphCount + glyphs, then the
@@ -1251,10 +1419,17 @@ impl Walk {
                 (usize::from(length), coverage, format, 6)
             };
             self.stats.aat_subtables += 3;
+            // Three passes per subtable; pair kerning scans forward over
+            // skipped glyphs and flags the range (`kerning.rs:123`), the
+            // state machine flags back to its mark (`kerning.rs:196`).
+            self.model.aat.lin += 3;
+            self.model.aat.span += 1;
+            self.model.aat.state_machines |= aat && format == 1;
             // Cross-stream: bit 2 of the OpenType coverage, bit 6 of the
             // AAT one.
             if coverage & if aat { 0x40 } else { 0x04 } != 0 {
                 self.stats.attachment_chains = true;
+                self.model.aat.cursive = true;
             }
             // AAT format 1 is a state table: stateSize (the class
             // count) u16 comes first and must not be zero.
@@ -1279,8 +1454,14 @@ impl Walk {
                 break;
             };
             self.stats.aat_subtables += 3;
+            // As for `kern` (`aat_layout_kerx_table.rs:158/197/253/270`);
+            // formats 1 and 4 are state machines.
+            self.model.aat.lin += 3;
+            self.model.aat.span += 1;
+            self.model.aat.state_machines |= matches!(table.get(at + 7), Some(1 | 4));
             if coverage & 0x40 != 0 {
                 self.stats.attachment_chains = true;
+                self.model.aat.cursive = true;
             }
             if length < 12 {
                 break;
@@ -1307,6 +1488,7 @@ impl Walk {
             // on each shaping call.
             let features = features.min(table.len() / 12);
             self.stats.plan_work = self.stats.plan_work.saturating_add(features as u64);
+            self.model.aat.per_call = self.model.aat.per_call.saturating_add(features as u64);
             let end = chain.saturating_add(length).min(table.len());
             let mut at = chain + 16 + features * 12;
             while at < end {
@@ -1317,6 +1499,15 @@ impl Walk {
                 self.stats.aat_subtables += 1;
                 if kind == 5 {
                     return Err(LayoutRefusal::MorxInsertion);
+                }
+                // One pass per subtable. Rearrangement, contextual and
+                // ligature subtables are state machines that merge or
+                // flag the span back to a marked glyph
+                // (`aat_layout_morx_table.rs:479/480/579/865`).
+                self.model.aat.lin += 1;
+                if matches!(kind, 0..=2) {
+                    self.model.aat.span += 1;
+                    self.model.aat.state_machines = true;
                 }
                 if length < 12 {
                     break;
@@ -1329,5 +1520,1517 @@ impl Walk {
             chain = chain.saturating_add(length);
         }
         Ok(())
+    }
+}
+
+// =============================================================================
+// Per-plan cost
+// =============================================================================
+
+/// What the per-plan cost model keeps of one `GSUB` / `GPOS` table: the
+/// cost of every lookup, and where the lists a plan is selected from
+/// start (offsets into the table).
+#[derive(Debug, Clone, Default)]
+struct TableModel {
+    lookups: Vec<LookupModel>,
+    /// The subtables that cost more than a coverage search.
+    heavy: Vec<HeavySubtable>,
+    /// The `GSUB` subtables that replace glyphs — lookup, kind, offset
+    /// in the table — sorted by lookup.
+    substitutions: Vec<(u16, Kind, usize)>,
+    /// The contextual rules that can grow the buffer: the lookup a rule
+    /// belongs to and the lookups it applies, in order. Sorted, no
+    /// repeats.
+    rules: Vec<(u16, Vec<u16>)>,
+    scripts: usize,
+    features: usize,
+    /// Offset of the `FeatureVariations` table, if the table has one.
+    variations: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LookupModel {
+    /// One digest test plus one coverage search per subtable.
+    light: u64,
+    /// The lookup, or a lookup its rules apply, has a Multiple
+    /// substitution.
+    expands: bool,
+    attach: bool,
+    cursive: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeavySubtable {
+    lookup: u16,
+    /// Offset of the primary coverage table in the layout table.
+    coverage: usize,
+    /// Cost beyond the coverage search.
+    lin: u64,
+    span: u64,
+}
+
+impl TableModel {
+    fn new(table: &[u8], lookups: &Lookups<'_>) -> Self {
+        // Every slice the walk hands out is a suffix of the table.
+        let offset_of = |slice: &[u8]| table.len().saturating_sub(slice.len());
+        let header = |at: usize| be_u16(table, at).map_or(0, usize::from);
+        let mut substitutions: Vec<_> = lookups
+            .substitutions
+            .iter()
+            .map(|&(lookup, kind, data)| (lookup, kind, offset_of(data)))
+            .collect();
+        substitutions.sort_by_key(|&(lookup, _, _)| lookup);
+        let mut models: Vec<LookupModel> = lookups
+            .subtable_counts
+            .iter()
+            .zip(&lookups.attach)
+            .map(|(&subtables, &(attach, cursive))| LookupModel {
+                light: 1 + u64::from(subtables),
+                expands: false,
+                attach,
+                cursive,
+            })
+            .collect();
+        for &(lookup, kind, _) in &substitutions {
+            if kind == Kind::Multiple
+                && let Some(model) = models.get_mut(usize::from(lookup))
+            {
+                model.expands = true;
+            }
+        }
+        // Lookups nest at most `MAX_LAYOUT_NESTING` deep: that many
+        // rounds carry the flag up every chain.
+        let expands = |models: &[LookupModel], lookup: &u16| {
+            models.get(usize::from(*lookup)).is_some_and(|m| m.expands)
+        };
+        for _ in 0..=MAX_LAYOUT_NESTING {
+            for (parent, applied) in &lookups.rules {
+                if applied.iter().any(|lookup| expands(&models, lookup))
+                    && let Some(model) = models.get_mut(usize::from(*parent))
+                {
+                    model.expands = true;
+                }
+            }
+        }
+        let mut rules: Vec<(u16, Vec<u16>)> = lookups
+            .rules
+            .iter()
+            .filter(|(_, applied)| applied.iter().any(|lookup| expands(&models, lookup)))
+            .cloned()
+            .collect();
+        rules.sort_unstable();
+        rules.dedup();
+        Self {
+            lookups: models,
+            heavy: lookups
+                .heavy
+                .iter()
+                .map(|&(lookup, coverage, cost)| HeavySubtable {
+                    lookup,
+                    coverage: offset_of(coverage),
+                    lin: cost.lin.saturating_sub(1),
+                    span: cost.span,
+                })
+                .collect(),
+            substitutions,
+            rules,
+            scripts: header(4),
+            features: header(6),
+            variations: be_u16(table, 2)
+                .filter(|&minor| minor >= 1)
+                .and_then(|_| be_u32(table, 10))
+                .filter(|&offset| offset != 0),
+        }
+    }
+}
+
+/// The Apple tables' share of the cost model.
+#[derive(Debug, Clone, Copy, Default)]
+struct AatModel {
+    /// Passes over the buffer.
+    lin: u64,
+    /// Passes that flag or merge a span of the buffer per glyph.
+    span: u64,
+    /// Work repeated on every shaping call (`morx` feature flags).
+    per_call: u64,
+    /// The font has state-machine subtables, which may spend the
+    /// shaper's whole operation budget.
+    state_machines: bool,
+    /// Cross-stream kerning chains glyph attachments.
+    cursive: bool,
+}
+
+/// What the per-plan cost model needs of a font's shaping tables;
+/// produced by the font-wide analysis.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LayoutModel {
+    gsub: Option<TableModel>,
+    gpos: Option<TableModel>,
+    aat: AatModel,
+}
+
+/// Every feature tag `rustybuzz` 0.18 can ask a `GSUB` / `GPOS` table for
+/// when it is given no user features, sorted: the tags its shapers
+/// enable (`ot_shape.rs`, `ot_shaper_*.rs`). A feature with any other tag
+/// is only ever applied as the *required* feature of a language system.
+/// The test `requested_feature_tags_cover_what_the_shaper_applies` checks
+/// the list against the shaper itself.
+const REQUESTED_FEATURE_TAGS: [&[u8; 4]; 59] = [
+    b"BUZZ", b"Buzz", b"HARF", b"Harf", b"aalt", b"abvf", b"abvm", b"abvs", b"akhn", b"blwf",
+    b"blwm", b"blws", b"calt", b"ccmp", b"cfar", b"cjct", b"clig", b"curs", b"dist", b"dnom",
+    b"fin2", b"fin3", b"fina", b"frac", b"half", b"haln", b"init", b"isol", b"kern", b"liga",
+    b"ljmo", b"locl", b"ltra", b"ltrm", b"mark", b"med2", b"medi", b"mkmk", b"mset", b"nukt",
+    b"numr", b"pref", b"pres", b"pstf", b"psts", b"rand", b"rclt", b"rkrf", b"rlig", b"rphf",
+    b"rtla", b"rtlm", b"rvrn", b"stch", b"tjmo", b"trak", b"vatu", b"vert", b"vjmo",
+];
+
+/// Range operations per buffer glyph the shaper performs itself, whatever
+/// the font: the normaliser merges clusters back to the last starter
+/// (`ot_shape_normalize.rs:459`), the complex shapers flag and merge
+/// syllables and move glyphs within them (`ot_shaper_indic.rs`,
+/// `ot_shaper_use.rs`, `ot_shaper_khmer.rs`, `ot_shaper_myanmar.rs`,
+/// `ot_shaper_arabic.rs`, `ot_shaper_hangul.rs`, `ot_shaper_thai.rs`,
+/// `ot_shape.rs:564-712`), fallback positioning flags each cluster
+/// (`ot_shape_fallback.rs:256`).
+const SHAPER_SPANS: u64 = 16;
+
+/// Glyphs a range operation runs over in the time of one application
+/// attempt: setting a flag or comparing a cluster per glyph against a
+/// coverage search and a substitution. Measured on fonts built for the
+/// purpose, with 16 384 glyphs in one buffer: 512 mark-attachment
+/// lookups flagging back to one base took 27 s and 256 `morx` contextual
+/// subtables 13.5 s — 0.2 to 0.4 ns per glyph a range covers — against 3
+/// to 7 ns per application attempt.
+const SPAN_GLYPHS_PER_UNIT: u64 = 8;
+
+/// Application attempts' worth of work per buffer glyph the shaper spends
+/// whatever the font (mapping, normalising, positioning).
+const SHAPER_WORK: u64 = 64;
+
+/// Operations per input character `rustybuzz` lets its state machines
+/// and nested lookups spend (`hb_buffer_t::MAX_OPS_FACTOR`), and the
+/// floor of that budget (`MAX_OPS_MIN`).
+const MAX_OPS_FACTOR: u64 = 1024;
+const MAX_OPS_MIN: u64 = 16384;
+
+/// Largest number of glyphs one glyph may become under a plan.
+///
+/// See [`ShapeCost::growth`]; a plan whose substitutions can make more of
+/// one glyph (they feed each other without end, or nearly) is not
+/// shaped. Corpus maximum: 71 (Noto Nastaliq Urdu Bold; 22 for the next
+/// font).
+pub const MAX_PLAN_GROWTH: u64 = 255;
+
+/// Largest number of glyphs one shaping call may produce.
+///
+/// The text handed to the shaper is cut into chunks whose worst-case
+/// glyph count stays within this, which keeps the shaper's 16-bit
+/// attachment offsets (`ot_layout_gpos_table.rs:262`,
+/// `cursive_pos.rs:139`) exact and its sorts and merges over a syllable
+/// or a run of marks short.
+pub const MAX_CHUNK_GLYPHS: u64 = 4096;
+
+/// Largest number of glyphs of one shaping call for a plan that chains
+/// glyph attachments (`GPOS` cursive attachment, cross-stream kerning).
+///
+/// `rustybuzz` resolves a chain by recursion, one small stack frame per
+/// attached glyph, without a depth limit; this keeps the recursion to a
+/// depth any thread's stack holds (measured in an optimised build: a
+/// chain of 1024 glyphs is resolved on a 16 KiB stack, one of 16 384 on
+/// the 2 MiB of a spawned thread).
+pub const MAX_CURSIVE_CHUNK_GLYPHS: u64 = 1024;
+
+/// Largest number of glyphs of one shaping call in a script the Indic
+/// shaper handles.
+///
+/// The shaper numbers the glyphs of a syllable in eight
+/// bits (`ot_shaper_indic.rs:1152`, an unchecked conversion) — no chunk,
+/// so no syllable, may have more.
+pub const MAX_INDIC_CHUNK_GLYPHS: u64 = 255;
+
+/// Largest worst-case cost of shaping, per input unit of text (see
+/// [`ShapeCost::glyph_work`]; a unit is a character, or one glyph of
+/// what the shaper's normaliser may decompose it into).
+///
+/// A chunk is handed to the shaper only if its modelled worst case stays
+/// within this per unit; a plan whose single glyph already costs more is
+/// not shaped. The smallest power of two with headroom over every plan
+/// of the corpus: the heaviest, Noto Nastaliq Urdu Bold, needs 238 388
+/// units per unit of an ordinary sentence (9775 per glyph, joining
+/// letters that its contextual lookups can — as far as the tables say —
+/// turn into ten glyphs each), 2.2 times less than the cap; the next
+/// heaviest plans need 32 531 (Scheherazade) and 16 577 (Leelawadee UI).
+/// What bounds the *time* of a call is not this cap but the budget
+/// ([`MAX_TEXT_SHAPE_WORK`]).
+pub const MAX_SHAPE_UNIT_WORK: u64 = 1 << 19;
+
+/// Largest worst-case cost of a shaping call that does not depend on
+/// the text ([`ShapeCost::call_work`]).
+///
+/// That is the floor of the shaper's operation budget, plus the feature
+/// flags of `morx` chains. No font of the corpus has state-machine
+/// tables (its maximum is 0).
+pub const MAX_SHAPE_CALL_WORK: u64 = 1 << 15;
+
+/// Most shaping work a budget made [for a text](crate::ShapeBudget::for_text)
+/// allows, however long the text.
+///
+/// The budget is linear in the text up to this many units and no more:
+/// a font and a text that realise the model exactly then hold one call
+/// for about two seconds. Calibrated on fonts built for each term, 16 384
+/// characters each: 16 000 lookups applying at every glyph cost 2.7 ns
+/// per charged unit (the slowest), 512 mark-attachment lookups over
+/// unbroken marks 0.2 ns, 256 `morx` contextual subtables 1.7 ns — so
+/// the ceiling stands for 2.2 s. Past it, text is laid out without
+/// shaping. How much text that is depends on the font: about 1.4 million
+/// characters of a typical Latin text font (Arial, Tahoma, Segoe UI;
+/// 0.8 million for Calibri), 137 000 for the heaviest Latin plan of the
+/// corpus (Noto Sans, 5900 units per character), 4000 to 6000 for Noto
+/// Nastaliq Urdu (140 000 to 200 000 units per character). Not applied
+/// to a [trusted](crate::Typeface::set_trusted) typeface.
+pub const MAX_TEXT_SHAPE_WORK: u64 = 3 << 28;
+
+/// Glyphs a text may become and still be shaped in one call whenever the
+/// plan affords it (short texts and single words are never cut for the
+/// sake of the budget).
+pub const MAX_WHOLE_TEXT_GLYPHS: u64 = 256;
+
+/// Largest number of steps the growth analysis of one plan may take
+/// (one per substitution it reads). Corpus maximum: 2.73 million.
+pub const MAX_PLAN_GROWTH_WORK: u64 = 1 << 23;
+
+/// Why a shaping plan is refused although the font is shapeable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRefusal {
+    /// The font's shaping tables are refused as a whole.
+    Font(LayoutRefusal),
+    /// The plan's lookups can grow the buffer by more than
+    /// [`MAX_PLAN_GROWTH`].
+    Growth,
+    /// Even a chunk of one unit that stays one glyph costs more than
+    /// [`MAX_SHAPE_UNIT_WORK`].
+    UnitWork,
+    /// A call costs more than [`MAX_SHAPE_CALL_WORK`] whatever the text.
+    CallWork,
+    /// Selecting the plan's lookups took more than
+    /// [`MAX_LAYOUT_WALK_WORK`] steps, or analysing how far they can
+    /// grow the buffer more than [`MAX_PLAN_GROWTH_WORK`].
+    WalkBudget,
+}
+
+/// The worst-case cost of shaping with one plan: the lookups `rustybuzz`
+/// selects for one script (and language) of one font.
+///
+/// See the [module documentation](self) for the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent properties of a plan, each read on its own"
+)]
+pub struct ShapeCost {
+    /// Application attempts and comparisons per buffer glyph.
+    pub lin: u64,
+    /// Range operations per buffer glyph, each of which may touch every
+    /// glyph of the buffer.
+    pub span: u64,
+    /// Largest number of buffer glyphs per input unit.
+    pub growth: u64,
+    /// Work repeated on every call, whatever the text.
+    pub per_call: u64,
+    /// The plan attaches glyphs to each other.
+    pub attachments: bool,
+    /// The plan chains attachments (see [`MAX_CURSIVE_CHUNK_GLYPHS`]).
+    pub cursive: bool,
+    /// The plan runs state machines, which may spend the shaper's whole
+    /// operation budget.
+    pub state_machines: bool,
+    /// The script is one the Indic shaper handles (see
+    /// [`MAX_INDIC_CHUNK_GLYPHS`]).
+    pub indic: bool,
+    refusal: Option<PlanRefusal>,
+}
+
+impl ShapeCost {
+    /// The cost of a plan that cannot be shaped.
+    const fn refused(refusal: PlanRefusal) -> Self {
+        Self {
+            lin: 0,
+            span: 0,
+            growth: 1,
+            per_call: 0,
+            attachments: false,
+            cursive: false,
+            state_machines: false,
+            indic: false,
+            refusal: Some(refusal),
+        }
+    }
+
+    /// Why the plan is not shaped, if it is not.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<PlanRefusal> {
+        self.refusal
+    }
+
+    /// Add what mapping a character to its glyph costs the shaper to the
+    /// per-glyph cost: `groups` `cmap` format 13 groups compared one by
+    /// one, `ranges` default-variation ranges scanned (a range operation
+    /// each).
+    pub(crate) const fn with_mapping_work(mut self, groups: u64, ranges: u64) -> Self {
+        if self.refusal.is_none() {
+            self.lin = self
+                .lin
+                .saturating_add(groups)
+                .saturating_add(ranges / SPAN_GLYPHS_PER_UNIT);
+            if !self.affords(1, 1) {
+                self.refusal = Some(PlanRefusal::UnitWork);
+            }
+        }
+        self
+    }
+
+    /// Worst-case cost of a shaping call whatever the text: the work
+    /// repeated per call, and the floor of the shaper's operation budget
+    /// when the plan runs state machines. At most
+    /// [`MAX_SHAPE_CALL_WORK`] for a plan that is shaped.
+    #[must_use]
+    pub const fn call_work(&self) -> u64 {
+        if self.refusal.is_some() {
+            return u64::MAX;
+        }
+        self.per_call
+            .saturating_add(if self.state_machines { MAX_OPS_MIN } else { 0 })
+    }
+
+    /// Largest number of glyphs one shaping call may produce with this
+    /// plan: [`MAX_INDIC_CHUNK_GLYPHS`] in a script of the Indic shaper,
+    /// [`MAX_CURSIVE_CHUNK_GLYPHS`] for a plan that chains attachments,
+    /// else [`MAX_CHUNK_GLYPHS`].
+    #[must_use]
+    pub const fn glyph_limit(&self) -> u64 {
+        if self.indic {
+            MAX_INDIC_CHUNK_GLYPHS
+        } else if self.cursive {
+            MAX_CURSIVE_CHUNK_GLYPHS
+        } else {
+            MAX_CHUNK_GLYPHS
+        }
+    }
+
+    /// Worst-case cost of what a shaping call does with a chunk of
+    /// `units` input units that can become `glyphs` glyphs.
+    ///
+    /// `glyphs * lin` plus `glyphs * glyphs * span / 8` (a range
+    /// operation is cheap per glyph), plus the shaper's operation budget
+    /// for the chunk when the plan runs state machines.
+    #[must_use]
+    pub const fn glyph_work(&self, units: u64, glyphs: u64) -> u64 {
+        if self.refusal.is_some() {
+            return u64::MAX;
+        }
+        let ops = if self.state_machines {
+            units.saturating_mul(MAX_OPS_FACTOR)
+        } else {
+            0
+        };
+        glyphs
+            .saturating_mul(self.lin)
+            .saturating_add(
+                glyphs.saturating_mul(glyphs).saturating_mul(self.span) / SPAN_GLYPHS_PER_UNIT,
+            )
+            .saturating_add(ops)
+    }
+
+    /// [`Self::glyph_work`] for a chunk every unit of which grows as far
+    /// as any glyph of the font can: `glyphs = units * growth`.
+    #[must_use]
+    pub const fn text_work(&self, units: u64) -> u64 {
+        self.glyph_work(units, units.saturating_mul(self.growth))
+    }
+
+    /// The size, in glyphs, [`crate::Shaper`] aims at for the chunks of
+    /// a long text: where the range operations of a chunk cost about as
+    /// much as its per-glyph work (`8 * lin / span`, at least 64 and at
+    /// most [`Self::glyph_limit`]). A larger chunk costs more per
+    /// character in the worst case, which a budget pays for.
+    #[must_use]
+    pub const fn chunk_target(&self) -> u64 {
+        let balanced = SPAN_GLYPHS_PER_UNIT.saturating_mul(self.lin)
+            / if self.span == 0 { 1 } else { self.span };
+        let target = if balanced < 64 { 64 } else { balanced };
+        if target > self.glyph_limit() {
+            self.glyph_limit()
+        } else {
+            target
+        }
+    }
+
+    /// Whether a chunk of `units` input units that can become `glyphs`
+    /// glyphs may be handed to the shaper: it is within
+    /// [`Self::glyph_limit`] and its [`Self::glyph_work`] within
+    /// [`MAX_SHAPE_UNIT_WORK`] per unit.
+    #[must_use]
+    pub const fn affords(&self, units: u64, glyphs: u64) -> bool {
+        self.refusal.is_none()
+            && glyphs <= self.glyph_limit()
+            && self.glyph_work(units, glyphs) <= units.saturating_mul(MAX_SHAPE_UNIT_WORK)
+    }
+
+    /// Worst-case cost, in application attempts, of one shaping call on
+    /// such a chunk: [`Self::call_work`] plus [`Self::glyph_work`].
+    #[must_use]
+    pub const fn chunk_work(&self, units: u64, glyphs: u64) -> u64 {
+        self.call_work()
+            .saturating_add(self.glyph_work(units, glyphs))
+    }
+
+    /// Largest chunk, in input units, that may be handed to the shaper
+    /// whatever its characters are (every one growing as far as any
+    /// glyph of the font can). 0 when only text of glyphs that grow less
+    /// can be shaped, and for a refused plan.
+    #[must_use]
+    pub fn max_chunk_units(&self) -> u64 {
+        if self.refusal.is_some() {
+            return 0;
+        }
+        let growth = self.growth.max(1);
+        let within = |units: u64| units == 0 || self.affords(units, units.saturating_mul(growth));
+        let mut units = self.glyph_limit() / growth;
+        // The cost per unit grows with the chunk: bisect for the largest
+        // chunk within the allowance.
+        if !within(units) {
+            let (mut lo, mut hi) = (0u64, units);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if within(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            units = lo;
+        }
+        units
+    }
+}
+
+/// Which language systems a plan may be selected from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PlanKey {
+    /// The ISO 15924 tag of the shaper's script, if it has one.
+    pub script: Option<[u8; 4]>,
+    /// A language is set: any script and language system may be chosen.
+    pub any_language: bool,
+}
+
+/// The OpenType script tags `rustybuzz` looks for, in order, for a script
+/// with ISO 15924 tag `iso` (`tag.rs`, `all_tags_from_script`).
+fn script_tags(iso: [u8; 4]) -> Vec<[u8; 4]> {
+    let mut tags = Vec::with_capacity(3);
+    let new_tag: Option<&[u8; 4]> = match &iso {
+        b"Beng" => Some(b"bng2"),
+        b"Deva" => Some(b"dev2"),
+        b"Gujr" => Some(b"gjr2"),
+        b"Guru" => Some(b"gur2"),
+        b"Knda" => Some(b"knd2"),
+        b"Mlym" => Some(b"mlm2"),
+        b"Orya" => Some(b"ory2"),
+        b"Taml" => Some(b"tml2"),
+        b"Telu" => Some(b"tel2"),
+        b"Mymr" => Some(b"mym2"),
+        _ => None,
+    };
+    if let Some(&tag) = new_tag {
+        if &tag != b"mym2" {
+            tags.push([tag[0], tag[1], tag[2], b'3']);
+        }
+        tags.push(tag);
+    }
+    tags.push(match &iso {
+        b"Hira" => *b"kana",
+        b"Laoo" => *b"lao ",
+        b"Yiii" => *b"yi  ",
+        b"Nkoo" => *b"nko ",
+        b"Vaii" => *b"vai ",
+        _ => [iso[0] | 0x20, iso[1], iso[2], iso[3]],
+    });
+    tags
+}
+
+/// `LazyArray16::binary_search_by` over `count` six-byte `{ tag, offset }`
+/// records at `data[at..]`, exactly as `ttf-parser` runs it (the records
+/// of a hostile font need not be sorted): the index of the record it
+/// finds for `tag`.
+fn find_record(data: &[u8], at: usize, count: usize, tag: [u8; 4]) -> Option<usize> {
+    let tag_at = |index: usize| data.get(at + index * 6..at + index * 6 + 4);
+    let mut size = count;
+    if size == 0 {
+        return None;
+    }
+    let mut base = 0usize;
+    while size > 1 {
+        let half = size / 2;
+        let mid = base + half;
+        if tag_at(mid)? <= tag.as_slice() {
+            base = mid;
+        }
+        size -= half;
+    }
+    (tag_at(base)? == tag.as_slice()).then_some(base)
+}
+
+/// One plan's selection from one table.
+#[derive(Default)]
+struct TableCost {
+    light: u64,
+    heavy_lin: u64,
+    span: u64,
+    growth: u64,
+    /// Per glyph id, how many glyphs it can become (see
+    /// [`TableModel::growth`]); `None` when no glyph grows.
+    sizes: Option<Vec<u8>>,
+    attach: bool,
+    cursive: bool,
+}
+
+/// Steps spent selecting a plan.
+struct PlanWalk {
+    /// Steps selecting the lookups.
+    selection: u64,
+    /// Steps of the growth analysis.
+    growth: u64,
+}
+
+impl PlanWalk {
+    const fn step(&mut self, n: u64) -> Result<(), PlanRefusal> {
+        self.selection = self.selection.saturating_add(n);
+        if self.selection > MAX_LAYOUT_WALK_WORK {
+            Err(PlanRefusal::WalkBudget)
+        } else {
+            Ok(())
+        }
+    }
+
+    const fn grow(&mut self, n: u64) -> Result<(), PlanRefusal> {
+        self.growth = self.growth.saturating_add(n);
+        if self.growth > MAX_PLAN_GROWTH_WORK {
+            Err(PlanRefusal::WalkBudget)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl TableModel {
+    /// The language systems a plan for `key` may use: `rustybuzz`'s
+    /// `select_script` and `select_script_language`, or every language
+    /// system of the table when a language is set (the language decides
+    /// through tables this module does not mirror).
+    fn language_systems<'t>(
+        &self,
+        table: &'t [u8],
+        key: PlanKey,
+        walk: &mut PlanWalk,
+    ) -> Result<Vec<&'t [u8]>, PlanRefusal> {
+        let Some(list) = tail(table, self.scripts) else {
+            return Ok(Vec::new());
+        };
+        let count = usize::from(be_u16(list, 0).unwrap_or(0));
+        let script_at = |index: usize| {
+            be_u16(list, 2 + index * 6 + 4).and_then(|offset| tail(list, usize::from(offset)))
+        };
+        // Script: defaultLangSys Offset16, langSysCount u16, records.
+        let default_of = |script: &'t [u8]| at_offset16(script, 0);
+        let language_at = |script: &'t [u8], index: usize| {
+            be_u16(script, 4 + index * 6 + 4).and_then(|offset| tail(script, usize::from(offset)))
+        };
+        let mut systems = Vec::new();
+        if key.any_language {
+            for index in 0..count {
+                walk.step(1)?;
+                let Some(script) = script_at(index) else {
+                    continue;
+                };
+                systems.extend(default_of(script));
+                for language in 0..usize::from(be_u16(script, 2).unwrap_or(0)) {
+                    walk.step(1)?;
+                    systems.extend(language_at(script, language));
+                }
+            }
+            return Ok(systems);
+        }
+        let mut candidates = key.script.map(script_tags).unwrap_or_default();
+        candidates.extend([*b"DFLT", *b"dflt", *b"latn"]);
+        let Some(script) = candidates
+            .into_iter()
+            .find_map(|tag| find_record(list, 2, count, tag))
+            .and_then(script_at)
+        else {
+            return Ok(systems);
+        };
+        // No language tags: the language system tagged `dflt`, if the
+        // script lists one, else its default language system.
+        let languages = usize::from(be_u16(script, 2).unwrap_or(0));
+        let system = find_record(script, 4, languages, *b"dflt")
+            .map_or_else(|| default_of(script), |index| language_at(script, index));
+        systems.extend(system);
+        Ok(systems)
+    }
+
+    /// The alternate feature tables the `FeatureVariations` table can
+    /// substitute, by feature index.
+    ///
+    /// The shaper uses the substitutions of one record — the first whose
+    /// conditions hold at the default instance — and falls back to the
+    /// feature itself where that record has nothing usable. Rather than
+    /// mirror that choice, a plan is charged for the feature *and* every
+    /// alternate any record has for it.
+    fn alternates<'t>(
+        &self,
+        table: &'t [u8],
+        walk: &mut PlanWalk,
+    ) -> Result<Vec<(u16, &'t [u8])>, PlanRefusal> {
+        let mut alternates = Vec::new();
+        let Some(data) = self.variations.and_then(|offset| tail(table, offset)) else {
+            return Ok(alternates);
+        };
+        // majorVersion u16, minorVersion u16, recordCount u32, then
+        // { conditionSet Offset32, featureTableSubstitution Offset32 }.
+        let records = be_u32(data, 4).unwrap_or(0);
+        for i in 0..records {
+            walk.step(1)?;
+            let Some(offset) = i
+                .checked_mul(8)
+                .and_then(|at| be_u32(data, at.checked_add(12)?))
+            else {
+                break;
+            };
+            let Some(substitution) = tail(data, offset) else {
+                continue;
+            };
+            // version u32, substitutionCount u16, then
+            // { featureIndex u16, alternateFeature Offset32 }.
+            for j in 0..usize::from(be_u16(substitution, 4).unwrap_or(0)) {
+                walk.step(1)?;
+                let Some(index) = be_u16(substitution, 6 + j * 6) else {
+                    break;
+                };
+                if let Some(feature) =
+                    be_u32(substitution, 8 + j * 6).and_then(|offset| tail(substitution, offset))
+                {
+                    alternates.push((index, feature));
+                }
+            }
+        }
+        alternates.sort_by_key(|&(index, _)| index);
+        Ok(alternates)
+    }
+
+    /// The cost of the lookups a plan for `key` applies from this table.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass mirroring the shaper's plan compilation step by step"
+    )]
+    fn plan_cost(
+        &self,
+        table: &[u8],
+        key: PlanKey,
+        morx: bool,
+        walk: &mut PlanWalk,
+    ) -> Result<TableCost, PlanRefusal> {
+        const GLYPH_IDS: usize = 1 << 16;
+        let mut cost = TableCost {
+            growth: 1,
+            ..TableCost::default()
+        };
+        let Some(features) = tail(table, self.features) else {
+            return Ok(cost);
+        };
+        let feature_count = usize::from(be_u16(features, 0).unwrap_or(0));
+        let feature_tag = |index: usize| features.get(2 + index * 6..2 + index * 6 + 4);
+        let feature_table = |index: usize| {
+            be_u16(features, 2 + index * 6 + 4)
+                .and_then(|offset| tail(features, usize::from(offset)))
+        };
+        let alternates = self.alternates(table, walk)?;
+
+        // References to each lookup: the most any one candidate language
+        // system has.
+        let mut most = vec![0u32; self.lookups.len()];
+        let mut current = vec![0u32; self.lookups.len()];
+        let mut touched: Vec<u16> = Vec::new();
+        for system in self.language_systems(table, key, walk)? {
+            // LangSys: lookupOrder u16, requiredFeatureIndex u16,
+            // featureIndexCount u16, feature indices.
+            let listed = usize::from(be_u16(system, 4).unwrap_or(0));
+            let mut selected: Vec<PlanFeature> = Vec::new();
+            // The required feature first (applied whatever its tag), then
+            // the first listed feature of every tag a plan asks for
+            // (`find_language_feature`).
+            for i in 0..=listed {
+                walk.step(1)?;
+                let Some(index) = be_u16(system, if i == 0 { 2 } else { 4 + i * 2 }) else {
+                    break;
+                };
+                let index = usize::from(index);
+                if index >= feature_count {
+                    continue;
+                }
+                let Some(tag) = feature_tag(index).and_then(|tag| tag.first_chunk::<4>()) else {
+                    continue;
+                };
+                if i > 0 {
+                    let requested = REQUESTED_FEATURE_TAGS.binary_search(&tag).is_ok();
+                    if !requested
+                        || selected
+                            .iter()
+                            .any(|feature| !feature.required && feature.tag == *tag)
+                    {
+                        continue;
+                    }
+                }
+                // The feature, and whatever a variation record may put
+                // in its place.
+                let first =
+                    alternates.partition_point(|&(alternate, _)| usize::from(alternate) < index);
+                let candidates = feature_table(index).into_iter().chain(
+                    alternates[first..]
+                        .iter()
+                        .take_while(|&&(alternate, _)| usize::from(alternate) == index)
+                        .map(|&(_, feature)| feature),
+                );
+                let mut lookups = Vec::new();
+                for feature in candidates {
+                    // Feature: featureParams u16, lookupIndexCount u16,
+                    // indices.
+                    for j in 0..usize::from(be_u16(feature, 2).unwrap_or(0)) {
+                        walk.step(1)?;
+                        let Some(lookup) = be_u16(feature, 4 + j * 2) else {
+                            break;
+                        };
+                        if usize::from(lookup) < self.lookups.len() {
+                            lookups.push(lookup);
+                        }
+                    }
+                }
+                selected.push(PlanFeature {
+                    tag: *tag,
+                    required: i == 0,
+                    lookups,
+                });
+            }
+            let mut light = 0u64;
+            for &lookup in selected.iter().flat_map(|feature| &feature.lookups) {
+                let model = &self.lookups[usize::from(lookup)];
+                light = light.saturating_add(model.light);
+                cost.attach |= model.attach;
+                cost.cursive |= model.cursive;
+                let count = &mut current[usize::from(lookup)];
+                if *count == 0 {
+                    touched.push(lookup);
+                }
+                *count = count.saturating_add(1);
+            }
+            cost.light = cost.light.max(light);
+            for lookup in std::mem::take(&mut touched) {
+                let slot = usize::from(lookup);
+                most[slot] = most[slot].max(current[slot]);
+                current[slot] = 0;
+            }
+            self.growth(table, &selected, key, morx, walk, &mut cost)?;
+        }
+
+        // The heaviest glyph: what the heavy subtables covering it cost,
+        // each as often as its lookup is referenced.
+        let mut sums: Vec<[u128; 4]> = Vec::new();
+        let mut touched = (usize::MAX, 0usize);
+        for heavy in &self.heavy {
+            let refs = u128::from(most.get(usize::from(heavy.lookup)).copied().unwrap_or(0));
+            let Some(coverage) = tail(table, heavy.coverage).filter(|_| refs > 0) else {
+                continue;
+            };
+            if sums.is_empty() {
+                sums = vec![[0; 4]; GLYPH_IDS + 1];
+            }
+            let (lin, span) = (u128::from(heavy.lin) * refs, u128::from(heavy.span) * refs);
+            let mut cover = |first: u16, last: u16| {
+                if first <= last {
+                    let (first, end) = (usize::from(first), usize::from(last) + 1);
+                    sums[first][0] += lin;
+                    sums[first][1] += span;
+                    sums[end][2] += lin;
+                    sums[end][3] += span;
+                    touched = (touched.0.min(first), touched.1.max(end));
+                }
+            };
+            let count = usize::from(be_u16(coverage, 2).unwrap_or(0));
+            let ranges = be_u16(coverage, 0) == Some(2);
+            for i in 0..count {
+                walk.step(1)?;
+                if ranges {
+                    if let (Some(first), Some(last)) =
+                        (be_u16(coverage, 4 + i * 6), be_u16(coverage, 4 + i * 6 + 2))
+                    {
+                        cover(first, last);
+                    }
+                } else if let Some(glyph) = be_u16(coverage, 4 + i * 2) {
+                    cover(glyph, glyph);
+                }
+            }
+        }
+        if touched.0 <= touched.1 {
+            let (mut lin, mut span) = (0u128, 0u128);
+            for sums in &sums[touched.0..=touched.1] {
+                lin = lin + sums[0] - sums[2];
+                span = span + sums[1] - sums[3];
+                cost.heavy_lin = cost.heavy_lin.max(u64::try_from(lin).unwrap_or(u64::MAX));
+                cost.span = cost.span.max(u64::try_from(span).unwrap_or(u64::MAX));
+            }
+        }
+        Ok(cost)
+    }
+}
+
+/// One feature a language system contributes to a plan.
+struct PlanFeature {
+    tag: [u8; 4],
+    /// It is the required feature of the language system.
+    required: bool,
+    /// The lookups of the feature table, and of every alternate a
+    /// feature-variation record may put in its place.
+    lookups: Vec<u16>,
+}
+
+/// The order in which one of `rustybuzz`'s shapers applies the `GSUB`
+/// features it asks for: features are grouped into stages (the shaper's
+/// "pauses" separate them), the stages run in order, and within a stage
+/// the lookups of all its features run once each, in lookup-list order
+/// (`hb_ot_map_builder_t::compile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageOrder {
+    /// The default shaper (also Hangul, Hebrew, Thai, and any script
+    /// when the font has `morx`): `rvrn`, then everything else.
+    Default,
+    /// `ot_shaper_arabic.rs`. The two pauses the shaper adds only
+    /// sometimes — before `calt` for the Arabic script itself, before
+    /// `rclt` when the language system has no such feature — are fields.
+    Arabic {
+        fallback_pause: bool,
+        rclt_pause: bool,
+    },
+    /// `ot_shaper_indic.rs`.
+    Indic,
+    /// `ot_shaper_khmer.rs`.
+    Khmer,
+    /// `ot_shaper_myanmar.rs`.
+    Myanmar,
+    /// `ot_shaper_use.rs`.
+    Universal,
+}
+
+impl StageOrder {
+    /// The stage in which a feature with tag `tag` is applied; `None`
+    /// for a tag the shaper does not ask for (or switches off).
+    ///
+    /// Transcribed from `hb_ot_shape_planner_t::collect_features`
+    /// (`ot_shape.rs`) and each shaper's `collect_features` /
+    /// `override_features`: a feature added more than once is applied in
+    /// the earliest of its stages.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one table per shaper, transcribed side by side with its source"
+    )]
+    fn stage(self, tag: [u8; 4]) -> Option<u8> {
+        let tag = &tag;
+        if tag == b"rvrn" {
+            return Some(0);
+        }
+        // Stage 1, before any shaper-specific feature.
+        let early = matches!(
+            tag,
+            b"ltra"
+                | b"ltrm"
+                | b"rtla"
+                | b"rtlm"
+                | b"frac"
+                | b"numr"
+                | b"dnom"
+                | b"rand"
+                | b"trak"
+                | b"Harf"
+                | b"HARF"
+        );
+        if early {
+            return Some(1);
+        }
+        // Added after the shaper's own features, in its last stage.
+        let common = matches!(
+            tag,
+            b"Buzz"
+                | b"BUZZ"
+                | b"abvm"
+                | b"blwm"
+                | b"ccmp"
+                | b"locl"
+                | b"mark"
+                | b"mkmk"
+                | b"rlig"
+                | b"calt"
+                | b"clig"
+                | b"curs"
+                | b"dist"
+                | b"kern"
+                | b"liga"
+                | b"rclt"
+        );
+        let (own, last) = match self {
+            Self::Default => (matches!(tag, b"ljmo" | b"vjmo" | b"tjmo").then_some(1), 1),
+            Self::Arabic {
+                fallback_pause,
+                rclt_pause,
+            } => {
+                let calt = 10 + u8::from(fallback_pause);
+                let last = calt + u8::from(rclt_pause);
+                let own = match tag {
+                    b"stch" => Some(1),
+                    b"ccmp" | b"locl" => Some(2),
+                    b"isol" => Some(3),
+                    b"fina" => Some(4),
+                    b"fin2" => Some(5),
+                    b"fin3" => Some(6),
+                    b"medi" => Some(7),
+                    b"med2" => Some(8),
+                    b"init" => Some(9),
+                    b"rlig" => Some(10),
+                    b"calt" => Some(calt),
+                    b"mset" => Some(last),
+                    _ => None,
+                };
+                (own, last)
+            }
+            Self::Indic => {
+                let own = match tag {
+                    b"liga" => return None,
+                    b"locl" | b"ccmp" => Some(2),
+                    b"nukt" => Some(3),
+                    b"akhn" => Some(4),
+                    b"rphf" => Some(5),
+                    b"rkrf" => Some(6),
+                    b"pref" => Some(7),
+                    b"blwf" => Some(8),
+                    b"abvf" => Some(9),
+                    b"half" => Some(10),
+                    b"pstf" => Some(11),
+                    b"vatu" => Some(12),
+                    b"cjct" => Some(13),
+                    b"init" | b"pres" | b"abvs" | b"blws" | b"psts" | b"haln" => Some(15),
+                    _ => None,
+                };
+                (own, 15)
+            }
+            Self::Khmer => {
+                let own = match tag {
+                    b"liga" => return None,
+                    b"locl" | b"ccmp" | b"pref" | b"blwf" | b"abvf" | b"pstf" | b"cfar" => Some(3),
+                    b"pres" | b"abvs" | b"blws" | b"psts" => Some(4),
+                    _ => None,
+                };
+                (own, 4)
+            }
+            Self::Myanmar => {
+                let own = match tag {
+                    b"locl" | b"ccmp" => Some(2),
+                    b"rphf" => Some(3),
+                    b"pref" => Some(4),
+                    b"blwf" => Some(5),
+                    b"pstf" => Some(6),
+                    b"pres" | b"abvs" | b"blws" | b"psts" => Some(8),
+                    _ => None,
+                };
+                (own, 8)
+            }
+            Self::Universal => {
+                let own = match tag {
+                    b"locl" | b"ccmp" | b"nukt" | b"akhn" => Some(2),
+                    b"rphf" => Some(3),
+                    b"pref" => Some(5),
+                    b"rkrf" | b"abvf" | b"blwf" | b"half" | b"pstf" | b"vatu" | b"cjct" => Some(6),
+                    b"isol" | b"init" | b"medi" | b"fina" => Some(8),
+                    b"abvs" | b"blws" | b"haln" | b"pres" | b"psts" => Some(9),
+                    _ => None,
+                };
+                (own, 9)
+            }
+        };
+        own.or_else(|| common.then_some(last))
+    }
+
+    /// The orders `rustybuzz` may use for a script (ISO 15924 tag) in a
+    /// font with or without a `morx` table.
+    ///
+    /// With `morx` every script gets the default order (the shaper then
+    /// drops its script-specific feature set). Otherwise the shaper is
+    /// picked by script, and for some scripts also by the script tag
+    /// found in the font (`hb_ot_shape_complex_categorize`): every
+    /// shaper the script can get is listed.
+    fn for_script(script: Option<[u8; 4]>, morx: bool) -> Vec<Self> {
+        let arabic = |fallback_pause| {
+            [false, true].map(|rclt_pause| Self::Arabic {
+                fallback_pause,
+                rclt_pause,
+            })
+        };
+        if morx {
+            return vec![Self::Default];
+        }
+        match script.as_ref() {
+            // No script: the default shaper. These scripts get the
+            // default, Hangul, Hebrew or Thai shaper, which all apply
+            // their features in the default order.
+            None
+            | Some(
+                b"Latn" | b"Grek" | b"Cyrl" | b"Armn" | b"Geor" | b"Hebr" | b"Thai" | b"Laoo"
+                | b"Hang" | b"Hani" | b"Hira" | b"Kana" | b"Bopo" | b"Ethi",
+            ) => vec![Self::Default],
+            // Always the Arabic shaper.
+            Some(b"Arab") => arabic(true).to_vec(),
+            // The Arabic shaper unless the font only has a default
+            // script.
+            Some(b"Syrc") => std::iter::once(Self::Default)
+                .chain(arabic(false))
+                .collect(),
+            Some(b"Khmr") => vec![Self::Khmer],
+            // The default shaper for a font with a default, `latn` or
+            // (Myanmar) old-style script tag.
+            Some(b"Mymr") => vec![Self::Default, Self::Myanmar],
+            Some(script) if INDIC_SCRIPTS.contains(&script) => {
+                vec![Self::Default, Self::Indic, Self::Universal]
+            }
+            Some(_) => vec![Self::Default, Self::Universal],
+        }
+    }
+}
+
+/// Call `visit(glyph, coverage index)` for every glyph the coverage table
+/// `coverage` can report as covered, with the index it reports.
+///
+/// The parser bisects the table, so on a table that is not sorted it may
+/// miss entries; whatever it finds is one of the entries listed.
+fn covered(
+    coverage: &[u8],
+    walk: &mut PlanWalk,
+    mut visit: impl FnMut(u16, usize, &mut PlanWalk) -> Result<(), PlanRefusal>,
+) -> Result<(), PlanRefusal> {
+    let count = usize::from(be_u16(coverage, 2).unwrap_or(0));
+    match be_u16(coverage, 0) {
+        Some(1) => {
+            for index in 0..count {
+                walk.grow(1)?;
+                let Some(glyph) = be_u16(coverage, 4 + index * 2) else {
+                    break;
+                };
+                visit(glyph, index, walk)?;
+            }
+        }
+        Some(2) => {
+            for range in 0..count {
+                walk.grow(1)?;
+                // startGlyphID, endGlyphID, startCoverageIndex.
+                let (Some(first), Some(last), Some(start)) = (
+                    be_u16(coverage, 4 + range * 6),
+                    be_u16(coverage, 6 + range * 6),
+                    be_u16(coverage, 8 + range * 6),
+                ) else {
+                    break;
+                };
+                for glyph in first..=last {
+                    walk.grow(1)?;
+                    visit(glyph, usize::from(start) + usize::from(glyph - first), walk)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Per glyph id, the largest number of glyphs it can have become once
+/// the lookups applied after the current point have run.
+struct GlyphSizes {
+    sizes: Vec<u32>,
+    /// What the lookup being applied makes of the glyphs it replaces;
+    /// taken over into `sizes` when the lookup is done (a lookup does
+    /// not look again at what it has just put into the buffer).
+    pending: Vec<(u16, u32)>,
+    /// Some size is over 1.
+    grown: bool,
+    /// Every size overwritten, with the value it had: what trying a
+    /// contextual rule is undone with.
+    log: Vec<(u16, u32)>,
+}
+
+impl GlyphSizes {
+    /// Sizes are tracked up to one over the cap.
+    const LIMIT: u64 = MAX_PLAN_GROWTH + 1;
+
+    fn of(&self, glyph: u16) -> u64 {
+        u64::from(self.sizes[usize::from(glyph)])
+    }
+
+    /// The lookup being applied makes `glyph` into something of `size`
+    /// glyphs.
+    fn raise(&mut self, glyph: u16, size: u64) {
+        if size > self.of(glyph) {
+            let size = u32::try_from(size.min(Self::LIMIT)).unwrap_or(u32::MAX);
+            self.pending.push((glyph, size));
+        }
+    }
+
+    /// The lookup being applied is done.
+    fn commit(&mut self) {
+        for (glyph, size) in self.pending.drain(..) {
+            let slot = &mut self.sizes[usize::from(glyph)];
+            if size > *slot {
+                self.log.push((glyph, *slot));
+                *slot = size;
+                self.grown = true;
+            }
+        }
+    }
+
+    /// What substitution subtable `data` can make of each glyph.
+    fn constrain(
+        &mut self,
+        data: &[u8],
+        kind: Kind,
+        walk: &mut PlanWalk,
+    ) -> Result<(), PlanRefusal> {
+        // While every glyph still counts for one, only a Multiple
+        // substitution changes that.
+        if !self.grown && kind != Kind::Multiple {
+            return Ok(());
+        }
+        let format = be_u16(data, 0);
+        let Some(coverage) = be_u16(data, 2).and_then(|offset| tail(data, usize::from(offset)))
+        else {
+            return Ok(());
+        };
+        match (kind, format) {
+            // Single format 1: every covered glyph plus a delta.
+            (Kind::Simple, Some(1)) => {
+                let delta = be_u16(data, 4).unwrap_or(0);
+                covered(coverage, walk, |glyph, _, _| {
+                    self.raise(glyph, self.of(glyph.wrapping_add(delta)));
+                    Ok(())
+                })
+            }
+            // Single format 2 and ReverseChainSingle: a substitute per
+            // coverage index (the latter after its backtrack and
+            // lookahead coverage arrays).
+            (Kind::Simple, Some(2)) | (Kind::ReverseChain, Some(1)) => {
+                let mut at = 4;
+                if kind == Kind::ReverseChain {
+                    at += 2 + usize::from(be_u16(data, at).unwrap_or(0)) * 2;
+                    at += 2 + usize::from(be_u16(data, at).unwrap_or(0)) * 2;
+                }
+                let count = usize::from(be_u16(data, at).unwrap_or(0));
+                covered(coverage, walk, |glyph, index, _| {
+                    if index < count
+                        && let Some(substitute) = be_u16(data, at + 2 + index * 2)
+                    {
+                        self.raise(glyph, self.of(substitute));
+                    }
+                    Ok(())
+                })
+            }
+            // Multiple: the glyph becomes a sequence. Alternate: one of a
+            // set. Both: count u16, then an offset per coverage index to
+            // { glyphCount u16, glyph ids }.
+            (Kind::Multiple | Kind::Alternate, Some(1)) => {
+                let count = usize::from(be_u16(data, 4).unwrap_or(0));
+                covered(coverage, walk, |glyph, index, walk| {
+                    if index >= count {
+                        return Ok(());
+                    }
+                    let Some(list) = at_offset16(data, 6 + index * 2) else {
+                        return Ok(());
+                    };
+                    let glyphs = usize::from(be_u16(list, 0).unwrap_or(0));
+                    let mut size = 0u64;
+                    for i in 0..glyphs {
+                        walk.grow(1)?;
+                        let Some(member) = be_u16(list, 2 + i * 2) else {
+                            break;
+                        };
+                        size = if kind == Kind::Multiple {
+                            (size + self.of(member)).min(Self::LIMIT)
+                        } else {
+                            size.max(self.of(member))
+                        };
+                    }
+                    self.raise(glyph, size);
+                    Ok(())
+                })
+            }
+            // Ligature: the first component and the others become the
+            // ligature glyph — which may count for no more than they do
+            // together.
+            (Kind::Ligature, Some(1)) => {
+                let count = usize::from(be_u16(data, 4).unwrap_or(0));
+                covered(coverage, walk, |glyph, index, walk| {
+                    if index >= count {
+                        return Ok(());
+                    }
+                    let Some(set) = at_offset16(data, 6 + index * 2) else {
+                        return Ok(());
+                    };
+                    for i in 0..usize::from(be_u16(set, 0).unwrap_or(0)) {
+                        walk.grow(1)?;
+                        // ligatureGlyph u16, componentCount u16, the
+                        // components after the first.
+                        let Some(ligature) = at_offset16(set, 2 + i * 2) else {
+                            continue;
+                        };
+                        let Some(result) = be_u16(ligature, 0) else {
+                            continue;
+                        };
+                        let needed = self.of(result);
+                        if needed <= self.of(glyph) {
+                            continue;
+                        }
+                        let components = usize::from(be_u16(ligature, 2).unwrap_or(0));
+                        let mut others = 0u64;
+                        for j in 1..components {
+                            walk.grow(1)?;
+                            let Some(component) = be_u16(ligature, 2 + j * 2) else {
+                                break;
+                            };
+                            others = (others + self.of(component)).min(Self::LIMIT);
+                        }
+                        self.raise(glyph, needed.saturating_sub(others));
+                    }
+                    Ok(())
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl TableModel {
+    /// What one application of lookup `lookup` — a pass over the buffer,
+    /// or one application at one position by a contextual rule — makes
+    /// of each glyph, given in `sizes` what the glyphs count for
+    /// afterwards.
+    ///
+    /// A substitution lookup replaces a glyph once and does not look at
+    /// the result again. A contextual lookup applies the lookups of one
+    /// of its rules, one after the other, each at one position of what
+    /// the rule matched, and moves on past the match: every rule is
+    /// tried from the same sizes (its lookups gone through backwards,
+    /// each as if it hit the same glyph), and a glyph ends up with the
+    /// most any rule makes of it.
+    fn apply(
+        &self,
+        table: &[u8],
+        lookup: u16,
+        sizes: &mut GlyphSizes,
+        walk: &mut PlanWalk,
+    ) -> Result<(), PlanRefusal> {
+        walk.grow(1)?;
+        let first = self
+            .substitutions
+            .partition_point(|&(other, _, _)| other < lookup);
+        for &(_, kind, offset) in self.substitutions[first..]
+            .iter()
+            .take_while(|&&(other, _, _)| other == lookup)
+        {
+            walk.grow(1)?;
+            if let Some(data) = tail(table, offset) {
+                sizes.constrain(data, kind, walk)?;
+            }
+        }
+        sizes.commit();
+
+        if !self
+            .lookups
+            .get(usize::from(lookup))
+            .is_some_and(|model| model.expands)
+        {
+            return Ok(());
+        }
+        let first = self.rules.partition_point(|(parent, _)| *parent < lookup);
+        let mut outcomes: Vec<(u16, u32)> = Vec::new();
+        for (_, applied) in self.rules[first..]
+            .iter()
+            .take_while(|(parent, _)| *parent == lookup)
+        {
+            let mark = sizes.log.len();
+            for &child in applied.iter().rev() {
+                self.apply(table, child, sizes, walk)?;
+            }
+            // Note what the rule made of each glyph, and take it back.
+            for at in (mark..sizes.log.len()).rev() {
+                walk.grow(1)?;
+                let (glyph, before) = sizes.log[at];
+                outcomes.push((glyph, sizes.sizes[usize::from(glyph)]));
+                sizes.sizes[usize::from(glyph)] = before;
+            }
+            sizes.log.truncate(mark);
+        }
+        for (glyph, size) in outcomes {
+            sizes.raise(glyph, u64::from(size));
+        }
+        sizes.commit();
+        Ok(())
+    }
+
+    /// Largest number of glyphs one glyph can have become once the
+    /// substitution features of a plan have run.
+    ///
+    /// For each order in which a shaper may apply the features
+    /// ([`StageOrder`]), the lookups are gone through backwards — last
+    /// stage first, within a stage from the last lookup to the first —
+    /// keeping for every glyph id the number of glyphs it will still
+    /// become: 1 after the last lookup; before a Multiple substitution,
+    /// the sum over the sequence it puts in the glyph's place; before a
+    /// Single or Alternate substitution, what the substitute becomes;
+    /// before a ligature, what the ligature becomes less what the other
+    /// components would have. What is left at the start is what each
+    /// glyph id can grow to in that order; `cost` receives the largest
+    /// over the orders, per glyph id and overall (just over
+    /// [`MAX_PLAN_GROWTH`] when it is more).
+    fn growth(
+        &self,
+        table: &[u8],
+        features: &[PlanFeature],
+        key: PlanKey,
+        morx: bool,
+        walk: &mut PlanWalk,
+        cost: &mut TableCost,
+    ) -> Result<(), PlanRefusal> {
+        const GLYPH_IDS: usize = 1 << 16;
+        let expands = |lookup: &u16| self.lookups[usize::from(*lookup)].expands;
+        if !features
+            .iter()
+            .any(|feature| feature.lookups.iter().any(expands))
+        {
+            return Ok(());
+        }
+        let mut sizes = GlyphSizes {
+            sizes: Vec::new(),
+            pending: Vec::new(),
+            grown: false,
+            log: Vec::new(),
+        };
+        for order in StageOrder::for_script(key.script, morx) {
+            // (stage, lookup), each lookup once per stage.
+            let mut passes: Vec<(u8, u16)> = Vec::new();
+            for feature in features {
+                let stage = order.stage(feature.tag);
+                // The required feature is applied in the stage of its
+                // tag when the shaper asks for the tag, else in the
+                // first; both are allowed for.
+                let stages = [feature.required.then_some(0), stage];
+                for stage in stages.into_iter().flatten() {
+                    walk.grow(feature.lookups.len() as u64)?;
+                    passes.extend(feature.lookups.iter().map(|&lookup| (stage, lookup)));
+                }
+            }
+            passes.sort_unstable();
+            passes.dedup();
+            sizes.sizes.clear();
+            sizes.sizes.resize(GLYPH_IDS, 1);
+            sizes.grown = false;
+            for &(_, lookup) in passes.iter().rev() {
+                self.apply(table, lookup, &mut sizes, walk)?;
+                sizes.log.clear();
+            }
+            if !sizes.grown {
+                continue;
+            }
+            let merged = cost.sizes.get_or_insert_with(|| vec![1; GLYPH_IDS]);
+            for (merged, &size) in merged.iter_mut().zip(&sizes.sizes) {
+                cost.growth = cost.growth.max(u64::from(size));
+                *merged = (*merged).max(u8::try_from(size).unwrap_or(u8::MAX));
+            }
+            if cost.growth > MAX_PLAN_GROWTH {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ISO 15924 tags of the scripts `rustybuzz` shapes with its Indic
+/// shaper (`ot_shaper.rs`, `hb_ot_shape_complex_categorize`).
+const INDIC_SCRIPTS: [&[u8; 4]; 9] = [
+    b"Beng", b"Deva", b"Gujr", b"Guru", b"Knda", b"Mlym", b"Orya", b"Taml", b"Telu",
+];
+
+impl LayoutModel {
+    /// The worst-case cost of shaping with the plan `rustybuzz` builds
+    /// for `key` from the tables of `tables`.
+    pub(crate) fn shape_cost(
+        &self,
+        tables: Option<&TableDirectory<'_>>,
+        font: &LayoutBudget,
+        key: PlanKey,
+    ) -> (ShapeCost, Option<std::sync::Arc<[u8]>>) {
+        if let Some(refusal) = font.refusal() {
+            return (ShapeCost::refused(PlanRefusal::Font(refusal)), None);
+        }
+        let mut walk = PlanWalk {
+            selection: 0,
+            growth: 0,
+        };
+        let morx = tables.is_some_and(|tables| tables.table(b"morx").is_some());
+        let mut table_cost = |model: &Option<TableModel>, tag: &[u8; 4]| match (
+            model,
+            tables.and_then(|tables| tables.table(tag)),
+        ) {
+            (Some(model), Some(table)) => model.plan_cost(table, key, morx, &mut walk),
+            _ => Ok(TableCost {
+                growth: 1,
+                ..TableCost::default()
+            }),
+        };
+        let costs = (
+            table_cost(&self.gsub, b"GSUB"),
+            table_cost(&self.gpos, b"GPOS"),
+        );
+        let (gsub, gpos) = match costs {
+            (Ok(gsub), Ok(gpos)) => (gsub, gpos),
+            (Err(refusal), _) | (_, Err(refusal)) => return (ShapeCost::refused(refusal), None),
+        };
+        let mut cost = ShapeCost {
+            lin: SHAPER_WORK
+                .saturating_add(gsub.light)
+                .saturating_add(gsub.heavy_lin)
+                .saturating_add(gpos.light)
+                .saturating_add(gpos.heavy_lin)
+                .saturating_add(self.aat.lin),
+            span: SHAPER_SPANS
+                .saturating_add(gsub.span)
+                .saturating_add(gpos.span)
+                .saturating_add(self.aat.span),
+            growth: gsub.growth,
+            per_call: self.aat.per_call,
+            attachments: gpos.attach,
+            cursive: gpos.cursive || self.aat.cursive,
+            state_machines: self.aat.state_machines,
+            indic: key
+                .script
+                .is_some_and(|script| INDIC_SCRIPTS.contains(&&script)),
+            refusal: None,
+        };
+        if cost.growth > MAX_PLAN_GROWTH {
+            cost.refusal = Some(PlanRefusal::Growth);
+        } else if cost.call_work() > MAX_SHAPE_CALL_WORK {
+            cost.refusal = Some(PlanRefusal::CallWork);
+        } else if !cost.affords(1, 1) {
+            cost.refusal = Some(PlanRefusal::UnitWork);
+        }
+        (cost, gsub.sizes.map(std::sync::Arc::from))
     }
 }

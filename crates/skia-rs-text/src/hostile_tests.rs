@@ -18,7 +18,8 @@ use crate::glyph_budget::{
     ColrBudget, MAX_COLR_V0_LAYERS, MAX_GLYPH_OUTLINE_WORK, MAX_SIMPLE_GLYPH_POINTS,
 };
 use crate::layout_budget::{
-    LayoutBudget, LayoutRefusal, MAX_LAYOUT_CONSTRUCT_WORK, MAX_LAYOUT_SUBTABLES, MAX_SHAPE_WORK,
+    LayoutBudget, LayoutRefusal, MAX_CURSIVE_CHUNK_GLYPHS, MAX_LAYOUT_CONSTRUCT_WORK,
+    MAX_LAYOUT_SUBTABLES, MAX_SHAPE_UNIT_WORK,
 };
 use crate::sfnt::{MAX_TABLE_RECORDS, TableDirectory, resolve_table};
 use crate::test_fonts::{
@@ -36,10 +37,11 @@ use skia_rs_core::{Point, Rect};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Generous wall-clock bound for anything that must not do the hostile
-/// amount of work (the reported times were seconds in release builds;
-/// unoptimised builds on a loaded machine are slower by a large factor).
-const TIME_BOUND: Duration = Duration::from_secs(20);
+/// Wall-clock bound for anything that must not do the hostile amount of
+/// work: the reported times were seconds to minutes, the slowest of
+/// these tests takes about 0.3 s in this profile on the development
+/// machine.
+const TIME_BOUND: Duration = Duration::from_secs(3);
 
 fn font_of(data: Vec<u8>) -> Font {
     Font::new(
@@ -475,7 +477,10 @@ fn typefaces_stay_shareable_across_threads() {
 
 #[test]
 fn the_face_is_parsed_once_and_shared() {
+    use crate::typeface::counters::{FACE_PARSES, SHAPING_FACES};
     let data = mapped_font(4, &[(0x41, 1), (0x42, 2)], Vec::new());
+    let parses = FACE_PARSES.get();
+    let shaping_faces = SHAPING_FACES.get();
     let typeface = Typeface::from_data(data).unwrap();
     let first: *const ttf_parser::Face<'_> = typeface.face().unwrap();
     let again: *const ttf_parser::Face<'_> = typeface.face().unwrap();
@@ -501,6 +506,9 @@ fn the_face_is_parsed_once_and_shared() {
     assert!((width / (200_000.0 * 500.0) - 1.0).abs() < 0.01, "{width}");
     assert_eq!(font.text_to_glyphs(&text).len(), 200_000);
     assert!(started.elapsed() < TIME_BOUND);
+    // All of that parsed the font once and built one shaping face.
+    assert_eq!(FACE_PARSES.get() - parses, 1);
+    assert_eq!(SHAPING_FACES.get() - shaping_faces, 1);
 }
 
 /// `GSUB` with `lookups` lookup offsets aliasing one single-substitution
@@ -656,7 +664,7 @@ fn h6_cmap_encoding_record_flood_is_rejected() {
 fn cmap_format13_is_searched_in_logarithmic_time_with_identical_results() {
     // Format 13 (many-to-one ranges): the parser scans the groups
     // linearly per character. Sorted groups are binary-searched here.
-    let groups: Vec<(u32, u32, u32)> = (0..4000u32)
+    let groups: Vec<(u32, u32, u32)> = (0..2000u32)
         .map(|i| (0x1000 + i * 16, 0x1000 + i * 16 + 9, 1 + i % 3))
         .collect();
     let subtable = |groups: &[(u32, u32, u32)]| {
@@ -688,29 +696,46 @@ fn cmap_format13_is_searched_in_logarithmic_time_with_identical_results() {
     let check = |data: Vec<u8>| {
         let face = ttf_parser::Face::parse(&data, 0).unwrap();
         let typeface = Typeface::from_data(data.clone()).expect("within the group cap");
+        let mut most_probes = 0;
         for code in (0x0FF0u32..0x1200)
             .chain(0x1_0000..0x1_0040)
-            .chain([0x1000 + 3999 * 16 + 9, 0x1000 + 3999 * 16 + 10])
+            .chain([0x1000 + 1999 * 16 + 9, 0x1000 + 1999 * 16 + 10])
         {
             let c = char::from_u32(code).unwrap();
-            assert_eq!(
-                typeface.lookup_glyph(c),
-                face.glyph_index(c).map(|g| g.0),
-                "U+{code:04X}"
-            );
+            let (glyph, probes) = typeface.lookup_glyph_counted(c);
+            assert_eq!(glyph, face.glyph_index(c).map(|g| g.0), "U+{code:04X}");
+            most_probes = most_probes.max(probes);
         }
+        // 2000 groups: a bisection looks at eleven, a scan at up to all.
+        assert!(
+            (1..=11).contains(&most_probes),
+            "{most_probes} groups looked at"
+        );
     };
     check(font_with(subtable(&groups)));
-    // Unsorted (overlapping) groups fall back to the parser's scan and
-    // still agree with it; so does a glyph id that does not fit 16 bits.
-    let mut odd = groups.clone();
-    odd.swap(1, 2);
-    odd[5].2 = 0x1_0000;
-    odd.push((0x1000, 0x1100, 3));
-    check(font_with(subtable(&odd)));
-    let mut wide = groups;
+    // So does a glyph id that does not fit 16 bits.
+    let mut wide = groups.clone();
     wide[2].2 = 0x1_0000;
     check(font_with(subtable(&wide)));
+
+    // Unsorted or overlapping groups can only be scanned (7.4 s for
+    // 100 000 characters and 32 subtables of 4096 groups): such a font is
+    // not admitted.
+    let mut swapped = groups.clone();
+    swapped.swap(1, 2);
+    let mut overlapping = groups;
+    overlapping.push((0x1000, 0x1100, 3));
+    // Nor is one with more groups than any real font has.
+    let many: Vec<(u32, u32, u32)> = (0..=crate::admission::MAX_CMAP_FORMAT13_GROUPS)
+        .map(|i| (0x1000 + i * 16, 0x1000 + i * 16 + 9, 1))
+        .collect();
+    for odd in [swapped, overlapping, many] {
+        let data = font_with(subtable(&odd));
+        assert!(ttf_parser::Face::parse(&data, 0).is_ok());
+        let started = Instant::now();
+        assert!(Typeface::from_data(data).is_none());
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
 }
 
 fn h7_font(extra: Vec<(&'static [u8; 4], Vec<u8>)>) -> Vec<u8> {
@@ -958,7 +983,9 @@ fn h8_point_count_is_capped_and_text_calls_are_budgeted() {
         .expect("a glyph at the cap has an outline");
     let per_glyph = one.verb_count();
     assert!(per_glyph >= usize::from(points) / 2, "{per_glyph}");
-    let max_segments = usize::try_from(MAX_TEXT_CALL_WORK / OUTLINE_SEGMENT_WORK).unwrap();
+    // The call's allowance: the fixed part plus a share per glyph.
+    let call_work = MAX_TEXT_CALL_WORK + 8000 * crate::MAX_TEXT_GLYPH_WORK;
+    let max_segments = usize::try_from(call_work / OUTLINE_SEGMENT_WORK).unwrap();
 
     let path = font.text_path(&text);
     assert!(!path.is_empty());
@@ -1078,17 +1105,26 @@ fn h9_expensive_in_budget_glyphs_are_memoised_and_budgeted_per_call() {
     assert!(bounds.iter().filter(|r| r.width() > 0.0).count() <= affordable);
     assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
 
-    // The shaper would read every glyph's gvar data for its advance, on
-    // every call: a text that is too expensive is not shaped.
+    // The shaper is not shown the variation tables at all (it shapes the
+    // default instance, whose deltas are zero): however many glyphs the
+    // text has, shaping reads no `gvar` data.
     let fresh = font_of(sparse_gvar_font(heavy));
-    assert_eq!(fresh.typeface_ref().shaping_outline_cost(), cost);
-    let shaper = Shaper::new();
+    let started = Instant::now();
+    let runs = Shaper::new()
+        .shape_auto(&text, &fresh)
+        .expect("shaped without variation data");
+    assert_eq!(runs[0].glyphs.len(), usize::from(heavy));
     assert!(
-        shaper
-            .shape_auto(&"A".repeat(affordable + 1), &fresh)
-            .is_none()
+        runs[0]
+            .glyphs
+            .iter()
+            .all(|glyph| (glyph.x_advance - 500.0).abs() < f32::EPSILON)
     );
-    assert!(shaper.shape_auto("AB", &fresh).is_some());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// The H3 font shape with 16 000 lookups of one subtable each.
@@ -1115,8 +1151,10 @@ fn m1_paragraph_layout_reuses_the_shaping_face_and_shares_one_budget() {
     );
     assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
 
-    // With a feature applying all of them, every word costs 16 000
-    // lookups: a few words fit one budget, two thousand do not.
+    // With a feature applying all of them, every glyph costs 16 000
+    // lookups: heavy, but within what a plan may cost per character, so
+    // the paragraph is shaped — on a budget, not once per word from
+    // scratch.
     let font = font_of(m1_font(Some(b"ccmp")));
     let layout_budget = font.typeface_ref().layout_budget();
     assert!(
@@ -1125,37 +1163,53 @@ fn m1_paragraph_layout_reuses_the_shaping_face_and_shares_one_budget() {
         layout_budget.refusal()
     );
     assert!(layout_budget.stats().glyph_weight >= 16_000);
-    let per_word = layout_budget.shape_work(1);
-    let affordable = usize::try_from(MAX_SHAPE_WORK / per_word).unwrap();
-    assert!(affordable < 20_000, "{affordable} tokens fit one budget");
+    let cost = font.typeface_ref().shape_cost(Some(*b"Latn"), false);
+    assert_eq!(cost.refusal(), None, "{cost:?}");
+    assert!(
+        (32_000..MAX_SHAPE_UNIT_WORK).contains(&cost.lin),
+        "{cost:?}"
+    );
     let shaper = Shaper::new();
-    assert!(ParagraphLayout::layout("A A A", &font, 1.0e9, &shaper).is_some());
     let started = Instant::now();
-    assert!(ParagraphLayout::layout(&"A ".repeat(affordable), &font, 1.0e9, &shaper).is_none());
-    // The rich-text paragraph falls back to unshaped glyphs for the
-    // segments past the budget and still lays everything out.
-    let mut builder = crate::ParagraphBuilder::new(crate::ParagraphStyle::default());
-    builder.push_style(&crate::TextStyle {
-        font: font.clone(),
-        ..crate::TextStyle::default()
-    });
-    builder.add_text(&"A ".repeat(affordable));
-    let mut paragraph = builder.build();
-    paragraph.layout(f32::INFINITY);
-    assert_eq!(paragraph.line_count(), 1);
-    let glyphs = u16::try_from(affordable).expect("a few thousand tokens");
-    assert!(paragraph.longest_line() >= 500.0 * 0.9 * f32::from(glyphs));
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    let layout = ParagraphLayout::layout(&"A ".repeat(2000), &font, 1.0e9, &shaper)
+        .expect("every word is shaped");
+    assert_eq!(layout.lines[0].runs.len(), 3999);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 
-    // A shared budget is charged per call and refuses what it cannot
-    // cover without being consumed by the refusal.
+    // A quarter of the lookups is within what a plan may cost: every
+    // word of a long paragraph is shaped, on one budget made for the
+    // text.
+    let font = font_of(mapped_font(
+        2,
+        &[(0x41, 1), (0x20, 0)],
+        vec![(b"GSUB", aliased_gsub(4000, 1, 1, Some(b"ccmp")))],
+    ));
+    let cost = font.typeface_ref().shape_cost(Some(*b"Latn"), false);
+    assert_eq!(cost.refusal(), None, "{cost:?}");
+    assert!((8000..MAX_SHAPE_UNIT_WORK).contains(&cost.lin), "{cost:?}");
+    let layout = ParagraphLayout::layout(&"A ".repeat(2000), &font, 1.0e9, &shaper)
+        .expect("every word is shaped");
+    assert_eq!(layout.lines[0].runs.len(), 3999);
+
+    // A shared budget is charged per chunk; what it does not cover is
+    // laid out without shaping, the refusal consumes nothing, and the
+    // budget says so.
+    let per_word = cost.chunk_work(1, 1);
     let mut budget = ShapeBudget::with_limit(per_word * 2);
     let shape = |budget: &mut ShapeBudget| {
-        shaper.shape_with_budget("A", &font, TextDirection::Ltr, Script::LATIN, None, budget)
+        shaper
+            .shape_with_budget("A", &font, TextDirection::Ltr, Script::LATIN, None, budget)
+            .expect("laid out, shaped or not")
     };
-    assert!(shape(&mut budget).is_some());
-    assert!(shape(&mut budget).is_some());
-    assert!(shape(&mut budget).is_none());
+    assert_eq!(shape(&mut budget)[0].glyphs.len(), 1);
+    assert_eq!(shape(&mut budget)[0].glyphs.len(), 1);
+    assert!(!budget.was_exceeded());
+    assert_eq!(shape(&mut budget)[0].glyphs.len(), 1);
+    assert!(budget.was_exceeded());
     assert_eq!(budget.remaining(), 0);
 }
 
@@ -1480,7 +1534,7 @@ fn malformed_apple_tables_the_shaper_cannot_survive_are_refused() {
 }
 
 #[test]
-fn attachment_chains_are_shaped_on_a_dedicated_stack() {
+fn attachment_chains_are_shaped_in_chunks_on_any_stack() {
     // GPOS cursive attachment (lookup type 3): rustybuzz resolves the
     // chains it builds by recursion, one frame per attached glyph.
     let mut cursive = Vec::new();
@@ -1517,19 +1571,41 @@ fn attachment_chains_are_shaped_on_a_dedicated_stack() {
     assert!(layout.has_attachment_chains());
     assert_eq!(layout.stats().max_expansion, 60);
 
+    let cost = font.typeface_ref().shape_cost(Some(*b"Latn"), false);
+    assert_eq!(cost.refusal(), None, "{cost:?}");
+    assert!(cost.cursive);
+    assert_eq!(cost.growth, 60);
+    assert_eq!(cost.glyph_limit(), MAX_CURSIVE_CHUNK_GLYPHS);
+
+    // 60 glyphs per character, each attached to the next: the text is
+    // shaped in chunks whose attachment chains (which the shaper
+    // resolves by recursion) stay within `MAX_CURSIVE_CHUNK_GLYPHS` — on
+    // a thread with a small stack, and however long the text is.
     let started = Instant::now();
-    let shaper = Shaper::new();
-    // 60 000 glyphs, each attached to the next: a recursion 60 000 deep
-    // in the shaper, far more than an ordinary thread stack holds.
-    let runs = shaper
-        .shape_auto(&"a".repeat(1000), &font)
-        .expect("shaped on its own stack");
-    assert_eq!(runs[0].glyphs.len(), 60_000);
-    // Longer texts are not shaped with such a font.
-    let long = "a".repeat(crate::layout_budget::MAX_ATTACHMENT_SHAPE_CHARS + 1);
-    assert!(shaper.shape_auto(&long, &font).is_none());
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    let shaped = std::thread::Builder::new()
+        .stack_size(CURSIVE_TEST_STACK)
+        .spawn(move || {
+            let shaper = Shaper::new();
+            [1000usize, 20_000].map(|chars| {
+                let runs = shaper
+                    .shape_auto(&"a".repeat(chars), &font)
+                    .expect("shaped in chunks");
+                runs[0].glyphs.len()
+            })
+        })
+        .expect("thread")
+        .join()
+        .expect("no stack overflow, no panic");
+    assert_eq!(shaped, [60_000, 1_200_000]);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }
+
+/// Stack of the thread the cursive-attachment test shapes on.
+const CURSIVE_TEST_STACK: usize = 256 * 1024;
 
 /// `COLR` v1 with `records` base-glyph records for glyph 2 (all naming
 /// one `PaintSolid`) and eight more base glyphs (3..=10) whose roots are

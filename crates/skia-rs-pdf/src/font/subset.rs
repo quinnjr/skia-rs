@@ -122,13 +122,25 @@ fn core_tables<'a>(data: &'a [u8], face: &Face) -> Result<CoreTables<'a>, Subset
 ///
 /// Rejects collections, CFF-flavoured OpenType (`OTTO`), truncated table
 /// directories, fonts missing `glyf`/`loca`/`head`/`maxp`, zero-glyph fonts
-/// and anything `ttf-parser` cannot parse.
+/// and anything the text stack does not admit (see [`admit_truetype`]).
+#[cfg(test)]
 pub fn validate_truetype(data: &[u8]) -> Result<(), SubsetError> {
+    admit_truetype(data).map(|_| ())
+}
+
+/// [`validate_truetype`], returning the typeface the font was admitted
+/// as.
+///
+/// The font is never handed to a font parser directly: after the
+/// byte-level checks it has to pass `skia_rs_text::Typeface::from_data`,
+/// whose admission checks reject fonts that parse but are built to make
+/// every later table read expensive. All metric, width and character
+/// map reads of the PDF backend then go through that typeface.
+pub fn admit_truetype(data: &[u8]) -> Result<skia_rs_text::Typeface, SubsetError> {
     let face = read_face(data)?;
     core_tables(data, &face)?;
-    ttf_parser::Face::parse(data, 0)
-        .map_err(|_| SubsetError::Malformed("font tables failed to parse"))?;
-    Ok(())
+    skia_rs_text::Typeface::from_data(data.to_vec())
+        .ok_or(SubsetError::Malformed("font tables failed to parse"))
 }
 
 /// Subset a TrueType font to include only the specified glyph IDs (plus

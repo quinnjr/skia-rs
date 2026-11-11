@@ -60,6 +60,18 @@ fuzz_target!(|data: &[u8]| {
     let shaper = Shaper::new();
     let _ = shaper.shape_auto(SAMPLE_TEXT, &font);
     let _ = ParagraphLayout::layout(SAMPLE_TEXT, &font, 200.0, &shaper);
+    // A text long enough to be cut into chunks by a font with heavy
+    // shaping tables; the chunks must tile it.
+    let long = SAMPLE_TEXT.repeat(48);
+    let _ = shaper.shape_auto(&long, &font);
+    if let Some(chunks) = shaper.chunks(&long, &font, skia_rs_text::Script::COMMON, None) {
+        let mut at = 0;
+        for chunk in &chunks {
+            assert_eq!(chunk.range.start, at);
+            at = chunk.range.end;
+        }
+        assert_eq!(at, long.len());
+    }
 
     let mut builder = TextBlobBuilder::new();
     builder.add_text(SAMPLE_TEXT, &font, Point::new(0.0, 0.0));

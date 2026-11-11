@@ -29,6 +29,8 @@ mod budget_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]
+mod shaping_tests;
+#[cfg(test)]
 mod test_fonts;
 
 pub use font::*;

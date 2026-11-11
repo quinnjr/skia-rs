@@ -2,10 +2,11 @@
 //!
 //! Text shaping converts a string of characters into positioned glyphs.
 
+use crate::Font;
 use crate::layout_budget::{
-    LayoutBudget, MAX_ATTACHMENT_SHAPE_CHARS, MAX_SHAPE_TEXT_CHARS, MAX_SHAPE_WORK,
+    MAX_SHAPE_CALL_WORK, MAX_SHAPE_UNIT_WORK, MAX_SHAPE_WORK, MAX_TEXT_SHAPE_WORK,
+    MAX_WHOLE_TEXT_GLYPHS, ShapeCost,
 };
-use crate::{Font, MAX_TEXT_CALL_WORK};
 use skia_rs_core::Scalar;
 use std::sync::Arc;
 
@@ -160,18 +161,26 @@ impl Features {
 
 /// A work budget shared by the shaping calls of one layout operation.
 ///
-/// Every shaping call has an estimated cost that grows with the text and
-/// with the size of the font's shaping tables
-/// ([`LayoutBudget::shape_work`]). A single
-/// [`Shaper::shape`] call may spend [`MAX_SHAPE_WORK`]; code that shapes
-/// a text piece by piece (a paragraph, word by word) shares one budget
-/// between the pieces through [`Shaper::shape_with_budget`], so the
-/// pieces together cannot cost more than one call may. A call the budget
-/// does not cover is refused (`None`), which every caller treats as "lay
-/// this text out without shaping".
+/// Shaping is charged in units of modelled worst-case work
+/// ([`ShapeCost::chunk_work`]): each chunk of text handed to the shaper
+/// costs what the font's plan could make it cost. [`Shaper::shape`] uses
+/// a budget made [for the text](Self::for_text); code that shapes a text
+/// in pieces (a paragraph, word by word) makes one for the whole text
+/// and passes it to [`Shaper::shape_with_budget`]. Chunks the budget
+/// does not cover are laid out without shaping, and
+/// [`Self::was_exceeded`] says so.
+///
+/// The default budget has a ceiling. **With it, text beyond a certain
+/// length in one call or paragraph loses shaping** — measured, in one
+/// call: after about 1.4 million characters of a typical Latin text
+/// font, 137 000 of the heaviest Latin plan of the font corpus (Noto
+/// Sans), 4000 to 6000 of Noto Nastaliq Urdu. To shape more, declare the
+/// typeface [trusted](crate::Typeface::set_trusted) (shaping with it is
+/// then not charged at all) or pass [`Self::unlimited`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapeBudget {
     remaining: u64,
+    exceeded: bool,
 }
 
 impl Default for ShapeBudget {
@@ -181,7 +190,7 @@ impl Default for ShapeBudget {
 }
 
 impl ShapeBudget {
-    /// A budget of [`MAX_SHAPE_WORK`] units.
+    /// A fixed budget of [`MAX_SHAPE_WORK`] units, whatever the text.
     #[must_use]
     pub const fn new() -> Self {
         Self::with_limit(MAX_SHAPE_WORK)
@@ -190,7 +199,43 @@ impl ShapeBudget {
     /// A budget of `limit` units.
     #[must_use]
     pub const fn with_limit(limit: u64) -> Self {
-        Self { remaining: limit }
+        Self {
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+
+    /// The default budget for shaping `text`, in one call or in any
+    /// number of pieces: [`MAX_SHAPE_CALL_WORK`] plus
+    /// [`MAX_SHAPE_UNIT_WORK`] for every input unit of the text (a
+    /// character, or what the shaper may decompose it into) and for one
+    /// call more — which covers any plan that is shaped at all — but no
+    /// more than [`MAX_TEXT_SHAPE_WORK`], about two seconds of work for a
+    /// font built to cost the most the model allows.
+    #[must_use]
+    pub fn for_text(text: &str) -> Self {
+        Self::with_limit(Self::linear_work(text).min(MAX_TEXT_SHAPE_WORK))
+    }
+
+    /// A budget that never runs out, for callers that bound the work
+    /// themselves or trust the font.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self::with_limit(u64::MAX)
+    }
+
+    /// What shaping `text` can cost at most, whatever the font.
+    fn linear_work(text: &str) -> u64 {
+        // (A character that is never shaped costs no more than one that
+        // is.)
+        let units: u64 = text
+            .chars()
+            .map(|c| match input_units(c) {
+                u64::MAX => 1,
+                units => units,
+            })
+            .fold(1, u64::saturating_add);
+        units.saturating_mul(MAX_SHAPE_CALL_WORK + MAX_SHAPE_UNIT_WORK)
     }
 
     /// Units left.
@@ -199,10 +244,18 @@ impl ShapeBudget {
         self.remaining
     }
 
-    /// Take `work` units; `false` (leaving the budget untouched, so that
+    /// Whether the budget has ever failed to cover a chunk: some of the
+    /// text it was passed along with was then laid out without shaping.
+    #[must_use]
+    pub const fn was_exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    /// Take `work` units; `false` (leaving the units untouched, so that
     /// later, cheaper calls may still fit) when fewer are left.
     const fn charge(&mut self, work: u64) -> bool {
         if work > self.remaining {
+            self.exceeded = true;
             false
         } else {
             self.remaining -= work;
@@ -211,13 +264,491 @@ impl ShapeBudget {
     }
 }
 
-/// Stack reserved per glyph of the largest buffer a shaping call can
-/// produce, when the call runs on its own thread (see
-/// [`Shaper::shape_with_budget`]): `rustybuzz` resolves glyph attachment
-/// chains with one small recursive call per attached glyph.
-const ATTACHMENT_STACK_PER_GLYPH: usize = 384;
-/// Stack reserved for everything else a shaping call does.
-const ATTACHMENT_STACK_BASE: usize = 1 << 20;
+/// Number of glyphs the shaper may put into its buffer for `c` before
+/// any lookup of the font runs: the length of the character's full
+/// canonical decomposition (the normaliser decomposes what the font has
+/// no glyph for); one more for a mark, a format character, and any
+/// character of the blocks of the scripts shaped syllable by syllable
+/// (the syllabic shapers insert a dotted circle in front of what has no
+/// base — the Khmer shaper also splits five vowel signs in two); and two
+/// for Thai / Lao SARA AM, which the Thai shaper always splits.
+///
+/// `u64::MAX` for U+070F SYRIAC ABBREVIATION MARK: with the `stch`
+/// feature the Arabic shaper repeats glyphs to stretch it over the word,
+/// as often as the font's advances say. It is never handed to the
+/// shaper.
+fn input_units(c: char) -> u64 {
+    use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
+    if c.is_ascii() {
+        return 1;
+    }
+    if c == '\u{70F}' {
+        return u64::MAX;
+    }
+    let mut units = 0u64;
+    unicode_normalization::char::decompose_canonical(c, |_| units += 1);
+    if c.general_category_group() == GeneralCategoryGroup::Mark
+        || c.general_category() == GeneralCategory::Format
+        || matches!(
+            c,
+            '\u{0900}'..='\u{1CFF}'
+                | '\u{A800}'..='\u{ABFF}'
+                | '\u{11000}'..='\u{11FFF}'
+                | '\u{1E900}'..='\u{1E95F}'
+        )
+    {
+        units += 1;
+    }
+    if matches!(
+        c,
+        '\u{E33}' | '\u{EB3}' | '\u{17BE}' | '\u{17BF}' | '\u{17C0}' | '\u{17C4}' | '\u{17C5}'
+    ) {
+        units += 1;
+    }
+    units.max(1)
+}
+
+/// Whether the shaper may map `c` to a glyph other than the one `cmap`
+/// has for it (or for its mirror image) before any lookup runs — by
+/// decomposing it, composing it with a neighbour, or through a table of
+/// its own. Such a character is assumed to become whatever glyph of the
+/// font grows most.
+///
+/// These are: characters with a canonical decomposition (the normaliser
+/// may use any stage of it); format characters and variation selectors
+/// (the latter pick a glyph through `cmap` format 14); Hangul syllables
+/// and jamo (composed and decomposed by the Hangul shaper); Thai and Lao
+/// (the Thai shaper has private-use fallback glyphs and splits SARA AM);
+/// Hebrew points (composed into presentation forms by the Hebrew
+/// shaper); the Khmer vowel signs the Khmer shaper splits. Combining
+/// marks that compose with what precedes them are found by
+/// [`glyph_bounds`].
+fn is_remapped(c: char) -> bool {
+    let mut same = true;
+    unicode_normalization::char::decompose_canonical(c, |piece| same &= piece == c);
+    !same || has_shaper_mapping(c)
+}
+
+/// The part of [`is_remapped`] that is not canonical decomposition:
+/// characters a shaper maps through a table of its own.
+fn has_shaper_mapping(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::Format
+        || matches!(
+            c,
+            '\u{180B}'..='\u{180F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{1100}'..='\u{11FF}'
+                | '\u{A960}'..='\u{A97F}'
+                | '\u{AC00}'..='\u{D7FF}'
+                | '\u{0E00}'..='\u{0EFF}'
+                | '\u{0591}'..='\u{05C7}'
+                | '\u{17BE}'..='\u{17C5}'
+        )
+}
+
+/// What one character can cost the shaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CharCost {
+    /// Byte offset of the character.
+    at: usize,
+    /// [`input_units`].
+    units: u64,
+    /// Most glyphs the character can have become when substitution is
+    /// done.
+    glyphs: u64,
+}
+
+/// For every character of `text`, its input units and the most glyphs
+/// it can become under a plan in which a glyph grows by up to `growth`
+/// (`sizes`: per glyph id; `None` when no glyph grows).
+///
+/// A character the shaper maps straight through `cmap` — the only thing
+/// it does with most — becomes at most what that glyph, the glyph of its
+/// mirror image, or one of the glyphs the shaper falls back to (glyph 0,
+/// space, hyphen, dotted circle) grows to. Any other character
+/// ([`is_remapped`], and a combining mark that composes with the base
+/// before it or with something that base has composed into) is assumed
+/// to grow by the full `growth`, as is every unit beyond a character's
+/// first.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the text, one case per way the shaper maps a character"
+)]
+fn glyph_bounds(
+    text: &str,
+    growth: u64,
+    sizes: Option<&[u8]>,
+    typeface: &crate::Typeface,
+) -> Vec<CharCost> {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    /// Marks of one cluster, and composites of its base, that are kept
+    /// track of; a cluster with more is charged in full.
+    const TRACKED: usize = 16;
+    let Some(sizes) = sizes.filter(|_| growth > 1) else {
+        return text
+            .char_indices()
+            .map(|(at, c)| {
+                let units = input_units(c);
+                CharCost {
+                    at,
+                    units,
+                    glyphs: units,
+                }
+            })
+            .collect();
+    };
+    let size_of = |c: u32| {
+        typeface
+            .shaping_glyph(c)
+            .map_or(growth, |glyph| u64::from(sizes[usize::from(glyph)]))
+    };
+    let floor = [0x20, 0x2010, 0x25CC]
+        .into_iter()
+        .map(size_of)
+        .fold(u64::from(sizes[0]), u64::max);
+
+    // A character mapped through `cmap`: its glyph, and one of the
+    // fallback glyphs for every further unit (the dotted circle the
+    // shaper may put in front of it).
+    let plain = |size: u64, units: u64| {
+        size.max(floor)
+            .saturating_add(units.saturating_sub(1).saturating_mul(floor))
+    };
+
+    let mut costs: Vec<CharCost> = Vec::with_capacity(text.len());
+    // What a mark may compose with: the base of the cluster and what it
+    // has composed into. The marks of the cluster still charged as
+    // plain: index into `costs`, the mark.
+    let mut bases: Vec<char> = Vec::new();
+    let mut plain_marks: Vec<(usize, char)> = Vec::new();
+    for (at, c) in text.char_indices() {
+        let units = input_units(c);
+        let full = units.saturating_mul(growth);
+        let is_mark = c.general_category_group() == GeneralCategoryGroup::Mark;
+        let glyphs = if !is_mark {
+            bases.clear();
+            plain_marks.clear();
+            bases.push(c);
+            unicode_normalization::char::decompose_canonical(c, |piece| {
+                if bases.len() < TRACKED && !bases.contains(&piece) {
+                    bases.push(piece);
+                }
+            });
+            let mut pieces: Vec<char> = Vec::new();
+            unicode_normalization::char::decompose_canonical(c, |piece| pieces.push(piece));
+            if has_shaper_mapping(c) || pieces.len() > TRACKED {
+                full
+            } else if pieces == [c] {
+                let mirrored =
+                    unicode_bidi_mirroring::get_mirrored(c).map_or(1, |m| size_of(u32::from(m)));
+                plain(size_of(u32::from(c)).max(mirrored), units)
+            } else {
+                // The normaliser keeps the character, or replaces it by
+                // a stage of its decomposition: a composite of the first
+                // pieces followed by the rest.
+                let size = |c: char| size_of(u32::from(c)).max(floor);
+                let mut rest: u64 = pieces[1..].iter().map(|&piece| size(piece)).sum();
+                let mut head = pieces[0];
+                let mut most = size(c).max(size(head).saturating_add(rest));
+                for &piece in &pieces[1..] {
+                    rest = rest.saturating_sub(size(piece));
+                    let Some(composite) = unicode_normalization::char::compose(head, piece) else {
+                        // Not a stage the normaliser can stop at; allow
+                        // for anything.
+                        most = full;
+                        break;
+                    };
+                    head = composite;
+                    most = most.max(size(head).saturating_add(rest));
+                    if bases.len() < TRACKED && !bases.contains(&head) {
+                        bases.push(head);
+                    }
+                }
+                let extra = units.saturating_sub(pieces.len() as u64);
+                most.saturating_add(extra.saturating_mul(floor))
+            }
+        } else if is_remapped(c) || plain_marks.len() >= TRACKED || bases.len() >= TRACKED {
+            full
+        } else {
+            // A mark composes with the base or a composite of it; a new
+            // composite may in turn compose with a mark seen earlier.
+            let mut composed = false;
+            let mut pending = vec![c];
+            while let Some(mark) = pending.pop() {
+                let mut at_base = 0;
+                while at_base < bases.len() {
+                    if let Some(composite) =
+                        unicode_normalization::char::compose(bases[at_base], mark)
+                    {
+                        composed |= mark == c;
+                        if let Some(earlier) =
+                            plain_marks.iter().position(|&(_, plain)| plain == mark)
+                        {
+                            let (index, _) = plain_marks.swap_remove(earlier);
+                            let cost: &mut CharCost = &mut costs[index];
+                            cost.glyphs = cost.units.saturating_mul(growth);
+                        }
+                        if bases.len() < TRACKED && !bases.contains(&composite) {
+                            bases.push(composite);
+                            pending.extend(plain_marks.iter().map(|&(_, plain)| plain));
+                        } else if bases.len() >= TRACKED {
+                            // Too many composites to follow: charge every
+                            // mark of the cluster in full.
+                            composed = true;
+                            for (index, _) in std::mem::take(&mut plain_marks) {
+                                let cost: &mut CharCost = &mut costs[index];
+                                cost.glyphs = cost.units.saturating_mul(growth);
+                            }
+                        }
+                    }
+                    at_base += 1;
+                }
+            }
+            // A mark without a combining class is what later marks
+            // compose with.
+            bases.push(c);
+            if composed {
+                full
+            } else {
+                plain_marks.push((costs.len(), c));
+                plain(size_of(u32::from(c)), units)
+            }
+        };
+        costs.push(CharCost { at, units, glyphs });
+    }
+    costs
+}
+
+/// One piece of a text as it is handed to the shaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Chunk {
+    /// Byte range of the chunk in the text.
+    start: usize,
+    end: usize,
+    /// Its input units ([`input_units`], summed).
+    units: u64,
+    /// Most glyphs it can become ([`glyph_bounds`], summed).
+    glyphs: u64,
+    /// The plan affords the chunk (if not, it is laid out without
+    /// shaping).
+    shapeable: bool,
+}
+
+/// What a chunk is assembled from: a grapheme cluster, or one character
+/// of a cluster the plan cannot afford in one piece.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    start: usize,
+    end: usize,
+    units: u64,
+    glyphs: u64,
+    /// The piece is whitespace: the best place to end a chunk.
+    space: bool,
+}
+
+/// Whether a chunk may end between two grapheme clusters after `c`: not
+/// after a virama (canonical combining class 9), which joins the
+/// consonants on either side of it into a conjunct, nor after ZERO WIDTH
+/// JOINER.
+fn may_cut_after(c: char) -> bool {
+    c != '\u{200D}' && unicode_normalization::char::canonical_combining_class(c) != 9
+}
+
+/// The pieces of `text`, whose characters cost `costs`.
+fn pieces(text: &str, costs: &[CharCost], cost: &ShapeCost) -> Vec<Piece> {
+    use unicode_segmentation::UnicodeSegmentation;
+    /// Grapheme clusters kept together by viramas and joiners; a longer
+    /// run (no conjunct or emoji sequence is) may be cut after one.
+    const MAX_JOINED_CLUSTERS: usize = 8;
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut next_cost = 0usize;
+    // The cluster being assembled (a cluster that ends in a virama or a
+    // joiner continues into the next), and how many it is made of.
+    let mut open: Option<(usize, usize)> = None;
+    let mut joined = 0usize;
+    let mut flush = |start: usize, end: usize, pieces: &mut Vec<Piece>| {
+        let first = next_cost;
+        while next_cost < costs.len() && costs[next_cost].at < end {
+            next_cost += 1;
+        }
+        let chars = &costs[first..next_cost];
+        let sum = |f: fn(&CharCost) -> u64| chars.iter().map(f).fold(0, u64::saturating_add);
+        let (units, glyphs) = (sum(|c| c.units), sum(|c| c.glyphs));
+        if chars.len() == 1 || cost.affords(units, glyphs) || glyphs <= cost.glyph_limit() / 2 {
+            pieces.push(Piece {
+                start,
+                end,
+                units,
+                glyphs,
+                space: text[start..end].chars().all(char::is_whitespace),
+            });
+        } else {
+            // A cluster too large for one shaping call: its characters
+            // one by one.
+            for (i, c) in chars.iter().enumerate() {
+                let char_end = chars.get(i + 1).map_or(end, |next| next.at);
+                pieces.push(Piece {
+                    start: c.at,
+                    end: char_end,
+                    units: c.units,
+                    glyphs: c.glyphs,
+                    space: false,
+                });
+            }
+        }
+    };
+    for (start, cluster) in text.grapheme_indices(true) {
+        let end = start + cluster.len();
+        let from = open.map_or(start, |(from, _)| from);
+        joined += 1;
+        if cluster.chars().next_back().is_some_and(may_cut_after) || joined >= MAX_JOINED_CLUSTERS {
+            flush(from, end, &mut pieces);
+            open = None;
+            joined = 0;
+        } else {
+            open = Some((from, end));
+        }
+    }
+    if let Some((from, end)) = open {
+        flush(from, end, &mut pieces);
+    }
+    pieces
+}
+
+/// Cut `text` into chunks the plan `cost` affords
+/// ([`ShapeCost::affords`]).
+///
+/// A text the plan affords whole is one chunk. Otherwise chunks are
+/// filled greedily and end, in order of preference: after the last
+/// whitespace that fits; at the last grapheme-cluster boundary that fits
+/// (not after a virama or a joiner); inside a grapheme cluster, between
+/// characters, when one cluster alone does not fit. A stretch no prefix
+/// of which the plan affords — a character over the plan's limits, or
+/// U+070F — becomes a chunk that is not shaped.
+fn chunk_text(text: &str, costs: &[CharCost], cost: &ShapeCost) -> Vec<Chunk> {
+    /// Pieces looked at beyond the last cut the plan affords.
+    const LOOKAHEAD: usize = 64;
+    let total = |f: fn(&CharCost) -> u64| costs.iter().map(f).fold(0, u64::saturating_add);
+    let (units, glyphs) = (total(|c| c.units), total(|c| c.glyphs));
+    if glyphs <= cost.chunk_target().max(MAX_WHOLE_TEXT_GLYPHS)
+        && cost.affords(units.max(1), glyphs)
+    {
+        return vec![Chunk {
+            start: 0,
+            end: text.len(),
+            units,
+            glyphs,
+            shapeable: true,
+        }];
+    }
+
+    let target = cost.chunk_target();
+    let pieces = pieces(text, costs, cost);
+    let mut chunks = Vec::new();
+    let mut first = 0usize;
+    while first < pieces.len() {
+        let (mut units, mut glyphs) = (0u64, 0u64);
+        let mut next = first;
+        // The last cuts the plan affords: any, and after whitespace.
+        let mut cut: Option<(usize, u64, u64)> = None;
+        let mut space_cut: Option<(usize, u64, u64)> = None;
+        while next < pieces.len() {
+            let piece = &pieces[next];
+            let grown = glyphs.saturating_add(piece.glyphs);
+            if piece.units == u64::MAX
+                || grown > cost.glyph_limit()
+                || cut.is_some_and(|(at, _, _)| next - at >= LOOKAHEAD)
+                // Past the size aimed at: end after the last whitespace,
+                // or — in an unbroken run — at the last cluster once the
+                // run is longer than any word.
+                || (grown > target && space_cut.is_some())
+                || (grown > target.max(MAX_WHOLE_TEXT_GLYPHS) && cut.is_some())
+            {
+                break;
+            }
+            units += piece.units;
+            glyphs = grown;
+            next += 1;
+            if cost.affords(units, glyphs) {
+                cut = Some((next, units, glyphs));
+                if piece.space {
+                    space_cut = cut;
+                }
+            }
+        }
+        let whole = cut.filter(|&(at, _, _)| at == pieces.len());
+        if let Some((at, units, glyphs)) = whole.or(space_cut).or(cut) {
+            chunks.push(Chunk {
+                start: pieces[first].start,
+                end: pieces[at - 1].end,
+                units,
+                glyphs,
+                shapeable: true,
+            });
+            first = at;
+        } else {
+            // Nothing the plan affords starts here.
+            let end = next.max(first + 1);
+            chunks.push(Chunk {
+                start: pieces[first].start,
+                end: pieces[end - 1].end,
+                units: 0,
+                glyphs: 0,
+                shapeable: false,
+            });
+            first = end;
+        }
+    }
+    chunks
+}
+
+/// The script `rustybuzz` shapes `text` as: the one asked for, or — for
+/// [`Script::COMMON`] / [`Script::UNKNOWN`], "not determined" — the
+/// script of the first character that has one, which is the shaper's own
+/// guess (`hb_buffer_t::guess_segment_properties`, asked block by block
+/// so that its own character tables decide). `None` for a text without
+/// any such character.
+fn resolve_script(text: &str, script: Script) -> Option<rustybuzz::Script> {
+    /// Characters per question.
+    const BLOCK: usize = 256;
+    if script != Script::COMMON
+        && script != Script::UNKNOWN
+        && let Some(script) = script_to_rustybuzz(script)
+    {
+        return Some(script);
+    }
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        for c in chars.by_ref().take(BLOCK) {
+            buffer.add(c, 0);
+        }
+        buffer.guess_segment_properties();
+        if buffer.script() != rustybuzz::script::UNKNOWN {
+            return Some(buffer.script());
+        }
+    }
+    None
+}
+
+/// One of the chunks a text is shaped in ([`Shaper::chunks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeChunk {
+    /// Byte range of the chunk in the text.
+    pub range: std::ops::Range<usize>,
+    /// Input units of the chunk: what a budget allows work for (a
+    /// character, or what the shaper may decompose it into).
+    pub units: u64,
+    /// Most glyphs the chunk can become while it is shaped (0 when it is
+    /// not shaped).
+    pub max_glyphs: u64,
+    /// Whether the chunk is handed to the shaper: `false` for a stretch
+    /// of text the font's plan cannot afford, which is laid out one
+    /// glyph per character.
+    pub shaped: bool,
+}
 
 /// Text shaper using rustybuzz.
 pub struct Shaper {
@@ -255,9 +786,8 @@ impl Shaper {
 
     /// Shape text with the given font.
     ///
-    /// Returns `None` when the text cannot be shaped with bounded work —
-    /// see [`Self::shape_with_budget`], which this calls with a fresh
-    /// [`ShapeBudget`].
+    /// See [`Self::shape_with_budget`], which this calls with a budget
+    /// [made for the text](ShapeBudget::for_text).
     #[must_use]
     pub fn shape(
         &self,
@@ -273,33 +803,72 @@ impl Shaper {
             direction,
             script,
             language,
-            &mut ShapeBudget::new(),
+            &mut ShapeBudget::for_text(text),
         )
     }
 
     /// Shape text with the given font, charging `budget`.
     ///
-    /// Returns `None` — callers then lay the text out through `cmap` and
-    /// `hmtx` alone — when:
+    /// # Chunks
+    ///
+    /// What one shaping call can cost in the worst case depends on the
+    /// font's shaping plan for the script and grows faster than linearly
+    /// with the length of the text ([`ShapeCost`]). Text the plan cannot
+    /// afford in one call ([`ShapeCost::affords`]), or longer than 256
+    /// glyphs, is therefore shaped in chunks of about
+    /// [`ShapeCost::chunk_target`] glyphs (some tens of characters; at
+    /// most 255 glyphs in the scripts of the Indic shaper) ([`Self::chunks`] lists them), and the
+    /// results are concatenated (in visual order, with clusters relative
+    /// to the whole text). A chunk ends, in order of preference:
+    ///
+    /// 1. after a whitespace character;
+    /// 2. between two grapheme clusters — not after a virama or a ZERO
+    ///    WIDTH JOINER, unless more than eight clusters are joined that
+    ///    way;
+    /// 3. between two characters of a grapheme cluster the plan cannot
+    ///    afford in one piece (hundreds of combining marks on one base).
+    ///
+    /// Nothing is shaped *across* a chunk boundary. At a boundary after
+    /// whitespace that is kerning against the space; inside an unbroken
+    /// run longer than a chunk it is joining, ligatures, kerning and mark
+    /// attachment between the two characters at the cut, and for
+    /// right-to-left or bidirectional text the caller's own segmentation
+    /// still applies (each call shapes one run in one direction). The
+    /// script is determined once for the whole text. A stretch of text no
+    /// part of which the plan affords — characters the font can turn into
+    /// more glyphs than the plan's limits allow — and U+070F SYRIAC
+    /// ABBREVIATION MARK (which the shaper stretches by repeating glyphs)
+    /// are chunks of their own that are not shaped.
+    ///
+    /// Each chunk is charged to `budget` before it is shaped; a chunk the
+    /// budget does not cover, or that the plan cannot afford at all, is
+    /// laid out without shaping (one glyph per character, `hmtx`
+    /// advances) while the others still are
+    /// ([`ShapeBudget::was_exceeded`] tells). With a
+    /// [trusted](crate::Typeface::set_trusted) typeface nothing is
+    /// charged to `budget`.
+    ///
+    /// # Refusal
+    ///
+    /// Returns `None` — callers then lay the whole text out through
+    /// `cmap` and `hmtx` alone — when:
     ///
     /// - the typeface has no font data, or its shaping tables are over
     ///   budget or malformed ([`crate::Typeface::layout_budget`]);
-    /// - the text is longer than [`MAX_SHAPE_TEXT_CHARS`] characters
-    ///   ([`MAX_ATTACHMENT_SHAPE_CHARS`] for a font that can chain glyph
-    ///   attachments);
-    /// - the estimated cost of the call ([`LayoutBudget::shape_work`],
-    ///   plus the glyph outlines a variable font without `HVAR` makes the
-    ///   shaper read) is more than `budget` has left;
+    /// - the plan for the script cannot be shaped within bounds
+    ///   ([`ShapeCost::refusal`]);
     /// - any glyph of the font has an unbounded outline, or the font's
     ///   metric variations are too expensive to evaluate per glyph;
-    /// - the shaper panics on the font's tables.
+    /// - the shaper panics on a chunk of the text.
     ///
-    /// The `rustybuzz` face is built once per typeface and reused. It is
-    /// not shown the font's colour and bitmap tables (`COLR`, `SVG `,
-    /// `sbix`, `CBDT`, …): the shaper would only consult them to measure
-    /// glyph extents for fallback mark positioning, walking `COLR` paint
-    /// graphs and scanning bitmap strikes without any budget, so those
-    /// extents are taken from the glyph outlines instead.
+    /// The `rustybuzz` face and the shaping plan are built once per
+    /// typeface and reused. The face is not shown the font's colour and
+    /// bitmap tables (`COLR`, `SVG `, `sbix`, `CBDT`, …) — the shaper
+    /// would only consult them to measure glyph extents for fallback mark
+    /// positioning, walking `COLR` paint graphs and scanning bitmap
+    /// strikes without any budget, so those extents are taken from the
+    /// glyph outlines instead — nor its variation tables: this crate
+    /// shapes the default instance, whose deltas are all zero.
     #[must_use]
     pub fn shape_with_budget(
         &self,
@@ -311,147 +880,93 @@ impl Shaper {
         budget: &mut ShapeBudget,
     ) -> Option<Vec<ShapedRun>> {
         let typeface = font.typeface()?;
-        let layout = typeface.layout_budget();
-        if !layout.is_shapeable() {
-            return None;
-        }
-        let chars = text.chars().count();
-        let attachment_chains = layout.has_attachment_chains();
-        let max_chars = if attachment_chains {
-            MAX_ATTACHMENT_SHAPE_CHARS
-        } else {
-            MAX_SHAPE_TEXT_CHARS
-        };
-        if chars > max_chars {
-            return None;
-        }
+        typeface.font_data()?;
 
         // A font with any unbounded glyph outline is not handed to the
-        // shaper at all. The shaper reads the advances and side bearings
-        // of a variable font without `HVAR` out of the glyph's `gvar`
-        // data and outline (`glyph_phantom_points`,
-        // `glyph_bounding_box`), with no budget of its own, and
-        // substitution can put any glyph of the font into the buffer.
-        if typeface.has_unbounded_glyph_outlines() {
-            return None;
-        }
-        // Likewise a variable font whose advance / positioning deltas are
-        // too expensive to evaluate per glyph (see
-        // `Typeface::has_costly_metric_variations`).
-        if typeface.has_costly_metric_variations() {
-            return None;
-        }
-        // Every outline the shaper reads for such a font is within the
-        // per-glyph budget; bound what a whole buffer of them costs.
-        let glyphs = LayoutBudget::max_buffer_glyphs(chars).min(
-            u64::try_from(chars)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(layout.stats().max_expansion),
-        );
-        let outline_work = glyphs.saturating_mul(typeface.shaping_outline_cost());
-        if outline_work > MAX_TEXT_CALL_WORK {
+        // shaper at all, nor is a variable font whose advance /
+        // positioning deltas are too expensive to evaluate per glyph
+        // (see `Typeface::has_costly_metric_variations`). (The shaping
+        // face has no variation tables and reads no outlines, so neither
+        // could cost the shaper anything; such a font is simply not
+        // trusted with it.)
+        if typeface.has_unbounded_glyph_outlines() || typeface.has_costly_metric_variations() {
             return None;
         }
 
-        if !budget.charge(layout.shape_work(chars)) {
-            return None;
-        }
+        let rb_script = resolve_script(text, script);
+        let rb_language = language.and_then(|lang| lang.0.parse::<rustybuzz::Language>().ok());
+        let (cost, chunks) = Self::plan_chunks(text, typeface, rb_script, rb_language.is_some())?;
+        let face = typeface.shaping_face()?;
+        let plan = typeface.shaping_plan(direction, rb_script, rb_language.as_ref())?;
 
-        // The shaper reads `GSUB`/`GPOS`/`morx`/`kerx` lazily through the
-        // same parser whose debug assertions a hostile table can trip,
-        // and has a few release-mode panics of its own on inputs the
-        // pre-flight analysis cannot rule out (see
-        // `crate::layout_budget`); a panic in there means "cannot
-        // shape", not a crashed caller.
-        let shape = || {
-            crate::typeface::guard_parser(|| {
-                Self::shape_unguarded(text, font, direction, script, language)
-            })
-        };
-        if !attachment_chains {
-            return shape();
-        }
-        // `rustybuzz` resolves attachment chains recursively, one frame
-        // per attached glyph, and a hostile font can chain a whole
-        // buffer: run the call on a stack sized for the largest buffer
-        // this text can produce.
-        let buffer = usize::try_from(LayoutBudget::max_buffer_glyphs(chars)).ok()?;
-        let stack =
-            ATTACHMENT_STACK_BASE.checked_add(buffer.checked_mul(ATTACHMENT_STACK_PER_GLYPH)?)?;
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(stack)
-                .spawn_scoped(scope, shape)
-                .ok()?
-                .join()
-                .ok()?
-        })
-    }
-
-    /// The shaping call itself, without gates or the parser-panic guard.
-    fn shape_unguarded(
-        text: &str,
-        font: &Font,
-        direction: TextDirection,
-        script: Script,
-        language: Option<&Language>,
-    ) -> Option<Vec<ShapedRun>> {
-        // The rustybuzz face of the typeface, built once.
-        let face = font.typeface()?.shaping_face()?;
-
-        // Create buffer
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(text);
-
-        // Set direction
-        buffer.set_direction(match direction {
-            TextDirection::Ltr => rustybuzz::Direction::LeftToRight,
-            TextDirection::Rtl => rustybuzz::Direction::RightToLeft,
-        });
-
-        // Set script. `COMMON`/`UNKNOWN` mean "not determined": leave the
-        // buffer's script unset so rustybuzz guesses it from the text
-        // instead of being pinned to the generic shaper.
-        if script != Script::COMMON
-            && script != Script::UNKNOWN
-            && let Some(rb_script) = script_to_rustybuzz(script)
-        {
-            buffer.set_script(rb_script);
-        }
-
-        // Set language
-        if let Some(lang) = language
-            && let Ok(rb_lang) = lang.0.parse::<rustybuzz::Language>()
-        {
-            buffer.set_language(rb_lang);
-        }
-
-        // Shape the text
-        let output = rustybuzz::shape(face, &[], buffer);
-
-        // Convert to our format. Matches SkShaper_harfbuzz.cpp:
-        //   SkScalarFromHBPosX = +(1/65536) * getScaleX()
-        //   SkScalarFromHBPosY = -(1/65536)   // HarfBuzz y-up, Skia y-down
-        // We work in font units (rustybuzz returns unscaled positions) and
-        // convert with `size / upem`, so the x conversion additionally
-        // multiplies by `scale_x` and the y conversion is negated.
         let scale = font.size() / skia_rs_core::cast::scalar_from_i32(face.units_per_em());
         let scale_x = scale * font.scale_x();
+        let mut glyph_budget = font.work_budget_for(text);
+        // Shaping with a trusted typeface is not charged to any budget.
+        let mut unlimited = ShapeBudget::unlimited();
+        let budget = if typeface.is_trusted() {
+            &mut unlimited
+        } else {
+            budget
+        };
+        let mut pieces: Vec<Vec<ShapedGlyph>> = Vec::new();
+        for chunk in chunks {
+            let piece = &text[chunk.start..chunk.end];
+            let base = u32::try_from(chunk.start).unwrap_or(u32::MAX);
+            if !(chunk.shapeable && budget.charge(cost.chunk_work(chunk.units, chunk.glyphs))) {
+                pieces.push(unshaped_glyphs(
+                    piece,
+                    base,
+                    font,
+                    direction,
+                    &mut glyph_budget,
+                ));
+                continue;
+            }
+            // The shaper has a few release-mode panics of its own on
+            // inputs the pre-flight analysis cannot rule out (see
+            // `crate::layout_budget`); a panic in there means "cannot
+            // shape this text", not a crashed caller.
+            let output = crate::typeface::guard_parser(|| {
+                Some(Self::shape_chunk(
+                    face,
+                    &plan,
+                    piece,
+                    direction,
+                    rb_script,
+                    rb_language.as_ref(),
+                ))
+            })?;
+            #[cfg(test)]
+            assert_within_bound(output.len(), chunk.glyphs);
+            pieces.push(
+                output
+                    .glyph_infos()
+                    .iter()
+                    .zip(output.glyph_positions())
+                    .map(|(info, pos)| ShapedGlyph {
+                        glyph_id: GlyphId(u16::try_from(info.glyph_id).unwrap_or(u16::MAX)),
+                        cluster: info.cluster.saturating_add(base),
+                        // Matches SkShaper_harfbuzz.cpp:
+                        //   SkScalarFromHBPosX = +(1/65536) * getScaleX()
+                        //   SkScalarFromHBPosY = -(1/65536) // y-up to y-down
+                        // rustybuzz returns unscaled font units, so the
+                        // x conversion multiplies by `scale_x` and the y
+                        // conversion is negated.
+                        x_advance: skia_rs_core::cast::scalar_from_i32(pos.x_advance) * scale_x,
+                        y_advance: -skia_rs_core::cast::scalar_from_i32(pos.y_advance) * scale,
+                        x_offset: skia_rs_core::cast::scalar_from_i32(pos.x_offset) * scale_x,
+                        y_offset: -skia_rs_core::cast::scalar_from_i32(pos.y_offset) * scale,
+                    })
+                    .collect(),
+            );
+        }
 
-        let glyphs: Vec<ShapedGlyph> = output
-            .glyph_infos()
-            .iter()
-            .zip(output.glyph_positions().iter())
-            .map(|(info, pos)| ShapedGlyph {
-                glyph_id: GlyphId(u16::try_from(info.glyph_id).unwrap_or(u16::MAX)),
-                cluster: info.cluster,
-                x_advance: skia_rs_core::cast::scalar_from_i32(pos.x_advance) * scale_x,
-                y_advance: -skia_rs_core::cast::scalar_from_i32(pos.y_advance) * scale,
-                x_offset: skia_rs_core::cast::scalar_from_i32(pos.x_offset) * scale_x,
-                y_offset: -skia_rs_core::cast::scalar_from_i32(pos.y_offset) * scale,
-            })
-            .collect();
-
+        // Each chunk comes back in visual order; so must the run.
+        if direction == TextDirection::Rtl {
+            pieces.reverse();
+        }
+        let glyphs: Vec<ShapedGlyph> = pieces.into_iter().flatten().collect();
         let width = glyphs.iter().map(|g| g.x_advance).sum();
 
         Some(vec![ShapedRun {
@@ -461,6 +976,83 @@ impl Shaper {
             end: text.len(),
             width,
         }])
+    }
+
+    /// The cost of the plan for `script` and the chunks `text` is shaped
+    /// in; `None` when the plan is refused.
+    fn plan_chunks(
+        text: &str,
+        typeface: &crate::Typeface,
+        script: Option<rustybuzz::Script>,
+        any_language: bool,
+    ) -> Option<(ShapeCost, Vec<Chunk>)> {
+        let (cost, sizes) =
+            typeface.plan_cost(script.map(|script| script.tag().to_bytes()), any_language);
+        if cost.refusal().is_some() {
+            return None;
+        }
+        let costs = glyph_bounds(text, cost.growth, sizes.as_deref(), typeface);
+        let chunks = chunk_text(text, &costs, &cost);
+        Some((cost, chunks))
+    }
+
+    /// The chunks [`Self::shape`] hands to the shaper one by one for
+    /// this text, font, script and language (see
+    /// [`Self::shape_with_budget`] for where a text is cut and what is
+    /// lost at a cut). `None` when the font is not shaped at all.
+    #[must_use]
+    pub fn chunks(
+        &self,
+        text: &str,
+        font: &Font,
+        script: Script,
+        language: Option<&Language>,
+    ) -> Option<Vec<ShapeChunk>> {
+        let typeface = font.typeface()?;
+        typeface.font_data()?;
+        if typeface.has_unbounded_glyph_outlines() || typeface.has_costly_metric_variations() {
+            return None;
+        }
+        let any_language =
+            language.is_some_and(|lang| lang.0.parse::<rustybuzz::Language>().is_ok());
+        let (_, chunks) =
+            Self::plan_chunks(text, typeface, resolve_script(text, script), any_language)?;
+        Some(
+            chunks
+                .into_iter()
+                .map(|chunk| ShapeChunk {
+                    range: chunk.start..chunk.end,
+                    units: chunk.units,
+                    max_glyphs: chunk.glyphs,
+                    shaped: chunk.shapeable,
+                })
+                .collect(),
+        )
+    }
+
+    /// One `rustybuzz` call: `text` with the plan built for exactly this
+    /// direction, script and language.
+    fn shape_chunk(
+        face: &rustybuzz::Face<'_>,
+        plan: &rustybuzz::ShapePlan,
+        text: &str,
+        direction: TextDirection,
+        script: Option<rustybuzz::Script>,
+        language: Option<&rustybuzz::Language>,
+    ) -> rustybuzz::GlyphBuffer {
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.set_direction(rb_direction(direction));
+        // The script was resolved for the whole text, the way the shaper
+        // itself would guess it; a text without any script leaves it
+        // unset, as the plan has it.
+        if let Some(script) = script {
+            buffer.set_script(script);
+        }
+        if let Some(language) = language {
+            buffer.set_language(language.clone());
+        }
+        rustybuzz::shape_with_plan(face, plan, buffer)
     }
 
     /// Shape text with automatic script and direction detection.
@@ -477,6 +1069,56 @@ impl Shaper {
 
         self.shape(text, font, direction, script, None)
     }
+}
+
+/// In tests, every shaping call checks the cost model against what the
+/// shaper returned: a chunk never comes back with more glyphs than it
+/// was bounded at.
+#[cfg(test)]
+fn assert_within_bound(glyphs: usize, bound: u64) {
+    assert!(
+        glyphs as u64 <= bound.max(1),
+        "{glyphs} glyphs from a chunk bounded at {bound}"
+    );
+}
+
+/// The `rustybuzz` direction for a text direction.
+pub(crate) const fn rb_direction(direction: TextDirection) -> rustybuzz::Direction {
+    match direction {
+        TextDirection::Ltr => rustybuzz::Direction::LeftToRight,
+        TextDirection::Rtl => rustybuzz::Direction::RightToLeft,
+    }
+}
+
+/// `text` laid out without shaping: one glyph per character through
+/// `cmap`, `hmtx` advances, clusters `base` plus the character's byte
+/// offset, in visual order for `direction` — what the shaper returns for
+/// a font without any shaping table.
+fn unshaped_glyphs(
+    text: &str,
+    base: u32,
+    font: &Font,
+    direction: TextDirection,
+    budget: &mut crate::GlyphWorkBudget,
+) -> Vec<ShapedGlyph> {
+    let mut glyphs: Vec<ShapedGlyph> = text
+        .char_indices()
+        .map(|(at, c)| {
+            let glyph = font.char_to_glyph(c);
+            ShapedGlyph {
+                glyph_id: GlyphId(glyph),
+                cluster: base.saturating_add(u32::try_from(at).unwrap_or(u32::MAX)),
+                x_advance: font.glyph_advance_with_budget(glyph, budget),
+                y_advance: 0.0,
+                x_offset: 0.0,
+                y_offset: 0.0,
+            }
+        })
+        .collect();
+    if direction == TextDirection::Rtl {
+        glyphs.reverse();
+    }
+    glyphs
 }
 
 /// Detect text direction from content: the direction of the first
@@ -661,12 +1303,15 @@ impl ParagraphLayout {
     /// top to the baseline (`-ascent`).
     ///
     /// Returns `None` when the font cannot be shaped (no font data, or
-    /// shaping tables over budget), and when shaping all the words of
-    /// `text` would cost more than one [`ShapeBudget`] allows.
+    /// shaping tables over budget; see
+    /// [`Shaper::shape_with_budget`]) — never because the text is long:
+    /// the words share one [`ShapeBudget`] made
+    /// [for the text](ShapeBudget::for_text), and a word longer than the
+    /// font's plan allows in one shaping call is shaped in chunks.
     #[must_use]
     pub fn layout(text: &str, font: &Font, max_width: Scalar, shaper: &Shaper) -> Option<Self> {
         // One budget for every word of the paragraph.
-        let mut budget = ShapeBudget::new();
+        let mut budget = ShapeBudget::for_text(text);
         let line_height = font.spacing();
         let baseline = -font.ascent();
         let direction = detect_direction(text);

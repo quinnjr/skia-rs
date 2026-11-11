@@ -45,15 +45,31 @@ pub const MAX_ADMISSION_WORK: u64 = 1 << 20;
 /// subtable once at load. Corpus maximum: 5.
 pub const MAX_CMAP_ENCODING_RECORDS: u32 = 32;
 
-/// Largest number of groups in a `cmap` format 13 (many-to-one) subtable.
+/// Largest number of groups in the `cmap` format 13 (many-to-one)
+/// subtables of a font, summed over every encoding record naming one.
 ///
 /// `ttf-parser` searches format 13 groups linearly on every character
-/// lookup (formats 4 and 12 use a binary search); this crate searches
-/// them by bisection when they are sorted and falls back to the parser
-/// otherwise. Only "last resort" fonts use the format, with one group per
-/// Unicode block or script (a few hundred). No font of the corpus has
-/// one.
-pub const MAX_CMAP_FORMAT13_GROUPS: u32 = 1 << 12;
+/// lookup (every other format is searched in constant or logarithmic
+/// time). This crate bisects them instead — which is only possible when
+/// they are sorted, so a font with an unsorted format 13 subtable is
+/// rejected — but `rustybuzz` maps characters through the parser, one
+/// subtable per character. Only "last resort" fonts use the format, with
+/// one group per Unicode block or script (a few hundred). No font of the
+/// corpus has one.
+pub const MAX_CMAP_FORMAT13_GROUPS: u32 = 1 << 11;
+
+/// Largest number of Unicode `cmap` subtables a character lookup may
+/// consult (distinct subtables; a subtable named by several encoding
+/// records counts once). Corpus maximum: 2.
+pub const MAX_CMAP_UNICODE_SUBTABLES: usize = 4;
+
+/// Largest number of default-UVS ranges one variation selector of a
+/// `cmap` format 14 subtable may have.
+///
+/// The shaper scans them linearly
+/// for every variation selector in the text (which the shaping cost
+/// model charges for). Corpus maximum: 4692 (Yu Gothic).
+pub const MAX_CMAP_UVS_DEFAULT_RANGES: u32 = 1 << 14;
 
 /// Largest number of `sbix` strikes.
 ///
@@ -109,8 +125,15 @@ pub struct AdmissionStats {
     pub table_records: u32,
     /// `cmap` encoding records.
     pub cmap_records: u32,
-    /// Groups of the largest `cmap` format 13 subtable.
+    /// Groups of the `cmap` format 13 subtables, summed over the encoding
+    /// records naming one.
     pub cmap_format13_groups: u32,
+    /// A `cmap` format 13 subtable has groups that are not sorted and
+    /// disjoint (or does not fit the table).
+    pub cmap_format13_unsorted: bool,
+    /// Largest default-UVS range count of any variation selector of a
+    /// `cmap` format 14 subtable.
+    pub cmap_uvs_default_ranges: u32,
     /// `sbix` strikes.
     pub sbix_strikes: u32,
     /// `BitmapSize` records of the largest bitmap location table.
@@ -247,6 +270,73 @@ pub fn measure(tables: &TableDirectory<'_>) -> AdmissionStats {
     measure_with_capabilities(tables).0
 }
 
+/// One `cmap` format 13 subtable at `cmap[subtable..]`: format u16,
+/// reserved u16, length u32, language u32, numGroups u32, then
+/// { startCharCode u32, endCharCode u32, glyphID u32 } groups. Adds its
+/// group count to the font's total and checks — while the total is within
+/// the cap, so in bounded time — that the groups are sorted and disjoint.
+fn measure_cmap_format13(
+    cmap: &[u8],
+    subtable: usize,
+    stats: &mut AdmissionStats,
+    work: &mut Work,
+) {
+    let Some(groups) = be_u32(cmap, subtable.saturating_add(12)) else {
+        return;
+    };
+    stats.cmap_format13_groups = stats.cmap_format13_groups.saturating_add(groups);
+    if stats.cmap_format13_groups > MAX_CMAP_FORMAT13_GROUPS {
+        return;
+    }
+    let mut previous_end = None;
+    for i in 0..to_usize(groups) {
+        work.charge(1);
+        let at = subtable.saturating_add(16 + i * 12);
+        let (Some(start), Some(end)) = (be_u32(cmap, at), be_u32(cmap, at.saturating_add(4)))
+        else {
+            // The parser rejects a subtable whose groups do not fit.
+            return;
+        };
+        if start > end || previous_end.is_some_and(|previous| start <= previous) {
+            stats.cmap_format13_unsorted = true;
+            return;
+        }
+        previous_end = Some(end);
+    }
+}
+
+/// One `cmap` format 14 subtable at `cmap[subtable..]`: format u16,
+/// length u32, numVarSelectorRecords u32, then { varSelector u24,
+/// defaultUVSOffset u32, nonDefaultUVSOffset u32 } records; a default
+/// UVS table starts with numUnicodeValueRanges u32. Records the largest
+/// range count (the scan the shaper repeats per variation selector).
+fn measure_cmap_format14(
+    cmap: &[u8],
+    subtable: usize,
+    stats: &mut AdmissionStats,
+    work: &mut Work,
+) {
+    let Some(records) = be_u32(cmap, subtable.saturating_add(6)) else {
+        return;
+    };
+    for i in 0..to_usize(records) {
+        if !work.charge(1) {
+            return;
+        }
+        let record = subtable
+            .saturating_add(10)
+            .saturating_add(i.saturating_mul(11));
+        let Some(default_uvs) = be_u32(cmap, record.saturating_add(3)) else {
+            return;
+        };
+        if default_uvs != 0
+            && let Some(ranges) = be_u32(cmap, subtable.saturating_add(to_usize(default_uvs)))
+        {
+            stats.cmap_uvs_default_ranges = stats.cmap_uvs_default_ranges.max(ranges);
+        }
+    }
+}
+
 fn measure_with_capabilities(tables: &TableDirectory<'_>) -> (AdmissionStats, Capabilities) {
     let mut work = Work(0);
     let mut stats = AdmissionStats {
@@ -263,16 +353,14 @@ fn measure_with_capabilities(tables: &TableDirectory<'_>) -> (AdmissionStats, Ca
         if stats.cmap_records <= MAX_CMAP_ENCODING_RECORDS {
             for i in 0..usize::from(count) {
                 work.charge(1);
-                let Some(offset) = be_u32(cmap, 4 + i * 8) else {
+                let Some(offset) = be_u32(cmap, 8 + i * 8) else {
                     break;
                 };
                 let subtable = to_usize(offset);
-                // Format 13: format u16, reserved u16, length u32,
-                // language u32, numGroups u32.
-                if be_u16(cmap, subtable) == Some(13)
-                    && let Some(groups) = be_u32(cmap, subtable.saturating_add(12))
-                {
-                    stats.cmap_format13_groups = stats.cmap_format13_groups.max(groups);
+                match be_u16(cmap, subtable) {
+                    Some(13) => measure_cmap_format13(cmap, subtable, &mut stats, &mut work),
+                    Some(14) => measure_cmap_format14(cmap, subtable, &mut stats, &mut work),
+                    _ => {}
                 }
             }
         }
@@ -317,8 +405,10 @@ fn measure_with_capabilities(tables: &TableDirectory<'_>) -> (AdmissionStats, Ca
 /// Returns the capabilities the typeface keeps, or `None` when the font
 /// must be rejected: the table directory is abusive
 /// ([`TableDirectory::validate`]), the `cmap` has more than
-/// [`MAX_CMAP_ENCODING_RECORDS`] encoding records or a format 13 subtable
-/// with more than [`MAX_CMAP_FORMAT13_GROUPS`] groups, parsing the
+/// [`MAX_CMAP_ENCODING_RECORDS`] encoding records, format 13 subtables
+/// with more than [`MAX_CMAP_FORMAT13_GROUPS`] groups in total or with
+/// unsorted groups, or a format 14 variation selector with more than
+/// [`MAX_CMAP_UVS_DEFAULT_RANGES`] default ranges, parsing the
 /// `CFF ` / `CFF2` table would scan more than
 /// [`MAX_CFF_PARSE_DICT_BYTES`]
 /// DICT bytes, or the checks ran out of budget.
@@ -331,6 +421,8 @@ pub fn admit(tables: &TableDirectory<'_>) -> Option<Capabilities> {
     let accepted = !stats.exhausted
         && stats.cmap_records <= MAX_CMAP_ENCODING_RECORDS
         && stats.cmap_format13_groups <= MAX_CMAP_FORMAT13_GROUPS
+        && !stats.cmap_format13_unsorted
+        && stats.cmap_uvs_default_ranges <= MAX_CMAP_UVS_DEFAULT_RANGES
         && stats.cff_dict_bytes <= MAX_CFF_PARSE_DICT_BYTES;
     accepted.then_some(capabilities)
 }

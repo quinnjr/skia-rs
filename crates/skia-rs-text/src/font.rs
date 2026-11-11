@@ -130,6 +130,28 @@ fn underline_metrics_from_post(
 /// it and about a thousand afterwards.
 pub const MAX_TEXT_CALL_WORK: u64 = 1 << 26;
 
+/// Work a text-level call may spend per glyph of its text, on top of
+/// [`MAX_TEXT_CALL_WORK`] ([`GlyphWorkBudget::for_glyphs`]).
+///
+/// A call that outlines or draws a text is allowed this much for each of
+/// its glyphs, so that a long text of ordinary glyphs is never cut short:
+/// measured, an ideograph of Microsoft `YaHei` costs 2000 to 2500 units
+/// and a `COLR` glyph of Segoe UI Emoji about 7200 (30 000 of the former
+/// through [`Font::text_path`] and 10 000 of the latter through the
+/// canvas are outlined completely). A glyph may cost more than this
+/// (up to its per-glyph budget); the call's fixed allowance covers a
+/// few thousand of those.
+pub const MAX_TEXT_GLYPH_WORK: u64 = 1 << 14;
+
+/// Most work a budget made [for a text](GlyphWorkBudget::for_glyphs)
+/// allows, however long the text.
+///
+/// That is about two seconds of parser work at worst. Text of ordinary glyphs reaches it after several hundred
+/// thousand glyphs (an ideograph costs about 2000 units, a `COLR` emoji
+/// about 7000). Not applied to a [trusted](Typeface::set_trusted)
+/// typeface.
+pub const MAX_TEXT_WORK_CEILING: u64 = 1 << 31;
+
 /// Work charged per path segment (or flattened chord) a call emits. This
 /// is what bounds the *size* of what a text-level call returns.
 pub const OUTLINE_SEGMENT_WORK: u64 = 32;
@@ -172,6 +194,34 @@ impl GlyphWorkBudget {
     #[must_use]
     pub const fn with_limit(limit: u64) -> Self {
         Self { remaining: limit }
+    }
+
+    /// A budget that never runs out, for callers that bound the work
+    /// themselves or trust the font.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self::with_limit(u64::MAX)
+    }
+
+    /// A budget for a call that handles `glyphs` glyphs:
+    /// [`MAX_TEXT_CALL_WORK`] plus [`MAX_TEXT_GLYPH_WORK`] per glyph, but
+    /// no more than [`MAX_TEXT_WORK_CEILING`].
+    #[must_use]
+    pub const fn for_glyphs(glyphs: usize) -> Self {
+        let linear =
+            MAX_TEXT_CALL_WORK.saturating_add((glyphs as u64).saturating_mul(MAX_TEXT_GLYPH_WORK));
+        Self::with_limit(if linear < MAX_TEXT_WORK_CEILING {
+            linear
+        } else {
+            MAX_TEXT_WORK_CEILING
+        })
+    }
+
+    /// A budget for a call that handles `text`:
+    /// [`for_glyphs`](Self::for_glyphs) of its number of characters.
+    #[must_use]
+    pub fn for_text(text: &str) -> Self {
+        Self::for_glyphs(text.chars().count())
     }
 
     /// Units left.
@@ -618,7 +668,7 @@ impl Font {
     /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn measure_text(&self, text: &str) -> Scalar {
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         text.chars()
             .map(|c| self.glyph_advance_with_budget(self.char_to_glyph(c), &mut budget))
             .sum()
@@ -634,7 +684,7 @@ impl Font {
     /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn get_widths(&self, text: &str) -> Vec<Scalar> {
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         text.chars()
             .map(|c| self.glyph_advance_with_budget(self.char_to_glyph(c), &mut budget))
             .collect()
@@ -654,7 +704,7 @@ impl Font {
     pub fn get_bounds(&self, text: &str) -> Vec<skia_rs_core::Rect> {
         let metrics = self.metrics();
         let mut out = Vec::with_capacity(text.chars().count());
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
 
         let has_face = self.typeface.face().is_some();
 
@@ -783,7 +833,7 @@ impl Font {
     /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn glyph_advances(&self, glyphs: &[u16]) -> Vec<Scalar> {
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         glyphs
             .iter()
             .map(|&g| self.glyph_advance_with_budget(g, &mut budget))
@@ -844,7 +894,7 @@ impl Font {
     /// have empty bounds.
     #[must_use]
     pub fn glyph_bounds_batch(&self, glyphs: &[u16]) -> Vec<skia_rs_core::Rect> {
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         glyphs
             .iter()
             .map(|&g| self.glyph_bounds_with_budget(g, &mut budget))
@@ -940,25 +990,62 @@ impl Font {
     /// have no path.
     #[must_use]
     pub fn glyph_paths(&self, glyphs: &[u16]) -> Vec<Option<skia_rs_path::Path>> {
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         glyphs
             .iter()
             .map(|&g| self.glyph_path_with_budget(g, &mut budget))
             .collect()
     }
 
+    /// The budget of a text-level call on this font: the default
+    /// [`GlyphWorkBudget`], or an unlimited one when the typeface is
+    /// [trusted](Typeface::set_trusted).
+    #[must_use]
+    pub fn work_budget(&self) -> GlyphWorkBudget {
+        if self.typeface().is_some_and(Typeface::is_trusted) {
+            GlyphWorkBudget::unlimited()
+        } else {
+            GlyphWorkBudget::new()
+        }
+    }
+
+    /// The budget of a call that outlines or draws `text` with this
+    /// font: [`GlyphWorkBudget::for_text`], or an unlimited one when the
+    /// typeface is [trusted](Typeface::set_trusted).
+    #[must_use]
+    pub fn work_budget_for(&self, text: &str) -> GlyphWorkBudget {
+        if self.typeface().is_some_and(Typeface::is_trusted) {
+            GlyphWorkBudget::unlimited()
+        } else {
+            GlyphWorkBudget::for_text(text)
+        }
+    }
+
     /// Get the path for a string of text.
     ///
     /// The returned path contains all glyph outlines positioned correctly.
     ///
-    /// The whole call shares one [`GlyphWorkBudget`]: once it is
-    /// exhausted — after about two million path segments, or earlier for
-    /// a font whose glyphs are individually expensive — the remaining
-    /// glyphs contribute no outline.
+    /// The whole call shares one [`GlyphWorkBudget`] made
+    /// [for the text](GlyphWorkBudget::for_text): text of ordinary
+    /// glyphs is outlined whatever its length; with a font whose glyphs
+    /// are individually expensive the glyphs past the budget contribute
+    /// no outline. [`Self::text_path_with_budget`] tells whether that
+    /// happened.
     #[must_use]
     pub fn text_path(&self, text: &str) -> skia_rs_path::Path {
+        self.text_path_with_budget(text, &mut self.work_budget_for(text))
+    }
+
+    /// [`Self::text_path`], charging `budget`: when
+    /// [`GlyphWorkBudget::is_exhausted`] afterwards, the path lacks the
+    /// outlines of the glyphs the budget did not cover.
+    #[must_use]
+    pub fn text_path_with_budget(
+        &self,
+        text: &str,
+        budget: &mut GlyphWorkBudget,
+    ) -> skia_rs_path::Path {
         let mut builder = skia_rs_path::PathBuilder::new();
-        let mut budget = GlyphWorkBudget::new();
         let mut x_offset: Scalar = 0.0;
 
         for c in text.chars() {
@@ -968,13 +1055,13 @@ impl Font {
                 break;
             }
             let glyph = self.char_to_glyph(c);
-            if let Some(glyph_path) = self.glyph_path_with_budget(glyph, &mut budget) {
+            if let Some(glyph_path) = self.glyph_path_with_budget(glyph, budget) {
                 // Transform and add glyph path
                 let transform = skia_rs_core::Matrix::translate(x_offset, 0.0);
                 let transformed = glyph_path.transformed(&transform);
                 builder.add_path(&transformed);
             }
-            x_offset += self.glyph_advance_with_budget(glyph, &mut budget);
+            x_offset += self.glyph_advance_with_budget(glyph, budget);
         }
 
         builder.build()
@@ -1247,7 +1334,7 @@ impl Font {
         let mut x = start.x;
         let y = start.y;
 
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
         for &glyph in glyphs {
             positions.push(skia_rs_core::Point::new(x, y));
             x += self.glyph_advance_with_budget(glyph, &mut budget);
@@ -1303,7 +1390,7 @@ impl Font {
         }
 
         let mut intervals: Vec<(Scalar, Scalar)> = Vec::new();
-        let mut budget = GlyphWorkBudget::new();
+        let mut budget = self.work_budget();
 
         for (i, &glyph) in glyphs.iter().enumerate() {
             if glyph == 0 {

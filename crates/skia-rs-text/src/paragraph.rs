@@ -390,11 +390,23 @@ impl Paragraph {
         // One shaping budget and one glyph work budget for the whole
         // paragraph: the runs and segments below are shaped one by one,
         // and together they may cost what a single call may.
-        let mut budgets = (ShapeBudget::new(), GlyphWorkBudget::new());
+        let full_text: String = self.runs.iter().map(|r| r.text.as_str()).collect();
+        let mut budgets = (
+            ShapeBudget::for_text(&full_text),
+            if self.runs.iter().all(|run| {
+                run.style
+                    .font
+                    .typeface()
+                    .is_some_and(crate::Typeface::is_trusted)
+            }) {
+                GlyphWorkBudget::unlimited()
+            } else {
+                GlyphWorkBudget::for_text(&full_text)
+            },
+        );
 
         // Resolve bidi levels over the whole paragraph text so direction
         // is consistent across style-run boundaries.
-        let full_text: String = self.runs.iter().map(|r| r.text.as_str()).collect();
         let base_level = match self.style.text_direction {
             TextDirection::Ltr => Level::ltr(),
             TextDirection::Rtl => Level::rtl(),

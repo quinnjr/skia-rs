@@ -5,7 +5,7 @@
 use crate::admission::{Capabilities, SvgIndex};
 use crate::cff_budget::CffBudget;
 use crate::glyph_budget::{ColrBudget, GlyfBudget};
-use crate::layout_budget::LayoutBudget;
+use crate::layout_budget::{LayoutBudget, LayoutModel, PlanKey, ShapeCost};
 use crate::sfnt::TableDirectory;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -242,7 +242,9 @@ pub struct Typeface {
 /// One `cmap` subtable this crate maps characters through.
 #[derive(Clone, Copy)]
 enum CmapLookup<'a> {
-    /// Any format `ttf-parser` looks up in (at most) logarithmic time.
+    /// Any format `ttf-parser` looks up in (at most) logarithmic time:
+    /// formats 0, 2, 6 and 10 index an array, formats 4 and 12 bisect
+    /// their segments.
     Parser(ttf_parser::cmap::Subtable<'a>),
     /// A format 13 subtable whose groups were verified to be sorted and
     /// disjoint: the raw 12-byte `{ startCharCode, endCharCode, glyphID }`
@@ -252,8 +254,9 @@ enum CmapLookup<'a> {
 }
 
 impl CmapLookup<'_> {
-    /// `cmap::Subtable::glyph_index`, with identical results.
-    fn glyph_index(&self, code_point: u32) -> Option<u16> {
+    /// `cmap::Subtable::glyph_index`, with identical results. `probes`
+    /// counts the groups a format 13 search looked at.
+    fn glyph_index(&self, code_point: u32, probes: &mut u32) -> Option<u16> {
         match self {
             Self::Parser(subtable) => subtable.glyph_index(code_point).map(|g| g.0),
             Self::SortedFormat13(groups) => {
@@ -265,6 +268,7 @@ impl CmapLookup<'_> {
                 // First group that does not end before the code point.
                 let (mut lo, mut hi) = (0usize, count);
                 while lo < hi {
+                    *probes += 1;
                     let mid = lo + (hi - lo) / 2;
                     if field(mid, 4) < code_point {
                         lo = mid + 1;
@@ -316,6 +320,19 @@ self_cell::self_cell!(
         dependent: ShapingFace,
     }
 );
+
+/// The cost of a plan, and per glyph id how many glyphs it can become
+/// under the plan's substitutions (`None`: none grows).
+pub(crate) type PlanCost = (ShapeCost, Option<Arc<[u8]>>);
+
+/// What a shaping plan is built for: right-to-left, the script's
+/// ISO 15924 tag, the language.
+type PlanId = (bool, Option<[u8; 4]>, Option<String>);
+
+/// Shaping plans one typeface memoises: one per direction, script and
+/// language shaped with it. A plan is some kilobytes; texts in more
+/// combinations than this build theirs per call.
+const MAX_CACHED_SHAPE_PLANS: usize = 64;
 
 /// One memoised glyph outline, in font units.
 #[derive(Debug)]
@@ -375,8 +392,19 @@ struct FaceShared {
     costly_metric_variations: OnceLock<bool>,
     /// Cached `SVG ` document index (`None` without a usable table).
     svg_index: OnceLock<Option<SvgIndex>>,
-    /// Cached layout-table budget (see [`Typeface::layout_budget`]).
-    layout_budget: OnceLock<LayoutBudget>,
+    /// Cached layout-table budget (see [`Typeface::layout_budget`]) and
+    /// what the per-plan cost model keeps of the tables.
+    layout_budget: OnceLock<(LayoutBudget, LayoutModel)>,
+    /// The caller vouches for the font ([`Typeface::set_trusted`]).
+    trusted: std::sync::atomic::AtomicBool,
+    /// Memoised per-plan shaping costs ([`Typeface::shape_cost`]).
+    shape_costs: Mutex<HashMap<PlanKey, PlanCost>>,
+    /// The `cmap` subtable the shaper maps characters through
+    /// ([`Typeface::shaping_glyph`]).
+    shaping_cmap: OnceLock<Option<u16>>,
+    /// Memoised shaping plans ([`Typeface::shaping_plan`]), at most
+    /// [`MAX_CACHED_SHAPE_PLANS`].
+    shape_plans: Mutex<HashMap<PlanId, Arc<rustybuzz::ShapePlan>>>,
     /// The shaping face, built on first use (`None` when the layout
     /// tables are over budget or the face cannot be built).
     shaping: OnceLock<Option<ShapingCell>>,
@@ -482,16 +510,34 @@ fn next_typeface_id() -> u32 {
     NEXT_TYPEFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How often the calling thread has parsed a face, built a shaping face
+/// and compiled a shaping plan: what the tests of "once per typeface"
+/// count.
+#[cfg(test)]
+pub(crate) mod counters {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static FACE_PARSES: Cell<u32> = const { Cell::new(0) };
+        pub(crate) static SHAPING_FACES: Cell<u32> = const { Cell::new(0) };
+        pub(crate) static SHAPE_PLANS: Cell<u32> = const { Cell::new(0) };
+    }
+}
+
 /// Parse face `index` of `data` after running the admission checks.
 ///
 /// The parser never resolves a table itself: it is handed the slices the
 /// [`TableDirectory`] resolved, minus the tables of disabled
 /// capabilities.
 fn parse_face(data: &[u8], index: u32) -> Option<ParsedFace<'_>> {
+    #[cfg(test)]
+    counters::FACE_PARSES.with(|count| count.set(count.get() + 1));
     let tables = TableDirectory::parse(data, index)?;
     let capabilities = crate::admission::admit(&tables)?;
     let face = ttf_parser::Face::from_raw_tables(visible_tables(&tables, capabilities)).ok()?;
     let cmap = unicode_cmap_lookups(&tables, &face);
+    if cmap.len() > crate::admission::MAX_CMAP_UNICODE_SUBTABLES {
+        return None;
+    }
     Some(ParsedFace {
         tables,
         face,
@@ -526,7 +572,7 @@ fn visible_tables<'a>(
 }
 
 /// The tables the *shaper* is shown: the visible tables minus every
-/// colour and bitmap table.
+/// colour, bitmap and variation table.
 ///
 /// `rustybuzz` consults `sbix`, the bitmap strikes and `COLR` only to
 /// measure glyph extents (fallback mark positioning), walking a `COLR`
@@ -547,6 +593,21 @@ fn shaping_tables<'a>(
     raw.eblc = None;
     raw.cbdt = None;
     raw.cblc = None;
+    // No variation tables either. This crate never sets variation
+    // coordinates, so every delta of the default instance is zero by
+    // definition — but the shaper would still evaluate them: a `GDEF`
+    // variation-store delta for every `GPOS` device table (`rustybuzz`
+    // skips those only when the face has no variation coordinates, i.e.
+    // no `fvar`), an `HVAR` delta or the glyph's whole `gvar` data for
+    // every advance. Without `fvar` the face has no axes and none of that
+    // code runs; `FeatureVariations` conditions are still evaluated, at
+    // coordinate zero, exactly as with it.
+    raw.fvar = None;
+    raw.avar = None;
+    raw.gvar = None;
+    raw.hvar = None;
+    raw.vvar = None;
+    raw.mvar = None;
     raw
 }
 
@@ -581,14 +642,20 @@ fn unicode_cmap_lookups<'a>(
             continue;
         }
         offsets.push(offset);
-        let sorted_groups = usize::try_from(offset)
+        let bytes = usize::try_from(offset)
             .ok()
-            .and_then(|offset| sorted_format13_groups(raw.get(offset..)?));
-        lookups.push(
-            sorted_groups.map_or(CmapLookup::Parser(subtable), |groups| {
-                CmapLookup::SortedFormat13(groups)
-            }),
-        );
+            .and_then(|offset| raw.get(offset..));
+        if bytes.is_some_and(|bytes| bytes.starts_with(&[0, 13])) {
+            // Format 13 is never looked up through the parser, which
+            // scans the groups linearly. (The admission checks reject a
+            // font whose groups are not sorted; skipping the subtable
+            // here keeps that from mattering.)
+            if let Some(groups) = bytes.and_then(sorted_format13_groups) {
+                lookups.push(CmapLookup::SortedFormat13(groups));
+            }
+        } else {
+            lookups.push(CmapLookup::Parser(subtable));
+        }
     }
     lookups
 }
@@ -768,6 +835,10 @@ impl Typeface {
                 costly_metric_variations: OnceLock::new(),
                 svg_index: OnceLock::new(),
                 layout_budget: OnceLock::new(),
+                trusted: std::sync::atomic::AtomicBool::new(false),
+                shape_costs: Mutex::new(HashMap::new()),
+                shaping_cmap: OnceLock::new(),
+                shape_plans: Mutex::new(HashMap::new()),
                 shaping: OnceLock::new(),
                 outlines: Mutex::new(OutlineCache::default()),
                 varied_advances: Mutex::new(HashMap::new()),
@@ -1179,32 +1250,208 @@ impl Typeface {
     pub fn layout_budget(&self) -> &LayoutBudget {
         static DATALESS: OnceLock<LayoutBudget> = OnceLock::new();
         match (self.shared.as_deref(), self.tables()) {
-            (Some(shared), Some(tables)) => shared
-                .layout_budget
-                .get_or_init(|| LayoutBudget::analyse(tables)),
+            (Some(shared), Some(tables)) => {
+                &shared
+                    .layout_budget
+                    .get_or_init(|| LayoutBudget::analyse_with_model(tables))
+                    .0
+            }
             _ => DATALESS.get_or_init(LayoutBudget::unshapeable),
         }
     }
 
-    /// Largest number of work units the shaper may spend reading the
-    /// outline of one glyph of this typeface.
+    /// The worst-case cost of shaping with the plan `rustybuzz` builds
+    /// from this typeface for a script — its ISO 15924 tag, `None` for
+    /// text without one — computed once per script from the raw tables.
     ///
-    /// `rustybuzz` takes the advances and side bearings of a variable
-    /// font without `HVAR` from the glyph's `gvar` data and outline, for
-    /// every glyph of the buffer and on every shaping call. This is the
-    /// largest [`Self::glyph_outline_cost`] of the font in that case and
-    /// 0 for every other font, whose advances are plain table reads.
+    /// `any_language` says that a language will be set on the text: the
+    /// language picks the language system the features come from, and the
+    /// cost is then that of the most expensive one of the font.
+    ///
+    /// See [`crate::layout_budget`] for the model. [`crate::Shaper`]
+    /// sizes the chunks it hands to the shaper from this
+    /// ([`ShapeCost::max_chunk_units`]) and refuses a plan that
+    /// [cannot be shaped](ShapeCost::refusal).
     #[must_use]
-    pub fn shaping_outline_cost(&self) -> u64 {
-        let Some(face) = self.face() else {
-            return 0;
-        };
-        if !face.is_variable() || face.tables().hvar.is_some() {
-            return 0;
+    pub fn shape_cost(&self, script: Option<[u8; 4]>, any_language: bool) -> ShapeCost {
+        self.plan_cost(script, any_language).0
+    }
+
+    /// Declare the font trusted (or take that back).
+    ///
+    /// Every typeface starts untrusted, whatever constructed it: the
+    /// work a text-level call may spend on it then has an absolute
+    /// ceiling as well as a per-character allowance
+    /// ([`crate::ShapeBudget::for_text`],
+    /// [`crate::GlyphWorkBudget::for_glyphs`]), so that a font built to
+    /// realise the worst case of every table cannot hold a call for more
+    /// than a couple of seconds — and very long text in a very heavy
+    /// font loses shaping (or outlines) past the ceiling. For a trusted
+    /// typeface those budgets are not applied: shaping with it is not
+    /// charged to any [`crate::ShapeBudget`], and the text-level calls of
+    /// [`crate::Font`], paragraph layout and canvas text drawing use an
+    /// unlimited [`crate::GlyphWorkBudget`].
+    ///
+    /// What protects correctness and memory stays in force: the
+    /// admission checks, the per-glyph budgets, the refusal of malformed
+    /// or over-budget shaping tables and plans, and the size of the
+    /// chunks text is shaped in.
+    ///
+    /// The flag is shared by every clone of the typeface. It has no
+    /// effect on a typeface without font data.
+    pub fn set_trusted(&self, trusted: bool) {
+        if let Some(shared) = self.shared.as_deref() {
+            shared
+                .trusted
+                .store(trusted, std::sync::atomic::Ordering::Relaxed);
         }
-        let glyf = self.glyf_budget().map_or(0, GlyfBudget::max_cost);
-        let cff = self.cff_budget().map_or(0, CffBudget::max_cost);
-        u64::from(glyf.max(cff))
+    }
+
+    /// Whether the font was declared trusted ([`Self::set_trusted`]).
+    #[must_use]
+    pub fn is_trusted(&self) -> bool {
+        self.shared
+            .as_deref()
+            .is_some_and(|shared| shared.trusted.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Most glyphs the glyph `glyph` can have become once the
+    /// substitutions of the plan for `script` (see [`Self::shape_cost`])
+    /// have run: at most [`ShapeCost::growth`], and 1 for a glyph no
+    /// lookup of the plan expands.
+    #[must_use]
+    pub fn shape_glyph_growth(
+        &self,
+        script: Option<[u8; 4]>,
+        any_language: bool,
+        glyph: u16,
+    ) -> u64 {
+        self.plan_cost(script, any_language)
+            .1
+            .map_or(1, |sizes| u64::from(sizes[usize::from(glyph)]))
+    }
+
+    /// [`Self::shape_cost`], with the per-glyph growth of the plan.
+    pub(crate) fn plan_cost(&self, script: Option<[u8; 4]>, any_language: bool) -> PlanCost {
+        let key = PlanKey {
+            script,
+            any_language,
+        };
+        let budget = self.layout_budget();
+        let (Some(shared), Some(tables)) = (self.shared.as_deref(), self.tables()) else {
+            return LayoutModel::default().shape_cost(None, budget, key);
+        };
+        if let Some(cost) = lock(&shared.shape_costs).get(&key) {
+            return cost.clone();
+        }
+        let model = shared.layout_budget.get().map(|(_, model)| model);
+        let (cost, sizes) = model.map_or_else(
+            || LayoutModel::default().shape_cost(None, budget, key),
+            |model| model.shape_cost(Some(tables), budget, key),
+        );
+        // The shaper maps characters through the parser's own `cmap`
+        // lookups, which scan format 13 groups and the default ranges of
+        // a variation selector linearly.
+        let cmap = crate::admission::measure(tables);
+        let cost = (
+            cost.with_mapping_work(
+                u64::from(cmap.cmap_format13_groups),
+                u64::from(cmap.cmap_uvs_default_ranges),
+            ),
+            sizes,
+        );
+        let mut costs = lock(&shared.shape_costs);
+        // One entry per script and per "with a language" at most; the
+        // per-glyph table of a plan that grows glyphs is 64 KiB.
+        if costs.len() < MAX_CACHED_SHAPE_PLANS {
+            costs.insert(key, cost.clone());
+        }
+        cost
+    }
+
+    /// The glyph `rustybuzz` maps the code point `c` to before any
+    /// lookup runs (`hb_font_t::get_nominal_glyph`): glyph 0 when the
+    /// font has none, `None` when this cannot be told (no shaping face,
+    /// or a Macintosh-encoded `cmap`).
+    ///
+    /// The shaper reads one `cmap` subtable only — the first it finds of
+    /// Windows Symbol, the 32-bit Unicode encodings, then the 16-bit ones
+    /// (`find_best_cmap_subtable`) — and looks a code point up to U+00FF
+    /// that a Symbol subtable does not have up again at U+F000 + `c`.
+    pub(crate) fn shaping_glyph(&self, c: u32) -> Option<u16> {
+        use ttf_parser::PlatformId;
+        let shared = self.shared.as_deref()?;
+        let face = self.shaping_face()?;
+        let cmap = face.tables().cmap?;
+        let index = (*shared.shaping_cmap.get_or_init(|| {
+            const PREFERRED: [(PlatformId, u16); 9] = [
+                (PlatformId::Windows, 0),
+                (PlatformId::Windows, 10),
+                (PlatformId::Unicode, 6),
+                (PlatformId::Unicode, 4),
+                (PlatformId::Windows, 1),
+                (PlatformId::Unicode, 3),
+                (PlatformId::Unicode, 2),
+                (PlatformId::Unicode, 1),
+                (PlatformId::Unicode, 0),
+            ];
+            PREFERRED.iter().find_map(|&(platform, encoding)| {
+                cmap.subtables
+                    .into_iter()
+                    .position(|subtable| {
+                        subtable.platform_id == platform && subtable.encoding_id == encoding
+                    })
+                    .and_then(|index| u16::try_from(index).ok())
+            })
+        }))?;
+        let subtable = cmap.subtables.get(index)?;
+        let symbol = subtable.platform_id == PlatformId::Windows && subtable.encoding_id == 0;
+        let glyph = subtable.glyph_index(c).or_else(|| {
+            (symbol && c <= 0xFF)
+                .then(|| subtable.glyph_index(0xF000 + c))
+                .flatten()
+        });
+        Some(glyph.map_or(0, |glyph| glyph.0))
+    }
+
+    /// The shaping plan of this typeface for a direction, script and
+    /// language, built once and memoised.
+    ///
+    /// `None` when there is no [shaping face](Self::shaping_face) or
+    /// `rustybuzz` panics building the plan.
+    pub(crate) fn shaping_plan(
+        &self,
+        direction: crate::TextDirection,
+        script: Option<rustybuzz::Script>,
+        language: Option<&rustybuzz::Language>,
+    ) -> Option<Arc<rustybuzz::ShapePlan>> {
+        let shared = self.shared.as_deref()?;
+        let face = self.shaping_face()?;
+        let id: PlanId = (
+            direction == crate::TextDirection::Rtl,
+            script.map(|script| script.tag().to_bytes()),
+            language.map(|language| language.as_str().to_owned()),
+        );
+        if let Some(plan) = lock(&shared.shape_plans).get(&id) {
+            return Some(Arc::clone(plan));
+        }
+        #[cfg(test)]
+        counters::SHAPE_PLANS.with(|count| count.set(count.get() + 1));
+        let plan = Arc::new(guard_parser(|| {
+            Some(rustybuzz::ShapePlan::new(
+                face,
+                crate::shaper::rb_direction(direction),
+                script,
+                language,
+                &[],
+            ))
+        })?);
+        let mut plans = lock(&shared.shape_plans);
+        if plans.len() < MAX_CACHED_SHAPE_PLANS {
+            plans.insert(id, Arc::clone(&plan));
+        }
+        drop(plans);
+        Some(plan)
     }
 
     /// The `rustybuzz` face of this typeface, built once on first use
@@ -1226,6 +1473,8 @@ impl Typeface {
                 }
                 let capabilities = self.capabilities();
                 let index = self.face_index;
+                #[cfg(test)]
+                counters::SHAPING_FACES.with(|count| count.set(count.get() + 1));
                 guard_parser(|| {
                     ShapingCell::try_new(Arc::clone(shared.cell.borrow_owner()), |data| {
                         let tables = TableDirectory::parse(data, index).ok_or(())?;
@@ -1334,24 +1583,53 @@ impl Typeface {
     /// [`crate::Font::glyph_advance`] reads it before scaling: the `hmtx`
     /// advance, varied for a variable font when that is affordable.
     /// `None` for a glyph without an advance and for dataless typefaces.
+    ///
+    /// One call is bounded by the per-glyph budgets; code that reads the
+    /// advances of many glyphs should share a budget between them with
+    /// [`Self::glyph_advance_units_with_budget`].
     #[must_use]
     pub fn glyph_advance_units(&self, glyph: u16) -> Option<u16> {
         self.hor_advance(glyph, |_| true)
     }
 
+    /// [`Self::glyph_advance_units`], charging `budget` when the advance
+    /// has to be computed from the glyph's `gvar` data (a variable font
+    /// without `HVAR`; once per typeface and glyph). When the budget does
+    /// not cover that, the unvaried `hmtx` advance is returned.
+    #[must_use]
+    pub fn glyph_advance_units_with_budget(
+        &self,
+        glyph: u16,
+        budget: &mut crate::GlyphWorkBudget,
+    ) -> Option<u16> {
+        self.hor_advance(glyph, |work| budget.charge(work))
+    }
+
     /// The glyph `ttf_parser::Face::glyph_index` maps `c` to, if any:
     /// the first Unicode `cmap` subtable that has the character decides.
     ///
-    /// The subtables are selected once when the typeface is constructed,
-    /// so a lookup costs one search per Unicode subtable (real fonts have
-    /// one or two). `None` for a character the font does not map and for
-    /// dataless typefaces.
+    /// The subtables are selected once when the typeface is constructed
+    /// (at most
+    /// [`MAX_CMAP_UNICODE_SUBTABLES`](crate::admission::MAX_CMAP_UNICODE_SUBTABLES)
+    /// of them; real fonts have one or two), and each is searched in
+    /// constant or logarithmic time whatever its format. `None` for a
+    /// character the font does not map and for dataless typefaces.
     #[must_use]
     pub fn lookup_glyph(&self, c: char) -> Option<u16> {
-        self.parsed_face()?
-            .cmap
-            .iter()
-            .find_map(|subtable| subtable.glyph_index(u32::from(c)))
+        self.lookup_glyph_counted(c).0
+    }
+
+    /// [`Self::lookup_glyph`], and the number of search steps it took in
+    /// subtables this crate searches itself (`cmap` format 13 groups).
+    pub(crate) fn lookup_glyph_counted(&self, c: char) -> (Option<u16>, u32) {
+        let mut probes = 0;
+        let glyph = self.parsed_face().and_then(|parsed| {
+            parsed
+                .cmap
+                .iter()
+                .find_map(|subtable| subtable.glyph_index(u32::from(c), &mut probes))
+        });
+        (glyph, probes)
     }
 
     /// Get the glyph ID for a character.
