@@ -939,6 +939,13 @@ impl Shaper {
             })?;
             #[cfg(test)]
             assert_within_bound(output.len(), chunk.glyphs);
+            // Backstop: the chunk was budgeted for at most `chunk.glyphs`
+            // glyphs. If the shaper returned more, the cost model missed
+            // something; treat the text as unshapeable instead of handing
+            // on a buffer nothing accounted for.
+            if u64::try_from(output.len()).unwrap_or(u64::MAX) > chunk.glyphs {
+                return None;
+            }
             pieces.push(
                 output
                     .glyph_infos()

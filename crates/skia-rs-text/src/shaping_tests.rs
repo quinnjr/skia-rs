@@ -416,6 +416,44 @@ fn doubling_gsub(doublings: usize, singles: usize) -> Vec<u8> {
 }
 
 #[test]
+fn the_stretch_feature_is_hidden_from_the_shaper() {
+    // `stch`: beh -> beh beh. The Arabic shaper then repeats the second
+    // glyph until the cluster's advance is filled — a count taken from
+    // `hmtx`, which no substitution analysis can bound.
+    let mut multiple = be(&[1, 8, 1, 14]);
+    multiple.extend(coverage(&[1]));
+    multiple.extend(be(&[2, 1, 1]));
+    let gsub = layout_table_of(&[aliased_lookup(2, 1, &multiple)], *b"stch");
+    let data = mapped_font(3, &[(0x628, 1), (0x644, 2)], vec![(b"GSUB", gsub.clone())]);
+
+    // The shaper itself applies the feature to the unmodified font.
+    let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str("\u{628}\u{644}");
+    assert!(rustybuzz::shape(&face, &[], buffer).len() > 2);
+
+    // Through this crate the feature does not exist: one glyph per
+    // character, however long the text.
+    let font = font_of(data);
+    let text = "\u{628}\u{644} ".repeat(2000);
+    let runs = Shaper::new().shape_auto(&text, &font).expect("shaped");
+    let glyphs: usize = runs.iter().map(|run| run.glyphs.len()).sum();
+    assert_eq!(glyphs, text.chars().count());
+
+    // Only `stch` records are renamed, in place; other tables are left
+    // alone.
+    let patched = crate::typeface::gsub_without_stch(&gsub).expect("has stch");
+    assert_eq!(patched.len(), gsub.len());
+    assert!(!patched.windows(4).any(|w| w == b"stch"));
+    assert!(patched.windows(4).any(|w| w == b"stcg"));
+    let differing = patched.iter().zip(&gsub).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 1);
+    let liga = layout_table_of(&[aliased_lookup(2, 1, &multiple)], *b"liga");
+    assert!(crate::typeface::gsub_without_stch(&liga).is_none());
+    assert!(crate::typeface::gsub_without_stch(&[0, 1, 0, 0, 0, 10]).is_none());
+}
+
+#[test]
 fn chained_multiple_substitutions_are_counted_through() {
     // Five lookups doubling the buffer make 32 glyphs of one character,
     // not 2.

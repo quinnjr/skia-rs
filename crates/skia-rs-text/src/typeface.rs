@@ -312,14 +312,63 @@ self_cell::self_cell!(
 /// A `rustybuzz` face borrowing the font bytes.
 type ShapingFace<'a> = rustybuzz::Face<'a>;
 
+/// What the shaping face borrows: the font bytes and, when the font's
+/// `GSUB` lists an `stch` feature, a copy of that table without it.
+struct ShapingOwner {
+    /// The font bytes.
+    data: Arc<Vec<u8>>,
+    /// `GSUB` with every `stch` feature record renamed, if it had any.
+    gsub_without_stch: Option<Vec<u8>>,
+}
+
 self_cell::self_cell!(
     /// The font bytes together with the shaping face built from them.
     struct ShapingCell {
-        owner: Arc<Vec<u8>>,
+        owner: ShapingOwner,
         #[covariant]
         dependent: ShapingFace,
     }
 );
+
+/// The tag `stch` feature records are renamed to in the shaper's copy of
+/// `GSUB`. It sorts where `stch` does, so the feature list stays ordered,
+/// and no shaper asks for it.
+const HIDDEN_STCH_TAG: [u8; 4] = *b"stcg";
+
+/// A copy of `gsub` in which no feature is tagged `stch`, or `None` when
+/// the table has no such feature (or its feature list cannot be read, in
+/// which case the shaper cannot read it either).
+///
+/// The Arabic shaper's *stretch* step repeats `stch`-substituted glyphs
+/// until they fill their cluster's advance — a count taken from `hmtx`,
+/// not from any substitution, so a font can make one character into
+/// tens of thousands of glyphs (and trip an indexing panic in the
+/// shaper). The step only runs when the shaping plan found an `stch`
+/// feature in `GSUB` (`ot_shaper_arabic.rs`: `has_stch` is the plan's
+/// mask for that tag, and `record_stch` returns early without it, so the
+/// buffer flag `apply_stch` requires is never set). Renaming the records
+/// therefore disables it by construction. Its one legitimate use is
+/// stretching U+070F SYRIAC ABBREVIATION MARK, which is not shaped here.
+pub(crate) fn gsub_without_stch(gsub: &[u8]) -> Option<Vec<u8>> {
+    let feature_list = usize::from(u16::from_be_bytes([*gsub.get(6)?, *gsub.get(7)?]));
+    let count = usize::from(u16::from_be_bytes([
+        *gsub.get(feature_list)?,
+        *gsub.get(feature_list.checked_add(1)?)?,
+    ]));
+    let records = feature_list.checked_add(2)?;
+    let mut patched: Option<Vec<u8>> = None;
+    for i in 0..count {
+        let at = records.checked_add(i.checked_mul(6)?)?;
+        let Some(tag) = gsub.get(at..at.checked_add(4)?) else {
+            break;
+        };
+        if tag == b"stch" {
+            patched.get_or_insert_with(|| gsub.to_vec())[at..at + 4]
+                .copy_from_slice(&HIDDEN_STCH_TAG);
+        }
+    }
+    patched
+}
 
 /// The cost of a plan, and per glyph id how many glyphs it can become
 /// under the plan's substitutions (`None`: none grows).
@@ -579,6 +628,12 @@ fn visible_tables<'a>(
 /// v1 paint graph without any budget and scanning the bitmap tables per
 /// glyph. Without them it measures the plain outline, whose cost this
 /// crate bounds; substitution and positioning never read them.
+///
+/// One visible consequence: where the shaper falls back to positioning a
+/// mark from glyph extents (no `GPOS` mark feature for the script) on a
+/// glyph that only has colour or bitmap data, the offset is computed from
+/// the plain outline's extents and can differ from what the shaper would
+/// derive with those tables present.
 fn shaping_tables<'a>(
     tables: &TableDirectory<'a>,
     capabilities: Capabilities,
@@ -1476,13 +1531,21 @@ impl Typeface {
                 #[cfg(test)]
                 counters::SHAPING_FACES.with(|count| count.set(count.get() + 1));
                 guard_parser(|| {
-                    ShapingCell::try_new(Arc::clone(shared.cell.borrow_owner()), |data| {
-                        let tables = TableDirectory::parse(data, index).ok_or(())?;
-                        let face = ttf_parser::Face::from_raw_tables(shaping_tables(
-                            &tables,
-                            capabilities,
-                        ))
-                        .map_err(|_| ())?;
+                    let data = Arc::clone(shared.cell.borrow_owner());
+                    let gsub_without_stch = TableDirectory::parse(&data, index)
+                        .and_then(|tables| tables.table(b"GSUB"))
+                        .and_then(gsub_without_stch);
+                    let owner = ShapingOwner {
+                        data,
+                        gsub_without_stch,
+                    };
+                    ShapingCell::try_new(owner, |owner| {
+                        let tables = TableDirectory::parse(&owner.data, index).ok_or(())?;
+                        let mut raw = shaping_tables(&tables, capabilities);
+                        if let Some(gsub) = owner.gsub_without_stch.as_deref() {
+                            raw.gsub = Some(gsub);
+                        }
+                        let face = ttf_parser::Face::from_raw_tables(raw).map_err(|_| ())?;
                         Ok::<_, ()>(rustybuzz::Face::from_face(face))
                     })
                     .ok()
