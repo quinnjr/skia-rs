@@ -44,6 +44,22 @@ pub const MAX_CHARSTRING_STEPS: u32 = 1 << 18;
 /// million tokens.
 pub const MAX_FONT_CHARSTRING_STEPS: u64 = 1 << 26;
 
+/// Largest number of DICT bytes the parser may scan while a `CFF ` /
+/// `CFF2` table is *parsed* (before any glyph is outlined).
+///
+/// `cff1::Table::parse` scans the Top DICT and, for a name-keyed font,
+/// the Private DICT it names; `cff2::Table::parse` scans the Top DICT and
+/// then walks the `FDArray`, re-scanning the Private DICT of every Font
+/// DICT until one names local subroutines. DICT ranges and INDEX items may
+/// alias, so neither is bounded by the table size — a hostile `CFF2`
+/// table makes the walk quadratic. [`cff_parse_dict_bytes`] measures the
+/// scan before the parser runs; a table over this limit is rejected at
+/// load. Largest value among the `CFF ` faces of the corpus this was
+/// checked against (see [`crate::admission`]): 145 bytes. The corpus has
+/// no `CFF2` font; a `CFF2` Font DICT array holds a few dozen entries of
+/// some tens of bytes each.
+pub const MAX_CFF_PARSE_DICT_BYTES: u64 = 1 << 16;
+
 /// `ttf-parser`'s subroutine nesting limit (`STACK_LIMIT`).
 const STACK_LIMIT: u8 = 10;
 /// `ttf-parser`'s CFF1 argument stack size (`cff1::MAX_ARGUMENTS_STACK_LEN`).
@@ -773,6 +789,13 @@ struct Cff2<'a> {
 impl<'a> Cff2<'a> {
     /// `cff2::Table::parse`, keeping only what the interpreter needs.
     fn parse(data: &'a [u8]) -> Option<Self> {
+        Self::parse_limited(data, MAX_FONT_CHARSTRING_STEPS, &mut 0)
+    }
+
+    /// [`Self::parse`] giving up once more than `limit` DICT bytes have
+    /// been scanned; `scanned` receives the number of DICT bytes the
+    /// real parser scans (more than `limit` when the walk was cut short).
+    fn parse_limited(data: &'a [u8], limit: u64, scanned: &mut u64) -> Option<Self> {
         let mut r = Reader::new(data);
         let major = r.u8()?;
         r.advance(1);
@@ -785,6 +808,7 @@ impl<'a> Cff2<'a> {
             r.advance(usize::from(header_size) - 5);
         }
         let top = r.bytes(usize::from(top_dict_length))?;
+        *scanned = top.len() as u64;
 
         let mut char_strings_offset = 0usize;
         let mut fd_array_offset = None;
@@ -826,14 +850,15 @@ impl<'a> Cff2<'a> {
             // INDEX items may alias each other, so the DICT bytes scanned
             // here are not bounded by the table size. Give up (the caller
             // then refuses every glyph) rather than scan without limit.
-            let mut work = 0u64;
+            let mut work = *scanned;
             for i in 0..fd_array.len() {
                 // The parser's iterator stops at the first unreadable item.
                 let Some(font_dict) = fd_array.get(i) else {
                     break;
                 };
                 work = work.saturating_add(1 + font_dict.len() as u64);
-                if work > MAX_FONT_CHARSTRING_STEPS {
+                *scanned = work;
+                if work > limit {
                     return None;
                 }
                 let Some((start, end)) = Self::font_dict_private_range(font_dict) else {
@@ -841,7 +866,8 @@ impl<'a> Cff2<'a> {
                 };
                 let private = data.get(start..end)?;
                 work = work.saturating_add(private.len() as u64);
-                if work > MAX_FONT_CHARSTRING_STEPS {
+                *scanned = work;
+                if work > limit {
                     return None;
                 }
                 let Some(subrs_offset) = Self::private_subrs_offset(private) else {
@@ -1311,6 +1337,62 @@ impl<'a> DryRun<'_, 'a> {
 }
 
 // =============================================================================
+// Parse-time DICT scan
+// =============================================================================
+
+/// Number of DICT bytes `ttf-parser` scans while *parsing* the `CFF ` or
+/// `CFF2` table `data` (see [`MAX_CFF_PARSE_DICT_BYTES`]), measured
+/// without running the parser.
+///
+/// The measurement itself stops as soon as the count exceeds
+/// [`MAX_CFF_PARSE_DICT_BYTES`] (the returned value is then merely "more
+/// than the limit"), so it is linear in the limit, not in what a hostile
+/// table describes. Returns 0 for a table the parser rejects before it
+/// scans any DICT.
+#[must_use]
+pub fn cff_parse_dict_bytes(data: &[u8], cff2: bool) -> u64 {
+    if cff2 {
+        let mut scanned = 0;
+        let _ = Cff2::parse_limited(data, MAX_CFF_PARSE_DICT_BYTES, &mut scanned);
+        scanned
+    } else {
+        cff1_parse_dict_bytes(data).unwrap_or(0)
+    }
+}
+
+/// The CFF1 half of [`cff_parse_dict_bytes`]: the first Top DICT plus
+/// the Private DICT range it names (`cff1::parse_sid_metadata`).
+fn cff1_parse_dict_bytes(data: &[u8]) -> Option<u64> {
+    let mut r = Reader::new(data);
+    let major = r.u8()?;
+    r.advance(1);
+    let header_size = r.u8()?;
+    r.advance(1);
+    if major != 1 {
+        return None;
+    }
+    if header_size > 4 {
+        r.advance(usize::from(header_size) - 4);
+    }
+    Index::skip(&mut r)?; // Name INDEX
+    let top = Index::parse(&mut r, false)?.get(0)?;
+    let mut scanned = top.len() as u64;
+    let mut private_range = None;
+    let mut dict = Dict::new(top, CFF1_MAX_OPERANDS);
+    while let Some(operator) = dict.next_operator() {
+        if operator == 18 {
+            private_range = dict.range_operand();
+        }
+    }
+    if let Some((start, end)) = private_range
+        && let Some(private) = data.get(start..end)
+    {
+        scanned = scanned.saturating_add(private.len() as u64);
+    }
+    Some(scanned)
+}
+
+// =============================================================================
 // Budget
 // =============================================================================
 
@@ -1321,6 +1403,8 @@ pub struct CffBudget {
     /// Glyph ids at or above this were not examined (the font-wide budget
     /// ran out, or the table could not be analysed) and count as over.
     examined: u32,
+    /// Charstring steps of every examined glyph, by glyph id.
+    steps: Vec<u32>,
 }
 
 impl CffBudget {
@@ -1331,6 +1415,7 @@ impl CffBudget {
         Self {
             over: HashSet::new(),
             examined: 0,
+            steps: Vec::new(),
         }
     }
 
@@ -1382,6 +1467,7 @@ impl CffBudget {
             return Self {
                 over: HashSet::new(),
                 examined: u32::MAX,
+                steps: Vec::new(),
             };
         };
         let mut fd_cache = HashMap::new();
@@ -1410,21 +1496,25 @@ impl CffBudget {
         let mut spent = 0u64;
         let glyphs = char_strings.len().min(u32::from(u16::MAX) + 1);
         let mut examined = 0u32;
+        let mut glyph_steps = Vec::new();
         while examined < glyphs && spent <= MAX_FONT_CHARSTRING_STEPS {
             let glyph = u16::try_from(examined).unwrap_or(u16::MAX);
-            if let Some(body) = char_strings.get(examined) {
+            // Charge at least one step so empty (and missing) glyphs
+            // still advance the font budget.
+            let cost = char_strings.get(examined).map_or(1, |body| {
                 let (is_over, steps) = dry_run(glyph, body);
                 if is_over {
                     over.insert(glyph);
                 }
-                // Charge at least one step so empty glyphs still advance
-                // the font budget.
-                spent += u64::from(steps.max(1));
-            }
+                steps.max(1)
+            });
+            spent += u64::from(cost);
+            glyph_steps.push(cost);
             examined += 1;
         }
         Self {
             over,
+            steps: glyph_steps,
             // All glyphs examined: ids past the end are simply not glyphs.
             examined: if examined == glyphs {
                 u32::MAX
@@ -1444,6 +1534,25 @@ impl CffBudget {
     #[must_use]
     pub fn any_over(&self) -> bool {
         !self.over.is_empty() || self.examined != u32::MAX
+    }
+
+    /// Number of charstring steps the dry run counted for `glyph`: what
+    /// outlining it costs the parser. 1 for a glyph the font does not
+    /// have; meaningless (but still at most [`MAX_CHARSTRING_STEPS`]) for
+    /// a glyph that is not [bounded](Self::is_bounded).
+    #[must_use]
+    pub fn cost(&self, glyph: u16) -> u32 {
+        self.steps
+            .get(usize::from(glyph))
+            .copied()
+            .unwrap_or(1)
+            .min(MAX_CHARSTRING_STEPS)
+    }
+
+    /// Largest [`Self::cost`] of any examined glyph.
+    #[must_use]
+    pub fn max_cost(&self) -> u32 {
+        self.steps.iter().copied().max().unwrap_or(0)
     }
 }
 

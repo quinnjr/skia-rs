@@ -159,6 +159,13 @@ pub struct PdfFont {
     /// Subset tag (six uppercase ASCII letters) prepended to the `BaseFont`
     /// when the font is actually embedded.
     pub subset_tag: Option<String>,
+    /// The embedded font data parsed once, when the font was created:
+    /// character-to-glyph lookups and `.notdef` metrics reuse it instead
+    /// of re-parsing `font_data` for every character. `None` for fonts
+    /// without data and for data the text stack's admission checks
+    /// reject (such a font is embedded, but its glyph usage is not
+    /// tracked).
+    typeface: Option<std::sync::Arc<skia_rs_text::Typeface>>,
 }
 
 impl PdfFont {
@@ -186,6 +193,7 @@ impl PdfFont {
             used_chars: BTreeMap::new(),
             to_unicode: None,
             subset_tag: None,
+            typeface: None,
         }
     }
 
@@ -231,6 +239,7 @@ impl PdfFont {
     fn truetype_unchecked(name: &str, data: Vec<u8>) -> Self {
         let metrics = parse_truetype_metrics(&data);
         let subset_tag = subset_tag_for(&data, name);
+        let typeface = parse_typeface(&data);
 
         Self {
             font_type: PdfFontType::TrueType,
@@ -253,6 +262,7 @@ impl PdfFont {
             used_chars: BTreeMap::new(),
             to_unicode: None,
             subset_tag: Some(subset_tag),
+            typeface,
         }
     }
 
@@ -305,6 +315,7 @@ impl PdfFont {
     fn truetype_cid_unchecked(name: &str, data: Vec<u8>) -> Self {
         let metrics = parse_truetype_metrics(&data);
         let subset_tag = subset_tag_for(&data, name);
+        let typeface = parse_typeface(&data);
 
         Self {
             font_type: PdfFontType::Type0,
@@ -327,6 +338,7 @@ impl PdfFont {
             used_chars: BTreeMap::new(),
             to_unicode: None,
             subset_tag: Some(subset_tag),
+            typeface,
         }
     }
 
@@ -347,11 +359,15 @@ impl PdfFont {
         let code = c as u32;
         self.used_chars.entry(code).or_insert(c);
         // Also flag the glyph as used if we can resolve it from the font.
-        if let Some(ref data) = self.font_data
-            && let Ok(face) = ttf_parser::Face::parse(data, 0)
-            && let Some(gid) = face.glyph_index(c)
+        // The lookup goes through the typeface parsed when the font was
+        // created — never a fresh parse of the font per character.
+        if self.font_data.is_some()
+            && let Some(gid) = self
+                .typeface
+                .as_ref()
+                .and_then(|typeface| typeface.lookup_glyph(c))
         {
-            self.use_glyph(gid.0);
+            self.use_glyph(gid);
         }
     }
 
@@ -375,22 +391,18 @@ impl PdfFont {
     /// (1/1000 em), or 0 when the font carries no parseable data. This is
     /// the width of every character code the font has no glyph for.
     pub(crate) fn notdef_width(&self) -> u16 {
-        let Some(face) = self
-            .font_data
-            .as_deref()
-            .and_then(|data| ttf_parser::Face::parse(data, 0).ok())
-        else {
+        let Some(typeface) = self.typeface.as_ref().filter(|_| self.font_data.is_some()) else {
             return 0;
         };
-        let upem = face.units_per_em();
+        // The typeface was parsed once, when the font was created.
+        let upem = typeface.units_per_em();
         if upem == 0 {
             return 0;
         }
-        face.glyph_hor_advance(ttf_parser::GlyphId(0))
-            .map_or(0, |advance| {
-                let scaled = Scalar::from(advance) * 1000.0 / Scalar::from(upem);
-                u16::try_from(floor_to_i32(scaled)).unwrap_or(0)
-            })
+        typeface.glyph_advance_units(0).map_or(0, |advance| {
+            let scaled = Scalar::from(advance) * 1000.0 / Scalar::from(upem);
+            u16::try_from(floor_to_i32(scaled)).unwrap_or(0)
+        })
     }
 
     /// Whether this font's outlines are embedded in the PDF as a
@@ -761,6 +773,12 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
     }
 
     metrics
+}
+
+/// Parse `data` once into the typeface the font's per-character lookups
+/// go through.
+fn parse_typeface(data: &[u8]) -> Option<std::sync::Arc<skia_rs_text::Typeface>> {
+    skia_rs_text::Typeface::from_data(data.to_vec()).map(std::sync::Arc::new)
 }
 
 /// Validate caller-supplied font bytes for `FontFile2` embedding.

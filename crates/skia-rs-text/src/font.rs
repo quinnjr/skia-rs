@@ -116,6 +116,91 @@ fn underline_metrics_from_post(
     (screen_position, screen_thickness)
 }
 
+/// Work one text-level call may spend on glyph outlines, colour layers
+/// and varied advances: the default limit of a [`GlyphWorkBudget`].
+///
+/// Units are the font parser's own steps (see
+/// [`Typeface::glyph_outline_cost`] and [`Typeface::color_glyph_cost`]),
+/// roughly a nanosecond each, plus [`OUTLINE_SEGMENT_WORK`] per path
+/// segment handed back. The limit keeps one call — whatever the text
+/// length and however expensive each of its glyphs is within the
+/// per-glyph budgets — to some tens of milliseconds of parser work and
+/// about two million path segments. Ordinary text is nowhere near it: a
+/// glyph costs a few thousand units the first time a typeface outlines
+/// it and about a thousand afterwards.
+pub const MAX_TEXT_CALL_WORK: u64 = 1 << 26;
+
+/// Work charged per path segment (or flattened chord) a call emits. This
+/// is what bounds the *size* of what a text-level call returns.
+pub const OUTLINE_SEGMENT_WORK: u64 = 32;
+
+/// A work budget shared by the glyphs of one text-level operation.
+///
+/// Every per-glyph budget in this crate bounds what *one* glyph may cost;
+/// a text of a hundred thousand glyphs multiplies that. The text-level
+/// entry points of [`Font`] ([`Font::text_path`], [`Font::glyph_paths`],
+/// [`Font::get_bounds`], [`Font::measure_text`],
+/// [`Font::glyph_intercepts`], …), text blob building and paragraph
+/// layout each charge every glyph's cost against one budget of
+/// [`MAX_TEXT_CALL_WORK`] and, once it is exhausted, treat the remaining
+/// glyphs as having no outline (an empty path, empty bounds, no colour
+/// layers) and the plain `hmtx` advance.
+///
+/// Code that loops over glyphs itself — a renderer drawing a string —
+/// should create one budget per drawing operation and use the
+/// `*_with_budget` variants ([`Font::glyph_path_with_budget`],
+/// [`Font::glyph_color_layers_with_budget`], …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlyphWorkBudget {
+    remaining: u64,
+}
+
+impl Default for GlyphWorkBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlyphWorkBudget {
+    /// A budget of [`MAX_TEXT_CALL_WORK`] units.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_limit(MAX_TEXT_CALL_WORK)
+    }
+
+    /// A budget of `limit` units.
+    #[must_use]
+    pub const fn with_limit(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Units left.
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    /// Whether the budget has been used up. Once it has, every further
+    /// charge fails.
+    #[must_use]
+    pub const fn is_exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Take `work` units. Returns `false` — and exhausts the budget, so
+    /// that later, cheaper glyphs are refused too and output stops at a
+    /// well-defined point — when fewer are left.
+    pub const fn charge(&mut self, work: u64) -> bool {
+        if work > self.remaining {
+            self.remaining = 0;
+            false
+        } else {
+            self.remaining -= work;
+            true
+        }
+    }
+}
+
 /// A font configuration (typeface + size + options).
 ///
 /// Corresponds to Skia's `SkFont`.
@@ -172,6 +257,7 @@ impl Font {
     /// Create a new font with the given typeface and size.
     ///
     /// A negative or non-finite `size` is clamped to 0.
+    #[must_use]
     pub const fn new(typeface: TypefaceRef, size: Scalar) -> Self {
         Self {
             typeface,
@@ -528,10 +614,13 @@ impl Font {
     /// Sums `glyph_advance` across each character's glyph so that fonts with
     /// real `hmtx` data measure correctly. Falls back to the crude
     /// `size * 0.5 * char_count` estimate for the dataless default typeface.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn measure_text(&self, text: &str) -> Scalar {
+        let mut budget = GlyphWorkBudget::new();
         text.chars()
-            .map(|c| self.glyph_advance(self.char_to_glyph(c)))
+            .map(|c| self.glyph_advance_with_budget(self.char_to_glyph(c), &mut budget))
             .sum()
     }
 
@@ -541,10 +630,13 @@ impl Font {
     /// `glyph_advance`, which reads the font's `hmtx` table when present,
     /// so this function produces correct per-character positioning for real
     /// fonts rather than the old uniform `size / 2` approximation.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn get_widths(&self, text: &str) -> Vec<Scalar> {
+        let mut budget = GlyphWorkBudget::new();
         text.chars()
-            .map(|c| self.glyph_advance(self.char_to_glyph(c)))
+            .map(|c| self.glyph_advance_with_budget(self.char_to_glyph(c), &mut budget))
             .collect()
     }
 
@@ -552,75 +644,83 @@ impl Font {
     ///
     /// Returns the bounding box of each character's glyph, positioned
     /// cumulatively along x by the per-glyph advance from `hmtx`. Each box's
-    /// tight visual extent is taken from `ttf_parser::Face::glyph_bounding_box`
-    /// when present; otherwise we fall back to the previous ascent/descent
+    /// tight visual extent is taken from the glyph's outline when present;
+    /// otherwise we fall back to the previous ascent/descent
     /// rectangle with the measured advance as its width.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`]; glyphs past its end
+    /// get a zero-sized box.
     #[must_use]
     pub fn get_bounds(&self, text: &str) -> Vec<skia_rs_core::Rect> {
         let metrics = self.metrics();
         let mut out = Vec::with_capacity(text.chars().count());
+        let mut budget = GlyphWorkBudget::new();
 
-        let parsed = self.typeface.face();
-
-        let scale = parsed.as_ref().map_or(1.0, |face| {
-            let upem = face.units_per_em();
-            if upem > 0 {
-                self.size / Scalar::from(upem)
-            } else {
-                1.0
-            }
-        });
+        let has_face = self.typeface.face().is_some();
 
         let mut x_offset: Scalar = 0.0;
         for c in text.chars() {
             let glyph = self.char_to_glyph(c);
-            let advance = self.glyph_advance(glyph);
+            let advance = self.glyph_advance_with_budget(glyph, &mut budget);
 
-            let rect = parsed.as_ref().map_or_else(
-                || {
-                    // Dataless typeface — fall back to advance×line-height box.
-                    skia_rs_core::Rect::from_xywh(
-                        x_offset,
-                        metrics.ascent,
-                        advance,
-                        -metrics.ascent + metrics.descent,
-                    )
-                },
-                |face| {
-                    // Glyph 0 (.notdef) is a real glyph with a real tofu
-                    // box, exactly as in `glyph_bounds`. A glyph whose
-                    // composite expansion is over budget has no outline.
-                    Some(glyph)
-                        .filter(|&g| self.typeface.is_glyph_outline_bounded(g))
-                        .and_then(|g| face.glyph_bounding_box(ttf_parser::GlyphId(g)))
-                        .map_or_else(
-                            || {
-                                // Glyph has no outline (e.g. space). Zero-sized box.
-                                skia_rs_core::Rect::from_xywh(x_offset, 0.0, 0.0, 0.0)
-                            },
-                            |bbox| {
-                                // Font-space bbox is y-up; flip to y-down screen
-                                // space (negate y and swap top/bottom).
-                                let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
-                                let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
-                                let top = -Scalar::from(bbox.y_max) * scale;
-                                let bottom = -Scalar::from(bbox.y_min) * scale;
-                                skia_rs_core::Rect::new(
-                                    x_offset + left,
-                                    top,
-                                    x_offset + right,
-                                    bottom,
-                                )
-                            },
+            let rect = if has_face {
+                // Glyph 0 (.notdef) is a real glyph with a real tofu
+                // box, exactly as in `glyph_bounds`. A glyph whose
+                // expansion is over budget has no outline; neither has
+                // e.g. a space. Both get a zero-sized box.
+                self.outline_bounds(glyph, &mut budget).map_or_else(
+                    || skia_rs_core::Rect::from_xywh(x_offset, 0.0, 0.0, 0.0),
+                    |bounds| {
+                        skia_rs_core::Rect::new(
+                            x_offset + bounds.left,
+                            bounds.top,
+                            x_offset + bounds.right,
+                            bounds.bottom,
                         )
-                },
-            );
+                    },
+                )
+            } else {
+                // Dataless typeface — fall back to advance×line-height box.
+                skia_rs_core::Rect::from_xywh(
+                    x_offset,
+                    metrics.ascent,
+                    advance,
+                    -metrics.ascent + metrics.descent,
+                )
+            };
 
             out.push(rect);
             x_offset += advance;
         }
 
         out
+    }
+
+    /// The outline bounds of `glyph` in screen space (y-down, scaled to
+    /// the font size), from the typeface's memoised outline. `None` when
+    /// the glyph has no outline, the typeface has no data or a zero
+    /// `units_per_em`, or `budget` does not cover expanding the outline.
+    fn outline_bounds(
+        &self,
+        glyph: u16,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<skia_rs_core::Rect> {
+        let upem = self.typeface.face()?.units_per_em();
+        if upem == 0 || !budget.charge(1) {
+            return None;
+        }
+        let bbox = self
+            .typeface
+            .outline(glyph, |work| budget.charge(work))?
+            .bbox?;
+        // Font-space bbox is y-up; flip to y-down screen space (negate y
+        // and swap top/bottom).
+        let scale = self.size / Scalar::from(upem);
+        let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
+        let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
+        let top = -Scalar::from(bbox.y_max) * scale;
+        let bottom = -Scalar::from(bbox.y_min) * scale;
+        Some(skia_rs_core::Rect::new(left, top, right, bottom))
     }
 
     /// Convert character to glyph ID.
@@ -650,25 +750,25 @@ impl Font {
     /// typeface.
     #[must_use]
     pub fn glyph_advance(&self, glyph: u16) -> Scalar {
+        self.glyph_advance_with_budget(glyph, &mut GlyphWorkBudget::new())
+    }
+
+    /// [`Self::glyph_advance`], charging `budget`.
+    ///
+    /// Only a variable font without `HVAR` has advances that cost
+    /// anything (they come out of the glyph's `gvar` data, once per
+    /// typeface and glyph); when `budget` does not cover that, the
+    /// unvaried `hmtx` advance is returned.
+    #[must_use]
+    pub fn glyph_advance_with_budget(&self, glyph: u16, budget: &mut GlyphWorkBudget) -> Scalar {
         // Glyph 0 (.notdef) is a real glyph: it carries an `hmtx` advance
         // like any other and Skia advances the pen by it (a tofu box takes
         // up space). Do not special-case it to zero.
         if let Some(face) = self.typeface.face() {
             let upem = face.units_per_em();
-            let gid = ttf_parser::GlyphId(glyph);
-            // For a variable font the parser varies the advance: through
-            // `HVAR` (one variation-store delta) or, without it, through
-            // the glyph's `gvar` data (every tuple, every point). Both
-            // are skipped — leaving the plain `hmtx` advance — when their
-            // cost is not bounded for this glyph.
-            let varied = !face.is_variable()
-                || (!self.typeface.has_costly_metric_variations()
-                    && self.typeface.is_glyph_outline_bounded(glyph));
-            let advance = if varied {
-                face.glyph_hor_advance(gid)
-            } else {
-                face.tables().hmtx.and_then(|hmtx| hmtx.advance(gid))
-            };
+            // For a variable font the parser varies the advance; see
+            // `Typeface::hor_advance` for when that is skipped.
+            let advance = self.typeface.hor_advance(glyph, |work| budget.charge(work));
             if upem > 0
                 && let Some(adv) = advance
             {
@@ -679,44 +779,52 @@ impl Font {
     }
 
     /// Get advance widths for multiple glyphs.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`].
     #[must_use]
     pub fn glyph_advances(&self, glyphs: &[u16]) -> Vec<Scalar> {
-        glyphs.iter().map(|&g| self.glyph_advance(g)).collect()
+        let mut budget = GlyphWorkBudget::new();
+        glyphs
+            .iter()
+            .map(|&g| self.glyph_advance_with_budget(g, &mut budget))
+            .collect()
     }
 
     /// Get the bounding box for a glyph.
     ///
-    /// Returns the tight visual bounds around the glyph's outline, read
-    /// from the font's glyph bbox (via `ttf_parser::Face::glyph_bounding_box`)
-    /// and converted from font-space (y-up) into screen-space (y-down) with
-    /// the same `size/upem` scale used for glyph paths.
+    /// Returns the tight visual bounds around the glyph's outline, as the
+    /// font parser reports them, converted from font-space (y-up) into
+    /// screen-space (y-down) with the same `size/upem` scale used for
+    /// glyph paths.
     ///
-    /// For the dataless default typeface or when a glyph has no outline,
-    /// falls back to an ascent×descent rectangle sized by the measured
-    /// advance.
+    /// For the dataless default typeface, falls back to an ascent×descent
+    /// rectangle sized by the measured advance; a glyph without an
+    /// outline has empty bounds.
     #[must_use]
     pub fn glyph_bounds(&self, glyph: u16) -> skia_rs_core::Rect {
+        self.glyph_bounds_with_budget(glyph, &mut GlyphWorkBudget::new())
+    }
+
+    /// [`Self::glyph_bounds`], charging `budget`: the glyph's outline
+    /// cost the first time the typeface expands it, one unit afterwards.
+    /// A glyph the budget does not cover has empty bounds.
+    #[must_use]
+    pub fn glyph_bounds_with_budget(
+        &self,
+        glyph: u16,
+        budget: &mut GlyphWorkBudget,
+    ) -> skia_rs_core::Rect {
         // Glyph 0 (.notdef) has a real outline (the tofu box) and real
         // bounds; treat it like any other glyph.
-        if let Some(face) = self.typeface.face() {
-            let upem = face.units_per_em();
-            if upem > 0 {
-                // A composite-glyph bomb is never expanded: no outline.
-                if !self.typeface.is_glyph_outline_bounded(glyph) {
-                    return skia_rs_core::Rect::EMPTY;
-                }
-                if let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(glyph)) {
-                    let scale = self.size / Scalar::from(upem);
-                    let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
-                    let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
-                    let top = -Scalar::from(bbox.y_max) * scale;
-                    let bottom = -Scalar::from(bbox.y_min) * scale;
-                    return skia_rs_core::Rect::new(left, top, right, bottom);
-                }
-                // No outline — still report a zero-sized rect rather
-                // than the old ascent×descent approximation.
-                return skia_rs_core::Rect::EMPTY;
-            }
+        if let Some(face) = self.typeface.face()
+            && face.units_per_em() > 0
+        {
+            // A glyph bomb is never expanded and has no outline; nor has
+            // e.g. a space. Report a zero-sized rect rather than the old
+            // ascent×descent approximation.
+            return self
+                .outline_bounds(glyph, budget)
+                .unwrap_or(skia_rs_core::Rect::EMPTY);
         }
 
         // Dataless typeface fallback.
@@ -731,9 +839,16 @@ impl Font {
     }
 
     /// Get bounding boxes for multiple glyphs.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`]; glyphs past its end
+    /// have empty bounds.
     #[must_use]
     pub fn glyph_bounds_batch(&self, glyphs: &[u16]) -> Vec<skia_rs_core::Rect> {
-        glyphs.iter().map(|&g| self.glyph_bounds(g)).collect()
+        let mut budget = GlyphWorkBudget::new();
+        glyphs
+            .iter()
+            .map(|&g| self.glyph_bounds_with_budget(g, &mut budget))
+            .collect()
     }
 
     /// Get the path outline for a glyph.
@@ -754,61 +869,112 @@ impl Font {
     /// - the glyph is a composite-glyph bomb (see
     ///   [`Typeface::is_glyph_outline_bounded`]) or its outline exceeds
     ///   the hard cap of 2^20 path segments
+    ///
+    /// The outline is expanded by the font parser once per typeface and
+    /// glyph and memoised in font units; later calls only scale it.
     #[must_use]
     pub fn glyph_path(&self, glyph: u16) -> Option<skia_rs_path::Path> {
+        self.glyph_path_with_budget(glyph, &mut GlyphWorkBudget::new())
+    }
+
+    /// [`Self::glyph_path`], charging `budget`: the glyph's outline cost
+    /// ([`Typeface::glyph_outline_cost`]) the first time the typeface
+    /// expands it, and [`OUTLINE_SEGMENT_WORK`] per segment of the path
+    /// returned. `None` also when the budget does not cover the glyph.
+    #[must_use]
+    pub fn glyph_path_with_budget(
+        &self,
+        glyph: u16,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<skia_rs_path::Path> {
         // Glyph 0 (.notdef) has a real outline (the tofu box) in a
         // well-formed font; emit it like any other glyph.
-        let face = self.typeface.face()?;
-
-        let upem = face.units_per_em();
+        let upem = self.typeface.face()?.units_per_em();
         if upem == 0 {
             return None;
         }
-        // Refuse composite-glyph bombs before the parser expands them
-        // (see `Typeface::is_glyph_outline_bounded`).
-        if !self.typeface.is_glyph_outline_bounded(glyph) {
+        // Composite-glyph bombs are refused before the parser expands
+        // them (see `Typeface::is_glyph_outline_bounded`).
+        let outline = self.typeface.outline(glyph, |work| budget.charge(work))?;
+        outline.bbox?;
+        if outline.truncated {
+            // Backstop: the outline was cut off, so it is not usable.
             return None;
         }
-        let scale = self.size / Scalar::from(upem);
+        let segments = u64::try_from(outline.ops.len()).unwrap_or(u64::MAX);
+        if !budget.charge(segments.saturating_mul(OUTLINE_SEGMENT_WORK).max(1)) {
+            return None;
+        }
 
         let mut builder = GlyphOutlineBuilder {
             builder: skia_rs_path::PathBuilder::new(),
-            scale,
+            scale: self.size / Scalar::from(upem),
             scale_x: self.scale_x,
             skew_x: self.skew_x,
             ops: 0,
         };
-        face.outline_glyph(ttf_parser::GlyphId(glyph), &mut builder)?;
+        {
+            use crate::typeface::OutlineOp;
+            use ttf_parser::OutlineBuilder;
+            for op in &outline.ops {
+                match *op {
+                    OutlineOp::Move(x, y) => builder.move_to(x, y),
+                    OutlineOp::Line(x, y) => builder.line_to(x, y),
+                    OutlineOp::Quad(x1, y1, x, y) => builder.quad_to(x1, y1, x, y),
+                    OutlineOp::Cubic(x1, y1, x2, y2, x, y) => {
+                        builder.curve_to(x1, y1, x2, y2, x, y);
+                    }
+                    OutlineOp::Close => builder.close(),
+                }
+            }
+        }
         if builder.ops > MAX_OUTLINE_OPS {
-            // Backstop: the outline was truncated, so it is not usable.
             return None;
         }
         Some(builder.builder.build())
     }
 
     /// Get paths for multiple glyphs.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`]; glyphs past its end
+    /// have no path.
     #[must_use]
     pub fn glyph_paths(&self, glyphs: &[u16]) -> Vec<Option<skia_rs_path::Path>> {
-        glyphs.iter().map(|&g| self.glyph_path(g)).collect()
+        let mut budget = GlyphWorkBudget::new();
+        glyphs
+            .iter()
+            .map(|&g| self.glyph_path_with_budget(g, &mut budget))
+            .collect()
     }
 
     /// Get the path for a string of text.
     ///
     /// The returned path contains all glyph outlines positioned correctly.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`]: once it is
+    /// exhausted — after about two million path segments, or earlier for
+    /// a font whose glyphs are individually expensive — the remaining
+    /// glyphs contribute no outline.
     #[must_use]
     pub fn text_path(&self, text: &str) -> skia_rs_path::Path {
         let mut builder = skia_rs_path::PathBuilder::new();
-        let glyphs = self.text_to_glyphs(text);
+        let mut budget = GlyphWorkBudget::new();
         let mut x_offset: Scalar = 0.0;
 
-        for glyph in glyphs {
-            if let Some(glyph_path) = self.glyph_path(glyph) {
+        for c in text.chars() {
+            if budget.is_exhausted() {
+                // Nothing further can be drawn; the pen position no
+                // longer matters.
+                break;
+            }
+            let glyph = self.char_to_glyph(c);
+            if let Some(glyph_path) = self.glyph_path_with_budget(glyph, &mut budget) {
                 // Transform and add glyph path
                 let transform = skia_rs_core::Matrix::translate(x_offset, 0.0);
                 let transformed = glyph_path.transformed(&transform);
                 builder.add_path(&transformed);
             }
-            x_offset += self.glyph_advance(glyph);
+            x_offset += self.glyph_advance_with_budget(glyph, &mut budget);
         }
 
         builder.build()
@@ -827,6 +993,11 @@ impl Font {
     /// both false-positives for any normal font with >4096 glyphs and
     /// false-negatives for small emoji-only fonts. The new check
     /// consults the actual font tables via `ttf_parser`.
+    ///
+    /// The check costs a binary search (`COLR`), a walk over the font's
+    /// bitmap strikes — whose number the admission checks cap, see
+    /// [`crate::admission`] — and one index lookup (`SVG `), whatever the
+    /// size of the tables.
     #[must_use]
     pub fn glyph_is_color(&self, glyph: u16) -> bool {
         if glyph == 0 {
@@ -848,11 +1019,7 @@ impl Font {
             return true;
         }
 
-        if face.glyph_svg_image(gid).is_some() {
-            return true;
-        }
-
-        false
+        self.typeface.svg_document(glyph).is_some()
     }
 
     /// Get an image for a color glyph (emoji) when the font ships one as
@@ -931,9 +1098,7 @@ impl Font {
         if glyph == 0 {
             return None;
         }
-        let face = self.typeface.face()?;
-        face.glyph_svg_image(ttf_parser::GlyphId(glyph))
-            .map(|doc| doc.data.to_vec())
+        self.typeface.svg_document(glyph).map(<[u8]>::to_vec)
     }
 
     /// Return the number of color palettes in the `CPAL` table, or `None`
@@ -990,6 +1155,25 @@ impl Font {
         palette: u16,
         foreground_color: u32,
     ) -> Option<Vec<ColorGlyphLayer>> {
+        self.glyph_color_layers_with_budget(
+            glyph,
+            palette,
+            foreground_color,
+            &mut GlyphWorkBudget::new(),
+        )
+    }
+
+    /// [`Self::glyph_color_layers`], charging `budget` the cost of
+    /// walking the glyph's paint graph ([`Typeface::color_glyph_cost`]).
+    /// `None` also when the budget does not cover it.
+    #[must_use]
+    pub fn glyph_color_layers_with_budget(
+        &self,
+        glyph: u16,
+        palette: u16,
+        foreground_color: u32,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<Vec<ColorGlyphLayer>> {
         if glyph == 0 {
             return None;
         }
@@ -1002,6 +1186,9 @@ impl Font {
         // Refuse COLR paint-graph bombs before the parser expands them
         // (see `Typeface::is_color_glyph_bounded`).
         if !self.typeface.is_color_glyph_bounded(glyph) {
+            return None;
+        }
+        if !budget.charge(u64::from(self.typeface.color_glyph_cost(glyph)).max(1)) {
             return None;
         }
 
@@ -1060,9 +1247,10 @@ impl Font {
         let mut x = start.x;
         let y = start.y;
 
+        let mut budget = GlyphWorkBudget::new();
         for &glyph in glyphs {
             positions.push(skia_rs_core::Point::new(x, y));
-            x += self.glyph_advance(glyph);
+            x += self.glyph_advance_with_budget(glyph, &mut budget);
         }
 
         positions
@@ -1092,6 +1280,10 @@ impl Font {
     /// result is always a sorted list of disjoint `[enter, exit]` pairs.
     /// Glyphs with a non-finite position, and non-finite bands, contribute
     /// nothing.
+    ///
+    /// The whole call shares one [`GlyphWorkBudget`], charged for every
+    /// outline and for every chord the outlines are flattened into;
+    /// glyphs past its end contribute nothing.
     #[must_use]
     pub fn glyph_intercepts(
         &self,
@@ -1111,6 +1303,7 @@ impl Font {
         }
 
         let mut intervals: Vec<(Scalar, Scalar)> = Vec::new();
+        let mut budget = GlyphWorkBudget::new();
 
         for (i, &glyph) in glyphs.iter().enumerate() {
             if glyph == 0 {
@@ -1121,15 +1314,22 @@ impl Font {
                 continue;
             }
 
-            let glyph_xs = self.glyph_path(glyph).map_or_else(Vec::new, |path| {
-                path_band_intercepts(&path, top - pos.y, bottom - pos.y)
-            });
+            let glyph_xs =
+                self.glyph_path_with_budget(glyph, &mut budget)
+                    .map_or_else(Vec::new, |path| {
+                        path_band_intercepts_with_budget(
+                            &path,
+                            top - pos.y,
+                            bottom - pos.y,
+                            &mut budget,
+                        )
+                    });
 
             if glyph_xs.is_empty() {
                 // Fallback: bounding box test. For the dataless default
                 // typeface (no outline) this preserves the previous
                 // placeholder behaviour so callers still get *something*.
-                let bounds = self.glyph_bounds(glyph);
+                let bounds = self.glyph_bounds_with_budget(glyph, &mut budget);
                 if !bounds.is_empty() {
                     let glyph_top = pos.y + bounds.top;
                     let glyph_bottom = pos.y + bounds.bottom;
@@ -1208,10 +1408,15 @@ const fn point_is_finite(p: skia_rs_core::Point) -> bool {
 /// without being wasteful. Subdivision is capped at
 /// [`MAX_FLATTEN_DEPTH`] and non-finite geometry is ignored, so the work
 /// is bounded for any input.
-fn path_band_intercepts(
+///
+/// Every chord the outline is flattened into is charged to `budget`
+/// ([`OUTLINE_SEGMENT_WORK`] each); an outline the budget does not cover
+/// yields nothing.
+fn path_band_intercepts_with_budget(
     path: &skia_rs_path::Path,
     y_top: Scalar,
     y_bottom: Scalar,
+    budget: &mut GlyphWorkBudget,
 ) -> Vec<(Scalar, Scalar)> {
     use skia_rs_core::Point;
     use skia_rs_path::PathElement;
@@ -1227,7 +1432,16 @@ fn path_band_intercepts(
     let mut current = Point::zero();
     let mut contour_start = Point::zero();
 
+    let mut charged = 0usize;
     for elem in path {
+        // Charge the chords the previous element produced before
+        // flattening the next one (a curve yields at most
+        // `2^MAX_FLATTEN_DEPTH`).
+        let produced = u64::try_from(segments.len() - charged).unwrap_or(u64::MAX);
+        charged = segments.len();
+        if !budget.charge(produced.saturating_mul(OUTLINE_SEGMENT_WORK)) {
+            return Vec::new();
+        }
         match elem {
             PathElement::Move(p) => {
                 current = p;
@@ -1259,6 +1473,11 @@ fn path_band_intercepts(
                 }
             }
         }
+    }
+
+    let produced = u64::try_from(segments.len() - charged).unwrap_or(u64::MAX);
+    if !budget.charge(produced.saturating_mul(OUTLINE_SEGMENT_WORK)) {
+        return Vec::new();
     }
 
     // For the gap-drawing case we want the *entire range* the outline
@@ -1302,6 +1521,16 @@ fn path_band_intercepts(
     }
 
     extent.into_iter().collect()
+}
+
+/// `path_band_intercepts_with_budget` on a fresh budget.
+#[cfg(test)]
+fn path_band_intercepts(
+    path: &skia_rs_path::Path,
+    y_top: Scalar,
+    y_bottom: Scalar,
+) -> Vec<(Scalar, Scalar)> {
+    path_band_intercepts_with_budget(path, y_top, y_bottom, &mut GlyphWorkBudget::new())
 }
 
 /// Midpoint of two points.

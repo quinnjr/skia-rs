@@ -66,15 +66,16 @@ impl GlyphRun {
         let mut min_y = self.positions[0].y;
         let mut max_y = min_y;
 
+        let mut budget = crate::GlyphWorkBudget::new();
         for (i, pos) in self.positions.iter().enumerate() {
             let x = self.origin.x + pos.x;
             left = left.min(x);
             min_y = min_y.min(pos.y);
             max_y = max_y.max(pos.y);
-            let advance = self
-                .glyphs
-                .get(i)
-                .map_or_else(|| self.font.size() * 0.5, |&g| self.font.glyph_advance(g));
+            let advance = self.glyphs.get(i).map_or_else(
+                || self.font.size() * 0.5,
+                |&g| self.font.glyph_advance_with_budget(g, &mut budget),
+            );
             right = right.max(x + advance);
         }
 
@@ -127,13 +128,7 @@ impl TextBlob {
     #[must_use]
     pub fn from_text(text: &str, font: &Font, origin: Point) -> Self {
         let glyphs = font.text_to_glyphs(text);
-        let mut positions = Vec::with_capacity(glyphs.len());
-
-        let mut x = 0.0;
-        for &glyph in &glyphs {
-            positions.push(Point::new(x, 0.0));
-            x += font.glyph_advance(glyph);
-        }
+        let positions = font.glyph_positions(&glyphs, Point::new(0.0, 0.0));
 
         let run = GlyphRun::new(font.clone(), glyphs, positions, origin);
         Self::from_runs(vec![run])
@@ -242,13 +237,7 @@ impl TextBlobBuilder {
         self.flush_run();
 
         let glyphs = font.text_to_glyphs(text);
-        let mut positions = Vec::with_capacity(glyphs.len());
-
-        let mut x = 0.0;
-        for &glyph in &glyphs {
-            positions.push(Point::new(x, 0.0));
-            x += font.glyph_advance(glyph);
-        }
+        let positions = font.glyph_positions(&glyphs, Point::new(0.0, 0.0));
 
         let run = GlyphRun::new(font.clone(), glyphs, positions, origin);
         self.runs.push(run);

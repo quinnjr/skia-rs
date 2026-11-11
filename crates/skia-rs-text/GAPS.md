@@ -81,7 +81,7 @@ grown substantially since (font.rs is ~2700 lines, paragraph.rs ~1500).
 
 Earlier Phase 5 work landed real ttf-parser-backed implementations in `font.rs` and `typeface.rs`:
 - `Typeface::from_data` actually parses the font and pulls `units_per_em`, glyph count, family name, weight, width, slant.
-- `Typeface::char_to_glyph` uses the cmap table via `ttf_parser::Face::glyph_index`.
+- `Typeface::char_to_glyph` uses the cmap table: the Unicode subtables `ttf_parser::Face::glyph_index` consults, selected once per typeface (the font is parsed once and the face cached).
 - `Font::glyph_advance` pulls widths from `hmtx` scaled by `size / units_per_em`.
 - `Font::glyph_path` uses `ttf_parser::OutlineBuilder` to generate real y-flipped glyph outlines.
 - `Font::measure_text` sums real per-glyph advances.
@@ -128,7 +128,7 @@ Those are correct and not re-flagged below. The remaining gaps are in the layers
 **Status:** RESOLVED (with documented partial scope for v1 gradient rasterization) — commit "feat(text): real glyph intercepts and color font table parsing".
 
 Resolved in full:
- * `glyph_is_color` now consults `Face::is_color_glyph` (COLR), `glyph_raster_image` (CBDT/CBLC/sbix/bdat), and `glyph_svg_image` — no heuristics.
+ * `glyph_is_color` now consults `Face::is_color_glyph` (COLR), `glyph_raster_image` (CBDT/CBLC/sbix/bdat), and the `SVG ` document records (through a per-typeface index rather than `glyph_svg_image`'s linear scan) — no heuristics.
  * `glyph_image` returns real raster bitmap payloads tagged with a new `GlyphImageFormat` enum (PNG / Mono / Gray2/4/8 / PremulBgra32). PNG bytes are passed through unchanged for decoding via skia-rs-codec; bitmap formats are returned byte-for-byte from the font with documented premultiplied BGRA semantics.
  * `glyph_svg` returns the raw SVG bytes from the `SVG ` table (possibly gzipped).
  * `glyph_color_layers` decomposes COLR v0 and COLR v1 solid-fill paints into a `Vec<ColorGlyphLayer>` via a `ttf_parser::colr::Painter` walker.

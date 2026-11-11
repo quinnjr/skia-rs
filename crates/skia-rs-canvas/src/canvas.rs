@@ -1406,6 +1406,10 @@ impl<'a> Canvas<'a> {
     /// [`Canvas::draw_color_glyph`]; the `paint` is honoured for alpha,
     /// blend mode, and filters, but the glyph's own fill data overrides
     /// the color/shader of `paint`.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]: the
+    /// outlines and colour layers of all its glyphs together may cost
+    /// what the budget allows, and glyphs past its end are skipped.
     #[cfg(feature = "text")]
     pub fn draw_glyphs(
         &mut self,
@@ -1415,13 +1419,17 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
         for (i, &glyph) in glyph_ids.iter().enumerate() {
+            if budget.is_exhausted() {
+                break;
+            }
             let pos = positions.get(i).copied().unwrap_or(Point::zero());
             let at = Point::new(origin.x + pos.x, origin.y + pos.y);
-            if self.draw_color_glyph(glyph, at, font, paint) {
+            if self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget) {
                 continue;
             }
-            if let Some(path) = font.glyph_path(glyph) {
+            if let Some(path) = font.glyph_path_with_budget(glyph, &mut budget) {
                 let m = skia_rs_core::Matrix::translate(at.x, at.y);
                 let transformed = path.transformed(&m);
                 self.draw_path(&transformed, paint);
@@ -1459,6 +1467,10 @@ impl<'a> Canvas<'a> {
     /// as a path using the current paint, matrix, and clip stack. Glyphs
     /// with no outline (space, non-printing, dataless default typeface) are
     /// silently skipped.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]: the
+    /// outlines and colour layers of all its glyphs together may cost
+    /// what the budget allows, and glyphs past its end are not drawn.
     #[cfg(feature = "text")]
     pub fn draw_string(
         &mut self,
@@ -1471,16 +1483,20 @@ impl<'a> Canvas<'a> {
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
         let shaper = skia_rs_text::Shaper::new();
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
         if let Some(runs) = shaper.shape_auto(text, font) {
             let mut pen_x = x;
             let mut pen_y = y;
             for run in runs {
                 for g in run.glyphs {
+                    if budget.is_exhausted() {
+                        return;
+                    }
                     let glyph_x = pen_x + g.x_offset;
                     let glyph_y = pen_y + g.y_offset;
                     let at = Point::new(glyph_x, glyph_y);
-                    if !self.draw_color_glyph(g.glyph_id.0, at, font, paint)
-                        && let Some(path) = font.glyph_path(g.glyph_id.0)
+                    if !self.draw_color_glyph_budgeted(g.glyph_id.0, at, font, paint, &mut budget)
+                        && let Some(path) = font.glyph_path_with_budget(g.glyph_id.0, &mut budget)
                     {
                         let m = skia_rs_core::Matrix::translate(glyph_x, glyph_y);
                         let transformed = path.transformed(&m);
@@ -1497,16 +1513,19 @@ impl<'a> Canvas<'a> {
         // characters, advancing by font.glyph_advance per glyph.
         let mut pen_x = x;
         for c in text.chars() {
+            if budget.is_exhausted() {
+                return;
+            }
             let glyph = font.char_to_glyph(c);
             let at = Point::new(pen_x, y);
-            if !self.draw_color_glyph(glyph, at, font, paint)
-                && let Some(path) = font.glyph_path(glyph)
+            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget)
+                && let Some(path) = font.glyph_path_with_budget(glyph, &mut budget)
             {
                 let m = skia_rs_core::Matrix::translate(pen_x, y);
                 let transformed = path.transformed(&m);
                 self.draw_path(&transformed, paint);
             }
-            pen_x += font.glyph_advance(glyph);
+            pen_x += font.glyph_advance_with_budget(glyph, &mut budget);
         }
     }
 
@@ -1531,6 +1550,22 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) -> bool {
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
+        self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget)
+    }
+
+    /// [`Self::draw_color_glyph`], charging the paint-graph walk and every
+    /// layer outline to the drawing operation's shared `budget`. Layers
+    /// the budget does not cover are not drawn.
+    #[cfg(feature = "text")]
+    fn draw_color_glyph_budgeted(
+        &mut self,
+        glyph: u16,
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
         if !font.glyph_is_color(glyph) {
             return false;
         }
@@ -1545,9 +1580,12 @@ impl<'a> Canvas<'a> {
         // it in from here would create a dependency cycle. The umbrella
         // `skia-rs` crate wires SVG glyphs through a thin adapter instead.
         let foreground: u32 = paint.color32().into();
-        if let Some(layers) = font.glyph_color_layers(glyph, 0, foreground) {
+        if let Some(layers) = font.glyph_color_layers_with_budget(glyph, 0, foreground, budget) {
             for layer in layers {
-                self.draw_colr_layer(&layer, origin, font, paint);
+                if budget.is_exhausted() {
+                    break;
+                }
+                self.draw_colr_layer(&layer, origin, font, paint, budget);
             }
             return true;
         }
@@ -1565,9 +1603,10 @@ impl<'a> Canvas<'a> {
         origin: Point,
         font: &skia_rs_text::Font,
         base_paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
     ) {
         // Layer outline in glyph space.
-        let Some(mut outline) = font.glyph_path(layer.glyph) else {
+        let Some(mut outline) = font.glyph_path_with_budget(layer.glyph, budget) else {
             return;
         };
         // Apply the layer's in-glyph transform, then translate to origin.
@@ -1577,7 +1616,7 @@ impl<'a> Canvas<'a> {
 
         // Clip the outline by clip_glyph's outline if set.
         if let Some(clip_id) = layer.clip_glyph
-            && let Some(clip_path) = font.glyph_path(clip_id)
+            && let Some(clip_path) = font.glyph_path_with_budget(clip_id, budget)
         {
             let clip = clip_path.transformed(&layer.transform).transformed(&place);
             self.save();
@@ -2247,6 +2286,9 @@ impl Canvas<'_> {
     /// drawing the same string.
     ///
     /// Glyphs with no outline (space, missing glyphs) are silently skipped.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]; glyphs
+    /// past its end are not drawn.
     #[cfg(feature = "text")]
     pub fn draw_text_blob(
         &mut self,
@@ -2255,9 +2297,13 @@ impl Canvas<'_> {
         y: Scalar,
         paint: &Paint,
     ) {
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
         for run in blob.runs() {
             let font = &run.font;
             for (i, &glyph) in run.glyphs.iter().enumerate() {
+                if budget.is_exhausted() {
+                    return;
+                }
                 // `i` is a glyph index; the precision loss of the usize->f32
                 // cast is irrelevant for this fallback position estimate (only
                 // matters beyond 2^24 glyphs in a single run).
@@ -2271,7 +2317,7 @@ impl Canvas<'_> {
                     .copied()
                     .unwrap_or_else(|| Point::new(i as Scalar * font.size() * 0.5, 0.0));
 
-                if let Some(path) = font.glyph_path(glyph) {
+                if let Some(path) = font.glyph_path_with_budget(glyph, &mut budget) {
                     let gx = x + run.origin.x + pos.x;
                     let gy = y + run.origin.y + pos.y;
                     let m = skia_rs_core::Matrix::translate(gx, gy);
@@ -5002,5 +5048,162 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A TrueType font whose "A" (glyph 2) is a `COLR` v0 glyph of 200
+    /// layers, every layer the same simple glyph (glyph 1) of 16 384
+    /// points — the largest outline the text crate's per-glyph budgets
+    /// let through.
+    #[cfg(feature = "text")]
+    fn heavy_colour_layer_font() -> Vec<u8> {
+        const POINTS: u16 = 16_384;
+        const LAYERS: u16 = 200;
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+
+        // glyf: glyph 0 and 2 empty, glyph 1 one contour of POINTS
+        // on-curve points at the origin (run-length encoded flags).
+        let mut glyph = Vec::new();
+        be16(&mut glyph, 1);
+        for v in [0u16, 0, 1000, 1000] {
+            be16(&mut glyph, v);
+        }
+        be16(&mut glyph, POINTS - 1);
+        be16(&mut glyph, 0);
+        for _ in 0..POINTS / 256 {
+            glyph.extend_from_slice(&[0x39, 255]);
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len(), glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let hmtx = vec![0x01, 0xF4, 0, 0];
+
+        // cmap: one format 12 subtable mapping "A" to glyph 2.
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for v in [28u32, 0, 1, 0x41, 0x41, 2] {
+            be32(&mut cmap, v);
+        }
+
+        // CPAL: one palette with one opaque colour.
+        let mut cpal = Vec::new();
+        for v in [0u16, 1, 1, 1] {
+            be16(&mut cpal, v);
+        }
+        be32(&mut cpal, 14);
+        be16(&mut cpal, 0);
+        cpal.extend_from_slice(&[0x33, 0x22, 0x11, 0xFF]);
+
+        // COLR v0: base glyph 2 with LAYERS layers of glyph 1.
+        let mut colr = Vec::new();
+        be16(&mut colr, 0);
+        be16(&mut colr, 1);
+        be32(&mut colr, 14);
+        be32(&mut colr, 20);
+        be16(&mut colr, LAYERS);
+        for v in [2u16, 0, LAYERS] {
+            be16(&mut colr, v);
+        }
+        for _ in 0..LAYERS {
+            be16(&mut colr, 1);
+            be16(&mut colr, 0);
+        }
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"COLR", colr),
+            (b"CPAL", cpal),
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    /// Regression: every glyph and every colour layer of a drawn string
+    /// was outlined on its own budget, so 50 colour glyphs of 200 heavy
+    /// layers each built 164 million path segments (seconds, gigabytes).
+    /// One drawing operation now shares one glyph work budget.
+    #[cfg(feature = "text")]
+    #[test]
+    fn draw_string_shares_one_work_budget_between_colour_layers() {
+        use skia_rs_text::{Font, GlyphWorkBudget, MAX_TEXT_CALL_WORK, OUTLINE_SEGMENT_WORK};
+        use std::sync::Arc;
+
+        let typeface = skia_rs_text::Typeface::from_data(heavy_colour_layer_font())
+            .expect("the font is accepted");
+        let font = Font::new(Arc::new(typeface), 16.0);
+        assert!(font.glyph_is_color(2));
+        let layers = font.glyph_color_layers(2, 0, 0xFF00_0000).expect("layers");
+        assert_eq!(layers.len(), 200);
+        let layer_segments = font.glyph_path(1).expect("layer outline").verb_count();
+        assert!(layer_segments >= 16_384);
+
+        // What one drawing operation may outline: far less than the
+        // 50 x 200 layers of the string below.
+        let affordable =
+            usize::try_from(MAX_TEXT_CALL_WORK / OUTLINE_SEGMENT_WORK).unwrap() / layer_segments;
+        assert!(affordable < 200, "{affordable} layers fit one budget");
+        let mut budget = GlyphWorkBudget::new();
+        let outlined = (0..200)
+            .filter(|_| font.glyph_path_with_budget(1, &mut budget).is_some())
+            .count();
+        assert!(outlined <= affordable && budget.is_exhausted());
+
+        let text = "A".repeat(50);
+        let started = std::time::Instant::now();
+        let mut canvas = Canvas::new_null(64, 64);
+        let paint = Paint::new();
+        canvas.draw_string(&text, 8.0, 32.0, &font, &paint);
+        canvas.draw_glyphs(&[2; 50], &[Point::zero(); 50], Point::zero(), &font, &paint);
+        let blob = skia_rs_text::TextBlob::from_text(&text, &font, Point::zero());
+        canvas.draw_text_blob(&blob, 0.0, 0.0, &paint);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "drawing took {elapsed:?}"
+        );
     }
 }

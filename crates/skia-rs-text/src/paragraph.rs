@@ -7,8 +7,10 @@
 //! - Hyphenation support
 //! - Text alignment and justification
 
-use crate::font::Font;
-use crate::shaper::{ShapedGlyph, Shaper, TextDirection, detect_script, is_break_space};
+use crate::font::{Font, GlyphWorkBudget};
+use crate::shaper::{
+    ShapeBudget, ShapedGlyph, Shaper, TextDirection, detect_script, is_break_space,
+};
 use crate::text_blob::{TextBlob, TextBlobBuilder};
 use skia_rs_core::{Point, Rect, Scalar};
 use unicode_bidi::{BidiInfo, Level};
@@ -372,6 +374,12 @@ impl Paragraph {
     /// NaN is treated the same) disables wrapping; the paragraph's box
     /// then shrinks to its longest line, so alignment is a no-op instead
     /// of pushing glyphs to infinity.
+    ///
+    /// The segments of the paragraph are shaped one by one but share one
+    /// [`ShapeBudget`] (and one [`GlyphWorkBudget`]): a segment the
+    /// budget no longer covers — very long text in a font with unusually
+    /// heavy shaping tables — is laid out without shaping, one glyph per
+    /// character.
     pub fn layout(&mut self, width: Scalar) {
         self.width = width;
         self.lines.clear();
@@ -379,6 +387,10 @@ impl Paragraph {
 
         let shaper = Shaper::new();
         let mut clusters: Vec<Cluster> = Vec::new();
+        // One shaping budget and one glyph work budget for the whole
+        // paragraph: the runs and segments below are shaped one by one,
+        // and together they may cost what a single call may.
+        let mut budgets = (ShapeBudget::new(), GlyphWorkBudget::new());
 
         // Resolve bidi levels over the whole paragraph text so direction
         // is consistent across style-run boundaries.
@@ -394,7 +406,14 @@ impl Paragraph {
         for run in &self.runs {
             let end = offset + run.text.len();
             let levels = bidi.levels.get(offset..end).unwrap_or(&[]);
-            Self::shape_run_into_clusters(&shaper, run, levels, base_level, &mut clusters);
+            Self::shape_run_into_clusters(
+                &shaper,
+                run,
+                levels,
+                base_level,
+                &mut budgets,
+                &mut clusters,
+            );
             offset = end;
         }
 
@@ -438,6 +457,7 @@ impl Paragraph {
         run: &TextRun,
         levels: &[Level],
         base_level: Level,
+        budgets: &mut (ShapeBudget, GlyphWorkBudget),
         out: &mut Vec<Cluster>,
     ) {
         let mut emit = |seg: &str, kind: ClusterKind, level: Level| {
@@ -462,9 +482,16 @@ impl Paragraph {
                 TextDirection::Ltr
             };
             let glyphs: Vec<ShapedGlyph> = shaper
-                .shape(seg, font, direction, detect_script(seg), None)
+                .shape_with_budget(
+                    seg,
+                    font,
+                    direction,
+                    detect_script(seg),
+                    None,
+                    &mut budgets.0,
+                )
                 .map_or_else(
-                    || fallback_shape(seg, font, level.is_rtl()),
+                    || fallback_shape(seg, font, level.is_rtl(), &mut budgets.1),
                     |runs| runs.into_iter().flat_map(|r| r.glyphs).collect(),
                 );
 
@@ -865,13 +892,18 @@ impl Paragraph {
 /// Clusters are UTF-8 byte offsets, as with the real shaper, and for
 /// right-to-left text the glyphs are returned in visual order (reversed),
 /// again matching the shaper's output convention.
-fn fallback_shape(text: &str, font: &Font, rtl: bool) -> Vec<ShapedGlyph> {
+fn fallback_shape(
+    text: &str,
+    font: &Font,
+    rtl: bool,
+    budget: &mut GlyphWorkBudget,
+) -> Vec<ShapedGlyph> {
     use crate::shaper::GlyphId;
     let mut glyphs: Vec<ShapedGlyph> = text
         .char_indices()
         .map(|(i, c)| {
             let gid = font.char_to_glyph(c);
-            let adv = font.glyph_advance(gid);
+            let adv = font.glyph_advance_with_budget(gid, budget);
             ShapedGlyph {
                 glyph_id: GlyphId(gid),
                 cluster: u32::try_from(i).unwrap_or(u32::MAX),
@@ -1219,6 +1251,7 @@ mod tests {
             &run,
             &bidi.levels,
             Level::ltr(),
+            &mut (ShapeBudget::new(), GlyphWorkBudget::new()),
             &mut clusters,
         );
         assert_eq!(clusters.len(), 2);
@@ -1262,12 +1295,12 @@ mod tests {
     #[test]
     fn fallback_shape_uses_byte_clusters_and_visual_order() {
         let font = Font::default();
-        let ltr = fallback_shape("aé", &font, false);
+        let ltr = fallback_shape("aé", &font, false, &mut GlyphWorkBudget::new());
         assert_eq!(
             ltr.iter().map(|g| g.cluster).collect::<Vec<_>>(),
             vec![0, 1]
         );
-        let rtl = fallback_shape("אבa", &font, true);
+        let rtl = fallback_shape("אבa", &font, true, &mut GlyphWorkBudget::new());
         assert_eq!(
             rtl.iter().map(|g| g.cluster).collect::<Vec<_>>(),
             vec![4, 2, 0]

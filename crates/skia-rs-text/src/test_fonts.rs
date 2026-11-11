@@ -33,25 +33,305 @@ fn push_u24(out: &mut Vec<u8>, v: u32) {
 pub fn build_sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut sorted: Vec<&(&[u8; 4], Vec<u8>)> = tables.iter().collect();
     sorted.sort_by_key(|(tag, _)| **tag);
+    build_sfnt_in_order(&sorted)
+}
 
+/// Assemble an sfnt file whose table directory lists `tables` exactly in
+/// the order given — unsorted, and with duplicate tags if `tables` has
+/// them (every record gets its own copy of the data).
+pub fn build_sfnt_unsorted(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    build_sfnt_in_order(&tables.iter().collect::<Vec<_>>())
+}
+
+/// Overwrite the offset and length of directory record `record` of an
+/// sfnt file (to make it point outside the data, at another table, …).
+pub fn patch_table_record(font: &mut [u8], record: usize, offset: u32, length: u32) {
+    let at = 12 + 16 * record;
+    font[at + 8..at + 12].copy_from_slice(&offset.to_be_bytes());
+    font[at + 12..at + 16].copy_from_slice(&length.to_be_bytes());
+}
+
+fn build_sfnt_in_order(sorted: &[&(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x0001_0000);
     push_u16(&mut out, u16::try_from(sorted.len()).unwrap());
     out.extend_from_slice(&[0; 6]); // searchRange, entrySelector, rangeShift
 
     let mut offset = 12 + 16 * sorted.len();
-    for (tag, data) in &sorted {
+    for (tag, data) in sorted {
         out.extend_from_slice(*tag);
         push_u32(&mut out, 0); // checksum (not verified)
         push_u32(&mut out, u32::try_from(offset).unwrap());
         push_u32(&mut out, u32::try_from(data.len()).unwrap());
         offset += data.len().next_multiple_of(4);
     }
-    for (_, data) in &sorted {
+    for (_, data) in sorted {
         out.extend_from_slice(data);
         out.resize(out.len().next_multiple_of(4), 0);
     }
     out
+}
+
+/// The six tables of a minimal TrueType font, in an order that is *not*
+/// sorted by tag (`head hhea maxp hmtx loca glyf`).
+pub fn truetype_tables(
+    glyf: Vec<u8>,
+    loca: Vec<u8>,
+    num_glyphs: u16,
+) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+    vec![
+        (b"head", head_table()),
+        (b"hhea", hhea_table(num_glyphs)),
+        (b"maxp", maxp_table(num_glyphs)),
+        (b"hmtx", hmtx_table(num_glyphs)),
+        (b"loca", loca),
+        (b"glyf", glyf),
+    ]
+}
+
+/// `(glyf, loca)` (long `loca`) from raw glyph records.
+pub fn glyf_and_loca_of(glyphs: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for glyph in glyphs {
+        push_u32(&mut loca, u32::try_from(glyf.len()).unwrap());
+        glyf.extend_from_slice(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+    }
+    push_u32(&mut loca, u32::try_from(glyf.len()).unwrap());
+    (glyf, loca)
+}
+
+/// A composite-glyph bomb: glyph 0 is a triangle, glyphs `1..=levels`
+/// each name the next one `fan_out` times (the last names the triangle),
+/// so expanding glyph 1 visits `fan_out ^ levels` triangles.
+pub fn composite_bomb_glyphs(levels: u16, fan_out: usize) -> Vec<Vec<u8>> {
+    let mut glyphs = vec![triangle_glyph()];
+    for level in 1..=levels {
+        let child = if level == levels { 0 } else { level + 1 };
+        glyphs.push(composite_glyph(&vec![(child, 1); fan_out]));
+    }
+    glyphs
+}
+
+/// A simple one-contour glyph (see [`triangle_glyph`]).
+pub fn triangle() -> Vec<u8> {
+    triangle_glyph()
+}
+
+/// A one-palette `CPAL` table (see [`cpal_table`]).
+pub fn cpal() -> Vec<u8> {
+    cpal_table()
+}
+
+/// An OpenType font whose outlines are the raw `CFF ` / `CFF2` table
+/// `table`.
+pub fn cff_font_of(tag: [u8; 4], table: Vec<u8>, num_glyphs: u16) -> Vec<u8> {
+    cff_sfnt(tag, table, num_glyphs)
+}
+
+/// A `CFF2` table with one empty glyph and an `FDArray` of `font_dicts`
+/// Font DICTs that all name the same Private DICT: `private_len` operand
+/// bytes without any operator. Parsing it makes `ttf-parser` scan the
+/// Private DICT once per Font DICT.
+pub fn cff2_aliased_private_table(font_dicts: usize, private_len: usize) -> Vec<u8> {
+    let global_index = cff_index3(&[], true);
+    let char_strings = cff_index3(&[Vec::new()], true);
+    let top_len = (5 + 1) + (5 + 2);
+    let char_strings_offset = CFF2_HEADER_LEN + top_len + global_index.len();
+    let fd_array_offset = char_strings_offset + char_strings.len();
+    let fd_array_len = 4 + 1 + 3 * (font_dicts + 1) + CFF2_FONT_DICT_LEN * font_dicts;
+    let private_offset = fd_array_offset + fd_array_len;
+
+    let mut top = dict_int(char_strings_offset);
+    top.push(17); // CharStrings
+    top.extend(dict_int(fd_array_offset));
+    top.extend([12, 36]); // FDArray
+    assert_eq!(top.len(), top_len);
+    let mut font_dict = dict_int(private_len);
+    font_dict.extend(dict_int(private_offset));
+    font_dict.push(18); // Private
+
+    let mut t = vec![2, 0, 5];
+    push_u16(&mut t, u16::try_from(top_len).unwrap());
+    t.extend(top);
+    t.extend(global_index);
+    t.extend(char_strings);
+    t.extend(cff_index3(&vec![font_dict; font_dicts], true));
+    assert_eq!(t.len(), private_offset);
+    t.extend(std::iter::repeat_n(0x8Bu8, private_len));
+    t
+}
+
+/// [`cff1_table`] whose Top DICT names a Private DICT of `private_len`
+/// operand bytes (no operator) appended to the table.
+pub fn cff1_long_private_table(private_len: usize) -> Vec<u8> {
+    let mut t = cff1_table();
+    // Header (4), Name INDEX (8), Top DICT INDEX header (7): the Top
+    // DICT starts at 19 — CharStrings operand and operator (6 bytes),
+    // then the two Private operands.
+    let size_at = 19 + 6 + 1;
+    let offset_at = size_at + 5;
+    assert_eq!(
+        (t[size_at - 1], t[offset_at - 1], t[offset_at + 4]),
+        (29, 29, 18)
+    );
+    let offset = i32::try_from(t.len()).unwrap();
+    t[size_at..size_at + 4].copy_from_slice(&i32::try_from(private_len).unwrap().to_be_bytes());
+    t[offset_at..offset_at + 4].copy_from_slice(&offset.to_be_bytes());
+    t.extend(std::iter::repeat_n(0x8Bu8, private_len));
+    t
+}
+
+// =============================================================================
+// Layout tables (GSUB / GPOS)
+// =============================================================================
+
+/// A coverage table (format 1) listing `glyphs`.
+pub fn coverage(glyphs: &[u16]) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u16(&mut t, 1);
+    push_u16(&mut t, u16::try_from(glyphs.len()).unwrap());
+    for &glyph in glyphs {
+        push_u16(&mut t, glyph);
+    }
+    t
+}
+
+/// A `Lookup` table of `lookup_type` whose `subtable_refs` subtable
+/// offsets all point at the one `subtable` that follows them.
+pub fn aliased_lookup(lookup_type: u16, subtable_refs: usize, subtable: &[u8]) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u16(&mut t, lookup_type);
+    push_u16(&mut t, 0); // lookupFlag
+    push_u16(&mut t, u16::try_from(subtable_refs).unwrap());
+    let offset = u16::try_from(6 + 2 * subtable_refs).unwrap();
+    for _ in 0..subtable_refs {
+        push_u16(&mut t, offset);
+    }
+    t.extend_from_slice(subtable);
+    t
+}
+
+/// A `GSUB` / `GPOS` table whose `lookup_refs` lookup offsets all point
+/// at the one `lookup` table. With `feature`, a `DFLT` script whose
+/// default language system has one feature of that tag referencing every
+/// lookup; otherwise the script and feature lists are empty.
+pub fn layout_table(lookup_refs: usize, lookup: &[u8], feature: Option<&[u8; 4]>) -> Vec<u8> {
+    let mut scripts = Vec::new();
+    let mut features = Vec::new();
+    if let Some(tag) = feature {
+        push_u16(&mut scripts, 1); // scriptCount
+        scripts.extend_from_slice(b"DFLT");
+        push_u16(&mut scripts, 8); // Script table offset
+        push_u16(&mut scripts, 4); // defaultLangSys offset
+        push_u16(&mut scripts, 0); // langSysCount
+        push_u16(&mut scripts, 0); // lookupOrder
+        push_u16(&mut scripts, 0xFFFF); // no required feature
+        push_u16(&mut scripts, 1); // featureIndexCount
+        push_u16(&mut scripts, 0);
+
+        push_u16(&mut features, 1); // featureCount
+        features.extend_from_slice(tag);
+        push_u16(&mut features, 8); // Feature table offset
+        push_u16(&mut features, 0); // featureParams
+        push_u16(&mut features, u16::try_from(lookup_refs).unwrap());
+        for index in 0..lookup_refs {
+            push_u16(&mut features, u16::try_from(index).unwrap());
+        }
+    } else {
+        push_u16(&mut scripts, 0);
+        push_u16(&mut features, 0);
+    }
+
+    let scripts_offset = 10usize;
+    let features_offset = scripts_offset + scripts.len();
+    let lookups_offset = features_offset + features.len();
+    let mut t = Vec::new();
+    push_u16(&mut t, 1); // majorVersion
+    push_u16(&mut t, 0); // minorVersion
+    push_u16(&mut t, u16::try_from(scripts_offset).unwrap());
+    push_u16(&mut t, u16::try_from(features_offset).unwrap());
+    push_u16(&mut t, u16::try_from(lookups_offset).unwrap());
+    t.extend(scripts);
+    t.extend(features);
+    push_u16(&mut t, u16::try_from(lookup_refs).unwrap());
+    let lookup_offset = u16::try_from(2 + 2 * lookup_refs).unwrap();
+    for _ in 0..lookup_refs {
+        push_u16(&mut t, lookup_offset);
+    }
+    t.extend_from_slice(lookup);
+    t
+}
+
+/// A `GSUB` / `GPOS` table of the given (distinct) `lookups`, all of them
+/// referenced by one feature `feature` of the `DFLT` script's default
+/// language system.
+pub fn layout_table_of(lookups: &[Vec<u8>], feature: [u8; 4]) -> Vec<u8> {
+    // The aliasing builder lays out header, script list, feature list
+    // and the lookup offsets; point each offset at its own lookup.
+    let count = lookups.len();
+    let mut t = layout_table(count, &[], Some(&feature));
+    let offsets_at = t.len() - 2 * count;
+    let list_at = offsets_at - 2;
+    for (i, lookup) in lookups.iter().enumerate() {
+        let offset = u16::try_from(t.len() - list_at).unwrap();
+        t[offsets_at + 2 * i..offsets_at + 2 * i + 2].copy_from_slice(&offset.to_be_bytes());
+        t.extend_from_slice(lookup);
+    }
+    t
+}
+
+/// A `LigatureSubstFormat1` subtable over `covered` with one ligature
+/// set (used for every covered glyph) of `ligatures` two-glyph
+/// ligatures.
+pub fn ligature_subst(covered: &[u16], ligatures: usize) -> Vec<u8> {
+    let sets = covered.len();
+    let mut t = Vec::new();
+    push_u16(&mut t, 1); // format
+    let set_at = 6 + 2 * sets;
+    let set_len = 2 + 2 * ligatures + 6;
+    push_u16(&mut t, u16::try_from(set_at + set_len).unwrap()); // coverage
+    push_u16(&mut t, u16::try_from(sets).unwrap());
+    for _ in 0..sets {
+        push_u16(&mut t, u16::try_from(set_at).unwrap());
+    }
+    // LigatureSet: every offset names the one Ligature behind them.
+    push_u16(&mut t, u16::try_from(ligatures).unwrap());
+    for _ in 0..ligatures {
+        push_u16(&mut t, u16::try_from(2 + 2 * ligatures).unwrap());
+    }
+    push_u16(&mut t, 1); // ligatureGlyph
+    push_u16(&mut t, 2); // componentCount
+    push_u16(&mut t, 1); // second component
+    assert_eq!(t.len(), set_at + set_len);
+    t.extend(coverage(covered));
+    t
+}
+
+/// A `SingleSubstFormat1` subtable (delta 0) over a coverage of `glyphs`.
+pub fn single_subst(glyphs: &[u16]) -> Vec<u8> {
+    let mut t = Vec::new();
+    push_u16(&mut t, 1); // format
+    push_u16(&mut t, 6); // coverage offset
+    push_i16(&mut t, 0); // delta
+    t.extend(coverage(glyphs));
+    t
+}
+
+/// A TrueType font with `num_glyphs` triangles, a `cmap` mapping `chars`
+/// to glyphs and the `extra` tables.
+pub fn mapped_font(
+    num_glyphs: u16,
+    chars: &[(u32, u16)],
+    extra: Vec<(&'static [u8; 4], Vec<u8>)>,
+) -> Vec<u8> {
+    let glyphs = vec![triangle_glyph(); usize::from(num_glyphs)];
+    let (glyf, loca) = glyf_and_loca_of(&glyphs);
+    let mut tables = truetype_tables(glyf, loca, num_glyphs);
+    tables.push((b"cmap", cmap_table(chars)));
+    tables.extend(extra);
+    build_sfnt(&tables)
 }
 
 fn head_table() -> Vec<u8> {

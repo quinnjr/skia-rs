@@ -20,6 +20,7 @@ skia-rs-paint = { workspace = true }
 rustybuzz = { workspace = true }
 fontdb = { workspace = true }
 ttf-parser = { workspace = true }
+self_cell = "1.2"
 unicode-bidi = "0.3"
 thiserror = { workspace = true }
 

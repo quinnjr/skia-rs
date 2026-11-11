@@ -53,6 +53,18 @@ pub const MAX_FONT_COMPOSITE_WORK: u64 = 1 << 26;
 /// without an explicit delta). Real glyphs cost a few thousand steps.
 pub const MAX_GLYPH_OUTLINE_WORK: u32 = 1 << 22;
 
+/// Largest number of points a single *simple* `glyf` glyph may declare.
+///
+/// A simple glyph's point count is a 16-bit field, and its flags and
+/// coordinates can be run-length encoded, so a 500-byte glyph can declare
+/// 65535 points; every use of it then emits 65535 path segments. A glyph
+/// over this limit — or a composite using one — is treated as having no
+/// outline ([`GlyfBudget::is_within_point_cap`]). The limit leaves ten
+/// times headroom over real fonts: the largest simple glyph among the
+/// 2434 faces of the corpus this was checked against (see
+/// [`crate::admission`]) has 1610 points.
+pub const MAX_SIMPLE_GLYPH_POINTS: u32 = 1 << 14;
+
 /// Largest acceptable cost of reading one metric variation delta.
 ///
 /// The cost is that of `ItemVariationStore::parse_delta` (region indices
@@ -84,7 +96,24 @@ pub const MAX_COLR_PAINT_WORK: u32 = MAX_COLR_PAINT_NODES * PAINT_NODE_COST;
 /// Largest number of loop iterations the `COLR` analysis itself may run
 /// for one font. Once exhausted, every glyph not yet examined is reported
 /// over budget.
-pub const MAX_FONT_COLR_WORK: u64 = 1 << 24;
+///
+/// Every base-glyph record read, every comparison of the sort that
+/// indexes them, every paint visited and every duplicate record followed
+/// is one iteration, so the analysis is bounded whatever the table
+/// declares: an iteration costs some tens of nanoseconds, dominated by
+/// cache misses on the table. The most expensive `COLR` table of the
+/// corpus this was checked against (Segoe UI Emoji, 7.4 MB of `COLR` v1
+/// paints) needs 793 567 iterations and 15 ms; the limit is about five
+/// times that.
+pub const MAX_FONT_COLR_WORK: u64 = 1 << 22;
+
+/// Largest number of layers a `COLR` v0 base glyph may have.
+///
+/// Every layer is one more glyph outline drawn on top of the others, so
+/// a glyph's layer count multiplies whatever its layer glyphs cost. The
+/// v0 layer count is a 16-bit field; real colour glyphs use a handful of
+/// layers (largest in the corpus this was checked against: 120).
+pub const MAX_COLR_V0_LAYERS: u32 = 1 << 10;
 
 /// `ttf-parser`'s composite nesting limit (`glyf::MAX_COMPONENTS`).
 const MAX_COMPOSITE_DEPTH: u8 = 32;
@@ -168,6 +197,13 @@ pub struct GlyfBudget {
     /// budget ran out) and count as over. `u32::MAX` when every glyph was
     /// examined.
     examined: u32,
+    /// Point steps of every glyph, by glyph id (see [`Self::cost`]).
+    costs: Vec<u32>,
+    /// Point count of the largest simple glyph each glyph's expansion
+    /// visits, by glyph id.
+    largest_simple: Vec<u32>,
+    /// Largest point count any simple glyph declares.
+    max_simple_points: u32,
 }
 
 impl Default for GlyfBudget {
@@ -175,6 +211,9 @@ impl Default for GlyfBudget {
         Self {
             over: HashSet::new(),
             examined: u32::MAX,
+            costs: Vec::new(),
+            largest_simple: Vec::new(),
+            max_simple_points: 0,
         }
     }
 }
@@ -231,9 +270,11 @@ impl GlyfBudget {
             long_loca,
             costs: vec![UNKNOWN; usize::from(num_glyphs)],
             points: vec![0; usize::from(num_glyphs)],
+            largest_simple: vec![0; usize::from(num_glyphs)],
             gvar: gvar.and_then(|table| Gvar::parse(table, axis_count)),
             work: 0,
             depth_cut: false,
+            max_simple_points: 0,
         };
         let mut over = HashSet::new();
         let mut examined = u32::MAX;
@@ -246,7 +287,48 @@ impl GlyfBudget {
                 over.insert(glyph);
             }
         }
-        Self { over, examined }
+        Self {
+            over,
+            examined,
+            costs: walker.points,
+            largest_simple: walker.largest_simple,
+            max_simple_points: walker.max_simple_points,
+        }
+    }
+
+    /// Whether `glyph` is free of oversized simple glyphs: neither it nor
+    /// any glyph its composite expansion visits declares more than
+    /// [`MAX_SIMPLE_GLYPH_POINTS`] points. Meaningful for a
+    /// [bounded](Self::is_bounded) glyph.
+    #[must_use]
+    pub fn is_within_point_cap(&self, glyph: u16) -> bool {
+        self.largest_simple
+            .get(usize::from(glyph))
+            .is_none_or(|&points| points <= MAX_SIMPLE_GLYPH_POINTS)
+    }
+
+    /// Number of point steps expanding `glyph` costs the parser: one per
+    /// outline point of every simple glyph visited, two per component
+    /// record and — for a variable font — the `gvar` work described at
+    /// [`Self::compute_with_gvar`]. At most [`MAX_GLYPH_OUTLINE_WORK`]
+    /// for a [bounded](Self::is_bounded) glyph; 0 for a glyph without
+    /// outline data.
+    #[must_use]
+    pub fn cost(&self, glyph: u16) -> u32 {
+        self.costs.get(usize::from(glyph)).copied().unwrap_or(0)
+    }
+
+    /// Largest point count declared by any simple glyph of the font
+    /// (whether or not it is within [`MAX_SIMPLE_GLYPH_POINTS`]).
+    #[must_use]
+    pub const fn max_simple_points(&self) -> u32 {
+        self.max_simple_points
+    }
+
+    /// Largest [`Self::cost`] of any bounded glyph.
+    #[must_use]
+    pub fn max_cost(&self) -> u32 {
+        self.costs.iter().copied().max().unwrap_or(0)
     }
 
     /// Whether `glyph`'s outline can be expanded within the budget.
@@ -271,6 +353,9 @@ struct GlyfWalker<'a> {
     /// Memoised point steps per glyph id, children included; meaningful
     /// once `costs` holds a verdict other than [`OVER`].
     points: Vec<u32>,
+    /// Memoised point count of the largest simple glyph each glyph's
+    /// expansion visits; meaningful like `points`.
+    largest_simple: Vec<u32>,
     /// The `gvar` table, when the parser applies it to this face.
     gvar: Option<Gvar<'a>>,
     /// Steps spent on this font so far.
@@ -278,6 +363,8 @@ struct GlyfWalker<'a> {
     /// Set when a walk ran into the nesting limit: the resulting verdict
     /// depends on the path taken and must not be memoised.
     depth_cut: bool,
+    /// Largest point count any simple glyph declares.
+    max_simple_points: u32,
 }
 
 impl<'a> GlyfWalker<'a> {
@@ -360,6 +447,8 @@ impl<'a> GlyfWalker<'a> {
                 be_u16(data, 10 + 2 * (usize::from(contours) - 1))
                     .map_or(0, |end| u32::from(end) + 1)
             };
+            self.max_simple_points = self.max_simple_points.max(points);
+            self.largest_simple[idx] = points;
             let own = u64::from(points).saturating_add(self.var_work(glyph, points, false));
             return self.settle_points(idx, 1, own);
         }
@@ -368,6 +457,7 @@ impl<'a> GlyfWalker<'a> {
         let mut total = 1u32;
         let mut records = 0u32;
         let mut child_points = 0u64;
+        let mut largest_simple = 0u32;
         let mut at = 10usize;
         while let (Some(flags), Some(child)) = (be_u16(data, at), be_u16(data, off(at, 2))) {
             // The parser reads the two arguments only when they are x/y
@@ -408,7 +498,10 @@ impl<'a> GlyfWalker<'a> {
             if total != OVER {
                 // The child has a verdict, so its point steps are known
                 // (zero for an id that is not a glyph of the font).
-                let child = self.points.get(usize::from(child)).copied().unwrap_or(0);
+                let child = usize::from(child);
+                largest_simple =
+                    largest_simple.max(self.largest_simple.get(child).copied().unwrap_or(0));
+                let child = self.points.get(child).copied().unwrap_or(0);
                 child_points = child_points.saturating_add(u64::from(child));
             }
             if total == OVER || flags & MORE_COMPONENTS == 0 {
@@ -419,6 +512,7 @@ impl<'a> GlyfWalker<'a> {
         if self.exhausted() || total == OVER {
             return OVER;
         }
+        self.largest_simple[idx] = largest_simple;
         // The gvar path counts the records (one pass) before walking them
         // (another), and applies the glyph's tuples once per component.
         let own = u64::from(records)
@@ -724,6 +818,12 @@ pub struct ColrBudget {
     /// The base-glyph lists could not be indexed within the analysis
     /// budget: nothing is trusted.
     refuse_all: bool,
+    /// Paint cost, in work units, of every bounded base glyph.
+    costs: HashMap<u16, u32>,
+    /// Loop iterations the analysis spent on the table.
+    analysis_work: u64,
+    /// Largest layer count of any v0 base glyph record.
+    max_v0_layers: u32,
 }
 
 impl ColrBudget {
@@ -745,51 +845,76 @@ impl ColrBudget {
     /// paint node, every `PaintColrLayers` entry, the clip-list scan the
     /// parser runs for the glyph and for every `PaintColrGlyph` it
     /// follows, every gradient stop and — for a variable font — the
-    /// variation regions evaluated per variable paint. `COLR` v0 glyphs
-    /// are flat layer lists and are always within budget on their own.
+    /// variation regions evaluated per variable paint. A `COLR` v0 glyph
+    /// is a flat layer list; it is over budget when it has more than
+    /// [`MAX_COLR_V0_LAYERS`] layers.
     ///
-    /// The walk spends at most [`MAX_FONT_COLR_WORK`] steps on one font;
-    /// glyphs it did not get to are over budget.
+    /// The walk spends at most [`MAX_FONT_COLR_WORK`] steps on one font
+    /// (reading and indexing the base-glyph records included); glyphs it
+    /// did not get to are over budget.
     #[must_use]
     pub fn compute_for_axes(colr: &[u8], axis_count: u16) -> Self {
-        if be_u16(colr, 0) != Some(1) {
+        let Some(version) = be_u16(colr, 0) else {
             return Self::default();
-        }
+        };
 
         let mut walker = ColrWalker {
             data: colr,
             v0_layer_counts: HashMap::new(),
-            v1_paints: HashMap::new(),
+            v1_paints: Vec::new(),
             layer_list: be_u32(colr, 18).filter(|&off| off != 0),
             clip_records: 0,
             delta_cost: 0,
-            memo: HashMap::new(),
+            memo: OffsetMap::default(),
             work: 0,
             depth_cut: false,
         };
-        walker.index_base_glyphs();
-        walker.measure_clip_list();
-        walker.measure_variations(axis_count.min(MAX_VAR_COORDS));
+        walker.index_v0_base_glyphs();
+        if version >= 1 {
+            // The parser reads the v1 lists of any table that is not
+            // version 0.
+            walker.index_v1_base_glyphs();
+            walker.measure_clip_list();
+            walker.measure_variations(axis_count.min(MAX_VAR_COORDS));
+        }
+        let max_v0_layers = walker.v0_layer_counts.values().copied().max().unwrap_or(0);
         if walker.exhausted() {
             return Self {
                 over: HashSet::new(),
                 refuse_all: true,
+                costs: HashMap::new(),
+                analysis_work: walker.work,
+                max_v0_layers,
             };
         }
 
-        // Sorted so that, should the budget run out, the set of refused
-        // glyphs does not depend on hash order.
-        let mut glyphs: Vec<u16> = walker.v1_paints.keys().copied().collect();
-        glyphs.sort_unstable();
+        // In glyph order so that, should the budget run out, the set of
+        // refused glyphs does not depend on hash order.
+        let mut glyphs: Vec<u16> = walker.v1_paints.iter().map(|&(glyph, _)| glyph).collect();
+        glyphs.dedup();
+        let mut v0_glyphs: Vec<u16> = walker.v0_layer_counts.keys().copied().collect();
+        v0_glyphs.sort_unstable();
+        glyphs.extend(v0_glyphs);
         let mut over = HashSet::new();
+        let mut costs = HashMap::new();
         for glyph in glyphs {
-            if walker.exhausted() || walker.top_level_cost(glyph) == OVER {
+            let cost = if walker.exhausted() {
+                OVER
+            } else {
+                walker.top_level_cost(glyph)
+            };
+            if cost == OVER {
                 over.insert(glyph);
+            } else {
+                costs.insert(glyph, cost);
             }
         }
         Self {
             over,
             refuse_all: false,
+            costs,
+            analysis_work: walker.work,
+            max_v0_layers,
         }
     }
 
@@ -798,7 +923,69 @@ impl ColrBudget {
     pub fn is_bounded(&self, glyph: u16) -> bool {
         !self.refuse_all && !self.over.contains(&glyph)
     }
+
+    /// Cost, in work units, of painting base glyph `glyph` (64 per paint
+    /// node or v0 layer, see [`MAX_COLR_PAINT_WORK`]). 0 for a glyph that
+    /// is not a `COLR` base glyph or is not [bounded](Self::is_bounded).
+    #[must_use]
+    pub fn cost(&self, glyph: u16) -> u32 {
+        self.costs.get(&glyph).copied().unwrap_or(0)
+    }
+
+    /// Largest [`Self::cost`] of any bounded base glyph.
+    #[must_use]
+    pub fn max_cost(&self) -> u32 {
+        self.costs.values().copied().max().unwrap_or(0)
+    }
+
+    /// Number of loop iterations the analysis spent on the table (at
+    /// most slightly over [`MAX_FONT_COLR_WORK`]).
+    #[must_use]
+    pub const fn analysis_work(&self) -> u64 {
+        self.analysis_work
+    }
+
+    /// Largest layer count of any v0 base glyph record (whether or not
+    /// it is within [`MAX_COLR_V0_LAYERS`]).
+    #[must_use]
+    pub const fn max_v0_layers(&self) -> u32 {
+        self.max_v0_layers
+    }
+
+    /// Whether any base glyph of the table is over budget.
+    #[must_use]
+    pub fn any_over(&self) -> bool {
+        self.refuse_all || !self.over.is_empty()
+    }
 }
+
+/// Hasher for the paint memo, whose keys are table offsets (already
+/// well spread): one multiplication instead of the default `SipHash`,
+/// which dominated the analysis time. Not `DoS`-resistant by itself — the
+/// number of keys is bounded by [`MAX_FONT_COLR_WORK`].
+#[derive(Default)]
+struct OffsetHasher(u64);
+
+impl std::hash::Hasher for OffsetHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        // Fibonacci hashing; the map uses the top bits.
+        self.0 = (n as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(26);
+    }
+}
+
+type OffsetMap = HashMap<usize, u32, std::hash::BuildHasherDefault<OffsetHasher>>;
 
 struct ColrWalker<'a> {
     data: &'a [u8],
@@ -806,9 +993,11 @@ struct ColrWalker<'a> {
     /// table lists an id more than once: the parser's binary search may
     /// land on any of the duplicates).
     v0_layer_counts: HashMap<u16, u32>,
-    /// v1 base glyph id -> absolute offsets of its root paint tables (a
-    /// malformed table may list an id more than once; all are checked).
-    v1_paints: HashMap<u16, Vec<usize>>,
+    /// `(v1 base glyph id, absolute offset of its root paint table)`,
+    /// sorted by glyph id. A malformed table may list an id more than
+    /// once (the parser's binary search may land on any of the
+    /// duplicates); all of them are checked.
+    v1_paints: Vec<(u16, usize)>,
     /// Absolute offset of the `LayerList`, if present.
     layer_list: Option<usize>,
     /// Number of `ClipList` records: `ClipList::find` scans them linearly
@@ -820,7 +1009,7 @@ struct ColrWalker<'a> {
     /// parser reads no deltas (no store, no index map, or no axes).
     delta_cost: u32,
     /// Memoised cost per absolute paint offset.
-    memo: HashMap<usize, u32>,
+    memo: OffsetMap,
     /// Steps spent on this font so far.
     work: u64,
     /// Set when a walk ran into the nesting limit: the resulting verdict
@@ -833,8 +1022,9 @@ impl ColrWalker<'_> {
         self.work > MAX_FONT_COLR_WORK
     }
 
-    fn index_base_glyphs(&mut self) {
-        // v0 BaseGlyphRecords: glyphID u16, firstLayerIndex u16, numLayers u16.
+    /// v0 `BaseGlyphRecord`s: glyph id u16, first layer index u16, layer
+    /// count u16 (at most 65535 records, one step each).
+    fn index_v0_base_glyphs(&mut self) {
         if let (Some(count), Some(offset)) = (be_u16(self.data, 2), be_u32(self.data, 4)) {
             for i in 0..usize::from(count) {
                 self.work += 1;
@@ -848,29 +1038,46 @@ impl ColrWalker<'_> {
                 *entry = (*entry).max(u32::from(layers));
             }
         }
+    }
 
-        // v1 BaseGlyphList: count u32, then { glyphID u16, paintOffset u32 }.
+    /// v1 `BaseGlyphList`: count u32, then { glyph id u16, paint offset
+    /// u32 }.
+    ///
+    /// Reading a record is one step and sorting them is charged up front
+    /// (`n * log2(n)` comparisons), so a list too long to index within
+    /// the analysis budget exhausts it before any memory is allocated.
+    fn index_v1_base_glyphs(&mut self) {
         let Some(list) = be_u32(self.data, 14).filter(|&off| off != 0) else {
             return;
         };
         let Some(count) = be_u32(self.data, list) else {
             return;
         };
+        // No more records than fit the table.
+        let count = count.min(self.data.len() / 6);
+        let sort_work = (count as u64).saturating_mul(u64::from(count.max(2).ilog2()) + 1);
+        self.work = self.work.saturating_add(sort_work);
+        if self.exhausted() {
+            return;
+        }
         for i in 0..count {
             self.work += 1;
-            if self.exhausted() {
-                return;
-            }
             let at = off(off(list, 4), i.saturating_mul(6));
             let (Some(glyph), Some(paint)) = (be_u16(self.data, at), be_u32(self.data, off(at, 2)))
             else {
                 break;
             };
-            self.v1_paints
-                .entry(glyph)
-                .or_default()
-                .push(off(list, paint));
+            self.v1_paints.push((glyph, off(list, paint)));
         }
+        // Stable: duplicates keep their table order.
+        self.v1_paints.sort_by_key(|&(glyph, _)| glyph);
+    }
+
+    /// Index range of the v1 records of `glyph` in `v1_paints`.
+    fn v1_records(&self, glyph: u16) -> std::ops::Range<usize> {
+        let start = self.v1_paints.partition_point(|&(g, _)| g < glyph);
+        let len = self.v1_paints[start..].partition_point(|&(g, _)| g == glyph);
+        start..start + len
     }
 
     /// Read the `ClipList` record count (header offset 22: format u8,
@@ -931,10 +1138,16 @@ impl ColrWalker<'_> {
     /// Cost of `colr::Table::paint_impl` for base glyph `glyph`.
     fn glyph_cost(&mut self, glyph: u16, depth: u8) -> u32 {
         self.work += 1;
-        if let Some(paints) = self.v1_paints.get(&glyph).cloned() {
+        let records = self.v1_records(glyph);
+        if !records.is_empty() {
             let mut worst = 0u32;
-            for paint in paints {
+            for record in records {
                 self.work += 1;
+                if self.exhausted() {
+                    self.depth_cut = true;
+                    return OVER;
+                }
+                let paint = self.v1_paints[record].1;
                 worst = worst.max(self.paint_cost(paint, depth));
                 if worst == OVER {
                     return OVER;
@@ -944,6 +1157,9 @@ impl ColrWalker<'_> {
         }
         // v0: one outline + paint callback per layer.
         let layers = self.v0_layer_counts.get(&glyph).copied().unwrap_or(0);
+        if layers > MAX_COLR_V0_LAYERS {
+            return OVER;
+        }
         add_cost(
             0,
             layers.saturating_mul(PAINT_NODE_COST),

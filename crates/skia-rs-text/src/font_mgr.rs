@@ -303,6 +303,7 @@ impl FontFallback {
     }
 
     /// Find a font that contains the given character.
+    #[must_use]
     pub fn find_font_for_char(&self, c: char, primary: &TypefaceRef) -> TypefaceRef {
         // Check primary font first
         if primary.char_to_glyph(c) != 0 {

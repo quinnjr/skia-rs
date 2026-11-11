@@ -2,9 +2,13 @@
 //!
 //! A typeface represents a specific font file or font family member.
 
+use crate::admission::{Capabilities, SvgIndex};
 use crate::cff_budget::CffBudget;
 use crate::glyph_budget::{ColrBudget, GlyfBudget};
-use std::sync::{Arc, OnceLock};
+use crate::layout_budget::LayoutBudget;
+use crate::sfnt::TableDirectory;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Font weight (100-900).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,10 +91,7 @@ pub enum FontSlant {
 
 /// Cached parsed metrics and metadata from a TrueType/OpenType font.
 ///
-/// This avoids re-parsing the font tables for every metrics query.
-/// Per-glyph operations (outlines, bounding boxes) still require
-/// re-parsing because `ttf_parser::Face` methods borrow from the
-/// font data with a lifetime.
+/// This avoids re-reading the font tables for every metrics query.
 #[derive(Debug, Clone)]
 struct ParsedTypeface {
     units_per_em: u16,
@@ -226,14 +227,142 @@ pub struct Typeface {
     style: FontStyle,
     /// Unique ID.
     id: u32,
-    /// Font data (if loaded from bytes).
-    data: Option<Arc<Vec<u8>>>,
     /// Units per EM.
     units_per_em: u16,
     /// Number of glyphs.
     glyph_count: u16,
     /// Index of this face within its font collection (0 for plain fonts).
     face_index: u32,
+    /// The font data, its parsed face and everything derived from them;
+    /// shared by every clone of the typeface. `None` for the dataless
+    /// default typeface.
+    shared: Option<Arc<FaceShared>>,
+}
+
+/// One `cmap` subtable this crate maps characters through.
+#[derive(Clone, Copy)]
+enum CmapLookup<'a> {
+    /// Any format `ttf-parser` looks up in (at most) logarithmic time.
+    Parser(ttf_parser::cmap::Subtable<'a>),
+    /// A format 13 subtable whose groups were verified to be sorted and
+    /// disjoint: the raw 12-byte `{ startCharCode, endCharCode, glyphID }`
+    /// groups, binary-searched here because the parser scans them
+    /// linearly on every lookup.
+    SortedFormat13(&'a [u8]),
+}
+
+impl CmapLookup<'_> {
+    /// `cmap::Subtable::glyph_index`, with identical results.
+    fn glyph_index(&self, code_point: u32) -> Option<u16> {
+        match self {
+            Self::Parser(subtable) => subtable.glyph_index(code_point).map(|g| g.0),
+            Self::SortedFormat13(groups) => {
+                let field = |group: usize, at: usize| {
+                    let b = &groups[group * 12 + at..group * 12 + at + 4];
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                };
+                let count = groups.len() / 12;
+                // First group that does not end before the code point.
+                let (mut lo, mut hi) = (0usize, count);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if field(mid, 4) < code_point {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < count && field(lo, 0) <= code_point {
+                    // The parser gives up on a glyph id over 16 bits.
+                    u16::try_from(field(lo, 8)).ok()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// The parsed view of one face: everything that borrows the font bytes.
+struct ParsedFace<'a> {
+    /// The table directory every table lookup goes through.
+    tables: TableDirectory<'a>,
+    /// The face, parsed once from `tables`.
+    face: ttf_parser::Face<'a>,
+    /// The Unicode `cmap` subtables, in table order without repeats:
+    /// what `ttf_parser::Face::glyph_index` consults for a character.
+    cmap: Vec<CmapLookup<'a>>,
+    /// Capabilities left enabled by the admission checks.
+    capabilities: Capabilities,
+}
+
+self_cell::self_cell!(
+    /// The font bytes together with the face parsed from them.
+    struct FaceCell {
+        owner: Arc<Vec<u8>>,
+        #[covariant]
+        dependent: ParsedFace,
+    }
+);
+
+/// A `rustybuzz` face borrowing the font bytes.
+type ShapingFace<'a> = rustybuzz::Face<'a>;
+
+self_cell::self_cell!(
+    /// The font bytes together with the shaping face built from them.
+    struct ShapingCell {
+        owner: Arc<Vec<u8>>,
+        #[covariant]
+        dependent: ShapingFace,
+    }
+);
+
+/// One memoised glyph outline, in font units.
+#[derive(Debug)]
+pub(crate) struct CachedOutline {
+    /// The parser's bounding box; `None` when the glyph has no outline.
+    pub bbox: Option<ttf_parser::Rect>,
+    /// The outline segments (empty when the glyph has no outline or more
+    /// than `MAX_OUTLINE_OPS` of them).
+    pub ops: Vec<OutlineOp>,
+    /// The outline was cut off at the hard segment cap.
+    pub truncated: bool,
+}
+
+/// One outline segment in font units, as `ttf-parser` reports it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OutlineOp {
+    /// Start a contour.
+    Move(f32, f32),
+    /// Straight segment.
+    Line(f32, f32),
+    /// Quadratic curve: control point, end point.
+    Quad(f32, f32, f32, f32),
+    /// Cubic curve: two control points, end point.
+    Cubic(f32, f32, f32, f32, f32, f32),
+    /// Close the contour.
+    Close,
+}
+
+/// Hard cap on the number of segments of one glyph outline (the same
+/// backstop as `font::MAX_OUTLINE_OPS`).
+const MAX_OUTLINE_SEGMENTS: usize = 1 << 20;
+
+/// Total number of outline segments one typeface memoises
+/// ([`Typeface::outline`]); about 28 bytes each.
+const MAX_CACHED_OUTLINE_OPS: usize = 1 << 19;
+
+/// Memoised glyph outlines of one typeface.
+#[derive(Default)]
+struct OutlineCache {
+    glyphs: HashMap<u16, Arc<CachedOutline>>,
+    /// Segments held by `glyphs`.
+    ops: usize,
+}
+
+/// The font bytes of a typeface and everything computed from them.
+struct FaceShared {
+    cell: FaceCell,
     /// Cached parsed metadata (initialized on first access).
     parsed: OnceLock<Option<ParsedTypeface>>,
     /// Cached composite-glyph expansion budget (`None` without `glyf`).
@@ -244,6 +373,26 @@ pub struct Typeface {
     cff_budget: OnceLock<Option<CffBudget>>,
     /// Cached answer of [`Typeface::has_costly_metric_variations`].
     costly_metric_variations: OnceLock<bool>,
+    /// Cached `SVG ` document index (`None` without a usable table).
+    svg_index: OnceLock<Option<SvgIndex>>,
+    /// Cached layout-table budget (see [`Typeface::layout_budget`]).
+    layout_budget: OnceLock<LayoutBudget>,
+    /// The shaping face, built on first use (`None` when the layout
+    /// tables are over budget or the face cannot be built).
+    shaping: OnceLock<Option<ShapingCell>>,
+    /// Memoised glyph outlines.
+    outlines: Mutex<OutlineCache>,
+    /// Memoised advances of a variable font without `HVAR`, whose
+    /// advances come out of the glyph's `gvar` data.
+    varied_advances: Mutex<HashMap<u16, Option<u16>>>,
+}
+
+impl std::fmt::Debug for FaceShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaceShared")
+            .field("data_len", &self.cell.borrow_owner().len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Largest font file handed to the parsers. Every offset in the format is
@@ -254,9 +403,9 @@ const MAX_FONT_DATA_LEN: usize = i32::MAX as usize;
 /// Size of the fixed part of an sfnt / `ttcf` header.
 const FONT_HEADER_LEN: usize = 12;
 
-fn be_u32_at(data: &[u8], at: usize) -> Option<u64> {
+fn be_u32_at(data: &[u8], at: usize) -> Option<u32> {
     let b = data.get(at..at.checked_add(4)?)?;
-    Some(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// Number of faces in `data` — 1 for a plain font — after validating the
@@ -282,13 +431,13 @@ pub fn validated_face_count(data: &[u8]) -> Option<u32> {
     }
 
     let len = u64::try_from(data.len()).ok()?;
-    let count = be_u32_at(data, 8)?;
+    let count = u64::from(be_u32_at(data, 8)?);
     let table_end = 12 + count.checked_mul(4)?;
     if count == 0 || table_end > len {
         return None;
     }
     for i in 0..usize::try_from(count).ok()? {
-        let offset = be_u32_at(data, FONT_HEADER_LEN + i * 4)?;
+        let offset = u64::from(be_u32_at(data, FONT_HEADER_LEN + i * 4)?);
         if offset < table_end || offset + 12 > len {
             return None;
         }
@@ -333,6 +482,182 @@ fn next_typeface_id() -> u32 {
     NEXT_TYPEFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Parse face `index` of `data` after running the admission checks.
+///
+/// The parser never resolves a table itself: it is handed the slices the
+/// [`TableDirectory`] resolved, minus the tables of disabled
+/// capabilities.
+fn parse_face(data: &[u8], index: u32) -> Option<ParsedFace<'_>> {
+    let tables = TableDirectory::parse(data, index)?;
+    let capabilities = crate::admission::admit(&tables)?;
+    let face = ttf_parser::Face::from_raw_tables(visible_tables(&tables, capabilities)).ok()?;
+    let cmap = unicode_cmap_lookups(&tables, &face);
+    Some(ParsedFace {
+        tables,
+        face,
+        cmap,
+        capabilities,
+    })
+}
+
+/// The tables the parser is shown: everything the directory resolves,
+/// minus the tables of capabilities the admission checks disabled.
+fn visible_tables<'a>(
+    tables: &TableDirectory<'a>,
+    capabilities: Capabilities,
+) -> ttf_parser::RawFaceTables<'a> {
+    let mut raw = tables.raw_tables();
+    if !capabilities.sbix {
+        raw.sbix = None;
+    }
+    if !capabilities.bdat {
+        raw.bdat = None;
+        raw.bloc = None;
+    }
+    if !capabilities.ebdt {
+        raw.ebdt = None;
+        raw.eblc = None;
+    }
+    if !capabilities.cbdt {
+        raw.cbdt = None;
+        raw.cblc = None;
+    }
+    raw
+}
+
+/// The tables the *shaper* is shown: the visible tables minus every
+/// colour and bitmap table.
+///
+/// `rustybuzz` consults `sbix`, the bitmap strikes and `COLR` only to
+/// measure glyph extents (fallback mark positioning), walking a `COLR`
+/// v1 paint graph without any budget and scanning the bitmap tables per
+/// glyph. Without them it measures the plain outline, whose cost this
+/// crate bounds; substitution and positioning never read them.
+fn shaping_tables<'a>(
+    tables: &TableDirectory<'a>,
+    capabilities: Capabilities,
+) -> ttf_parser::RawFaceTables<'a> {
+    let mut raw = visible_tables(tables, capabilities);
+    raw.colr = None;
+    raw.svg = None;
+    raw.sbix = None;
+    raw.bdat = None;
+    raw.bloc = None;
+    raw.ebdt = None;
+    raw.eblc = None;
+    raw.cbdt = None;
+    raw.cblc = None;
+    raw
+}
+
+/// The Unicode `cmap` subtables of `face`, in table order.
+///
+/// `ttf_parser::Face::glyph_index` walks every encoding record for each
+/// character and parses each subtable it finds; this selects the
+/// subtables it would consult once. Records naming a subtable that was
+/// already selected are dropped (a repeated lookup cannot find anything
+/// new). Every subtable is parsed here — also the non-Unicode ones — so
+/// one that trips a parser assertion rejects the font at load.
+fn unicode_cmap_lookups<'a>(
+    tables: &TableDirectory<'a>,
+    face: &ttf_parser::Face<'a>,
+) -> Vec<CmapLookup<'a>> {
+    let (Some(raw), Some(cmap)) = (tables.table(b"cmap"), face.tables().cmap) else {
+        return Vec::new();
+    };
+    let mut lookups = Vec::new();
+    let mut offsets = Vec::new();
+    for i in 0..cmap.subtables.len() {
+        let Some(subtable) = cmap.subtables.get(i) else {
+            continue;
+        };
+        if !subtable.is_unicode() {
+            continue;
+        }
+        let Some(offset) = be_u32_at(raw, 4 + usize::from(i) * 8 + 4) else {
+            continue;
+        };
+        if offsets.contains(&offset) {
+            continue;
+        }
+        offsets.push(offset);
+        let sorted_groups = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| sorted_format13_groups(raw.get(offset..)?));
+        lookups.push(
+            sorted_groups.map_or(CmapLookup::Parser(subtable), |groups| {
+                CmapLookup::SortedFormat13(groups)
+            }),
+        );
+    }
+    lookups
+}
+
+/// The group array of a `cmap` format 13 subtable, when its groups are
+/// sorted and disjoint (so "the first group containing the code point"
+/// can be found by binary search). `None` for any other subtable.
+fn sorted_format13_groups(subtable: &[u8]) -> Option<&[u8]> {
+    if subtable.get(..2)? != [0, 13] {
+        return None;
+    }
+    let count = usize::try_from(be_u32_at(subtable, 12)?).ok()?;
+    let groups = subtable.get(16..16usize.checked_add(count.checked_mul(12)?)?)?;
+    let mut previous_end = None;
+    for group in groups.as_chunks::<12>().0 {
+        let start = u32::from_be_bytes([group[0], group[1], group[2], group[3]]);
+        let end = u32::from_be_bytes([group[4], group[5], group[6], group[7]]);
+        if start > end || previous_end.is_some_and(|previous| start <= previous) {
+            return None;
+        }
+        previous_end = Some(end);
+    }
+    Some(groups)
+}
+
+/// Records the outline callbacks of one glyph, up to the hard cap.
+struct OutlineRecorder {
+    ops: Vec<OutlineOp>,
+    truncated: bool,
+}
+
+impl OutlineRecorder {
+    fn push(&mut self, op: OutlineOp) {
+        if self.ops.len() >= MAX_OUTLINE_SEGMENTS {
+            self.truncated = true;
+        } else {
+            self.ops.push(op);
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for OutlineRecorder {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.push(OutlineOp::Move(x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push(OutlineOp::Line(x, y));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.push(OutlineOp::Quad(x1, y1, x, y));
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.push(OutlineOp::Cubic(x1, y1, x2, y2, x, y));
+    }
+
+    fn close(&mut self) {
+        self.push(OutlineOp::Close);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Typeface {
     /// Create a default typeface.
     #[must_use]
@@ -341,15 +666,10 @@ impl Typeface {
             family_name: "sans-serif".to_string(),
             style: FontStyle::NORMAL,
             id: next_typeface_id(),
-            data: None,
             units_per_em: 2048,
             glyph_count: 256,
             face_index: 0,
-            parsed: OnceLock::new(),
-            glyf_budget: OnceLock::new(),
-            colr_budget: OnceLock::new(),
-            cff_budget: OnceLock::new(),
-            costly_metric_variations: OnceLock::new(),
+            shared: None,
         }
     }
 
@@ -370,10 +690,15 @@ impl Typeface {
     /// when the data is not a valid font or `index` is out of range —
     /// never a different face than the one asked for.
     ///
-    /// The container (including a collection's offset table, see
-    /// [`validated_face_count`]) is validated before the bytes reach the
-    /// font parser, and a parser panic on hostile table data is reported
-    /// as `None`.
+    /// Before any font parser sees the bytes, the container (including a
+    /// collection's offset table, see [`validated_face_count`]), the
+    /// table directory ([`TableDirectory::validate`]) and the structures
+    /// the parser would otherwise walk without limit
+    /// ([`crate::admission`]) are checked; a font that fails them is
+    /// rejected, and a parser panic on hostile table data is reported as
+    /// `None`. The font is parsed exactly once: the parsed face is kept
+    /// for the lifetime of the typeface (and of its clones) and every
+    /// later query reuses it.
     ///
     /// Corresponds to the `ttcIndex` argument of Skia's
     /// `SkFontMgr::makeFromData`.
@@ -386,45 +711,42 @@ impl Typeface {
         // debug assertions on length arithmetic that hostile table headers
         // can still trip in builds with debug assertions enabled. A panic
         // while parsing means "not a usable font", not a crashed caller.
-        let (units_per_em, glyph_count, family_name, weight, slant, width) = guard_parser(|| {
-            let face = ttf_parser::Face::parse(&data, index).ok()?;
+        let (cell, units_per_em, glyph_count, family_name, weight, slant, width) =
+            guard_parser(|| {
+                let cell =
+                    FaceCell::try_new(Arc::new(data), |data| parse_face(data, index).ok_or(()))
+                        .ok()?;
+                let face = &cell.borrow_dependent().face;
 
-            // `cmap` subtables are parsed lazily on every lookup; parse
-            // each once here so a subtable that trips an assertion
-            // rejects the font instead of panicking in `char_to_glyph`.
-            if let Some(cmap) = face.tables().cmap {
-                for i in 0..cmap.subtables.len() {
-                    let _ = cmap.subtables.get(i);
-                }
-            }
+                // Pull the first English family name from the name table if
+                // present.
+                let family_name = face
+                    .names()
+                    .into_iter()
+                    .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+                    .and_then(|n| n.to_string())
+                    .unwrap_or_else(|| "Unknown".to_string());
 
-            // Pull the first English family name from the name table if
-            // present.
-            let family_name = face
-                .names()
-                .into_iter()
-                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-                .and_then(|n| n.to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
-
-            let weight = FontWeight(face.weight().to_number());
-            let slant = if face.is_italic() {
-                FontSlant::Italic
-            } else if face.is_oblique() {
-                FontSlant::Oblique
-            } else {
-                FontSlant::Upright
-            };
-            let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
-            Some((
-                face.units_per_em(),
-                face.number_of_glyphs(),
-                family_name,
-                weight,
-                slant,
-                width,
-            ))
-        })?;
+                let weight = FontWeight(face.weight().to_number());
+                let slant = if face.is_italic() {
+                    FontSlant::Italic
+                } else if face.is_oblique() {
+                    FontSlant::Oblique
+                } else {
+                    FontSlant::Upright
+                };
+                let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
+                let (units_per_em, glyph_count) = (face.units_per_em(), face.number_of_glyphs());
+                Some((
+                    cell,
+                    units_per_em,
+                    glyph_count,
+                    family_name,
+                    weight,
+                    slant,
+                    width,
+                ))
+            })?;
 
         Some(Self {
             family_name,
@@ -434,32 +756,42 @@ impl Typeface {
                 slant,
             },
             id: next_typeface_id(),
-            data: Some(Arc::new(data)),
             units_per_em,
             glyph_count,
             face_index: index,
-            parsed: OnceLock::new(),
-            glyf_budget: OnceLock::new(),
-            colr_budget: OnceLock::new(),
-            cff_budget: OnceLock::new(),
-            costly_metric_variations: OnceLock::new(),
+            shared: Some(Arc::new(FaceShared {
+                cell,
+                parsed: OnceLock::new(),
+                glyf_budget: OnceLock::new(),
+                colr_budget: OnceLock::new(),
+                cff_budget: OnceLock::new(),
+                costly_metric_variations: OnceLock::new(),
+                svg_index: OnceLock::new(),
+                layout_budget: OnceLock::new(),
+                shaping: OnceLock::new(),
+                outlines: Mutex::new(OutlineCache::default()),
+                varied_advances: Mutex::new(HashMap::new()),
+            })),
         })
     }
 
     /// Get the family name.
     #[inline]
+    #[must_use]
     pub fn family_name(&self) -> &str {
         &self.family_name
     }
 
     /// Get the font style.
     #[inline]
+    #[must_use]
     pub const fn style(&self) -> FontStyle {
         self.style
     }
 
     /// Get the unique ID.
     #[inline]
+    #[must_use]
     pub const fn unique_id(&self) -> u32 {
         self.id
     }
@@ -469,36 +801,73 @@ impl Typeface {
     /// Always 0 for typefaces loaded from a plain (non-collection) font
     /// file and for the dataless default typeface.
     #[inline]
+    #[must_use]
     pub const fn face_index(&self) -> u32 {
         self.face_index
     }
 
-    /// Parse the backing font data as a `ttf_parser::Face` for this
-    /// typeface's collection index. `None` for dataless typefaces.
-    pub(crate) fn face(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(self.font_data()?, self.face_index).ok()
+    /// The parsed view of this typeface. `None` for dataless typefaces.
+    fn parsed_face(&self) -> Option<&ParsedFace<'_>> {
+        self.shared
+            .as_deref()
+            .map(|shared| shared.cell.borrow_dependent())
+    }
+
+    /// The face parsed from the backing font data when the typeface was
+    /// constructed. `None` for dataless typefaces.
+    pub(crate) fn face(&self) -> Option<&ttf_parser::Face<'_>> {
+        self.parsed_face().map(|parsed| &parsed.face)
+    }
+
+    /// The table directory of this typeface's face. `None` for dataless
+    /// typefaces.
+    pub(crate) fn tables(&self) -> Option<&TableDirectory<'_>> {
+        self.parsed_face().map(|parsed| &parsed.tables)
+    }
+
+    /// The bytes of table `tag` of this typeface's face, exactly as the
+    /// font parser sees them (see [`TableDirectory::table`]).
+    ///
+    /// Callers that parse tables themselves should use this rather than
+    /// searching [`Self::font_data`]: a table directory can be laid out
+    /// so that different lookup strategies find different bytes.
+    #[must_use]
+    pub fn table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        self.tables()?.table(tag)
+    }
+
+    /// The optional capabilities the admission checks left enabled for
+    /// this typeface (all of them for a dataless typeface).
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities {
+        self.parsed_face()
+            .map_or(Capabilities::ALL, |parsed| parsed.capabilities)
     }
 
     /// Get units per EM.
     #[inline]
+    #[must_use]
     pub const fn units_per_em(&self) -> u16 {
         self.units_per_em
     }
 
     /// Get the number of glyphs.
     #[inline]
+    #[must_use]
     pub const fn glyph_count(&self) -> u16 {
         self.glyph_count
     }
 
     /// Check if this is a bold typeface.
     #[inline]
+    #[must_use]
     pub const fn is_bold(&self) -> bool {
         self.style.weight.0 >= FontWeight::BOLD.0
     }
 
     /// Check if this is an italic typeface.
     #[inline]
+    #[must_use]
     pub fn is_italic(&self) -> bool {
         self.style.slant != FontSlant::Upright
     }
@@ -507,16 +876,19 @@ impl Typeface {
     ///
     /// Reads the `post` table's `isFixedPitch` flag via `ttf_parser`. Returns
     /// `false` for dataless typefaces (no `post` table is loaded).
+    #[must_use]
     pub fn is_fixed_pitch(&self) -> bool {
         self.parsed().is_some_and(|p| p.is_monospaced)
     }
 
     /// Get cached parsed metadata if font data is available.
     ///
-    /// This parses the font once on first access and caches the result.
+    /// This reads the tables once on first access and caches the result.
     /// Returns `None` if this typeface has no backing font data.
     fn parsed(&self) -> Option<&ParsedTypeface> {
-        self.parsed
+        let shared = self.shared.as_deref()?;
+        shared
+            .parsed
             .get_or_init(|| {
                 let face = self.face()?;
                 let (underline_position, underline_thickness) = face
@@ -545,10 +917,7 @@ impl Typeface {
                     // OS/2 `xAvgCharWidth` is a signed i16 at byte offset 2
                     // (immediately after the u16 table version). ttf-parser
                     // does not surface it, so read it from the raw table.
-                    avg_char_width: face
-                        .raw_face()
-                        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
-                        .and_then(os2_avg_char_width),
+                    avg_char_width: self.table(b"OS/2").and_then(os2_avg_char_width),
                 })
             })
             .as_ref()
@@ -557,13 +926,14 @@ impl Typeface {
     /// Composite-glyph budget for this face, computed once from the raw
     /// `glyf`/`loca` tables of the selected collection face.
     fn glyf_budget(&self) -> Option<&GlyfBudget> {
-        self.glyf_budget
+        let shared = self.shared.as_deref()?;
+        shared
+            .glyf_budget
             .get_or_init(|| {
                 let face = self.face()?;
-                let raw = face.raw_face();
-                let glyf = raw.table(ttf_parser::Tag::from_bytes(b"glyf"))?;
-                let loca = raw.table(ttf_parser::Tag::from_bytes(b"loca"))?;
-                let head = raw.table(ttf_parser::Tag::from_bytes(b"head"))?;
+                let glyf = self.table(b"glyf")?;
+                let loca = self.table(b"loca")?;
+                let head = self.table(b"head")?;
                 // head.indexToLocFormat: 0 = short offsets, 1 = long.
                 let long_loca = head.get(50..52)? != [0, 0];
                 // With a `gvar` table every outline goes through the
@@ -574,7 +944,7 @@ impl Typeface {
                     loca,
                     long_loca,
                     face.number_of_glyphs(),
-                    raw.table(ttf_parser::Tag::from_bytes(b"gvar")),
+                    self.table(b"gvar"),
                     face.variation_axes().len(),
                 ))
             })
@@ -585,13 +955,14 @@ impl Typeface {
     /// `CFF ` / `CFF2` table of the selected collection face. Only tables
     /// the real parser accepted are analysed.
     fn cff_budget(&self) -> Option<&CffBudget> {
-        self.cff_budget
+        let shared = self.shared.as_deref()?;
+        shared
+            .cff_budget
             .get_or_init(|| {
                 let face = self.face()?;
-                let raw = face.raw_face();
                 if let Some(cff) = face.tables().cff.as_ref() {
                     return Some(
-                        raw.table(ttf_parser::Tag::from_bytes(b"CFF "))
+                        self.table(b"CFF ")
                             .map_or_else(CffBudget::refuse_all, |data| {
                                 CffBudget::compute_cff1(data, cff.number_of_glyphs())
                             }),
@@ -599,7 +970,7 @@ impl Typeface {
                 }
                 face.tables().cff2.as_ref()?;
                 Some(
-                    raw.table(ttf_parser::Tag::from_bytes(b"CFF2"))
+                    self.table(b"CFF2")
                         .map_or_else(CffBudget::refuse_all, CffBudget::compute_cff2),
                 )
             })
@@ -609,12 +980,12 @@ impl Typeface {
     /// `COLR` paint-graph budget for this face, computed once from the raw
     /// table of the selected collection face.
     fn colr_budget(&self) -> Option<&ColrBudget> {
-        self.colr_budget
+        let shared = self.shared.as_deref()?;
+        shared
+            .colr_budget
             .get_or_init(|| {
                 let face = self.face()?;
-                let colr = face
-                    .raw_face()
-                    .table(ttf_parser::Tag::from_bytes(b"COLR"))?;
+                let colr = self.table(b"COLR")?;
                 // Variation deltas are only read (and only cost anything)
                 // for a face that has variation axes.
                 Some(ColrBudget::compute_for_axes(
@@ -662,6 +1033,33 @@ impl Typeface {
             && self.cff_budget().is_none_or(|b| b.is_bounded(glyph))
     }
 
+    /// Whether `glyph`'s outline stays within the per-glyph size cap:
+    /// neither it nor any component it uses is a simple `glyf` glyph
+    /// declaring more than
+    /// [`MAX_SIMPLE_GLYPH_POINTS`](crate::glyph_budget::MAX_SIMPLE_GLYPH_POINTS)
+    /// points. Such a glyph can be *expanded* with bounded work (see
+    /// [`Self::is_glyph_outline_bounded`]) but no real font has one, and
+    /// every use of it would emit tens of thousands of path segments, so
+    /// the outline and bounds accessors of [`crate::Font`] treat it as
+    /// having no outline. Always `true` for fonts without `glyf`.
+    #[must_use]
+    pub fn is_glyph_outline_within_point_cap(&self, glyph: u16) -> bool {
+        self.glyf_budget()
+            .is_none_or(|b| b.is_within_point_cap(glyph))
+    }
+
+    /// Work units outlining `glyph` costs the font parser: the point
+    /// steps of [`GlyfBudget::cost`] for a `glyf` glyph, the charstring
+    /// steps of [`CffBudget::cost`] for a `CFF` / `CFF2` glyph (at least
+    /// one). This is what a [`crate::GlyphWorkBudget`] is charged the
+    /// first time a call needs the glyph's outline.
+    #[must_use]
+    pub fn glyph_outline_cost(&self, glyph: u16) -> u32 {
+        let glyf = self.glyf_budget().map_or(0, |b| b.cost(glyph));
+        let cff = self.cff_budget().map_or(0, |b| b.cost(glyph));
+        glyf.saturating_add(cff).max(1)
+    }
+
     /// Whether reading one per-glyph metric variation delta of this
     /// typeface is too expensive to do for every glyph.
     ///
@@ -677,7 +1075,10 @@ impl Typeface {
     /// `false` for a static font. Computed once and cached.
     #[must_use]
     pub fn has_costly_metric_variations(&self) -> bool {
-        *self.costly_metric_variations.get_or_init(|| {
+        let Some(shared) = self.shared.as_deref() else {
+            return false;
+        };
+        *shared.costly_metric_variations.get_or_init(|| {
             let Some(face) = self.face() else {
                 return false;
             };
@@ -685,7 +1086,6 @@ impl Typeface {
             if axes == 0 {
                 return false;
             }
-            let raw = face.raw_face();
             let be = |table: &[u8], at: usize, len: usize| -> Option<usize> {
                 let bytes = table.get(at..at + len)?;
                 Some(bytes.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b)))
@@ -698,7 +1098,7 @@ impl Typeface {
                 (b"GDEF", 14, 4),
             ];
             stores.iter().any(|&(tag, at, len)| {
-                let Some(table) = raw.table(ttf_parser::Tag::from_bytes(tag)) else {
+                let Some(table) = self.table(tag) else {
                     return false;
                 };
                 // GDEF only has the field from version 1.3 on.
@@ -733,13 +1133,225 @@ impl Typeface {
     /// paints (or the equivalent work in clip-list scans, gradient stops
     /// and variation deltas, see
     /// [`MAX_COLR_PAINT_WORK`](crate::glyph_budget::MAX_COLR_PAINT_WORK)),
-    /// contains a cycle, or nests deeper than the parser supports.
-    /// [`crate::Font::glyph_color_layers`] returns `None` for such glyphs.
-    /// Computed once per typeface and cached; always `true` for fonts
-    /// without a `COLR` table.
+    /// contains a cycle, or nests deeper than the parser supports, and
+    /// for a `COLR` v0 glyph with more than
+    /// [`MAX_COLR_V0_LAYERS`](crate::glyph_budget::MAX_COLR_V0_LAYERS)
+    /// layers. [`crate::Font::glyph_color_layers`] returns `None` for
+    /// such glyphs. Computed once per typeface and cached; always `true`
+    /// for fonts without a `COLR` table.
     #[must_use]
     pub fn is_color_glyph_bounded(&self, glyph: u16) -> bool {
         self.colr_budget().is_none_or(|b| b.is_bounded(glyph))
+    }
+
+    /// Work units walking `glyph`'s `COLR` paint graph costs the font
+    /// parser ([`ColrBudget::cost`]); 0 when it is not a bounded colour
+    /// glyph.
+    #[must_use]
+    pub fn color_glyph_cost(&self, glyph: u16) -> u32 {
+        self.colr_budget().map_or(0, |b| b.cost(glyph))
+    }
+
+    /// The `COLR` budget analysis of this typeface, if it has the table.
+    #[must_use]
+    pub fn color_budget(&self) -> Option<&ColrBudget> {
+        self.colr_budget()
+    }
+
+    /// The outline budget analysis of this typeface's `glyf` table, if
+    /// it has one.
+    #[must_use]
+    pub fn outline_budget(&self) -> Option<&GlyfBudget> {
+        self.glyf_budget()
+    }
+
+    /// The charstring budget analysis of this typeface's `CFF ` / `CFF2`
+    /// table, if it has one.
+    #[must_use]
+    pub fn charstring_budget(&self) -> Option<&CffBudget> {
+        self.cff_budget()
+    }
+
+    /// The budget analysis of this typeface's shaping tables (`GSUB`,
+    /// `GPOS`, `GDEF`, `kern`, `morx`, `kerx`, …), computed once from the
+    /// raw tables on first use. See [`crate::layout_budget`].
+    #[must_use]
+    pub fn layout_budget(&self) -> &LayoutBudget {
+        static DATALESS: OnceLock<LayoutBudget> = OnceLock::new();
+        match (self.shared.as_deref(), self.tables()) {
+            (Some(shared), Some(tables)) => shared
+                .layout_budget
+                .get_or_init(|| LayoutBudget::analyse(tables)),
+            _ => DATALESS.get_or_init(LayoutBudget::unshapeable),
+        }
+    }
+
+    /// Largest number of work units the shaper may spend reading the
+    /// outline of one glyph of this typeface.
+    ///
+    /// `rustybuzz` takes the advances and side bearings of a variable
+    /// font without `HVAR` from the glyph's `gvar` data and outline, for
+    /// every glyph of the buffer and on every shaping call. This is the
+    /// largest [`Self::glyph_outline_cost`] of the font in that case and
+    /// 0 for every other font, whose advances are plain table reads.
+    #[must_use]
+    pub fn shaping_outline_cost(&self) -> u64 {
+        let Some(face) = self.face() else {
+            return 0;
+        };
+        if !face.is_variable() || face.tables().hvar.is_some() {
+            return 0;
+        }
+        let glyf = self.glyf_budget().map_or(0, GlyfBudget::max_cost);
+        let cff = self.cff_budget().map_or(0, CffBudget::max_cost);
+        u64::from(glyf.max(cff))
+    }
+
+    /// The `rustybuzz` face of this typeface, built once on first use
+    /// from the tables the [`TableDirectory`] resolves.
+    ///
+    /// `None` for a dataless typeface, for a font whose shaping tables
+    /// are over budget ([`LayoutBudget::is_shapeable`]) — building the
+    /// face is what materialises every lookup — and when `rustybuzz`
+    /// cannot build one. The face is not shown the font's colour and
+    /// bitmap tables: the shaper would only use them to measure glyph
+    /// extents, without any budget.
+    pub(crate) fn shaping_face(&self) -> Option<&rustybuzz::Face<'_>> {
+        let shared = self.shared.as_deref()?;
+        shared
+            .shaping
+            .get_or_init(|| {
+                if !self.layout_budget().is_shapeable() {
+                    return None;
+                }
+                let capabilities = self.capabilities();
+                let index = self.face_index;
+                guard_parser(|| {
+                    ShapingCell::try_new(Arc::clone(shared.cell.borrow_owner()), |data| {
+                        let tables = TableDirectory::parse(data, index).ok_or(())?;
+                        let face = ttf_parser::Face::from_raw_tables(shaping_tables(
+                            &tables,
+                            capabilities,
+                        ))
+                        .map_err(|_| ())?;
+                        Ok::<_, ()>(rustybuzz::Face::from_face(face))
+                    })
+                    .ok()
+                })
+            })
+            .as_ref()
+            .map(ShapingCell::borrow_dependent)
+    }
+
+    /// The outline of `glyph` in font units, memoised per typeface.
+    ///
+    /// When the outline is not in the memo, `admit` is asked — with the
+    /// number of work units expanding it costs the font parser
+    /// ([`Self::glyph_outline_cost`]) — whether to go ahead; the glyph is
+    /// treated as having no outline when it declines. `None` also for a
+    /// dataless typeface and for a glyph that is not
+    /// [bounded](Self::is_glyph_outline_bounded) or not
+    /// [within the point cap](Self::is_glyph_outline_within_point_cap).
+    ///
+    /// At most [`MAX_CACHED_OUTLINE_OPS`] segments are kept per typeface;
+    /// outlines that do not fit are expanded on every call.
+    pub(crate) fn outline(
+        &self,
+        glyph: u16,
+        admit: impl FnOnce(u64) -> bool,
+    ) -> Option<Arc<CachedOutline>> {
+        let shared = self.shared.as_deref()?;
+        let face = self.face()?;
+        if !self.is_glyph_outline_bounded(glyph) || !self.is_glyph_outline_within_point_cap(glyph) {
+            return None;
+        }
+        if let Some(cached) = lock(&shared.outlines).glyphs.get(&glyph) {
+            return Some(Arc::clone(cached));
+        }
+        if !admit(u64::from(self.glyph_outline_cost(glyph))) {
+            return None;
+        }
+        let mut recorder = OutlineRecorder {
+            ops: Vec::new(),
+            truncated: false,
+        };
+        let bbox = face.outline_glyph(ttf_parser::GlyphId(glyph), &mut recorder);
+        if bbox.is_none() || recorder.truncated {
+            recorder.ops = Vec::new();
+        }
+        recorder.ops.shrink_to_fit();
+        let outline = Arc::new(CachedOutline {
+            bbox,
+            ops: recorder.ops,
+            truncated: recorder.truncated,
+        });
+        let mut cache = lock(&shared.outlines);
+        if cache.ops + outline.ops.len() <= MAX_CACHED_OUTLINE_OPS
+            && cache.glyphs.insert(glyph, Arc::clone(&outline)).is_none()
+        {
+            cache.ops += outline.ops.len();
+        }
+        drop(cache);
+        Some(outline)
+    }
+
+    /// The horizontal advance of `glyph` in font units.
+    ///
+    /// For a variable font the parser varies the advance: through `HVAR`
+    /// (one variation-store delta) or, without it, through the glyph's
+    /// `gvar` data (every tuple, every point — the cost of the glyph's
+    /// outline). Both are skipped — leaving the plain `hmtx` advance —
+    /// when their cost is not bounded for this glyph. An advance that
+    /// comes out of `gvar` is memoised; when it is not in the memo yet,
+    /// `admit` is asked (with the work units reading it costs) whether to
+    /// go ahead, and the plain `hmtx` advance is used when it declines.
+    pub(crate) fn hor_advance(&self, glyph: u16, admit: impl FnOnce(u64) -> bool) -> Option<u16> {
+        let shared = self.shared.as_deref()?;
+        let face = self.face()?;
+        let gid = ttf_parser::GlyphId(glyph);
+        if !face.is_variable() {
+            return face.glyph_hor_advance(gid);
+        }
+        let plain = || face.tables().hmtx.and_then(|hmtx| hmtx.advance(gid));
+        if self.has_costly_metric_variations() || !self.is_glyph_outline_bounded(glyph) {
+            return plain();
+        }
+        if face.tables().hvar.is_some() || face.tables().gvar.is_none() {
+            return face.glyph_hor_advance(gid);
+        }
+        if let Some(&cached) = lock(&shared.varied_advances).get(&glyph) {
+            return cached;
+        }
+        if !admit(u64::from(self.glyph_outline_cost(glyph))) {
+            return plain();
+        }
+        let advance = face.glyph_hor_advance(gid);
+        lock(&shared.varied_advances).insert(glyph, advance);
+        advance
+    }
+
+    /// The horizontal advance of `glyph` in font design units, as
+    /// [`crate::Font::glyph_advance`] reads it before scaling: the `hmtx`
+    /// advance, varied for a variable font when that is affordable.
+    /// `None` for a glyph without an advance and for dataless typefaces.
+    #[must_use]
+    pub fn glyph_advance_units(&self, glyph: u16) -> Option<u16> {
+        self.hor_advance(glyph, |_| true)
+    }
+
+    /// The glyph `ttf_parser::Face::glyph_index` maps `c` to, if any:
+    /// the first Unicode `cmap` subtable that has the character decides.
+    ///
+    /// The subtables are selected once when the typeface is constructed,
+    /// so a lookup costs one search per Unicode subtable (real fonts have
+    /// one or two). `None` for a character the font does not map and for
+    /// dataless typefaces.
+    #[must_use]
+    pub fn lookup_glyph(&self, c: char) -> Option<u16> {
+        self.parsed_face()?
+            .cmap
+            .iter()
+            .find_map(|subtable| subtable.glyph_index(u32::from(c)))
     }
 
     /// Get the glyph ID for a character.
@@ -747,9 +1359,10 @@ impl Typeface {
     /// Uses the font's cmap table via `ttf_parser` when font data is loaded.
     /// Falls back to returning the character code for ASCII when no font
     /// data is available (the default typeface has no backing font).
+    #[must_use]
     pub fn char_to_glyph(&self, c: char) -> u16 {
-        if let Some(face) = self.face() {
-            return face.glyph_index(c).map_or(0, |g| g.0);
+        if self.shared.is_some() {
+            return self.lookup_glyph(c).unwrap_or(0);
         }
         // Fallback for the dataless default typeface — just use the codepoint
         // for ASCII so existing non-data tests continue to produce non-zero
@@ -758,13 +1371,49 @@ impl Typeface {
     }
 
     /// Get glyph IDs for a string.
+    #[must_use]
     pub fn chars_to_glyphs(&self, chars: &str) -> Vec<u16> {
         chars.chars().map(|c| self.char_to_glyph(c)).collect()
     }
 
     /// Get direct access to font data (for shaping).
+    #[must_use]
     pub fn font_data(&self) -> Option<&[u8]> {
-        self.data.as_ref().map(|d| d.as_slice())
+        self.shared
+            .as_deref()
+            .map(|shared| shared.cell.borrow_owner().as_slice())
+    }
+
+    /// The `SVG ` document of `glyph`, found through the per-typeface
+    /// [`SvgIndex`] instead of the parser's linear record scan. `None`
+    /// when the glyph has no document or the index could not be built
+    /// within its budget.
+    pub(crate) fn svg_document(&self, glyph: u16) -> Option<&[u8]> {
+        let shared = self.shared.as_deref()?;
+        let face = self.face()?;
+        let svg = face.tables().svg?;
+        let index = shared
+            .svg_index
+            .get_or_init(|| SvgIndex::build(self.table(b"SVG ")?, self.glyph_count))
+            .as_ref()?;
+        svg.documents.get(index.record(glyph)?).map(|doc| doc.data)
+    }
+
+    /// Whether the `SVG ` document index of this typeface could be built
+    /// (`true` also when the font has no `SVG ` table).
+    #[must_use]
+    pub fn has_svg_index(&self) -> bool {
+        let Some(shared) = self.shared.as_deref() else {
+            return true;
+        };
+        let Some(svg) = self.table(b"SVG ") else {
+            return true;
+        };
+        self.face().is_none_or(|face| face.tables().svg.is_none())
+            || shared
+                .svg_index
+                .get_or_init(|| SvgIndex::build(svg, self.glyph_count))
+                .is_some()
     }
 
     /// Get raw font metrics in design units.
@@ -775,6 +1424,7 @@ impl Typeface {
     /// Consumers that need font-table metadata (PDF font descriptors,
     /// SVG text layout) can use this instead of manually invoking
     /// `ttf_parser::Face::parse()`.
+    #[must_use]
     pub fn raw_metrics(&self) -> Option<RawFontMetrics> {
         let p = self.parsed()?;
         Some(RawFontMetrics {

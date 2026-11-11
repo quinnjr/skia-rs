@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use skia_rs_core::Point;
-use skia_rs_text::{Font, Shaper, TextBlobBuilder, Typeface};
+use skia_rs_text::{Font, ParagraphLayout, Shaper, TextBlobBuilder, Typeface};
 
 /// Font files larger than this are skipped.
 const MAX_FONT_LEN: usize = 64 * 1024;
@@ -43,7 +43,23 @@ fuzz_target!(|data: &[u8]| {
         let _ = font.glyph_path(glyph);
     }
 
-    let _ = Shaper::new().shape_auto(SAMPLE_TEXT, &font);
+    // Colour-glyph queries read the bitmap strike, `COLR` and `SVG `
+    // tables; the text-level calls share one work budget per call.
+    for &glyph in glyphs.iter().take(8) {
+        let _ = font.glyph_is_color(glyph);
+        let _ = font.glyph_image(glyph);
+        let _ = font.glyph_svg(glyph);
+        let _ = font.glyph_color_layers(glyph, 0, 0xFF00_0000);
+    }
+    let _ = font.text_path(SAMPLE_TEXT);
+    let _ = font.get_bounds(SAMPLE_TEXT);
+
+    // Shaping runs behind the layout-table budget; a font over it is
+    // simply not shaped.
+    let _ = font.typeface_ref().layout_budget();
+    let shaper = Shaper::new();
+    let _ = shaper.shape_auto(SAMPLE_TEXT, &font);
+    let _ = ParagraphLayout::layout(SAMPLE_TEXT, &font, 200.0, &shaper);
 
     let mut builder = TextBlobBuilder::new();
     builder.add_text(SAMPLE_TEXT, &font, Point::new(0.0, 0.0));

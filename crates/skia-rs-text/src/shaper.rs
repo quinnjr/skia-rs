@@ -2,7 +2,10 @@
 //!
 //! Text shaping converts a string of characters into positioned glyphs.
 
-use crate::{Font, Typeface};
+use crate::layout_budget::{
+    LayoutBudget, MAX_ATTACHMENT_SHAPE_CHARS, MAX_SHAPE_TEXT_CHARS, MAX_SHAPE_WORK,
+};
+use crate::{Font, MAX_TEXT_CALL_WORK};
 use skia_rs_core::Scalar;
 use std::sync::Arc;
 
@@ -155,6 +158,67 @@ impl Features {
     }
 }
 
+/// A work budget shared by the shaping calls of one layout operation.
+///
+/// Every shaping call has an estimated cost that grows with the text and
+/// with the size of the font's shaping tables
+/// ([`LayoutBudget::shape_work`]). A single
+/// [`Shaper::shape`] call may spend [`MAX_SHAPE_WORK`]; code that shapes
+/// a text piece by piece (a paragraph, word by word) shares one budget
+/// between the pieces through [`Shaper::shape_with_budget`], so the
+/// pieces together cannot cost more than one call may. A call the budget
+/// does not cover is refused (`None`), which every caller treats as "lay
+/// this text out without shaping".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeBudget {
+    remaining: u64,
+}
+
+impl Default for ShapeBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShapeBudget {
+    /// A budget of [`MAX_SHAPE_WORK`] units.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_limit(MAX_SHAPE_WORK)
+    }
+
+    /// A budget of `limit` units.
+    #[must_use]
+    pub const fn with_limit(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Units left.
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    /// Take `work` units; `false` (leaving the budget untouched, so that
+    /// later, cheaper calls may still fit) when fewer are left.
+    const fn charge(&mut self, work: u64) -> bool {
+        if work > self.remaining {
+            false
+        } else {
+            self.remaining -= work;
+            true
+        }
+    }
+}
+
+/// Stack reserved per glyph of the largest buffer a shaping call can
+/// produce, when the call runs on its own thread (see
+/// [`Shaper::shape_with_budget`]): `rustybuzz` resolves glyph attachment
+/// chains with one small recursive call per attached glyph.
+const ATTACHMENT_STACK_PER_GLYPH: usize = 384;
+/// Stack reserved for everything else a shaping call does.
+const ATTACHMENT_STACK_BASE: usize = 1 << 20;
+
 /// Text shaper using rustybuzz.
 pub struct Shaper {
     /// Font database for font fallback.
@@ -190,6 +254,10 @@ impl Shaper {
     }
 
     /// Shape text with the given font.
+    ///
+    /// Returns `None` when the text cannot be shaped with bounded work —
+    /// see [`Self::shape_with_budget`], which this calls with a fresh
+    /// [`ShapeBudget`].
     #[must_use]
     pub fn shape(
         &self,
@@ -199,28 +267,71 @@ impl Shaper {
         script: Script,
         language: Option<&Language>,
     ) -> Option<Vec<ShapedRun>> {
-        // The shaper reads `GSUB`/`GPOS`/`morx`/`kerx` lazily through the
-        // same parser whose debug assertions a hostile table can trip;
-        // a panic in there means "cannot shape", not a crashed caller.
-        crate::typeface::guard_parser(|| {
-            Self::shape_unguarded(text, font, direction, script, language)
-        })
+        self.shape_with_budget(
+            text,
+            font,
+            direction,
+            script,
+            language,
+            &mut ShapeBudget::new(),
+        )
     }
 
-    /// [`Self::shape`] without the parser-panic guard.
-    fn shape_unguarded(
+    /// Shape text with the given font, charging `budget`.
+    ///
+    /// Returns `None` — callers then lay the text out through `cmap` and
+    /// `hmtx` alone — when:
+    ///
+    /// - the typeface has no font data, or its shaping tables are over
+    ///   budget or malformed ([`crate::Typeface::layout_budget`]);
+    /// - the text is longer than [`MAX_SHAPE_TEXT_CHARS`] characters
+    ///   ([`MAX_ATTACHMENT_SHAPE_CHARS`] for a font that can chain glyph
+    ///   attachments);
+    /// - the estimated cost of the call ([`LayoutBudget::shape_work`],
+    ///   plus the glyph outlines a variable font without `HVAR` makes the
+    ///   shaper read) is more than `budget` has left;
+    /// - any glyph of the font has an unbounded outline, or the font's
+    ///   metric variations are too expensive to evaluate per glyph;
+    /// - the shaper panics on the font's tables.
+    ///
+    /// The `rustybuzz` face is built once per typeface and reused. It is
+    /// not shown the font's colour and bitmap tables (`COLR`, `SVG `,
+    /// `sbix`, `CBDT`, …): the shaper would only consult them to measure
+    /// glyph extents for fallback mark positioning, walking `COLR` paint
+    /// graphs and scanning bitmap strikes without any budget, so those
+    /// extents are taken from the glyph outlines instead.
+    #[must_use]
+    pub fn shape_with_budget(
+        &self,
         text: &str,
         font: &Font,
         direction: TextDirection,
         script: Script,
         language: Option<&Language>,
+        budget: &mut ShapeBudget,
     ) -> Option<Vec<ShapedRun>> {
-        // Get the typeface
         let typeface = font.typeface()?;
+        let layout = typeface.layout_budget();
+        if !layout.is_shapeable() {
+            return None;
+        }
+        let chars = text.chars().count();
+        let attachment_chains = layout.has_attachment_chains();
+        let max_chars = if attachment_chains {
+            MAX_ATTACHMENT_SHAPE_CHARS
+        } else {
+            MAX_SHAPE_TEXT_CHARS
+        };
+        if chars > max_chars {
+            return None;
+        }
 
-        // A font carrying a composite-glyph bomb is not handed to the
-        // shaper at all: shaping may query glyph extents (fallback mark
-        // positioning), which expands the composite without any budget.
+        // A font with any unbounded glyph outline is not handed to the
+        // shaper at all. The shaper reads the advances and side bearings
+        // of a variable font without `HVAR` out of the glyph's `gvar`
+        // data and outline (`glyph_phantom_points`,
+        // `glyph_bounding_box`), with no budget of its own, and
+        // substitution can put any glyph of the font into the buffer.
         if typeface.has_unbounded_glyph_outlines() {
             return None;
         }
@@ -230,9 +341,63 @@ impl Shaper {
         if typeface.has_costly_metric_variations() {
             return None;
         }
+        // Every outline the shaper reads for such a font is within the
+        // per-glyph budget; bound what a whole buffer of them costs.
+        let glyphs = LayoutBudget::max_buffer_glyphs(chars).min(
+            u64::try_from(chars)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(layout.stats().max_expansion),
+        );
+        let outline_work = glyphs.saturating_mul(typeface.shaping_outline_cost());
+        if outline_work > MAX_TEXT_CALL_WORK {
+            return None;
+        }
 
-        // Try to create a rustybuzz face from the typeface data
-        let face = Self::create_face(typeface)?;
+        if !budget.charge(layout.shape_work(chars)) {
+            return None;
+        }
+
+        // The shaper reads `GSUB`/`GPOS`/`morx`/`kerx` lazily through the
+        // same parser whose debug assertions a hostile table can trip,
+        // and has a few release-mode panics of its own on inputs the
+        // pre-flight analysis cannot rule out (see
+        // `crate::layout_budget`); a panic in there means "cannot
+        // shape", not a crashed caller.
+        let shape = || {
+            crate::typeface::guard_parser(|| {
+                Self::shape_unguarded(text, font, direction, script, language)
+            })
+        };
+        if !attachment_chains {
+            return shape();
+        }
+        // `rustybuzz` resolves attachment chains recursively, one frame
+        // per attached glyph, and a hostile font can chain a whole
+        // buffer: run the call on a stack sized for the largest buffer
+        // this text can produce.
+        let buffer = usize::try_from(LayoutBudget::max_buffer_glyphs(chars)).ok()?;
+        let stack =
+            ATTACHMENT_STACK_BASE.checked_add(buffer.checked_mul(ATTACHMENT_STACK_PER_GLYPH)?)?;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(stack)
+                .spawn_scoped(scope, shape)
+                .ok()?
+                .join()
+                .ok()?
+        })
+    }
+
+    /// The shaping call itself, without gates or the parser-panic guard.
+    fn shape_unguarded(
+        text: &str,
+        font: &Font,
+        direction: TextDirection,
+        script: Script,
+        language: Option<&Language>,
+    ) -> Option<Vec<ShapedRun>> {
+        // The rustybuzz face of the typeface, built once.
+        let face = font.typeface()?.shaping_face()?;
 
         // Create buffer
         let mut buffer = rustybuzz::UnicodeBuffer::new();
@@ -262,7 +427,7 @@ impl Shaper {
         }
 
         // Shape the text
-        let output = rustybuzz::shape(&face, &[], buffer);
+        let output = rustybuzz::shape(face, &[], buffer);
 
         // Convert to our format. Matches SkShaper_harfbuzz.cpp:
         //   SkScalarFromHBPosX = +(1/65536) * getScaleX()
@@ -311,13 +476,6 @@ impl Shaper {
         let script = detect_script(text);
 
         self.shape(text, font, direction, script, None)
-    }
-
-    /// Create a rustybuzz Face from a typeface.
-    fn create_face(typeface: &Typeface) -> Option<rustybuzz::Face<'_>> {
-        // Try to get font data
-        let data = typeface.font_data()?;
-        rustybuzz::Face::from_slice(data, typeface.face_index())
     }
 }
 
@@ -502,9 +660,13 @@ impl ParagraphLayout {
     /// `baseline` of every line is the positive distance from the line
     /// top to the baseline (`-ascent`).
     ///
-    /// Returns `None` when the font cannot be shaped (no font data).
+    /// Returns `None` when the font cannot be shaped (no font data, or
+    /// shaping tables over budget), and when shaping all the words of
+    /// `text` would cost more than one [`ShapeBudget`] allows.
     #[must_use]
     pub fn layout(text: &str, font: &Font, max_width: Scalar, shaper: &Shaper) -> Option<Self> {
+        // One budget for every word of the paragraph.
+        let mut budget = ShapeBudget::new();
         let line_height = font.spacing();
         let baseline = -font.ascent();
         let direction = detect_direction(text);
@@ -535,7 +697,8 @@ impl ParagraphLayout {
 
         // Shaping an empty string validates the font even when there are
         // no tokens, preserving the `None` result for dataless typefaces.
-        let mut empty = shaper.shape("", font, direction, Script::COMMON, None)?;
+        let mut empty =
+            shaper.shape_with_budget("", font, direction, Script::COMMON, None, &mut budget)?;
 
         for (kind, start, end) in tokenize(text) {
             ended_with_newline = kind == TokenKind::Newline;
@@ -547,7 +710,14 @@ impl ParagraphLayout {
 
             let token = &text[start..end];
             let mut run = shaper
-                .shape(token, font, direction, detect_script(token), None)?
+                .shape_with_budget(
+                    token,
+                    font,
+                    direction,
+                    detect_script(token),
+                    None,
+                    &mut budget,
+                )?
                 .pop()?;
             run.start = start;
             run.end = end;
