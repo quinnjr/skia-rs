@@ -13,7 +13,7 @@ This project adheres to the [Rust Code of Conduct](https://www.rust-lang.org/pol
 - Rust 1.88 or later (stable). CI runs rustfmt and clippy with a pinned toolchain (`LINT_TOOLCHAIN` in `.github/workflows/ci.yml`); clippy's pedantic and nursery groups change between releases, so use that version (`cargo +<version> clippy ...`) if your local clippy and CI disagree. The git hooks print both versions.
 - Git with [Git LFS](https://git-lfs.com/) (`git lfs install`): test fixtures such as fonts and images are stored in LFS
 - For fuzzing: Rust nightly and cargo-fuzz
-- For `--all-features` builds (and the `avif` / `codec-avif` / `codec-all` / `full` features): CMake and [NASM](https://www.nasm.us/), which `libaom-sys` needs to build libaom. With CMake 4 or newer also set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment, or libaom's CMake project is rejected as too old. The default features need none of this.
+- For `--all-features` builds (and the `avif` / `codec-avif` / `codec-all` / `full` features): CMake and [NASM](https://www.nasm.us/), which `libaom-sys` needs to build libaom. With CMake 4 or newer also set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment, or libaom's CMake project is rejected as too old. NASM 2.x works as is; with NASM 3.x the bundled libaom (3.11) stops with "Unsupported nasm: multipass optimization not supported", because it looks for `-Ox` in the output of `nasm -hf`, which NASM 3 no longer lists there — use NASM 2.x or yasm for that build until `libaom-sys` updates. The default features need none of this.
 - For the binding crates (`skia-rs-python`, `skia-rs-node`, part of `cargo build --workspace`): Python 3.9+ and Node.js
 
 ### Setup
