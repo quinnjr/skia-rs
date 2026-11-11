@@ -104,7 +104,7 @@ fn save_png_file(surface: &RsSurface, path: &std::path::Path) -> Result<(), Save
 // =============================================================================
 
 /// A 2D point with x and y coordinates.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Copy)]
 pub struct Point {
     inner: RsPoint,
@@ -217,7 +217,7 @@ impl Point {
 // =============================================================================
 
 /// A rectangle defined by left, top, right, bottom edges.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Copy)]
 pub struct Rect {
     inner: RsRect,
@@ -320,7 +320,7 @@ impl Rect {
 // =============================================================================
 
 /// A 3x3 transformation matrix.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Matrix {
     inner: RsMatrix,
@@ -626,7 +626,7 @@ impl PathBuilder {
 // =============================================================================
 
 /// An immutable path containing geometry.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Path {
     inner: RsPath,

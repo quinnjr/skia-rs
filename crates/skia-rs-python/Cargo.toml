@@ -35,7 +35,12 @@ skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true }
 skia-rs-codec = { workspace = true, optional = true }
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
+
+# build.rs emits the macOS `-undefined dynamic_lookup` link arguments an
+# extension module needs. Keep the version in step with `pyo3` above.
+[build-dependencies]
+pyo3-build-config = "0.30"
 
 [lints]
 workspace = true
