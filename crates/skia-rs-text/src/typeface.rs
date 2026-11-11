@@ -709,7 +709,7 @@ impl Typeface {
                     .filter(|&offset| offset != 0)
                     .is_some_and(|offset| {
                         crate::glyph_budget::item_variation_delta_cost(table, offset, axes)
-                            > crate::glyph_budget::MAX_VARIATION_DELTA_WORK
+                            >= crate::glyph_budget::MAX_VARIATION_DELTA_WORK
                     })
             })
         })

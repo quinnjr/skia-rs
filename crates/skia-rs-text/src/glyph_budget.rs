@@ -58,8 +58,10 @@ pub const MAX_GLYPH_OUTLINE_WORK: u32 = 1 << 22;
 /// The cost is that of `ItemVariationStore::parse_delta` (region indices
 /// times axes); above it, per-glyph variation lookups (`HVAR` advances,
 /// `GDEF` positioning deltas) are considered too expensive to run for
-/// every glyph.
-pub const MAX_VARIATION_DELTA_WORK: u32 = 1 << 15;
+/// every glyph. Advances are not cached, so this bounds the per-glyph cost
+/// of a long layout: 4096 keeps 100k glyphs well under a second while
+/// leaving ample headroom over real fonts (tens of regions, a few axes).
+pub const MAX_VARIATION_DELTA_WORK: u32 = 1 << 12;
 
 /// Largest number of paint nodes a single `COLR` v1 glyph may expand to.
 /// Complex real colour glyphs use a few thousand.

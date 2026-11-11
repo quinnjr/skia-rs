@@ -1672,6 +1672,19 @@ fn costly_metric_variation_store_disables_per_glyph_deltas() {
     assert!(shape(&font).is_none());
     assert!(started.elapsed() < TIME_BOUND);
 
+    // The threshold itself is refused (one axis, so cost == region count).
+    let at_limit = u16::try_from(crate::glyph_budget::MAX_VARIATION_DELTA_WORK).unwrap();
+    assert!(
+        font_of(build(at_limit))
+            .typeface_ref()
+            .has_costly_metric_variations()
+    );
+    assert!(
+        !font_of(build(at_limit - 1))
+            .typeface_ref()
+            .has_costly_metric_variations()
+    );
+
     let font = font_of(build(8));
     assert!(!font.typeface_ref().has_costly_metric_variations());
     assert_eq!(font.glyph_advance(1), 500.0);
