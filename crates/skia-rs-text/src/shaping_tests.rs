@@ -442,15 +442,117 @@ fn the_stretch_feature_is_hidden_from_the_shaper() {
 
     // Only `stch` records are renamed, in place; other tables are left
     // alone.
-    let patched = crate::typeface::gsub_without_stch(&gsub).expect("has stch");
+    let patched = crate::typeface::layout_without_stch(&gsub).expect("has stch");
     assert_eq!(patched.len(), gsub.len());
     assert!(!patched.windows(4).any(|w| w == b"stch"));
     assert!(patched.windows(4).any(|w| w == b"stcg"));
     let differing = patched.iter().zip(&gsub).filter(|(a, b)| a != b).count();
     assert_eq!(differing, 1);
     let liga = layout_table_of(&[aliased_lookup(2, 1, &multiple)], *b"liga");
-    assert!(crate::typeface::gsub_without_stch(&liga).is_none());
-    assert!(crate::typeface::gsub_without_stch(&[0, 1, 0, 0, 0, 10]).is_none());
+    assert!(crate::typeface::layout_without_stch(&liga).is_none());
+    assert!(crate::typeface::layout_without_stch(&[0, 1, 0, 0, 0, 10]).is_none());
+}
+
+#[test]
+fn the_stretch_feature_is_hidden_in_gpos_too() {
+    // The shaper takes the `stch` mask from GSUB *or* GPOS, and then
+    // stretches whatever an earlier stage multiplied: here `rtla` makes
+    // beh -> beh beh, and a GPOS feature merely tagged `stch` used to
+    // switch the stretch step on.
+    let mut multiple = be(&[1, 8, 1, 14]);
+    multiple.extend(coverage(&[1]));
+    multiple.extend(be(&[2, 1, 1]));
+    let gsub = layout_table_of(&[aliased_lookup(2, 1, &multiple)], *b"rtla");
+    let mut single_pos = be(&[1, 6, 0]);
+    single_pos.extend(coverage(&[1]));
+    let gpos = layout_table_of(&[aliased_lookup(1, 1, &single_pos)], *b"stch");
+    let cmap = [(0x628, 1), (0x627, 2)];
+    let hostile = mapped_font(
+        3,
+        &cmap,
+        vec![(b"GSUB", gsub.clone()), (b"GPOS", gpos.clone())],
+    );
+    let plain = mapped_font(3, &cmap, vec![(b"GSUB", gsub)]);
+    assert!(crate::typeface::layout_without_stch(&gpos).is_some());
+
+    let text = format!("{}{}", '\u{628}', "\u{627}".repeat(100));
+    let count = |data: Vec<u8>| -> usize {
+        let font = font_of(data);
+        Shaper::new()
+            .shape_auto(&text, &font)
+            .expect("shaped")
+            .iter()
+            .map(|run| run.glyphs.len())
+            .sum()
+    };
+    // Exactly what the font without the GPOS table shapes to: the one
+    // doubled beh, nothing stretched.
+    assert_eq!(count(hostile), count(plain));
+}
+
+#[test]
+fn the_cost_model_reads_the_tables_the_shaper_is_shown() {
+    // Analysing a font gives the same result as analysing the font whose
+    // layout tables were renamed beforehand: the model works on the
+    // patched bytes, so a layout in which the renamed byte is shared with
+    // another structure cannot make the two disagree.
+    let mut multiple = be(&[1, 8, 1, 14]);
+    multiple.extend(coverage(&[1]));
+    multiple.extend(be(&[2, 1, 1]));
+    let original = layout_table_of(&[aliased_lookup(2, 1, &multiple)], *b"stch");
+    let renamed = crate::typeface::layout_without_stch(&original).expect("has stch");
+    assert_eq!(
+        &*crate::typeface::shaper_layout_table(&original),
+        renamed.as_slice()
+    );
+    assert_eq!(
+        &*crate::typeface::shaper_layout_table(&renamed),
+        renamed.as_slice()
+    );
+    let stats = |table: Vec<u8>, tag: &'static [u8; 4]| {
+        let font = font_of(mapped_font(3, &[(0x628, 1)], vec![(tag, table)]));
+        let typeface = font.typeface_ref();
+        (
+            format!("{:?}", typeface.layout_budget()),
+            format!("{:?}", typeface.shape_cost(Some(*b"Arab"), false)),
+        )
+    };
+    for tag in [b"GSUB", b"GPOS"] {
+        assert_eq!(stats(original.clone(), tag), stats(renamed.clone(), tag));
+    }
+}
+
+#[test]
+fn superscript_digits_count_the_dotted_circle_the_indic_shapers_add() {
+    // U+00B2, U+00B3, U+2074 and U+2082..=U+2084 are syllable modifiers
+    // to the Indic, Myanmar and USE shapers: on their own they are given
+    // a dotted circle, so each can become two glyphs.
+    for c in [
+        '\u{B2}', '\u{B3}', '\u{2074}', '\u{2082}', '\u{2083}', '\u{2084}',
+    ] {
+        assert_eq!(crate::shaper::input_units_for_test(c), 2, "{c:?}");
+    }
+    assert_eq!(crate::shaper::input_units_for_test('\u{B9}'), 1);
+
+    // With a real Devanagari font (when installed), a formula in Hindi
+    // text is shaped like the shaper does it — it used to lose shaping.
+    let path = "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf";
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    let text = "\u{915}: x\u{B2} + y\u{B2} = z\u{B2}";
+    let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    let raw = rustybuzz::shape(&face, &[], buffer);
+    let font = font_of(data.clone());
+    let runs = Shaper::new().shape_auto(text, &font).expect("shaped");
+    let ours: Vec<u32> = runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|g| u32::from(g.glyph_id.0)))
+        .collect();
+    let theirs: Vec<u32> = raw.glyph_infos().iter().map(|i| i.glyph_id).collect();
+    assert_eq!(ours, theirs);
 }
 
 #[test]

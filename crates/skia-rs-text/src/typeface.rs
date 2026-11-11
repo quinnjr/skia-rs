@@ -313,12 +313,26 @@ self_cell::self_cell!(
 type ShapingFace<'a> = rustybuzz::Face<'a>;
 
 /// What the shaping face borrows: the font bytes and, when the font's
-/// `GSUB` lists an `stch` feature, a copy of that table without it.
+/// `GSUB` or `GPOS` lists an `stch` feature, a copy of that table without
+/// it.
 struct ShapingOwner {
     /// The font bytes.
     data: Arc<Vec<u8>>,
     /// `GSUB` with every `stch` feature record renamed, if it had any.
     gsub_without_stch: Option<Vec<u8>>,
+    /// `GPOS` with every `stch` feature record renamed, if it had any.
+    gpos_without_stch: Option<Vec<u8>>,
+}
+
+/// The bytes of a `GSUB` / `GPOS` table as the shaper is shown them:
+/// [`layout_without_stch`] where that changes anything.
+///
+/// The cost analysis ([`crate::layout_budget`]) and the shaping face must
+/// read the same bytes — a font can lay its tables out so that the one
+/// renamed byte is also part of another structure — so both go through
+/// this function.
+pub(crate) fn shaper_layout_table(table: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    layout_without_stch(table).map_or(std::borrow::Cow::Borrowed(table), std::borrow::Cow::Owned)
 }
 
 self_cell::self_cell!(
@@ -335,7 +349,7 @@ self_cell::self_cell!(
 /// and no shaper asks for it.
 const HIDDEN_STCH_TAG: [u8; 4] = *b"stcg";
 
-/// A copy of `gsub` in which no feature is tagged `stch`, or `None` when
+/// A copy of the `GSUB` / `GPOS` table `gsub` in which no feature is tagged `stch`, or `None` when
 /// the table has no such feature (or its feature list cannot be read, in
 /// which case the shaper cannot read it either).
 ///
@@ -346,10 +360,11 @@ const HIDDEN_STCH_TAG: [u8; 4] = *b"stcg";
 /// shaper). The step only runs when the shaping plan found an `stch`
 /// feature in `GSUB` (`ot_shaper_arabic.rs`: `has_stch` is the plan's
 /// mask for that tag, and `record_stch` returns early without it, so the
-/// buffer flag `apply_stch` requires is never set). Renaming the records
-/// therefore disables it by construction. Its one legitimate use is
+/// buffer flag `apply_stch` requires is never set). The mask is collected
+/// from both layout tables (`ot_map.rs`), so the records are renamed in
+/// `GSUB` and in `GPOS`; that disables the step by construction. Its one legitimate use is
 /// stretching U+070F SYRIAC ABBREVIATION MARK, which is not shaped here.
-pub(crate) fn gsub_without_stch(gsub: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn layout_without_stch(gsub: &[u8]) -> Option<Vec<u8>> {
     let feature_list = usize::from(u16::from_be_bytes([*gsub.get(6)?, *gsub.get(7)?]));
     let count = usize::from(u16::from_be_bytes([
         *gsub.get(feature_list)?,
@@ -1532,18 +1547,26 @@ impl Typeface {
                 counters::SHAPING_FACES.with(|count| count.set(count.get() + 1));
                 guard_parser(|| {
                     let data = Arc::clone(shared.cell.borrow_owner());
-                    let gsub_without_stch = TableDirectory::parse(&data, index)
-                        .and_then(|tables| tables.table(b"GSUB"))
-                        .and_then(gsub_without_stch);
+                    let patched = |tag: &[u8; 4]| {
+                        TableDirectory::parse(&data, index)
+                            .and_then(|tables| tables.table(tag))
+                            .and_then(layout_without_stch)
+                    };
+                    let gsub_without_stch = patched(b"GSUB");
+                    let gpos_without_stch = patched(b"GPOS");
                     let owner = ShapingOwner {
                         data,
                         gsub_without_stch,
+                        gpos_without_stch,
                     };
                     ShapingCell::try_new(owner, |owner| {
                         let tables = TableDirectory::parse(&owner.data, index).ok_or(())?;
                         let mut raw = shaping_tables(&tables, capabilities);
                         if let Some(gsub) = owner.gsub_without_stch.as_deref() {
                             raw.gsub = Some(gsub);
+                        }
+                        if let Some(gpos) = owner.gpos_without_stch.as_deref() {
+                            raw.gpos = Some(gpos);
                         }
                         let face = ttf_parser::Face::from_raw_tables(raw).map_err(|_| ())?;
                         Ok::<_, ()>(rustybuzz::Face::from_face(face))

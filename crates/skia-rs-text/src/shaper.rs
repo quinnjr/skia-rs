@@ -264,6 +264,12 @@ impl ShapeBudget {
     }
 }
 
+/// [`input_units`], for the tests of the unit model.
+#[cfg(test)]
+pub(crate) fn input_units_for_test(c: char) -> u64 {
+    input_units(c)
+}
+
 /// Number of glyphs the shaper may put into its buffer for `c` before
 /// any lookup of the font runs: the length of the character's full
 /// canonical decomposition (the normaliser decomposes what the font has
@@ -295,6 +301,13 @@ fn input_units(c: char) -> u64 {
                 | '\u{A800}'..='\u{ABFF}'
                 | '\u{11000}'..='\u{11FFF}'
                 | '\u{1E900}'..='\u{1E95F}'
+                // Superscript / subscript digits the Indic, Myanmar and
+                // USE shapers class as syllable modifiers: standing
+                // alone they get a dotted circle too.
+                | '\u{B2}'
+                | '\u{B3}'
+                | '\u{2074}'
+                | '\u{2082}'..='\u{2084}'
         )
     {
         units += 1;
@@ -941,10 +954,17 @@ impl Shaper {
             assert_within_bound(output.len(), chunk.glyphs);
             // Backstop: the chunk was budgeted for at most `chunk.glyphs`
             // glyphs. If the shaper returned more, the cost model missed
-            // something; treat the text as unshapeable instead of handing
+            // something; lay this chunk out unshaped instead of handing
             // on a buffer nothing accounted for.
             if u64::try_from(output.len()).unwrap_or(u64::MAX) > chunk.glyphs {
-                return None;
+                pieces.push(unshaped_glyphs(
+                    piece,
+                    base,
+                    font,
+                    direction,
+                    &mut glyph_budget,
+                ));
+                continue;
             }
             pieces.push(
                 output

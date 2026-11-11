@@ -587,11 +587,12 @@ impl Walk {
     }
 
     fn analyse(&mut self, tables: &TableDirectory<'_>) -> Checked<()> {
+        // Exactly the bytes the shaping face is built from.
         if let Some(gsub) = tables.table(b"GSUB") {
-            self.layout_table(gsub, false)?;
+            self.layout_table(&crate::typeface::shaper_layout_table(gsub), false)?;
         }
         if let Some(gpos) = tables.table(b"GPOS") {
-            self.layout_table(gpos, true)?;
+            self.layout_table(&crate::typeface::shaper_layout_table(gpos), true)?;
         }
         if let Some(kern) = tables.table(b"kern") {
             self.kern(kern)?;
@@ -2989,7 +2990,12 @@ impl LayoutModel {
             model,
             tables.and_then(|tables| tables.table(tag)),
         ) {
-            (Some(model), Some(table)) => model.plan_cost(table, key, morx, &mut walk),
+            (Some(model), Some(table)) => model.plan_cost(
+                &crate::typeface::shaper_layout_table(table),
+                key,
+                morx,
+                &mut walk,
+            ),
             _ => Ok(TableCost {
                 growth: 1,
                 ..TableCost::default()
