@@ -29,6 +29,68 @@ skia-rs-svg = { path = "../crates/skia-rs-svg" }
 skia-rs-skottie = { path = "../crates/skia-rs-skottie" }
 skia-rs-pdf = { path = "../crates/skia-rs-pdf" }
 
+# Debug assertions and overflow checks: on for our code, off for third-party
+# dependencies.
+#
+# By default `cargo fuzz` puts `-Cdebug-assertions` into RUSTFLAGS, which
+# turns debug assertions and overflow checks on for *every* crate and cannot
+# be overridden per package. Dependencies such as rustybuzz then abort the
+# fuzzer on arithmetic that merely wraps in the release builds users run
+# (libFuzzer aborts in the panic hook, so even a panic our code catches with
+# `catch_unwind` kills the run). The fuzz targets are therefore built with
+#
+#     cargo +nightly fuzz run -O <target>
+#
+# `-O` (`--release`) stops cargo-fuzz from adding that flag, and the profile
+# below puts the checks back for the fuzz crate and every skia-rs crate while
+# leaving third-party crates exactly as a release build compiles them.
+# Without `-O` everything, dependencies included, is checked.
+#
+# When a skia-rs crate is added to `[dependencies]`, add it here too.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package."*"]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.skia-rs-core]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-path]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-paint]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-canvas]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-codec]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-text]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-svg]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-skottie]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-pdf]
+debug-assertions = true
+overflow-checks = true
+
 # Workspace feature flags
 [features]
 default = []

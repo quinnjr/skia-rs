@@ -1,0 +1,9 @@
+float wave(float x) { return sin(x * 6.2831) * 0.5 + 0.5; }
+half4 main(float2 p) {
+    float acc = 0.0;
+    for (int i = 0; i < 4; i++) {
+        acc += wave(p.x * 0.01 + float(i));
+    }
+    if (acc > 2.0) { return half4(1.0); }
+    return half4(acc * 0.25, mix(0.0, 1.0, 0.5), clamp(p.y, 0.0, 1.0), 1.0);
+}

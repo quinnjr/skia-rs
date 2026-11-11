@@ -111,6 +111,42 @@ fuzz_target!(|input: MatrixInput| {
         }
     }
 
+    // Test a fully arbitrary matrix (including perspective) built from the
+    // nine raw elements. Mapping, inversion and concatenation must never
+    // panic, whatever the elements are - non-finite values included.
+    let general = Matrix {
+        values: [
+            input.scale_x,
+            input.skew_x,
+            input.trans_x,
+            input.skew_y,
+            input.scale_y,
+            input.trans_y,
+            input.persp_0,
+            input.persp_1,
+            input.persp_2,
+        ],
+    };
+    let _ = general.is_identity();
+    let _ = general.is_translate();
+    let _ = general.is_scale_translate();
+    let _ = general.determinant();
+    let _ = general.map_point(Point::new(input.px, input.py));
+    let _ = general.map_rect(&Rect::new(input.left, input.top, input.right, input.bottom));
+    let _ = general.concat(&general);
+    if let Some(inverse) = general.invert() {
+        let _ = general.concat(&inverse);
+        let _ = inverse.map_point(Point::new(input.px, input.py));
+    }
+
+    // Identity is a two-sided unit. For a matrix whose elements are all
+    // finite every product term is `x * 1` or a finite `x * 0`, so the
+    // result is exact (`==` treats -0.0 and 0.0 as equal).
+    if general.values.iter().all(|v| v.is_finite()) {
+        assert_eq!(general.concat(&Matrix::IDENTITY), general);
+        assert_eq!(Matrix::IDENTITY.concat(&general), general);
+    }
+
     // Test identity checks
     let identity = Matrix::IDENTITY;
     assert!(identity.is_identity());
