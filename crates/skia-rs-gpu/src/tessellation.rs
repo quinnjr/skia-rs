@@ -721,10 +721,12 @@ fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut T
     // difference overflows to infinity) would otherwise yield a NaN direction,
     // which poisons every join/cap computed from it.
     let mut pts: Vec<Point> = Vec::with_capacity(raw.len());
+    let mut finite_points = 0usize;
     for &p in raw {
         if !(p.x.is_finite() && p.y.is_finite()) {
             continue;
         }
+        finite_points += 1;
         if pts.last().is_none_or(|q| {
             let d = dist2(*q, p);
             d.is_finite() && d > 1e-12
@@ -738,6 +740,17 @@ fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut T
     }
     let n = pts.len();
     if n < 2 {
+        // A contour with no length. `SkStroke` still draws its caps when it
+        // has a segment (`M p L p`, or any run of zero-length verbs) or is
+        // closed (`M p Z`): a round cap gives a dot, a square cap a square,
+        // both centred on the point, the square axis-aligned because a
+        // zero-length segment is given the direction (1, 0). A lone `Move`
+        // draws nothing, and neither does a butt cap.
+        if let Some(&p) = pts.first()
+            && (closed || finite_points >= 2)
+        {
+            emit_zero_length_caps(mesh, p, hw, style.cap);
+        }
         return;
     }
 
@@ -857,7 +870,18 @@ fn emit_join(
         return; // degenerate (non-finite) direction — nothing sensible to join
     }
     if turn.abs() < 1e-9 {
-        return; // straight — segment quads already meet flush
+        // Parallel directions. Pointing the same way the segment quads
+        // already meet flush. Pointing opposite ways the path doubles back
+        // on itself (`M a L b L a`, or a closed two-point contour): the
+        // segment quads coincide, a miter is beyond any limit and a bevel
+        // has no area, but a round join is half a disc around the turning
+        // point, on the far side (`SkStrokerPriv`'s `RoundJoiner` only
+        // skips the *nearly straight* case).
+        let reverses = d_in.x.mul_add(d_out.x, d_in.y * d_out.y) < 0.0;
+        if reverses && style.join == StrokeJoin::Round {
+            emit_cap(mesh, v, d_in, hw, StrokeCap::Round);
+        }
+        return;
     }
 
     // Bevel triangles fill the wedge between the two segment ends on both
@@ -962,6 +986,24 @@ fn emit_cap(mesh: &mut TessMesh, p: Point, out_dir: Point, hw: Scalar, cap: Stro
                 let p1 = Point::new(t1.cos().mul_add(hw, p.x), t1.sin().mul_add(hw, p.y));
                 emit_tri(mesh, p, p0, p1);
             }
+        }
+    }
+}
+
+/// Caps of a zero-length contour at `p`: a full disc of radius `hw` for a
+/// round cap, an axis-aligned square of side `2 * hw` for a square cap and
+/// nothing for a butt cap.
+fn emit_zero_length_caps(mesh: &mut TessMesh, p: Point, hw: Scalar, cap: StrokeCap) {
+    if !hw.is_finite() {
+        return;
+    }
+    // The two caps of a zero-length segment along +x: one facing each way.
+    let forward = Point::new(1.0, 0.0);
+    match cap {
+        StrokeCap::Butt => {}
+        StrokeCap::Square | StrokeCap::Round => {
+            emit_cap(mesh, p, forward, hw, cap);
+            emit_cap(mesh, p, neg(forward), hw, cap);
         }
     }
 }
@@ -2166,5 +2208,157 @@ mod tests {
                 .any(|v| (v.position[0] - 5.0).abs() < 1e-3 && (v.position[1] - 5.0).abs() < 1e-3),
             "inner miter tip (5,5) must not be emitted"
         );
+    }
+
+    /// True if any (non-degenerate) triangle of `mesh` contains `(x, y)`.
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "x/y are the sample point and a/b/c the triangle corners"
+    )]
+    fn covers(mesh: &TessMesh, x: f32, y: f32) -> bool {
+        mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
+            let corner = |i: u32| {
+                let v = mesh.vertices[i as usize].position;
+                Point::new(v[0], v[1])
+            };
+            let (a, b, c) = (corner(tri[0]), corner(tri[1]), corner(tri[2]));
+            triangle_cross(a, b, c).abs() > 1e-9 && point_in_triangle(Point::new(x, y), a, b, c)
+        })
+    }
+
+    fn polyline(points: &[(f32, f32)], close: bool) -> Path {
+        let mut builder = PathBuilder::new();
+        builder.move_to(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            builder.line_to(x, y);
+        }
+        if close {
+            builder.close();
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn test_round_join_on_reversal_adds_half_disc() {
+        // `M0,0 L10,0 L0,0`: the path doubles back at (10, 0). A round join
+        // there is half a disc beyond the turning point; it used to be
+        // skipped as a "straight" join because the cross product is zero.
+        let path = polyline(&[(0.0, 0.0), (10.0, 0.0), (0.0, 0.0)], false);
+        let round = StrokeStyle::new(4.0).with_join(StrokeJoin::Round);
+        let mesh = PathTessellator::new().tessellate_stroke_styled(&path, &round);
+        assert!(covers(&mesh, 11.5, 0.0), "tip of the round join");
+        assert!(covers(&mesh, 11.0, 1.0), "inside the half disc");
+        assert!(!covers(&mesh, 12.5, 0.0), "beyond the join radius");
+        assert!(!covers(&mesh, 11.8, 1.8), "outside the disc corner");
+        // The open ends keep their butt caps.
+        assert!(!covers(&mesh, -0.5, 0.0));
+
+        // Miter and bevel joins add nothing on a reversal.
+        for join in [StrokeJoin::Miter, StrokeJoin::Bevel] {
+            let style = StrokeStyle::new(4.0).with_join(join);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(&path, &style);
+            assert!(!covers(&mesh, 10.5, 0.0), "{join:?}");
+            assert!(covers(&mesh, 9.5, 1.5), "{join:?} keeps the body");
+        }
+
+        // A straight continuation is still left alone.
+        let straight = polyline(&[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0)], false);
+        let mesh = PathTessellator::new().tessellate_stroke_styled(&straight, &round);
+        assert_eq!(mesh.triangle_count(), 4);
+    }
+
+    #[test]
+    fn test_closed_two_point_contour_round_join_is_a_capsule() {
+        // `M0,0 L10,0 Z` reverses at both points: with round joins the
+        // stroke is the capsule of radius 2 around the segment.
+        let path = polyline(&[(0.0, 0.0), (10.0, 0.0)], true);
+        let style = StrokeStyle::new(4.0).with_join(StrokeJoin::Round);
+        let mesh = PathTessellator::new().tessellate_stroke_styled(&path, &style);
+        for (x, y) in [
+            (11.5, 0.0),
+            (-1.5, 0.0),
+            (5.0, 1.5),
+            (-1.0, 1.0),
+            (11.0, -1.0),
+        ] {
+            assert!(covers(&mesh, x, y), "({x}, {y}) is inside the capsule");
+        }
+        for (x, y) in [(12.5, 0.0), (-2.5, 0.0), (5.0, 2.5), (-1.8, 1.8)] {
+            assert!(!covers(&mesh, x, y), "({x}, {y}) is outside the capsule");
+        }
+    }
+
+    #[test]
+    fn test_zero_length_contour_draws_round_and_square_caps() {
+        // `M5,5 L5,5` (the usual way to draw a dot) and `M5,5 Z`.
+        let mut segment = PathBuilder::new();
+        segment.move_to(5.0, 5.0).line_to(5.0, 5.0);
+        let segment = segment.build();
+        let mut closed = PathBuilder::new();
+        closed.move_to(5.0, 5.0).close();
+        let closed = closed.build();
+
+        for path in [&segment, &closed] {
+            let round = StrokeStyle::new(4.0).with_cap(StrokeCap::Round);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(path, &round);
+            for (x, y) in [(5.0, 5.0), (6.8, 5.0), (3.2, 5.0), (5.0, 6.8), (5.0, 3.2)] {
+                assert!(covers(&mesh, x, y), "round dot covers ({x}, {y})");
+            }
+            for (x, y) in [(6.7, 6.7), (3.3, 3.3), (7.5, 5.0), (5.0, 2.5)] {
+                assert!(!covers(&mesh, x, y), "round dot excludes ({x}, {y})");
+            }
+
+            let square = StrokeStyle::new(4.0).with_cap(StrokeCap::Square);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(path, &square);
+            for (x, y) in [(5.0, 5.0), (6.8, 6.8), (3.2, 3.2), (6.8, 3.2), (3.2, 6.8)] {
+                assert!(covers(&mesh, x, y), "square dot covers ({x}, {y})");
+            }
+            for (x, y) in [(7.5, 5.0), (5.0, 7.5), (2.5, 5.0), (5.0, 2.5)] {
+                assert!(!covers(&mesh, x, y), "square dot excludes ({x}, {y})");
+            }
+
+            // A butt cap has no extent.
+            let butt = StrokeStyle::new(4.0);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(path, &butt);
+            assert!(mesh.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_lone_move_and_degenerate_widths_draw_nothing() {
+        // A `Move` with no segment and no `Close` is not a contour.
+        let mut lone = PathBuilder::new();
+        lone.move_to(5.0, 5.0);
+        let lone = lone.build();
+        // ... also when it trails a real contour.
+        let mut trailing = PathBuilder::new();
+        trailing
+            .move_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .close()
+            .move_to(50.0, 50.0);
+        let trailing = trailing.build();
+        for cap in [StrokeCap::Round, StrokeCap::Square] {
+            let style = StrokeStyle::new(4.0).with_cap(cap);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(&lone, &style);
+            assert!(mesh.is_empty(), "{cap:?}");
+            let mesh = PathTessellator::new().tessellate_stroke_styled(&trailing, &style);
+            assert!(!covers(&mesh, 50.0, 50.0), "{cap:?}");
+        }
+
+        // No dot for a zero, negative or non-finite width.
+        let mut dot = PathBuilder::new();
+        dot.move_to(5.0, 5.0).line_to(5.0, 5.0);
+        let dot = dot.build();
+        for width in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+            let style = StrokeStyle::new(width).with_cap(StrokeCap::Round);
+            let mesh = PathTessellator::new().tessellate_stroke_styled(&dot, &style);
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.position.iter().all(|c| c.is_finite())),
+                "width {width}"
+            );
+        }
     }
 }

@@ -149,6 +149,13 @@ pub struct StencilCoverConfig {
     /// An inverse fill paints everything outside the path within these
     /// bounds; when `None` the path bounds are used (degenerate for a true
     /// inverse fill, but keeps behavior defined).
+    ///
+    /// For an inverse fill the stencil mesh is clipped to the same rectangle
+    /// as the cover quad (these bounds plus the one-unit cover padding), so
+    /// the stencil pass never writes a pixel the cover pass does not reset.
+    /// A path that extends beyond the clip would otherwise leave its winding
+    /// counts in the stencil buffer out there, where they corrupt the next
+    /// path drawn in the same render pass.
     pub clip_bounds: Option<Rect>,
 }
 
@@ -239,7 +246,7 @@ pub fn prepare_stencil_cover_with_tolerance(
     tolerance: Scalar,
 ) -> StencilCoverResult {
     // Create stencil mesh from path triangulation
-    let stencil_mesh = tessellate_path_for_stencil(path, tolerance);
+    let mut stencil_mesh = tessellate_path_for_stencil(path, tolerance);
 
     // Cover mesh: for a normal fill the path bounds suffice; an inverse fill
     // paints outside the path, so it must cover the clip/device bounds.
@@ -250,6 +257,14 @@ pub fn prepare_stencil_cover_with_tolerance(
         bounds
     };
     let cover_mesh = create_cover_mesh(cover_bounds);
+
+    // The cover pass is what returns the stencil buffer to zero, and it only
+    // touches the cover quad. The fan of a normal fill lies inside the path
+    // bounds, hence inside its cover quad; with an explicit clip the path
+    // may reach beyond it, so cut the fan down to the cover quad.
+    if config.inverse && config.clip_bounds.is_some() {
+        stencil_mesh = clip_mesh_to_rect(&stencil_mesh, padded_cover_rect(cover_bounds));
+    }
 
     // Configure stencil states based on fill rule.
     let (stencil_state, cover_stencil_state) = match config.fill_rule {
@@ -408,18 +423,162 @@ fn tessellate_path_for_stencil(path: &Path, tolerance: Scalar) -> TessMesh {
     mesh
 }
 
-/// Create a cover mesh from bounding rect.
-fn create_cover_mesh(bounds: Rect) -> TessMesh {
-    // Add small padding to ensure full coverage
+/// The rectangle the cover pass draws for `bounds`: padded by one unit on
+/// every side to ensure full coverage.
+fn padded_cover_rect(bounds: Rect) -> Rect {
     let padding = 1.0;
-    let padded = Rect::new(
+    Rect::new(
         bounds.left - padding,
         bounds.top - padding,
         bounds.right + padding,
         bounds.bottom + padding,
-    );
+    )
+}
 
-    crate::tessellation::tessellate_rect(padded)
+/// Create a cover mesh from bounding rect.
+fn create_cover_mesh(bounds: Rect) -> TessMesh {
+    crate::tessellation::tessellate_rect(padded_cover_rect(bounds))
+}
+
+/// One side of an axis-aligned clip rectangle.
+#[derive(Clone, Copy)]
+struct ClipEdge {
+    /// 0 clips on x, 1 on y.
+    axis: usize,
+    /// The coordinate of the edge.
+    bound: f32,
+    /// True if the kept side is `coordinate >= bound`, false for `<=`.
+    keep_greater: bool,
+}
+
+impl ClipEdge {
+    fn keeps(self, p: [f32; 2]) -> bool {
+        if self.keep_greater {
+            p[self.axis] >= self.bound
+        } else {
+            p[self.axis] <= self.bound
+        }
+    }
+
+    /// Where segment `a`-`b` crosses the edge.
+    ///
+    /// The two endpoints are put in a canonical order first, so two
+    /// triangles sharing the segment (in opposite directions) compute the
+    /// bit-identical point and stay watertight after clipping.
+    fn crossing(self, a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+        // Arrays compare lexicographically (x, then y).
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let other = 1 - self.axis;
+        let t = (self.bound - a[self.axis]) / (b[self.axis] - a[self.axis]);
+        let mut point = [0.0; 2];
+        point[self.axis] = self.bound;
+        point[other] = (b[other] - a[other]).mul_add(t, a[other]);
+        point
+    }
+}
+
+/// Clip a triangle mesh to `rect` (Sutherland-Hodgman, per triangle).
+///
+/// Each triangle is replaced by a fan over its intersection with the
+/// rectangle, wound the same way, so the signed coverage (the stencil
+/// winding count) of every point inside the rectangle is unchanged and no
+/// triangle reaches outside it. Triangles entirely inside keep their shared
+/// vertices; triangles with a non-finite vertex are dropped. A rectangle
+/// with a NaN edge clips everything away.
+fn clip_mesh_to_rect(mesh: &TessMesh, rect: Rect) -> TessMesh {
+    let mut clipped = TessMesh::with_capacity(mesh.vertices.len(), mesh.indices.len());
+    // Checked before `min` / `max`, which would silently drop a NaN.
+    if [rect.left, rect.top, rect.right, rect.bottom]
+        .iter()
+        .any(|edge| edge.is_nan())
+    {
+        return clipped;
+    }
+    let (left, right) = (rect.left.min(rect.right), rect.left.max(rect.right));
+    let (top, bottom) = (rect.top.min(rect.bottom), rect.top.max(rect.bottom));
+    let edges = [
+        ClipEdge {
+            axis: 0,
+            bound: left,
+            keep_greater: true,
+        },
+        ClipEdge {
+            axis: 0,
+            bound: right,
+            keep_greater: false,
+        },
+        ClipEdge {
+            axis: 1,
+            bound: top,
+            keep_greater: true,
+        },
+        ClipEdge {
+            axis: 1,
+            bound: bottom,
+            keep_greater: false,
+        },
+    ];
+
+    clipped.vertices.extend_from_slice(&mesh.vertices);
+    // A triangle cut by four half-planes has at most seven corners.
+    let mut polygon: Vec<[f32; 2]> = Vec::with_capacity(8);
+    let mut scratch: Vec<[f32; 2]> = Vec::with_capacity(8);
+
+    for triangle in mesh.indices.as_chunks::<3>().0 {
+        let corner = |index: TessIndex| mesh.vertices.get(index as usize).map(|v| v.position);
+        let (Some(a), Some(b), Some(c)) = (
+            corner(triangle[0]),
+            corner(triangle[1]),
+            corner(triangle[2]),
+        ) else {
+            continue;
+        };
+        if ![a, b, c].iter().flatten().all(|v| v.is_finite()) {
+            continue;
+        }
+        if [a, b, c]
+            .iter()
+            .all(|p| edges.iter().all(|edge| edge.keeps(*p)))
+        {
+            clipped.indices.extend_from_slice(triangle);
+            continue;
+        }
+
+        polygon.clear();
+        polygon.extend_from_slice(&[a, b, c]);
+        for edge in edges {
+            scratch.clear();
+            for (i, &current) in polygon.iter().enumerate() {
+                let next = polygon[(i + 1) % polygon.len()];
+                match (edge.keeps(current), edge.keeps(next)) {
+                    (true, true) => scratch.push(current),
+                    (true, false) => {
+                        scratch.push(current);
+                        scratch.push(edge.crossing(current, next));
+                    }
+                    (false, true) => scratch.push(edge.crossing(current, next)),
+                    (false, false) => {}
+                }
+            }
+            std::mem::swap(&mut polygon, &mut scratch);
+            if polygon.len() < 3 {
+                break;
+            }
+        }
+        if polygon.len() < 3 {
+            continue;
+        }
+
+        let first = clipped.add_vertex(TessVertex::new(polygon[0][0], polygon[0][1], 0.0, 0.0));
+        let mut previous =
+            clipped.add_vertex(TessVertex::new(polygon[1][0], polygon[1][1], 0.0, 0.0));
+        for point in &polygon[2..] {
+            let current = clipped.add_vertex(TessVertex::new(point[0], point[1], 0.0, 0.0));
+            clipped.add_triangle(first, previous, current);
+            previous = current;
+        }
+    }
+    clipped
 }
 
 /// Cover-pass operation when the stencil test *fails*.
@@ -973,5 +1132,143 @@ mod tests {
             result.cover_pass.stencil_state.back_ops.stencil_fail,
             StencilOp::Zero
         );
+    }
+
+    /// Signed coverage (the stencil winding count a two-sided
+    /// increment/decrement pass would leave) of `(x, y)` under `mesh`.
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "x/y are the sample point and a/b/c the triangle corners"
+    )]
+    fn signed_coverage(mesh: &TessMesh, x: f32, y: f32) -> i32 {
+        let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            f64::from(b[0] - a[0]).mul_add(
+                f64::from(c[1] - a[1]),
+                -(f64::from(b[1] - a[1]) * f64::from(c[0] - a[0])),
+            )
+        };
+        let point = [x, y];
+        let mut winding = 0;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let corner = |i: u32| mesh.vertices[i as usize].position;
+            let (a, b, c) = (corner(tri[0]), corner(tri[1]), corner(tri[2]));
+            let area = cross(a, b, c);
+            let (d1, d2, d3) = (cross(point, a, b), cross(point, b, c), cross(point, c, a));
+            let inside = (d1 > 0.0 && d2 > 0.0 && d3 > 0.0) || (d1 < 0.0 && d2 < 0.0 && d3 < 0.0);
+            if inside && area != 0.0 {
+                winding += if area > 0.0 { 1 } else { -1 };
+            }
+        }
+        winding
+    }
+
+    #[test]
+    fn test_inverse_fill_stencil_mesh_stays_inside_the_cover_quad() {
+        // A path much larger than the clip: its fan used to write winding
+        // counts all over the path bounds, but the inverse cover quad only
+        // resets the clip, so the counts leaked into the next path drawn in
+        // the same render pass.
+        let mut builder = PathBuilder::new();
+        builder
+            .move_to(4.0, 4.0)
+            .line_to(60.0, 4.0)
+            .line_to(60.0, 60.0)
+            .line_to(30.0, 20.0)
+            .line_to(4.0, 60.0)
+            .close()
+            .move_to(100.0, 100.0)
+            .quad_to(140.0, 60.0, 180.0, 100.0)
+            .close();
+        let path = builder.build();
+        let clip = Rect::new(20.0, 20.0, 44.0, 44.0);
+
+        for fill_rule in [StencilFillRule::NonZero, StencilFillRule::EvenOdd] {
+            let config = StencilCoverConfig {
+                fill_rule,
+                two_sided: true,
+                inverse: true,
+                clip_bounds: Some(clip),
+            };
+            let clipped = prepare_stencil_cover(&path, &config);
+            let unclipped = tessellate_path_for_stencil(&path, DEFAULT_STENCIL_TOLERANCE);
+
+            // Every stencil vertex lies inside the (padded) cover quad...
+            let cover = &clipped.cover_pass.mesh.vertices;
+            let (min_x, max_x) = (cover[0].position[0], cover[2].position[0]);
+            let (min_y, max_y) = (cover[0].position[1], cover[2].position[1]);
+            assert_eq!((min_x, min_y, max_x, max_y), (19.0, 19.0, 45.0, 45.0));
+            let stencil = &clipped.stencil_pass.mesh;
+            assert!(!stencil.is_empty());
+            for &index in &stencil.indices {
+                let [x, y] = stencil.vertices[index as usize].position;
+                assert!(
+                    (min_x..=max_x).contains(&x) && (min_y..=max_y).contains(&y),
+                    "stencil vertex ({x}, {y}) outside the cover quad"
+                );
+            }
+            // ...and inside it the winding count is what it was.
+            let mut interior = 0;
+            for iy in 0..26u8 {
+                for ix in 0..26u8 {
+                    let (x, y) = (19.25 + f32::from(ix), 19.25 + f32::from(iy));
+                    let expected = signed_coverage(&unclipped, x, y);
+                    assert_eq!(signed_coverage(stencil, x, y), expected, "({x}, {y})");
+                    interior += i32::from(expected != 0);
+                }
+            }
+            assert!(interior > 50, "the clip must see part of the path");
+        }
+
+        // A normal fill, and an inverse fill without clip bounds, are not
+        // clipped (their fan already lies inside their cover quad).
+        let unclipped = tessellate_path_for_stencil(&path, DEFAULT_STENCIL_TOLERANCE);
+        for config in [
+            StencilCoverConfig {
+                clip_bounds: Some(clip),
+                ..Default::default()
+            },
+            StencilCoverConfig {
+                inverse: true,
+                ..Default::default()
+            },
+        ] {
+            let result = prepare_stencil_cover(&path, &config);
+            assert_eq!(result.stencil_pass.mesh.indices, unclipped.indices);
+            assert_eq!(result.stencil_pass.mesh.vertices, unclipped.vertices);
+        }
+    }
+
+    #[test]
+    fn test_clip_mesh_to_rect_edge_cases() {
+        let mut builder = PathBuilder::new();
+        builder
+            .move_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(10.0, 10.0)
+            .line_to(0.0, 10.0)
+            .close();
+        let mesh = tessellate_path_for_stencil(&builder.build(), 0.25);
+
+        // Fully inside: untouched, shared vertices kept.
+        let same = clip_mesh_to_rect(&mesh, Rect::new(-5.0, -5.0, 15.0, 15.0));
+        assert_eq!(same.indices, mesh.indices);
+        assert_eq!(same.vertices, mesh.vertices);
+        // Fully outside, or an unusable rectangle: nothing left to draw.
+        assert!(clip_mesh_to_rect(&mesh, Rect::new(50.0, 50.0, 60.0, 60.0)).is_empty());
+        assert!(clip_mesh_to_rect(&mesh, Rect::new(f32::NAN, 0.0, 5.0, 5.0)).is_empty());
+        // An inverted rectangle is the same region.
+        let inverted = clip_mesh_to_rect(&mesh, Rect::new(8.0, 8.0, 2.0, 2.0));
+        assert_eq!(signed_coverage(&inverted, 5.0, 4.0).abs(), 1);
+        assert_eq!(signed_coverage(&inverted, 1.0, 5.0), 0);
+        assert_eq!(signed_coverage(&inverted, 9.0, 5.0), 0);
+
+        // Non-finite triangles are dropped rather than clipped into NaN.
+        let mut broken = mesh;
+        broken.vertices[1].position[0] = f32::INFINITY;
+        let cleaned = clip_mesh_to_rect(&broken, Rect::new(2.0, 2.0, 8.0, 8.0));
+        for &index in &cleaned.indices {
+            let [x, y] = cleaned.vertices[index as usize].position;
+            assert!(x.is_finite() && y.is_finite());
+        }
     }
 }

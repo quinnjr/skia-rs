@@ -157,61 +157,199 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 }
 ";
 
-    /// Linear gradient fragment shader.
-    pub const LINEAR_GRADIENT_FS: &str = r"
+    /// Uniform block and stop evaluation shared by the gradient fragment
+    /// shaders ([`LINEAR_GRADIENT_FS`], [`RADIAL_GRADIENT_FS`],
+    /// [`SWEEP_GRADIENT_FS`]). Expands to a WGSL string literal so it can be
+    /// spliced with `concat!`.
+    ///
+    /// Uniform block layout (`@group(0) @binding(1)`, 224 bytes, all `f32`):
+    ///
+    /// | offset | field       | contents                                              |
+    /// |--------|-------------|-------------------------------------------------------|
+    /// | 0      | `geometry`  | shader specific, see each fragment shader             |
+    /// | 16     | `local_x`   | `(a, c, tx, _)`: gradient-space x = `a*x + c*y + tx`  |
+    /// | 32     | `local_y`   | `(b, d, ty, _)`: gradient-space y = `b*x + d*y + ty`  |
+    /// | 48     | `params`    | `(tile mode, stop count, stops premultiplied, alpha)` |
+    /// | 64     | `positions` | 8 stop positions, ascending, in `[0, 1]`              |
+    /// | 96     | `colors`    | 8 RGBA stop colors                                    |
+    ///
+    /// `local_x` / `local_y` are the rows of the *inverse* of the shader's
+    /// local matrix (identity rows when there is none): they take the
+    /// interpolated vertex position into the space the gradient geometry is
+    /// defined in. Tile mode is 0 = clamp, 1 = repeat, 2 = mirror, 3 = decal
+    /// (transparent outside `[0, 1]`). The stop count is 1..=8; unused stops
+    /// are ignored. When "stops premultiplied" is 0 the colors are straight
+    /// alpha, interpolated as such and premultiplied afterwards (Skia's
+    /// default); when it is 1 they are already premultiplied and are
+    /// interpolated as they are (`kInterpolateColorsInPremul`). `alpha` is the
+    /// paint alpha, multiplied into the premultiplied result.
+    macro_rules! gradient_common_wgsl {
+        () => {
+            r"
 struct GradientUniforms {
-    start: vec2<f32>,
-    end: vec2<f32>,
-    color0: vec4<f32>,
-    color1: vec4<f32>,
+    geometry: vec4<f32>,
+    local_x: vec4<f32>,
+    local_y: vec4<f32>,
+    params: vec4<f32>,
+    positions: array<vec4<f32>, 2>,
+    colors: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(1)
 var<uniform> gradient: GradientUniforms;
 
+// Map a position into the space the gradient geometry is defined in.
+fn gradient_local(p: vec2<f32>) -> vec2<f32> {
+    let h = vec3<f32>(p, 1.0);
+    return vec2<f32>(dot(gradient.local_x.xyz, h), dot(gradient.local_y.xyz, h));
+}
+
+fn gradient_stop_position(i: i32) -> f32 {
+    return gradient.positions[i / 4][i % 4];
+}
+
+// Premultiply (unless the stops already are) and apply the paint alpha.
+fn gradient_finish(color: vec4<f32>) -> vec4<f32> {
+    var c = color;
+    if gradient.params.z < 0.5 {
+        c = vec4<f32>(c.rgb * c.a, c.a);
+    }
+    return c * gradient.params.w;
+}
+
+// Premultiplied color of the gradient at parameter `t_in`, after tiling.
+fn gradient_color(t_in: f32) -> vec4<f32> {
+    let mode = i32(gradient.params.x);
+    var t = t_in;
+    if mode == 1 {
+        t = t - floor(t);
+    } else if mode == 2 {
+        let cycle = t - 2.0 * floor(t * 0.5);
+        if cycle > 1.0 {
+            t = 2.0 - cycle;
+        } else {
+            t = cycle;
+        }
+    } else if mode == 3 {
+        if t < 0.0 || t > 1.0 {
+            return vec4<f32>(0.0);
+        }
+    } else {
+        t = clamp(t, 0.0, 1.0);
+    }
+
+    let count = clamp(i32(gradient.params.y), 1, 8);
+    // Past the last stop the gradient holds the last color; at or before
+    // the first stop, the first.
+    var color = gradient.colors[count - 1];
+    if t <= gradient_stop_position(0) {
+        color = gradient.colors[0];
+    } else {
+        for (var i = 0; i < count - 1; i++) {
+            let p1 = gradient_stop_position(i + 1);
+            if t <= p1 {
+                let p0 = gradient_stop_position(i);
+                var s = 0.0;
+                if p1 > p0 {
+                    s = (t - p0) / (p1 - p0);
+                }
+                color = mix(gradient.colors[i], gradient.colors[i + 1], s);
+                break;
+            }
+        }
+    }
+    return gradient_finish(color);
+}
+"
+        };
+    }
+
+    /// Linear gradient fragment shader.
+    ///
+    /// `geometry` is `(start.x, start.y, end.x, end.y)`. See
+    /// [`RADIAL_GRADIENT_FS`] for the rest of the uniform block, which the
+    /// gradient shaders share: up to 8 color stops, the tile mode, the
+    /// inverse local matrix and the paint alpha.
+    pub const LINEAR_GRADIENT_FS: &str = concat!(
+        gradient_common_wgsl!(),
+        r"
 @fragment
 fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
-    let dir = gradient.end - gradient.start;
-    let len = length(dir);
-    if len < 0.0001 {
-        return vec4<f32>(gradient.color0.rgb * gradient.color0.a, gradient.color0.a);
+    let p = gradient_local(local_position);
+    let start = gradient.geometry.xy;
+    let dir = gradient.geometry.zw - start;
+    let len_sq = dot(dir, dir);
+    // Degenerate gradient (start == end): the first stop everywhere.
+    if len_sq < 1e-10 {
+        return gradient_finish(gradient.colors[0]);
     }
-    let norm_dir = dir / len;
-    let t = clamp(dot(local_position - gradient.start, norm_dir) / len, 0.0, 1.0);
-    let c = mix(gradient.color0, gradient.color1, t);
-    // Emit premultiplied color for the premultiplied blend pipeline.
-    return vec4<f32>(c.rgb * c.a, c.a);
+    return gradient_color(dot(p - start, dir) / len_sq);
 }
-";
+"
+    );
 
     /// Radial gradient fragment shader.
-    pub const RADIAL_GRADIENT_FS: &str = r"
-struct GradientUniforms {
-    center: vec2<f32>,
-    radius: f32,
-    _padding: f32,
-    color0: vec4<f32>,
-    color1: vec4<f32>,
-};
-
-@group(0) @binding(1)
-var<uniform> gradient: GradientUniforms;
-
+    ///
+    /// `geometry` is `(center.x, center.y, radius, _)`.
+    ///
+    /// The uniform block at `@group(0) @binding(1)` is 224 bytes of `f32`:
+    /// `geometry: vec4`, `local_x: vec4`, `local_y: vec4` (rows of the
+    /// inverse local matrix, `(a, c, tx, _)` and `(b, d, ty, _)`),
+    /// `params: vec4` (`tile mode`, `stop count`, `stops premultiplied`,
+    /// `paint alpha`), `positions: array<vec4, 2>` (8 ascending stop
+    /// positions) and `colors: array<vec4, 8>`. Tile mode is 0 = clamp,
+    /// 1 = repeat, 2 = mirror, 3 = decal.
+    /// [`crate::paint_bridge::paint_to_pipeline`] packs it from a paint.
+    pub const RADIAL_GRADIENT_FS: &str = concat!(
+        gradient_common_wgsl!(),
+        r"
 @fragment
 fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
-    let dist = length(local_position - gradient.center);
+    let p = gradient_local(local_position);
+    let dist = length(p - gradient.geometry.xy);
+    let radius = gradient.geometry.z;
     // A zero (or negative) radius is a degenerate gradient: everything away
     // from the centre is past the last stop. Guard the division so the
     // result is never NaN.
     var t = 1.0;
-    if gradient.radius > 0.0001 {
-        t = clamp(dist / gradient.radius, 0.0, 1.0);
+    if radius > 0.0001 {
+        t = dist / radius;
     }
-    let c = mix(gradient.color0, gradient.color1, t);
-    // Emit premultiplied color for the premultiplied blend pipeline.
-    return vec4<f32>(c.rgb * c.a, c.a);
+    return gradient_color(t);
 }
-";
+"
+    );
+
+    /// Sweep (angular) gradient fragment shader.
+    ///
+    /// `geometry` is `(center.x, center.y, start angle, end angle)`, angles
+    /// in degrees. The angle of a pixel is measured from the +x axis towards
+    /// +y (clockwise in a y-down device space) in `[0, 360)`, and maps to
+    /// `t = (angle - start) / (end - start)`. The rest of the uniform block
+    /// is described on [`RADIAL_GRADIENT_FS`].
+    pub const SWEEP_GRADIENT_FS: &str = concat!(
+        gradient_common_wgsl!(),
+        r"
+@fragment
+fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
+    let d = gradient_local(local_position) - gradient.geometry.xy;
+    var angle = 0.0;
+    // atan2(0, 0) is undefined in WGSL; the centre takes angle 0.
+    if d.x != 0.0 || d.y != 0.0 {
+        angle = degrees(atan2(d.y, d.x));
+    }
+    if angle < 0.0 {
+        angle = angle + 360.0;
+    }
+    let sweep = gradient.geometry.w - gradient.geometry.z;
+    var t = 0.0;
+    if abs(sweep) >= 1e-10 {
+        t = (angle - gradient.geometry.z) / sweep;
+    }
+    return gradient_color(t);
+}
+"
+    );
 
     /// Blur compute shader.
     pub const BLUR_CS: &str = r"
@@ -525,6 +663,10 @@ impl ShaderLibrary {
             "radial_gradient_fs".to_string(),
             builtin::RADIAL_GRADIENT_FS.to_string(),
         );
+        shaders.insert(
+            "sweep_gradient_fs".to_string(),
+            builtin::SWEEP_GRADIENT_FS.to_string(),
+        );
         shaders.insert("blur_cs".to_string(), builtin::BLUR_CS.to_string());
         shaders.insert("blit_vs".to_string(), builtin::BLIT_VS.to_string());
         shaders.insert("blit_fs".to_string(), builtin::BLIT_FS.to_string());
@@ -643,6 +785,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             ("GRADIENT_VS", builtin::GRADIENT_VS),
             ("LINEAR_GRADIENT_FS", builtin::LINEAR_GRADIENT_FS),
             ("RADIAL_GRADIENT_FS", builtin::RADIAL_GRADIENT_FS),
+            ("SWEEP_GRADIENT_FS", builtin::SWEEP_GRADIENT_FS),
             ("BLUR_CS", builtin::BLUR_CS),
             ("BLIT_VS", builtin::BLIT_VS),
             ("BLIT_FS", builtin::BLIT_FS),
@@ -670,6 +813,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             ("SOLID_COLOR_FS", builtin::SOLID_COLOR_FS),
             ("LINEAR_GRADIENT_FS", builtin::LINEAR_GRADIENT_FS),
             ("RADIAL_GRADIENT_FS", builtin::RADIAL_GRADIENT_FS),
+            ("SWEEP_GRADIENT_FS", builtin::SWEEP_GRADIENT_FS),
             ("PATH_COVER_FS", builtin::PATH_COVER_FS),
         ] {
             assert!(
@@ -719,6 +863,8 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert!(compiler.validate(builtin::GRADIENT_VS));
         assert!(compiler.validate(builtin::LINEAR_GRADIENT_FS));
         assert!(compiler.validate(builtin::RADIAL_GRADIENT_FS));
+        assert!(compiler.validate(builtin::SWEEP_GRADIENT_FS));
+        assert!(ShaderLibrary::new().contains("sweep_gradient_fs"));
         assert!(compiler.validate(builtin::BLUR_CS));
         assert!(compiler.validate(builtin::BLIT_VS));
         assert!(compiler.validate(builtin::BLIT_FS));
@@ -752,8 +898,46 @@ fn fs_main() -> @location(0) vec4<f32> {
 
     #[test]
     fn test_radial_gradient_guards_zero_radius() {
-        assert!(builtin::RADIAL_GRADIENT_FS.contains("gradient.radius > 0.0001"));
+        assert!(builtin::RADIAL_GRADIENT_FS.contains("if radius > 0.0001"));
         assert!(ShaderCompiler::new().validate(builtin::RADIAL_GRADIENT_FS));
         assert!(ShaderCompiler::new().validate(builtin::BLUR_CS));
+    }
+
+    #[test]
+    fn test_gradient_uniform_layout_matches_the_packed_block() {
+        // The offsets `paint_bridge` packs to must be the offsets naga lays
+        // the WGSL struct out at, for every gradient shader.
+        for (name, source) in [
+            ("linear", builtin::LINEAR_GRADIENT_FS),
+            ("radial", builtin::RADIAL_GRADIENT_FS),
+            ("sweep", builtin::SWEEP_GRADIENT_FS),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).expect(name);
+            let (_, uniforms) = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some("GradientUniforms"))
+                .expect("GradientUniforms struct");
+            let naga::TypeInner::Struct { members, span } = &uniforms.inner else {
+                panic!("GradientUniforms is not a struct");
+            };
+            let offsets: Vec<(&str, u32)> = members
+                .iter()
+                .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+                .collect();
+            assert_eq!(
+                offsets,
+                vec![
+                    ("geometry", 0),
+                    ("local_x", 16),
+                    ("local_y", 32),
+                    ("params", 48),
+                    ("positions", 64),
+                    ("colors", 96),
+                ],
+                "{name}"
+            );
+            assert_eq!(*span as usize, crate::paint_bridge::GRADIENT_UNIFORM_SIZE);
+        }
     }
 }

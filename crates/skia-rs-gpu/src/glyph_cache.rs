@@ -146,6 +146,13 @@ impl Default for GlyphCacheConfig {
     }
 }
 
+/// Atlas texels a `width` x `height` entry occupies once `padding` is added
+/// on every side (saturating; only used to size evictions).
+fn padded_texels(width: u32, height: u32, padding: u32) -> u64 {
+    let pad = u64::from(padding) * 2;
+    (u64::from(width) + pad).saturating_mul(u64::from(height) + pad)
+}
+
 /// A glyph cache for GPU rendering.
 pub struct GlyphCache {
     /// Configuration.
@@ -250,7 +257,11 @@ impl GlyphCache {
     /// and reporting which surviving glyphs moved.
     ///
     /// When the atlas is full, the least recently used glyphs are evicted
-    /// and the atlas is repacked. Repacking moves surviving glyphs; each one
+    /// -- as many as it takes for their regions to add up to the area of the
+    /// new glyph -- and the atlas is then repacked once (and again, after
+    /// evicting a quarter as much more each time, if shelf packing still
+    /// cannot place the glyph).
+    /// Repacking moves surviving glyphs; each one
     /// is listed in [`GlyphInsertion::relocated`] and the caller **must**
     /// upload that glyph's bitmap to its `new_region` before drawing with
     /// it (re-rasterize or keep a CPU copy — old and new regions of
@@ -290,7 +301,7 @@ impl GlyphCache {
 
         // Evict if at capacity
         while self.cache.len() >= self.config.max_glyphs {
-            if !self.evict_lru() {
+            if self.evict_lru().is_none() {
                 break;
             }
         }
@@ -301,9 +312,17 @@ impl GlyphCache {
         let mut atlas_reset = false;
 
         // Allocate in atlas. The loop is guaranteed to terminate: every
-        // iteration either succeeds/returns, evicts+compacts (reclaiming
-        // space), or performs a full reset. A glyph that can never fit
-        // (padding included) returns TooLarge on the first call.
+        // iteration either succeeds/returns, evicts at least one glyph and
+        // compacts (reclaiming space), or performs a full reset. A glyph
+        // that can never fit (padding included) returns TooLarge on the
+        // first call.
+        //
+        // The first eviction round frees as much area as the glyph needs.
+        // If shelf packing still cannot place it, the shortfall is a matter
+        // of shelf granularity, so later rounds free a quarter of that at a
+        // time rather than evicting the same amount all over again.
+        let needed_texels = padded_texels(width, height, self.config.atlas_config.padding);
+        let mut eviction_target = needed_texels;
         let (entry_id, region) = loop {
             match self.atlas.allocate(width, height) {
                 AtlasAllocResult::Success(id, region) => break (id, region),
@@ -312,9 +331,21 @@ impl GlyphCache {
                     return None;
                 }
                 AtlasAllocResult::Full => {
-                    if allow_relocation && self.evict_lru() {
-                        // Evicting marked the region freed; compact to
-                        // actually reclaim the space, then retry.
+                    // Regions freed earlier (capacity evictions) are still
+                    // occupied until a compaction: reclaim those before
+                    // evicting anything else.
+                    let reclaim_only = allow_relocation && self.atlas.freed_count() > 0;
+                    let evicted =
+                        !reclaim_only && allow_relocation && self.evict_lru_texels(eviction_target);
+                    if evicted {
+                        eviction_target = (needed_texels / 4).max(1);
+                    }
+                    if reclaim_only || evicted {
+                        // Evicting marked the regions freed; compact once to
+                        // actually reclaim the space, then retry. (Compacting
+                        // after every single eviction repacked the whole
+                        // atlas once per evicted glyph: quadratic when one
+                        // large glyph displaces many small ones.)
                         for (moved_key, old, new) in self.compact_atlas() {
                             moves
                                 .entry(moved_key)
@@ -376,17 +407,42 @@ impl GlyphCache {
 
     /// Evict the least recently used glyph, freeing its atlas region so the
     /// space can be reclaimed by the next `compact()`.
-    fn evict_lru(&mut self) -> bool {
-        if let Some(key) = self.lru_order.pop() {
-            if let Some(glyph) = self.cache.remove(&key) {
-                self.atlas.free(glyph.entry_id);
+    ///
+    /// Returns the number of atlas texels (padding included) the evicted
+    /// glyph occupied, or `None` if there was nothing to evict.
+    fn evict_lru(&mut self) -> Option<u64> {
+        let key = self.lru_order.pop()?;
+        let texels = self.cache.remove(&key).map_or(0, |glyph| {
+            self.atlas.free(glyph.entry_id);
+            padded_texels(
+                glyph.region.width,
+                glyph.region.height,
+                self.config.atlas_config.padding,
+            )
+        });
+        self.stats.evictions += 1;
+        self.stats.cached_count = self.cache.len();
+        Some(texels)
+    }
+
+    /// Evict least recently used glyphs until the regions they free add up
+    /// to at least `needed_texels` (or nothing is left to evict).
+    ///
+    /// Returns `false` if there was nothing to evict. Freed area is only a
+    /// lower bound on what a new glyph needs -- shelf packing may still not
+    /// fit it -- so the caller retries and evicts again if required; each
+    /// call evicts at least one glyph, so that loop terminates.
+    fn evict_lru_texels(&mut self, needed_texels: u64) -> bool {
+        let mut freed = 0u64;
+        let mut evicted_any = false;
+        while let Some(texels) = self.evict_lru() {
+            evicted_any = true;
+            freed = freed.saturating_add(texels);
+            if freed >= needed_texels {
+                break;
             }
-            self.stats.evictions += 1;
-            self.stats.cached_count = self.cache.len();
-            true
-        } else {
-            false
         }
+        evicted_any
     }
 
     /// Compact the atlas, reclaiming freed regions, and reconcile the cache:
@@ -995,5 +1051,158 @@ mod tests {
             |p: f32| ((p + 0.5) / 16.0).mul_add(instance.uv[2] - instance.uv[0], instance.uv[0]);
         assert_eq!(u_at(0.0) * 1024.0, 64.5);
         assert_eq!(u_at(15.0) * 1024.0, 79.5);
+    }
+
+    /// A small cache whose atlas is one `size` x `size` layer.
+    fn small_cache(size: u32, padding: u32) -> GlyphCache {
+        GlyphCache::new(GlyphCacheConfig {
+            max_glyphs: 100_000,
+            atlas_config: AtlasConfig {
+                width: size,
+                height: size,
+                max_layers: 1,
+                padding,
+                allow_resize: false,
+            },
+            sub_pixel_rendering: true,
+        })
+    }
+
+    /// Write `id` into every texel of `region` (the caller's upload).
+    fn upload(texels: &mut [u32], atlas_size: u32, region: &AtlasRegion, id: u32) {
+        for y in region.y..region.y + region.height {
+            for x in region.x..region.x + region.width {
+                texels[(y * atlas_size + x) as usize] = id;
+            }
+        }
+    }
+
+    #[test]
+    fn test_large_glyph_evicts_by_area_and_compacts_once() {
+        // 64x64 atlas full of 1x1 glyphs (3x3 with padding): 21 per shelf,
+        // 21 shelves. Inserting one 40x40 glyph used to evict a single glyph
+        // and repack the whole atlas, over and over; now it evicts enough
+        // area up front and repacks a handful of times at most.
+        let size = 64;
+        let mut cache = small_cache(size, 1);
+        let mut texels = vec![0u32; (size * size) as usize];
+        let mut count = 0u32;
+        loop {
+            let generation = cache.atlas_generation();
+            let key = GlyphKey::new(1, count + 1, 8.0, Point::zero());
+            let region = cache
+                .insert(key, 1, 1, Point::zero(), 1.0)
+                .expect("a 1x1 glyph fits");
+            if cache.atlas_generation() != generation {
+                // The atlas was full and has just been reset for this one.
+                break;
+            }
+            upload(&mut texels, size, &region, count + 1);
+            count += 1;
+        }
+        assert_eq!(count, 21 * 21);
+
+        // Rebuild the full atlas (the probing insert above reset it).
+        let mut cache = small_cache(size, 1);
+        for id in 1..=count {
+            let key = GlyphKey::new(1, id, 8.0, Point::zero());
+            cache.insert(key, 1, 1, Point::zero(), 1.0).unwrap();
+        }
+        assert_eq!(cache.len(), count as usize);
+
+        let generation = cache.atlas_generation();
+        let evictions = cache.stats().evictions;
+        let big = GlyphKey::new(2, 1, 8.0, Point::zero());
+        let insertion = cache
+            .insert_with_relocations(big, 40, 40, Point::zero(), 1.0)
+            .expect("fits after evicting");
+        assert!(!insertion.atlas_reset);
+        let compactions = cache.atlas_generation() - generation;
+        let evicted = cache.stats().evictions - evictions;
+        // 42x42 padded texels need at least 196 of the 3x3 slots.
+        assert!(evicted >= 196, "evicted {evicted}");
+        assert!(
+            compactions <= 4,
+            "{compactions} compactions for {evicted} evictions"
+        );
+        // Only the least recently used glyphs went; the newest survive.
+        assert!(cache.contains(&GlyphKey::new(1, count, 8.0, Point::zero())));
+        assert!(!cache.contains(&GlyphKey::new(1, 1, 8.0, Point::zero())));
+        assert_eq!(cache.len() as u64, u64::from(count) - evicted + 1);
+
+        // The relocation report is exact: after uploading every reported
+        // glyph (and the new one), each cached glyph's region holds its own
+        // texels and nothing else's.
+        for relocation in &insertion.relocated {
+            upload(
+                &mut texels,
+                size,
+                &relocation.new_region,
+                relocation.key.glyph_id,
+            );
+        }
+        upload(&mut texels, size, &insertion.region, u32::MAX);
+        for id in 1..=count {
+            let key = GlyphKey::new(1, id, 8.0, Point::zero());
+            if let Some(glyph) = cache.lookup(&key) {
+                let r = glyph.region;
+                assert_eq!(
+                    texels[(r.y * size + r.x) as usize],
+                    id,
+                    "glyph {id} at {r:?}"
+                );
+            }
+        }
+        let r = insertion.region;
+        for y in r.y..r.y + r.height {
+            for x in r.x..r.x + r.width {
+                assert_eq!(texels[(y * size + x) as usize], u32::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn test_full_atlas_reclaims_freed_regions_before_evicting() {
+        // Capacity evictions free atlas regions without compacting. When
+        // the atlas later reports `Full`, those regions are reclaimed first
+        // instead of evicting further glyphs.
+        let mut cache = GlyphCache::new(GlyphCacheConfig {
+            max_glyphs: 4,
+            atlas_config: AtlasConfig {
+                width: 20,
+                height: 10,
+                max_layers: 1,
+                padding: 0,
+                allow_resize: false,
+            },
+            sub_pixel_rendering: true,
+        });
+        let key = |id: u32| GlyphKey::new(1, id, 8.0, Point::zero());
+        // Four 5x10 glyphs fill the atlas and the glyph budget.
+        for id in 1..=4 {
+            cache
+                .insert_with_relocations(key(id), 5, 10, Point::zero(), 1.0)
+                .unwrap();
+        }
+        // A fifth evicts glyph 1 for capacity; the atlas is still full, so
+        // glyph 1's freed slot is reclaimed -- glyphs 2..=4 all survive.
+        let insertion = cache
+            .insert_with_relocations(key(5), 5, 10, Point::zero(), 1.0)
+            .unwrap();
+        assert!(!insertion.atlas_reset);
+        assert_eq!(cache.stats().evictions, 1);
+        for id in 2..=5 {
+            assert!(cache.contains(&key(id)), "glyph {id}");
+        }
+        // No two cached glyphs share a region.
+        let mut regions: Vec<(u32, u32)> = (2..=5)
+            .map(|id| {
+                let r = cache.lookup(&key(id)).unwrap().region;
+                (r.x, r.y)
+            })
+            .collect();
+        regions.sort_unstable();
+        regions.dedup();
+        assert_eq!(regions.len(), 4);
     }
 }

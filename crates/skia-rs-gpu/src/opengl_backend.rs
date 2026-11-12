@@ -771,7 +771,9 @@ impl OpenGLContext {
         if numbers.len() >= 2 {
             let major: u32 = numbers[0].parse().ok()?;
             let minor: u32 = numbers[1].parse().ok()?;
-            Some(major * 100 + minor)
+            // Checked: the string comes from the driver, and a nonsense
+            // version must read as "unknown", not overflow.
+            major.checked_mul(100)?.checked_add(minor)
         } else {
             None
         }
@@ -1725,6 +1727,13 @@ mod tests {
             Some(320)
         );
         assert_eq!(OpenGLContext::parse_glsl_version(""), None);
+        // A nonsense driver string must not overflow `major * 100 + minor`.
+        assert_eq!(OpenGLContext::parse_glsl_version("4294967295.99"), None);
+        assert_eq!(OpenGLContext::parse_glsl_version("42949672.99"), None);
+        assert_eq!(
+            OpenGLContext::parse_glsl_version("42949672.95"),
+            Some(u32::MAX)
+        );
         assert_eq!(
             OpenGLContext::detect_device_type("llvmpipe (LLVM 17)", "Mesa"),
             GpuDeviceType::Cpu

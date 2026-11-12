@@ -317,7 +317,30 @@ impl NinePatch {
     }
 }
 
+/// Destination sizes of the two fixed insets of one nine-patch axis.
+///
+/// They are the source insets `near` / `far` unless together they exceed the
+/// destination `extent`; then both are scaled by `extent / (near + far)`, so
+/// they share the destination in proportion and never overlap. Matches
+/// `SkLatticeIter`, which scales the fixed cells down when the destination is
+/// smaller than the fixed part of the source.
+fn fit_insets(near: f32, far: f32, extent: f32) -> (f32, f32) {
+    let fixed = near + far;
+    if near >= 0.0 && far >= 0.0 && extent >= 0.0 && fixed > extent {
+        let near_fitted = (near * (extent / fixed)).min(extent);
+        (near_fitted, extent - near_fitted)
+    } else {
+        (near, far)
+    }
+}
+
 /// Generate nine-patch tile instances.
+///
+/// The four corners keep the size of the source insets, the edges stretch
+/// along one axis and the centre along both. If `dest_rect` is narrower
+/// (or shorter) than the two insets of that axis combined, the insets are
+/// scaled down proportionally so the tiles still partition `dest_rect`
+/// without overlapping, as Skia does.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -352,10 +375,20 @@ pub fn generate_nine_patch(
     let dst_right = dest_rect.right;
     let dst_bottom = dest_rect.bottom;
 
-    let dst_inner_left = dst_left + patch.left;
-    let dst_inner_top = dst_top + patch.top;
-    let dst_inner_right = dst_right - patch.right;
-    let dst_inner_bottom = dst_bottom - patch.bottom;
+    // The insets keep their size in the destination unless it is too small
+    // to hold both of an axis' insets, in which case they shrink
+    // proportionally and the stretchable centre collapses to nothing
+    // (`SkLatticeIter`). The source regions are unchanged.
+    let (inset_left, inset_right) = fit_insets(patch.left, patch.right, dest_rect.width());
+    let (inset_top, inset_bottom) = fit_insets(patch.top, patch.bottom, dest_rect.height());
+
+    let dst_inner_left = dst_left + inset_left;
+    let dst_inner_top = dst_top + inset_top;
+    // When the insets were shrunk the two inner edges are the same line;
+    // derive the far one from the near one so rounding cannot make the two
+    // corner tiles overlap or leave a gap.
+    let dst_inner_right = (dst_right - inset_right).max(dst_inner_left);
+    let dst_inner_bottom = (dst_bottom - inset_bottom).max(dst_inner_top);
 
     // UV conversion
     let to_uv_x = |x: f32| x / img_w;
@@ -734,5 +767,122 @@ mod tests {
             generate_tiles_checked(4, 4, &empty).map(|t| t.len()),
             Some(0)
         );
+    }
+
+    /// Deterministic pseudo-random values in `[0, 1)`.
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        #[allow(clippy::cast_precision_loss, reason = "24 random bits fit in f32")]
+        let unit = (*state >> 40) as f32 / (1u64 << 24) as f32;
+        unit
+    }
+
+    #[test]
+    fn test_nine_patch_small_destination_scales_insets() {
+        // 30x30 image with 10px insets into a 15x15 destination: the fixed
+        // insets (20px per axis) do not fit, so each shrinks to 7.5px and
+        // the four corners partition the destination. Previously the
+        // corners kept their 10px size and overlapped each other.
+        let tiles = generate_nine_patch(
+            30,
+            30,
+            &NinePatch::uniform(10.0),
+            &Rect::new(0.0, 0.0, 15.0, 15.0),
+        );
+        assert_eq!(tiles.len(), 4);
+        for tile in &tiles {
+            assert_eq!(tile.size, [7.5, 7.5]);
+        }
+        let corner = |index: [i32; 2]| tiles.iter().find(|t| t.tile_index == index).unwrap();
+        assert_eq!(corner([-1, -1]).position, Point::new(0.0, 0.0));
+        assert_eq!(corner([1, -1]).position, Point::new(7.5, 0.0));
+        assert_eq!(corner([-1, 1]).position, Point::new(0.0, 7.5));
+        assert_eq!(corner([1, 1]).position, Point::new(7.5, 7.5));
+        // Each corner still shows its whole source inset.
+        let third = 10.0 / 30.0;
+        assert_eq!(corner([-1, -1]).uv, [0.0, 0.0, third, third]);
+
+        // Unequal insets share the destination in proportion (3 : 1).
+        let tiles = generate_nine_patch(
+            40,
+            40,
+            &NinePatch::new(30.0, 0.0, 10.0, 0.0),
+            &Rect::new(100.0, 0.0, 120.0, 8.0),
+        );
+        let widths: Vec<f32> = tiles.iter().map(|t| t.size[0]).collect();
+        assert_eq!(widths, vec![15.0, 5.0]);
+
+        // A destination that does fit is unchanged.
+        let tiles = generate_nine_patch(
+            30,
+            30,
+            &NinePatch::uniform(10.0),
+            &Rect::new(0.0, 0.0, 50.0, 20.0),
+        );
+        assert_eq!(corner_width(&tiles, [-1, -1]), 10.0);
+        assert_eq!(corner_width(&tiles, [0, -1]), 30.0);
+    }
+
+    fn corner_width(tiles: &[TileInstance], index: [i32; 2]) -> f32 {
+        tiles
+            .iter()
+            .find(|t| t.tile_index == index)
+            .map_or(0.0, |t| t.size[0])
+    }
+
+    #[test]
+    fn test_nine_patch_tiles_never_overlap_and_cover_destination() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            let image_w = 1 + crate::cast_util::u32_from_scalar_sat(lcg(&mut state) * 200.0);
+            let image_h = 1 + crate::cast_util::u32_from_scalar_sat(lcg(&mut state) * 200.0);
+            let (width, height) = (scalar_from_u32(image_w), scalar_from_u32(image_h));
+            let patch = NinePatch::new(
+                lcg(&mut state) * width * 0.6,
+                lcg(&mut state) * height * 0.6,
+                lcg(&mut state) * width * 0.6,
+                lcg(&mut state) * height * 0.6,
+            );
+            let left = lcg(&mut state).mul_add(100.0, -50.0);
+            let top = lcg(&mut state).mul_add(100.0, -50.0);
+            let dest = Rect::new(
+                left,
+                top,
+                lcg(&mut state).mul_add(300.0, left + 0.25),
+                lcg(&mut state).mul_add(300.0, top + 0.25),
+            );
+            let tiles = generate_nine_patch(image_w, image_h, &patch, &dest);
+            let context = format!("{image_w}x{image_h} {patch:?} {dest:?}");
+
+            let tolerance = 1e-3;
+            let mut area = 0.0f64;
+            for (i, a) in tiles.iter().enumerate() {
+                assert!(
+                    a.position.x >= dest.left - tolerance
+                        && a.position.y >= dest.top - tolerance
+                        && a.position.x + a.size[0] <= dest.right + tolerance
+                        && a.position.y + a.size[1] <= dest.bottom + tolerance,
+                    "tile outside destination: {a:?} ({context})"
+                );
+                area = f64::from(a.size[0]).mul_add(f64::from(a.size[1]), area);
+                for b in &tiles[..i] {
+                    let overlap_x = (a.position.x + a.size[0]).min(b.position.x + b.size[0])
+                        - a.position.x.max(b.position.x);
+                    let overlap_y = (a.position.y + a.size[1]).min(b.position.y + b.size[1])
+                        - a.position.y.max(b.position.y);
+                    assert!(
+                        overlap_x <= tolerance || overlap_y <= tolerance,
+                        "tiles overlap: {a:?} / {b:?} ({context})"
+                    );
+                }
+            }
+            let expected = f64::from(dest.width()) * f64::from(dest.height());
+            assert!(
+                (area - expected).abs() <= 1e-3 * expected.max(1.0),
+                "tiles cover {area} of {expected} ({context})"
+            );
+        }
     }
 }

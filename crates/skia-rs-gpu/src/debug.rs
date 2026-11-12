@@ -786,6 +786,21 @@ impl ShaderDebugger {
 // Shader Profiler
 // =============================================================================
 
+/// Mean of `samples`, or `None` when there are none.
+///
+/// Averages in nanoseconds as `u128`, so no set of samples can overflow the
+/// sum (`Iterator::sum` over `Duration` panics once the total passes
+/// `Duration::MAX`, which two near-maximal samples already do).
+fn average_duration(samples: &[Duration]) -> Option<Duration> {
+    let count = u128::try_from(samples.len()).ok().filter(|n| *n > 0)?;
+    let total: u128 = samples.iter().map(Duration::as_nanos).sum();
+    let mean = total / count;
+    let nanos_per_sec = 1_000_000_000u128;
+    let secs = u64::try_from(mean / nanos_per_sec).ok()?;
+    let nanos = u32::try_from(mean % nanos_per_sec).ok()?;
+    Some(Duration::new(secs, nanos))
+}
+
 /// Shader performance profiler
 #[derive(Debug, Default)]
 pub struct ShaderProfiler {
@@ -821,19 +836,17 @@ impl ShaderProfiler {
     /// Get average compilation time for a shader
     #[must_use]
     pub fn avg_compile_time(&self, shader_id: u64) -> Option<Duration> {
-        self.compile_times.get(&shader_id).map(|times| {
-            let total: Duration = times.iter().sum();
-            total / u32_from_usize(times.len())
-        })
+        self.compile_times
+            .get(&shader_id)
+            .and_then(|times| average_duration(times))
     }
 
     /// Get average execution time for a shader
     #[must_use]
     pub fn avg_execution_time(&self, shader_id: u64) -> Option<Duration> {
-        self.execution_times.get(&shader_id).map(|times| {
-            let total: Duration = times.iter().sum();
-            total / u32_from_usize(times.len())
-        })
+        self.execution_times
+            .get(&shader_id)
+            .and_then(|times| average_duration(times))
     }
 
     /// Generate a profiling report
@@ -844,8 +857,11 @@ impl ShaderProfiler {
 
         output.push_str("Compilation Times:\n");
         for (id, times) in &self.compile_times {
-            if let (Some(min), Some(max)) = (times.iter().min(), times.iter().max()) {
-                let avg = times.iter().sum::<Duration>() / u32_from_usize(times.len());
+            if let (Some(min), Some(max), Some(avg)) = (
+                times.iter().min(),
+                times.iter().max(),
+                average_duration(times),
+            ) {
                 let _ = writeln!(
                     output,
                     "  Shader {id}: avg={avg:?}, min={min:?}, max={max:?}, samples={}",
@@ -857,8 +873,11 @@ impl ShaderProfiler {
         if !self.execution_times.is_empty() {
             output.push_str("\nExecution Times:\n");
             for (id, times) in &self.execution_times {
-                if let (Some(min), Some(max)) = (times.iter().min(), times.iter().max()) {
-                    let avg = times.iter().sum::<Duration>() / u32_from_usize(times.len());
+                if let (Some(min), Some(max), Some(avg)) = (
+                    times.iter().min(),
+                    times.iter().max(),
+                    average_duration(times),
+                ) {
                     let _ = writeln!(
                         output,
                         "  Shader {id}: avg={avg:?}, min={min:?}, max={max:?}, samples={}",
@@ -1023,5 +1042,29 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(bindings[1].name, "out_tex");
         assert_eq!((bindings[1].group, bindings[1].location), (2, 0));
         assert_eq!(bindings[1].binding_type, BindingType::StorageImage);
+    }
+
+    #[test]
+    fn test_profiler_average_does_not_overflow() {
+        // Summing two near-maximal samples as `Duration` panics; the
+        // average must still be reported.
+        let mut profiler = ShaderProfiler::new();
+        profiler.record_compile_time(1, Duration::MAX);
+        profiler.record_compile_time(1, Duration::MAX);
+        profiler.record_execution_time(1, Duration::MAX);
+        profiler.record_execution_time(1, Duration::from_secs(1));
+        assert_eq!(profiler.avg_compile_time(1), Some(Duration::MAX));
+        let execution = profiler.avg_execution_time(1).unwrap();
+        assert!(execution > Duration::MAX / 2 && execution < Duration::MAX);
+        assert!(profiler.generate_report().contains("samples=2"));
+
+        // Ordinary samples average exactly; unknown shaders have none.
+        profiler.record_compile_time(2, Duration::from_millis(10));
+        profiler.record_compile_time(2, Duration::from_millis(30));
+        assert_eq!(
+            profiler.avg_compile_time(2),
+            Some(Duration::from_millis(20))
+        );
+        assert_eq!(profiler.avg_compile_time(3), None);
     }
 }
