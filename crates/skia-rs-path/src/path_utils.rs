@@ -11,8 +11,17 @@ use skia_rs_core::{Point, Scalar};
 /// Tolerance for flattening curves to polylines before stroking.
 const STROKE_FLATTEN_TOLERANCE: Scalar = 0.25;
 
-/// Upper bound on the number of line segments used for one round join.
-const MAX_ROUND_JOIN_SEGMENTS: i32 = 16;
+/// Maximum distance between a round join or cap and the polygon that
+/// approximates it.
+const STROKE_ARC_TOLERANCE: Scalar = 0.1;
+
+/// Largest angle (radians) one line segment of a round join or cap spans,
+/// however small the stroke is.
+const MAX_ARC_STEP: Scalar = std::f32::consts::FRAC_PI_8;
+
+/// Upper bound on the number of line segments used for one round join or
+/// cap (at most half a turn).
+const MAX_ARC_SEGMENTS: i32 = 256;
 
 /// Stroke cap style for stroke-to-fill conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -101,6 +110,19 @@ impl StrokeParams {
 /// This creates an outline around the input path that, when filled,
 /// would produce the same visual result as stroking the original path.
 ///
+/// The outline is built from pieces that all wind the same way — one
+/// quadrilateral per (flattened) segment, one wedge on the outer side of
+/// every join, and the caps — and uses [`crate::FillType::Winding`], so the
+/// filled area is the union of the pieces. Pieces overlap freely; that is
+/// what makes a stroke wider than the shape it follows (or one that folds
+/// back over itself) come out solid instead of cancelling in the middle.
+/// Fill it with the non-zero rule, or pass it through [`crate::simplify`]
+/// for non-overlapping contours.
+///
+/// A contour made of a lone `move_to` draws nothing, whatever the cap; a
+/// zero-length segment or a `move_to` followed by `close` draws a round or
+/// square dot (upstream `SkStroke::strokePath`).
+///
 /// # Arguments
 /// * `path` - The input path to stroke.
 /// * `params` - Stroke parameters (width, cap, join, miter limit).
@@ -125,40 +147,42 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
     let half_width = params.width / 2.0;
     let mut builder = PathBuilder::new();
 
-    // Collect path elements into contours, tracking closed state per contour
-    let mut contours: Vec<(Vec<Point>, bool)> = Vec::new();
-    let mut current_contour: Vec<Point> = Vec::new();
-    let mut current_closed = false;
+    // Collect path elements into contours, tracking per contour whether it
+    // was closed and whether it has any segment at all.
+    let mut contours: Vec<Contour> = Vec::new();
+    let mut current = Contour::default();
 
     for element in path {
         match element {
             PathElement::Move(p) => {
-                if !current_contour.is_empty() {
-                    contours.push((std::mem::take(&mut current_contour), current_closed));
+                if !current.points.is_empty() {
+                    contours.push(std::mem::take(&mut current));
                 }
-                current_contour.push(p);
-                current_closed = false;
+                current = Contour::default();
+                current.points.push(p);
             }
             PathElement::Line(p) => {
-                current_contour.push(p);
+                current.points.push(p);
+                current.has_segment = true;
             }
             PathElement::Quad(ctrl, end) => {
                 // Flatten quadratic to lines with error-driven subdivision.
-                if let Some(&start) = current_contour.last() {
+                if let Some(&start) = current.points.last() {
                     flatten_quad_adaptive(
-                        &mut current_contour,
+                        &mut current.points,
                         start,
                         ctrl,
                         end,
                         STROKE_FLATTEN_TOLERANCE,
                     );
                 }
+                current.has_segment = true;
             }
             PathElement::Cubic(ctrl1, ctrl2, end) => {
                 // Flatten cubic to lines with error-driven subdivision.
-                if let Some(&start) = current_contour.last() {
+                if let Some(&start) = current.points.last() {
                     flatten_cubic_adaptive(
-                        &mut current_contour,
+                        &mut current.points,
                         start,
                         ctrl1,
                         ctrl2,
@@ -166,13 +190,14 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
                         STROKE_FLATTEN_TOLERANCE,
                     );
                 }
+                current.has_segment = true;
             }
             PathElement::Conic(ctrl, end, weight) => {
                 // Flatten conic via its exact rational form (not a broken
                 // single-quad approximation), with error-driven subdivision.
-                if let Some(&start) = current_contour.last() {
+                if let Some(&start) = current.points.last() {
                     flatten_conic_adaptive(
-                        &mut current_contour,
+                        &mut current.points,
                         start,
                         ctrl,
                         end,
@@ -180,391 +205,398 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
                         STROKE_FLATTEN_TOLERANCE,
                     );
                 }
+                current.has_segment = true;
             }
             PathElement::Close => {
-                current_closed = true;
+                current.closed = true;
+                current.has_segment = true;
             }
         }
     }
 
-    if !current_contour.is_empty() {
-        contours.push((current_contour, current_closed));
+    if !current.points.is_empty() {
+        contours.push(current);
     }
 
     // Process each contour using its own closed state
-    for (contour, is_closed) in &contours {
-        stroke_contour(&mut builder, contour, *is_closed, half_width, params);
+    for contour in &contours {
+        stroke_contour(&mut builder, contour, half_width, params);
     }
 
     Some(builder.build())
 }
 
-/// Unit normal (left of travel direction) of the segment `a -> b`.
+/// One flattened contour of the path being stroked.
+#[derive(Debug, Default)]
+struct Contour {
+    points: Vec<Point>,
+    /// The contour ended with a `Close`.
+    closed: bool,
+    /// The contour has a verb besides its `Move`. A lone `move_to` strokes
+    /// to nothing; a zero-length segment (or `move_to` + `close`) still
+    /// gets a cap dot.
+    has_segment: bool,
+}
+
+/// Unit direction of the segment `a -> b`, or `None` when it has no length
+/// (or one that is not finite).
 #[inline]
-fn seg_normal(a: Point, b: Point) -> Point {
+fn seg_direction(a: Point, b: Point) -> Option<Point> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len = dx.hypot(dy);
-    if len > 0.0 {
-        Point::new(-dy / len, dx / len)
+    if len > 0.0 && len.is_finite() {
+        Some(Point::new(dx / len, dy / len))
     } else {
-        Point::new(0.0, 1.0)
+        None
     }
 }
 
-/// Append a bevel join at `vertex`: the incoming-normal offset followed by the
-/// outgoing-normal offset, on both the `left` and `right` rings.
-fn push_bevel(
-    left: &mut Vec<Point>,
-    right: &mut Vec<Point>,
-    vertex: Point,
-    n1: Point,
-    n2: Point,
-    half_width: Scalar,
-) {
-    left.push(Point::new(
-        n1.x.mul_add(half_width, vertex.x),
-        n1.y.mul_add(half_width, vertex.y),
-    ));
-    left.push(Point::new(
-        n2.x.mul_add(half_width, vertex.x),
-        n2.y.mul_add(half_width, vertex.y),
-    ));
-    right.push(Point::new(
-        n1.x.mul_add(-half_width, vertex.x),
-        n1.y.mul_add(-half_width, vertex.y),
-    ));
-    right.push(Point::new(
-        n2.x.mul_add(-half_width, vertex.x),
-        n2.y.mul_add(-half_width, vertex.y),
-    ));
+/// Left-hand normal of a unit direction (the direction turned by +90
+/// degrees).
+#[inline]
+fn left_normal(d: Point) -> Point {
+    Point::new(-d.y, d.x)
 }
 
-/// Append the offset points for the join at `vertex` between incoming normal
-/// `n1` and outgoing normal `n2` to the `left` (+normal) and `right` (-normal)
-/// offset rings.
-fn add_join(
-    left: &mut Vec<Point>,
-    right: &mut Vec<Point>,
-    vertex: Point,
-    n1: Point,
-    n2: Point,
-    half_width: Scalar,
-    params: &StrokeParams,
-) {
-    match params.join {
-        StrokeJoin::Miter => {
-            let avg = Point::new(n1.x + n2.x, n1.y + n2.y);
-            let avg_len = avg.length();
-            // `avg_len` is `2 * cos(turn / 2)`, so the miter length ratio is
-            // `2 / avg_len`. Nearly opposite normals (a 180-degree turn) have
-            // no miter point at all; like any miter past the limit they fall
-            // back to a bevel, which squares the stroke off around the tip.
-            // (Offsetting such a vertex by one normal only would collapse the
-            // outline: a doubled-back line would stroke to nothing.)
-            if avg_len > 0.001 {
-                let miter_len = 2.0 / avg_len;
-                if miter_len <= params.miter_limit {
-                    let scale = half_width / avg_len * miter_len;
-                    left.push(Point::new(
-                        avg.x.mul_add(scale, vertex.x),
-                        avg.y.mul_add(scale, vertex.y),
-                    ));
-                    right.push(Point::new(
-                        avg.x.mul_add(-scale, vertex.x),
-                        avg.y.mul_add(-scale, vertex.y),
-                    ));
-                    return;
-                }
-            }
-            push_bevel(left, right, vertex, n1, n2, half_width);
-        }
-        StrokeJoin::Bevel => {
-            push_bevel(left, right, vertex, n1, n2, half_width);
-        }
-        StrokeJoin::Round => {
-            let start_angle = (n1.y * half_width).atan2(n1.x * half_width);
-            let end_angle = (n2.y * half_width).atan2(n2.x * half_width);
-            let mut delta = end_angle - start_angle;
-            if delta > std::f32::consts::PI {
-                delta -= std::f32::consts::TAU;
-            } else if delta < -std::f32::consts::PI {
-                delta += std::f32::consts::TAU;
-            }
-            // At a 180-degree turn the two rings sweep opposite half-circles
-            // around the tip, which together cap it with a full disc.
-            // The turn between two unit normals is at most pi, so 4 segments
-            // always suffice. A non-finite `delta` (normals that overflowed)
-            // must not reach `ceil_to_i32`, which saturates NaN to `i32::MAX`.
-            if !delta.is_finite() {
-                push_bevel(left, right, vertex, n1, n2, half_width);
-                return;
-            }
-            let n_segs = ceil_to_i32(delta.abs() / std::f32::consts::FRAC_PI_4)
-                .clamp(4, MAX_ROUND_JOIN_SEGMENTS);
-            for k in 0..=n_segs {
-                let t = scalar_from_i32(k) / scalar_from_i32(n_segs);
-                let a = delta.mul_add(t, start_angle);
-                left.push(Point::new(
-                    a.cos().mul_add(half_width, vertex.x),
-                    a.sin().mul_add(half_width, vertex.y),
-                ));
-                right.push(Point::new(
-                    a.cos().mul_add(-half_width, vertex.x),
-                    a.sin().mul_add(-half_width, vertex.y),
-                ));
-            }
-        }
-    }
+/// `center + v * scale`.
+#[inline]
+fn offset_point(center: Point, v: Point, scale: Scalar) -> Point {
+    Point::new(v.x.mul_add(scale, center.x), v.y.mul_add(scale, center.y))
 }
 
-/// Emit an offset ring as a closed contour, optionally reversed.
-fn emit_ring(builder: &mut PathBuilder, ring: &[Point], reversed: bool) {
-    if ring.is_empty() {
+/// Emit `points` as one closed contour, always wound the same way (positive
+/// shoelace area), so that every piece of a stroke adds to the non-zero
+/// winding of the area it covers. Degenerate (zero-area) and non-finite
+/// polygons cover nothing and are dropped.
+fn emit_polygon(builder: &mut PathBuilder, points: &[Point]) {
+    if points.len() < 3 {
         return;
     }
-    if reversed {
-        let last = ring.len() - 1;
-        builder.move_to(ring[last].x, ring[last].y);
-        for p in ring[..last].iter().rev() {
+    let mut doubled_area = 0.0f64;
+    for (i, p) in points.iter().enumerate() {
+        let q = points[(i + 1) % points.len()];
+        doubled_area += f64::from(p.x).mul_add(f64::from(q.y), -(f64::from(q.x) * f64::from(p.y)));
+    }
+    if !doubled_area.is_finite() || doubled_area == 0.0 {
+        return;
+    }
+    let mut emit = |p: &Point, first: bool| {
+        if first {
+            builder.move_to(p.x, p.y);
+        } else {
             builder.line_to(p.x, p.y);
         }
+    };
+    if doubled_area > 0.0 {
+        for (i, p) in points.iter().enumerate() {
+            emit(p, i == 0);
+        }
     } else {
-        builder.move_to(ring[0].x, ring[0].y);
-        for p in &ring[1..] {
-            builder.line_to(p.x, p.y);
+        for (i, p) in points.iter().rev().enumerate() {
+            emit(p, i == 0);
         }
     }
     builder.close();
 }
 
+/// Append the points of the arc of radius `radius` around `center` that
+/// starts at angle `start` and sweeps `sweep` radians (both end points
+/// included), fine enough to stay within [`STROKE_ARC_TOLERANCE`] of the
+/// circle.
+fn push_arc(points: &mut Vec<Point>, center: Point, radius: Scalar, start: Scalar, sweep: Scalar) {
+    // The sagitta of a chord spanning `step` is `radius * (1 - cos(step / 2))`.
+    let step = if radius > STROKE_ARC_TOLERANCE {
+        (2.0 * (1.0 - STROKE_ARC_TOLERANCE / radius).acos()).min(MAX_ARC_STEP)
+    } else {
+        MAX_ARC_STEP
+    };
+    let segments = if step > 0.0 && sweep.is_finite() {
+        ceil_to_i32(sweep.abs() / step).clamp(1, MAX_ARC_SEGMENTS)
+    } else {
+        1
+    };
+    for k in 0..=segments {
+        let t = scalar_from_i32(k) / scalar_from_i32(segments);
+        let angle = sweep.mul_add(t, start);
+        points.push(Point::new(
+            angle.cos().mul_add(radius, center.x),
+            angle.sin().mul_add(radius, center.y),
+        ));
+    }
+}
+
+/// Emit the quadrilateral covering everything within `half_width` of the
+/// segment `a -> b` measured across it (direction `d`).
+fn emit_segment(builder: &mut PathBuilder, a: Point, b: Point, d: Point, half_width: Scalar) {
+    let n = left_normal(d);
+    emit_polygon(
+        builder,
+        &[
+            offset_point(a, n, half_width),
+            offset_point(b, n, half_width),
+            offset_point(b, n, -half_width),
+            offset_point(a, n, -half_width),
+        ],
+    );
+}
+
+/// Emit the join at `vertex` between a segment arriving with direction `d1`
+/// and one leaving with direction `d2`.
+///
+/// The two segment quadrilaterals already overlap on the inner side of the
+/// turn; the join fills the gap they leave on the outer side: a triangle
+/// (bevel), the triangle extended to the miter point (miter, within the
+/// limit), or a circular wedge (round). At a 180-degree turn there is no
+/// outer side: miter and bevel leave the tip squared off, round caps it
+/// with a half disc.
+fn emit_join(
+    builder: &mut PathBuilder,
+    vertex: Point,
+    d1: Point,
+    d2: Point,
+    half_width: Scalar,
+    params: &StrokeParams,
+    scratch: &mut Vec<Point>,
+) {
+    let cross = d1.cross(&d2);
+    let dot = d1.dot(&d2);
+    if !cross.is_finite() || !dot.is_finite() {
+        return;
+    }
+    if cross == 0.0 && dot >= 0.0 {
+        // Straight on: the quadrilaterals share their end edge.
+        return;
+    }
+    let (n1, n2) = (left_normal(d1), left_normal(d2));
+
+    if cross == 0.0 {
+        // Doubling straight back.
+        if params.join == StrokeJoin::Round {
+            scratch.clear();
+            // From the left offset, round the front, to the right offset.
+            push_arc(
+                scratch,
+                vertex,
+                half_width,
+                n1.y.atan2(n1.x),
+                -std::f32::consts::PI,
+            );
+            emit_polygon(builder, scratch);
+        }
+        return;
+    }
+
+    // Turning towards the left normal (cross > 0) leaves the gap on the
+    // right, and vice versa.
+    let side = if cross > 0.0 { -half_width } else { half_width };
+    let from = offset_point(vertex, n1, side);
+    let to = offset_point(vertex, n2, side);
+
+    match params.join {
+        StrokeJoin::Bevel => emit_polygon(builder, &[vertex, from, to]),
+        StrokeJoin::Miter => {
+            let avg = Point::new(n1.x + n2.x, n1.y + n2.y);
+            let avg_len = avg.length();
+            // `avg_len` is `2 * cos(turn / 2)`, so the miter length ratio is
+            // `2 / avg_len`; past the limit (or with no miter point at all,
+            // near a 180-degree turn) the join falls back to a bevel.
+            if avg_len > 0.001 && 2.0 / avg_len <= params.miter_limit {
+                let tip = offset_point(vertex, avg, side * 2.0 / (avg_len * avg_len));
+                emit_polygon(builder, &[vertex, from, tip, to]);
+            } else {
+                emit_polygon(builder, &[vertex, from, to]);
+            }
+        }
+        StrokeJoin::Round => {
+            let sign = side.signum();
+            let start = (n1.y * sign).atan2(n1.x * sign);
+            let end = (n2.y * sign).atan2(n2.x * sign);
+            let mut sweep = end - start;
+            if sweep > std::f32::consts::PI {
+                sweep -= std::f32::consts::TAU;
+            } else if sweep < -std::f32::consts::PI {
+                sweep += std::f32::consts::TAU;
+            }
+            scratch.clear();
+            scratch.push(vertex);
+            push_arc(scratch, vertex, half_width, start, sweep);
+            // Land exactly on the corners of the two quadrilaterals.
+            if let [_, first, .., last] = scratch.as_mut_slice() {
+                *first = from;
+                *last = to;
+            }
+            emit_polygon(builder, scratch);
+        }
+    }
+}
+
+/// Emit the cap at an end of an open contour: `end` is the end point and
+/// `outward` the unit direction pointing away from the contour there.
+fn emit_cap(
+    builder: &mut PathBuilder,
+    end: Point,
+    outward: Point,
+    half_width: Scalar,
+    cap: StrokeCap,
+    scratch: &mut Vec<Point>,
+) {
+    let n = left_normal(outward);
+    match cap {
+        StrokeCap::Butt => {}
+        StrokeCap::Square => {
+            let far = offset_point(end, outward, half_width);
+            emit_polygon(
+                builder,
+                &[
+                    offset_point(end, n, half_width),
+                    offset_point(far, n, half_width),
+                    offset_point(far, n, -half_width),
+                    offset_point(end, n, -half_width),
+                ],
+            );
+        }
+        StrokeCap::Round => {
+            scratch.clear();
+            // From the left offset, round the outward side, to the right.
+            push_arc(
+                scratch,
+                end,
+                half_width,
+                n.y.atan2(n.x),
+                -std::f32::consts::PI,
+            );
+            emit_polygon(builder, scratch);
+        }
+    }
+}
+
+/// Emit a cap-shaped dot for a zero-length contour (Round -> disc, Square ->
+/// square, Butt -> nothing), matching Skia's zero-length-segment handling.
+fn emit_cap_dot(
+    builder: &mut PathBuilder,
+    center: Point,
+    half_width: Scalar,
+    cap: StrokeCap,
+    scratch: &mut Vec<Point>,
+) {
+    match cap {
+        StrokeCap::Butt => {}
+        StrokeCap::Square => emit_polygon(
+            builder,
+            &[
+                Point::new(center.x - half_width, center.y - half_width),
+                Point::new(center.x + half_width, center.y - half_width),
+                Point::new(center.x + half_width, center.y + half_width),
+                Point::new(center.x - half_width, center.y + half_width),
+            ],
+        ),
+        StrokeCap::Round => {
+            scratch.clear();
+            push_arc(scratch, center, half_width, 0.0, std::f32::consts::PI);
+            scratch.pop();
+            push_arc(
+                scratch,
+                center,
+                half_width,
+                std::f32::consts::PI,
+                std::f32::consts::PI,
+            );
+            scratch.pop();
+            emit_polygon(builder, scratch);
+        }
+    }
+}
+
+/// Stroke one contour: a quadrilateral per segment, a join at every vertex
+/// between two segments (including the start vertex of a closed contour),
+/// and a cap at both ends of an open one.
 fn stroke_contour(
     builder: &mut PathBuilder,
-    points: &[Point],
-    is_closed: bool,
+    contour: &Contour,
     half_width: Scalar,
     params: &StrokeParams,
 ) {
+    if !contour.has_segment {
+        // A lone `move_to` draws nothing.
+        return;
+    }
+
     // Drop consecutive duplicate points so segments are well-defined.
-    let mut pts: Vec<Point> = Vec::with_capacity(points.len());
-    for &p in points {
+    let mut pts: Vec<Point> = Vec::with_capacity(contour.points.len());
+    for &p in &contour.points {
         if pts.last().is_none_or(|q: &Point| *q != p) {
             pts.push(p);
         }
     }
     // For closed contours, a trailing point equal to the start is redundant.
-    if is_closed && pts.len() >= 2 && pts.first() == pts.last() {
+    if contour.closed && pts.len() >= 2 && pts.first() == pts.last() {
         pts.pop();
     }
 
-    if is_closed {
-        stroke_closed(builder, &pts, half_width, params);
-    } else {
-        stroke_open(builder, &pts, half_width, params);
-    }
-}
-
-/// Stroke a closed contour: strokes every segment including the closing edge,
-/// joins at every vertex (including the start/end vertex), and emits the outer
-/// ring forward and the inner ring reversed so winding cancels and the result
-/// renders as a frame. Mirrors `SkPathStroker::close` + `reversePathTo`.
-fn stroke_closed(
-    builder: &mut PathBuilder,
-    pts: &[Point],
-    half_width: Scalar,
-    params: &StrokeParams,
-) {
-    let n = pts.len();
-    if n < 2 {
-        // Zero-length closed contour: round/square caps still paint a dot,
-        // as for an open one.
-        if n == 1 {
-            emit_cap_dot(builder, pts[0], half_width, params.cap);
-        }
-        return;
-    }
-
-    // Segment normals, including the closing segment pts[n-1] -> pts[0].
-    let normals: Vec<Point> = (0..n)
-        .map(|i| seg_normal(pts[i], pts[(i + 1) % n]))
-        .collect();
-
-    let mut left: Vec<Point> = Vec::with_capacity(n);
-    let mut right: Vec<Point> = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let n1 = normals[(i + n - 1) % n]; // incoming segment normal
-        let n2 = normals[i]; // outgoing segment normal
-        add_join(&mut left, &mut right, pts[i], n1, n2, half_width, params);
-    }
-
-    // Outer ring forward, inner ring reversed => opposite winding => frame.
-    emit_ring(builder, &left, false);
-    emit_ring(builder, &right, true);
-}
-
-/// Stroke an open contour into a single filled outline with end caps.
-fn stroke_open(
-    builder: &mut PathBuilder,
-    pts: &[Point],
-    half_width: Scalar,
-    params: &StrokeParams,
-) {
+    let mut scratch: Vec<Point> = Vec::new();
     let n = pts.len();
     if n < 2 {
         // Zero-length contour: round/square caps still paint a dot.
-        if n == 1 {
-            emit_cap_dot(builder, pts[0], half_width, params.cap);
+        if let Some(&p) = pts.first() {
+            emit_cap_dot(builder, p, half_width, params.cap, &mut scratch);
         }
         return;
     }
 
-    let normals: Vec<Point> = (0..n - 1).map(|i| seg_normal(pts[i], pts[i + 1])).collect();
+    // Segment directions; a closed contour also has the closing segment
+    // pts[n-1] -> pts[0]. Segments too short to have a direction are
+    // skipped (their neighbours are joined across them).
+    let segment_count = if contour.closed { n } else { n - 1 };
+    let mut first_dir: Option<Point> = None;
+    let mut prev_dir: Option<Point> = None;
+    for i in 0..segment_count {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let Some(d) = seg_direction(a, b) else {
+            continue;
+        };
+        emit_segment(builder, a, b, d, half_width);
+        if let Some(prev) = prev_dir {
+            emit_join(builder, a, prev, d, half_width, params, &mut scratch);
+        } else {
+            first_dir = Some(d);
+        }
+        prev_dir = Some(d);
+    }
 
-    let mut left: Vec<Point> = Vec::with_capacity(n);
-    let mut right: Vec<Point> = Vec::with_capacity(n);
+    let (Some(first), Some(last)) = (first_dir, prev_dir) else {
+        // Every segment was degenerate: treat as a zero-length contour.
+        emit_cap_dot(builder, pts[0], half_width, params.cap, &mut scratch);
+        return;
+    };
 
-    // First point.
-    let first_normal = normals[0];
-    left.push(Point::new(
-        first_normal.x.mul_add(half_width, pts[0].x),
-        first_normal.y.mul_add(half_width, pts[0].y),
-    ));
-    right.push(Point::new(
-        first_normal.x.mul_add(-half_width, pts[0].x),
-        first_normal.y.mul_add(-half_width, pts[0].y),
-    ));
-
-    for i in 1..n - 1 {
-        add_join(
-            &mut left,
-            &mut right,
-            pts[i],
-            normals[i - 1],
-            normals[i],
+    if contour.closed {
+        emit_join(
+            builder,
+            pts[0],
+            last,
+            first,
             half_width,
             params,
+            &mut scratch,
         );
-    }
-
-    // Last point.
-    let last_normal = normals[normals.len() - 1];
-    left.push(Point::new(
-        last_normal.x.mul_add(half_width, pts[n - 1].x),
-        last_normal.y.mul_add(half_width, pts[n - 1].y),
-    ));
-    right.push(Point::new(
-        last_normal.x.mul_add(-half_width, pts[n - 1].x),
-        last_normal.y.mul_add(-half_width, pts[n - 1].y),
-    ));
-
-    // One simple loop: start cap from the right side round the back to the
-    // left side, the left ring forward, the end cap from the left side round
-    // the front to the right side, then the right ring back to the start.
-    builder.move_to(right[0].x, right[0].y);
-    add_cap(builder, pts[0], normals[0], half_width, params.cap, true);
-    for p in &left {
-        builder.line_to(p.x, p.y);
-    }
-    add_cap(
-        builder,
-        pts[n - 1],
-        last_normal,
-        half_width,
-        params.cap,
-        false,
-    );
-    for p in right.iter().rev() {
-        builder.line_to(p.x, p.y);
-    }
-    builder.close();
-}
-
-/// Emit a cap-shaped dot for a zero-length contour (Round -> disc, Square ->
-/// square, Butt -> nothing), matching Skia's zero-length-segment handling.
-fn emit_cap_dot(builder: &mut PathBuilder, center: Point, half_width: Scalar, cap: StrokeCap) {
-    match cap {
-        StrokeCap::Butt => {}
-        StrokeCap::Square => {
-            builder.move_to(center.x - half_width, center.y - half_width);
-            builder.line_to(center.x + half_width, center.y - half_width);
-            builder.line_to(center.x + half_width, center.y + half_width);
-            builder.line_to(center.x - half_width, center.y + half_width);
-            builder.close();
-        }
-        StrokeCap::Round => {
-            let steps: i32 = 16;
-            builder.move_to(center.x + half_width, center.y);
-            for i in 1..steps {
-                let a = (scalar_from_i32(i) / scalar_from_i32(steps)) * std::f32::consts::TAU;
-                builder.line_to(
-                    a.cos().mul_add(half_width, center.x),
-                    a.sin().mul_add(half_width, center.y),
-                );
-            }
-            builder.close();
-        }
-    }
-}
-
-/// Emit the cap at one end of an open contour.
-///
-/// `normal` is the left-hand unit normal of the end's segment. The points run
-/// from the side the outline arrives on to the side it leaves from: right to
-/// left around the back for the start cap, left to right around the front for
-/// the end cap. The caller supplies the two offset corners themselves.
-fn add_cap(
-    builder: &mut PathBuilder,
-    center: Point,
-    normal: Point,
-    half_width: Scalar,
-    cap: StrokeCap,
-    is_start: bool,
-) {
-    // Side the outline arrives on: the right ring (-normal) at the start,
-    // the left ring (+normal) at the end.
-    let from = if is_start {
-        Point::new(-normal.x, -normal.y)
     } else {
-        normal
-    };
-    match cap {
-        StrokeCap::Butt => {
-            // No extension
-        }
-        StrokeCap::Square => {
-            // Extend by half_width away from the segment: backwards at the
-            // start, forwards at the end.
-            let dir = if is_start {
-                Point::new(-normal.y, normal.x)
-            } else {
-                Point::new(normal.y, -normal.x)
-            };
-            let ext = Point::new(dir.x * half_width, dir.y * half_width);
-            builder.line_to(
-                from.x.mul_add(half_width, center.x) + ext.x,
-                from.y.mul_add(half_width, center.y) + ext.y,
-            );
-            builder.line_to(
-                from.x.mul_add(-half_width, center.x) + ext.x,
-                from.y.mul_add(-half_width, center.y) + ext.y,
-            );
-        }
-        StrokeCap::Round => {
-            // Approximate the semicircle with line segments. Sweeping the
-            // arrival normal by -pi passes through the outward direction at
-            // both ends (backwards at the start, forwards at the end).
-            let steps: i32 = 8;
-            let start_angle = from.y.atan2(from.x);
-
-            for i in 0..=steps {
-                let t = scalar_from_i32(i) / scalar_from_i32(steps);
-                let angle = t.mul_add(-std::f32::consts::PI, start_angle);
-                let x = angle.cos().mul_add(half_width, center.x);
-                let y = angle.sin().mul_add(half_width, center.y);
-                builder.line_to(x, y);
-            }
-        }
+        emit_cap(
+            builder,
+            pts[0],
+            Point::new(-first.x, -first.y),
+            half_width,
+            params.cap,
+            &mut scratch,
+        );
+        emit_cap(
+            builder,
+            pts[n - 1],
+            last,
+            half_width,
+            params.cap,
+            &mut scratch,
+        );
     }
 }
 
@@ -706,8 +738,10 @@ mod tests {
 
     #[test]
     fn test_stroke_zero_length_contour_cap_matrix() {
-        // A lone move, a zero-length line, and a closed point all stroke as a
-        // dot shaped by the cap (nothing for butt), whatever the join.
+        // A zero-length line and a closed point both stroke as a dot shaped
+        // by the cap (nothing for butt), whatever the join. A lone move
+        // strokes to nothing (`SkStroke::strokePath` only caps a contour
+        // that has a segment or a close).
         let lone_move = {
             let mut b = PathBuilder::new();
             b.move_to(5.0, 5.0);
@@ -726,11 +760,25 @@ mod tests {
             b.build()
         };
 
-        for (name, path) in [
-            ("move", &lone_move),
-            ("line", &zero_line),
-            ("closed", &closed_point),
-        ] {
+        for cap in CAPS {
+            for join in JOINS {
+                assert!(
+                    stroke10(&lone_move, cap, join).is_empty(),
+                    "lone move {cap:?}/{join:?}"
+                );
+            }
+        }
+        // A trailing lone move after a real contour adds nothing either.
+        let trailing = {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 0.0).line_to(20.0, 0.0).move_to(60.0, 60.0);
+            b.build()
+        };
+        let stroked = stroke10(&trailing, StrokeCap::Round, StrokeJoin::Round);
+        assert!(stroked.contains(Point::new(10.0, 0.0)));
+        assert!(!stroked.contains(Point::new(60.0, 60.0)));
+
+        for (name, path) in [("line", &zero_line), ("closed", &closed_point)] {
             for cap in CAPS {
                 for join in JOINS {
                     let stroked = stroke10(path, cap, join);
@@ -1033,5 +1081,102 @@ mod tests {
             count > 10,
             "Round join should generate arc segments, got {count} verbs"
         );
+    }
+
+    /// Distance from `p` to the segment `a -> b`.
+    fn distance_to_segment(p: Point, a: Point, b: Point) -> Scalar {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len_sq = dx.mul_add(dx, dy * dy);
+        let t = if len_sq > 0.0 {
+            ((p.x - a.x).mul_add(dx, (p.y - a.y) * dy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p.distance(&Point::new(t.mul_add(dx, a.x), t.mul_add(dy, a.y)))
+    }
+
+    #[test]
+    fn test_stroke_wider_than_the_shape_is_solid() {
+        // Half-width 10 around a 4x4 rect, a 10x10 rect (half-width 6) and a
+        // radius-5 circle: the middle is covered, not a hole.
+        for join in JOINS {
+            let mut b = PathBuilder::new();
+            b.add_rect(&skia_rs_core::Rect::new(48.0, 48.0, 52.0, 52.0));
+            let stroked =
+                stroke_to_fill(&b.build(), &StrokeParams::new(20.0).with_join(join)).unwrap();
+            for probe in [(50.0, 50.0), (44.0, 50.0), (40.0, 50.0), (50.0, 59.0)] {
+                assert!(
+                    stroked.contains(Point::new(probe.0, probe.1)),
+                    "rect {join:?} at {probe:?}"
+                );
+            }
+            assert!(!stroked.contains(Point::new(30.0, 50.0)), "{join:?}");
+
+            let mut b = PathBuilder::new();
+            b.add_rect(&skia_rs_core::Rect::new(45.0, 45.0, 55.0, 55.0));
+            let stroked =
+                stroke_to_fill(&b.build(), &StrokeParams::new(12.0).with_join(join)).unwrap();
+            assert!(stroked.contains(Point::new(50.0, 50.0)), "{join:?}");
+
+            let mut b = PathBuilder::new();
+            b.add_circle(50.0, 50.0, 5.0);
+            let stroked =
+                stroke_to_fill(&b.build(), &StrokeParams::new(20.0).with_join(join)).unwrap();
+            for probe in [(50.0, 50.0), (42.0, 50.0), (38.0, 50.0), (50.0, 63.0)] {
+                assert!(
+                    stroked.contains(Point::new(probe.0, probe.1)),
+                    "circle {join:?} at {probe:?}"
+                );
+            }
+            assert!(!stroked.contains(Point::new(50.0, 67.0)), "{join:?}");
+        }
+    }
+
+    /// With round joins and caps the stroke is exactly the set of points
+    /// within half the width of the path, for open, closed, concave and
+    /// self-crossing polylines at widths from thin to several times the
+    /// shape.
+    #[test]
+    fn test_round_stroke_is_the_distance_set() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |bound: u16| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            Scalar::from(u16::try_from(state % u64::from(bound)).unwrap())
+        };
+        for round in 0..120 {
+            let closed = round % 2 == 0;
+            let count = 2 + usize::from(u8::try_from(round % 6).unwrap());
+            let pts: Vec<Point> = (0..count)
+                .map(|_| Point::new(20.0 + next(40), 20.0 + next(40)))
+                .collect();
+            let half_width = [0.6, 2.0, 7.0, 25.0, 60.0][round % 5];
+
+            let mut b = PathBuilder::new();
+            b.add_polygon(&pts, closed);
+            let params = StrokeParams::new(half_width * 2.0)
+                .with_cap(StrokeCap::Round)
+                .with_join(StrokeJoin::Round);
+            let stroked = stroke_to_fill(&b.build(), &params).unwrap();
+
+            let segments = if closed { count } else { count - 1 };
+            for y in (-50..130).step_by(3) {
+                for x in (-50..130).step_by(3) {
+                    let p = Point::new(
+                        Scalar::from(i16::try_from(x).unwrap()) + 0.37,
+                        Scalar::from(i16::try_from(y).unwrap()) + 0.41,
+                    );
+                    let distance = (0..segments)
+                        .map(|i| distance_to_segment(p, pts[i], pts[(i + 1) % count]))
+                        .fold(Scalar::INFINITY, Scalar::min);
+                    if distance < half_width - 0.25 {
+                        assert!(stroked.contains(p), "round {round}: {p:?} must be inside");
+                    } else if distance > half_width + 0.25 {
+                        assert!(!stroked.contains(p), "round {round}: {p:?} must be outside");
+                    }
+                }
+            }
+        }
     }
 }

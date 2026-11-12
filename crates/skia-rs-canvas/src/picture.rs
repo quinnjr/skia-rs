@@ -9,9 +9,21 @@ use skia_rs_paint::{BlendMode, Paint};
 use skia_rs_path::Path;
 use std::sync::Arc;
 
+/// How deeply pictures may be nested during playback.
+///
+/// A picture can draw other pictures ([`DrawCommand::DrawPicture`]), and
+/// each level of nesting is played back recursively. A picture nested more
+/// deeply than this below the one being played (through
+/// [`Picture::playback`] or [`Canvas::draw_picture`]) is skipped, so that a
+/// long chain of pictures cannot overflow the stack.
+pub const MAX_PICTURE_NESTING_DEPTH: usize = 64;
+
 /// A recorded picture that can be played back to a canvas.
 ///
 /// Corresponds to Skia's `SkPicture`.
+///
+/// Dropping a picture does not recurse through the pictures it draws, so a
+/// chain of nested pictures of any depth can be dropped.
 #[derive(Debug, Clone)]
 pub struct Picture {
     /// The recorded drawing commands.
@@ -57,7 +69,18 @@ impl Picture {
     /// are exactly what they were once it returns. A recorded `Restore` with
     /// no matching recorded save is ignored rather than popping state (or
     /// compositing a layer) that belongs to the caller.
+    ///
+    /// Pictures nested more than [`MAX_PICTURE_NESTING_DEPTH`] levels deep
+    /// are not played.
     pub fn playback(&self, canvas: &mut Canvas) {
+        if !canvas.enter_picture() {
+            return;
+        }
+        self.playback_commands(canvas);
+        canvas.leave_picture();
+    }
+
+    fn playback_commands(&self, canvas: &mut Canvas) {
         let initial = *canvas.total_matrix();
         let restore_count = canvas.save();
         let floor = canvas.save_count();
@@ -77,6 +100,45 @@ impl Picture {
     #[must_use]
     pub const fn approximate_op_count(&self) -> usize {
         self.commands.len()
+    }
+}
+
+/// Move the nested pictures out of `commands` onto `pending`.
+fn take_nested_pictures(commands: &mut [DrawCommand], pending: &mut Vec<PictureRef>) {
+    for command in commands {
+        if matches!(command, DrawCommand::DrawPicture { .. })
+            && let DrawCommand::DrawPicture { picture, .. } =
+                std::mem::replace(command, DrawCommand::Save)
+        {
+            pending.push(picture);
+        }
+    }
+}
+
+impl Drop for Picture {
+    /// Release nested pictures iteratively.
+    ///
+    /// The derived drop would recurse once per nesting level (picture ->
+    /// command -> `Arc<Picture>` -> picture ...) and overflow the stack on a
+    /// deep chain. Instead the nested pictures this one holds the last
+    /// reference to are unlinked and emptied one by one from a work list.
+    fn drop(&mut self) {
+        if !self
+            .commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::DrawPicture { .. }))
+        {
+            return;
+        }
+        let mut pending: Vec<PictureRef> = Vec::new();
+        take_nested_pictures(&mut self.commands, &mut pending);
+        while let Some(picture) = pending.pop() {
+            // `None`: someone else still holds it, and will release it.
+            if let Some(mut inner) = Arc::into_inner(picture) {
+                take_nested_pictures(&mut inner.commands, &mut pending);
+                // `inner` drops here with no nested pictures left.
+            }
+        }
     }
 }
 
@@ -1259,5 +1321,116 @@ mod tests {
             recorder.finish_recording().unwrap().approximate_op_count(),
             1
         );
+    }
+
+    /// A chain of `depth` pictures, each drawing the next; the innermost
+    /// one clears to red.
+    fn nested_chain(depth: usize) -> PictureRef {
+        let cull = Rect::new(0.0, 0.0, 8.0, 8.0);
+        let mut picture = Arc::new(Picture::from_parts(
+            vec![DrawCommand::Clear {
+                color: Color::from_argb(255, 255, 0, 0),
+            }],
+            cull,
+        ));
+        for _ in 0..depth {
+            picture = Arc::new(Picture::from_parts(
+                vec![DrawCommand::DrawPicture {
+                    picture,
+                    matrix: None,
+                    paint: None,
+                }],
+                cull,
+            ));
+        }
+        picture
+    }
+
+    /// Run `f` on a thread with a small stack.
+    fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_deeply_nested_pictures_play_and_drop_without_overflowing() {
+        on_small_stack(|| {
+            let chain = nested_chain(100_000);
+            let mut buffer = PixelBuffer::new(8, 8);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                chain.playback(&mut canvas);
+                canvas.draw_picture(&chain, None, None);
+                assert_eq!(canvas.save_count(), 1);
+            }
+            // Nested far beyond the limit: the innermost clear never ran.
+            assert_eq!(buffer.get_pixel(4, 4).unwrap().alpha(), 0);
+
+            // Recording such a chain flattens what is within the limit.
+            let mut commands = Vec::new();
+            {
+                let mut canvas = Canvas::new_recording(&mut commands, 8, 8);
+                canvas.draw_picture(&chain, None, None);
+            }
+            drop(commands);
+
+            // A second reference keeps the chain alive; dropping both ends
+            // releases all 100 000 links iteratively.
+            let other = Arc::clone(&chain);
+            drop(chain);
+            drop(other);
+        });
+    }
+
+    #[test]
+    fn test_nesting_up_to_the_limit_is_played() {
+        on_small_stack(|| {
+            for (depth, drawn) in [
+                (0, true),
+                (MAX_PICTURE_NESTING_DEPTH, true),
+                (MAX_PICTURE_NESTING_DEPTH + 1, false),
+            ] {
+                let chain = nested_chain(depth);
+                let mut buffer = PixelBuffer::new(8, 8);
+                {
+                    let mut canvas = Canvas::new_raster(&mut buffer);
+                    chain.playback(&mut canvas);
+                }
+                assert_eq!(
+                    buffer.get_pixel(4, 4).unwrap().alpha() == 255,
+                    drawn,
+                    "depth {depth}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_dropping_a_shared_nested_picture_keeps_the_other_owner_intact() {
+        let inner = nested_chain(3);
+        let outer = Arc::new(Picture::from_parts(
+            vec![
+                DrawCommand::DrawPicture {
+                    picture: Arc::clone(&inner),
+                    matrix: None,
+                    paint: None,
+                },
+                DrawCommand::Save,
+            ],
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+        ));
+        drop(outer);
+        // `inner` is still whole and still draws.
+        assert_eq!(Arc::strong_count(&inner), 1);
+        let mut buffer = PixelBuffer::new(8, 8);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            inner.playback(&mut canvas);
+        }
+        assert_eq!(buffer.get_pixel(4, 4).unwrap().alpha(), 255);
     }
 }

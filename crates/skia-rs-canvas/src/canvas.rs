@@ -135,6 +135,10 @@ pub struct Canvas<'a> {
     /// [`Canvas::restore`], at which point it is composited back onto the
     /// enclosing target.
     layer_stack: Vec<Layer>,
+    /// How many pictures are currently being played back into this canvas,
+    /// one inside the other (see
+    /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)).
+    picture_depth: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -163,6 +167,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
         }
     }
 
@@ -182,6 +187,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
         }
     }
 
@@ -199,6 +205,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
         }
     }
 
@@ -214,6 +221,21 @@ impl<'a> Canvas<'a> {
     #[must_use]
     pub const fn height(&self) -> i32 {
         self.height
+    }
+
+    /// Note that a picture starts playing into this canvas. Returns `false`
+    /// (and counts nothing) when it is nested too deeply to be played.
+    pub(crate) const fn enter_picture(&mut self) -> bool {
+        if self.picture_depth > crate::picture::MAX_PICTURE_NESTING_DEPTH {
+            return false;
+        }
+        self.picture_depth += 1;
+        true
+    }
+
+    /// Note that the picture last entered has finished playing.
+    pub(crate) const fn leave_picture(&mut self) {
+        self.picture_depth = self.picture_depth.saturating_sub(1);
     }
 
     /// Get the current save count.
@@ -441,12 +463,10 @@ impl<'a> Canvas<'a> {
             let dy = offset_y + y;
             for x in 0..src_w {
                 let dx = offset_x + x;
-                let src_offset = usize::try_from(y).unwrap_or(0) * src_buf.stride
-                    + usize::try_from(x).unwrap_or(0) * 4;
-                let sr = src_buf.pixels[src_offset];
-                let sg = src_buf.pixels[src_offset + 1];
-                let sb = src_buf.pixels[src_offset + 2];
-                let sa_raw = src_buf.pixels[src_offset + 3];
+                let Some(layer_px) = src_buf.get_pixel(x, y) else {
+                    continue;
+                };
+                let sa_raw = layer_px.alpha();
                 if sa_raw == 0
                     && matches!(
                         blend_mode,
@@ -466,7 +486,7 @@ impl<'a> Canvas<'a> {
                 }
 
                 // Layer pixels are PREMULTIPLIED.
-                let mut src = Color::from_argb(sa_raw, sr, sg, sb);
+                let mut src = layer_px;
 
                 // Color filters operate on unpremultiplied color.
                 if let Some(cf) = &color_filter {
@@ -964,12 +984,20 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a picture.
+    ///
+    /// A picture nested more than
+    /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)
+    /// levels below the one being played is skipped.
     pub fn draw_picture(
         &mut self,
         picture: &crate::Picture,
         matrix: Option<&Matrix>,
         paint: Option<&Paint>,
     ) {
+        // Too deep: skip it without touching the save stack or a layer.
+        if self.picture_depth > crate::picture::MAX_PICTURE_NESTING_DEPTH {
+            return;
+        }
         // SkCanvas::onDrawPicture: a non-null paint wraps the playback in an
         // implicit saveLayer(bounds=cullRect, paint); otherwise a plain save.
         let restore_count = if let Some(p) = paint {
@@ -2217,8 +2245,10 @@ impl Canvas<'_> {
         // Signed doubled area; its sign orients the edge functions so that
         // "inside" is always positive.
         let area = edge_function(p0, p1, p2);
-        if area.abs() < 1e-7 {
-            return; // degenerate triangle
+        // Degenerate triangle, or one whose area overflowed to NaN (written
+        // so that NaN is rejected too).
+        if area.is_nan() || area.abs() < 1e-7 {
+            return;
         }
         let sign = if area < 0.0 { -1.0 } else { 1.0 };
         let area = area * sign;
@@ -2253,7 +2283,9 @@ impl Canvas<'_> {
                 let mut inside = true;
                 for (w, &(a, b, owns)) in weights.iter_mut().zip(&edges) {
                     let e = edge_function(a, b, center) * sign;
-                    if e < 0.0 || (e == 0.0 && !owns) {
+                    // Inside only when positive (or on an owned edge): a NaN
+                    // edge function (huge coordinates) is outside.
+                    if !(e > 0.0 || (e == 0.0 && owns)) {
                         inside = false;
                         break;
                     }
@@ -5251,5 +5283,77 @@ mod tests {
             elapsed < std::time::Duration::from_secs(3),
             "drawing took {elapsed:?}"
         );
+    }
+
+    /// Two non-anti-aliased clips to 45-degree hatches (about 100 000 spans
+    /// each) and a difference clip combine in time linear in the spans: the
+    /// pairwise region ops this replaces took 6 s and 2 s here.
+    #[test]
+    fn test_complex_region_clips_are_fast() {
+        let hatch = |slant: Scalar| {
+            let mut b = skia_rs_path::PathBuilder::new();
+            for i in 0..100u8 {
+                let x = Scalar::from(i) * 10.0;
+                b.move_to(x, 0.0)
+                    .line_to(x + 3.0, 0.0)
+                    .line_to(x + 3.0 + slant, 1000.0)
+                    .line_to(x + slant, 1000.0)
+                    .close();
+            }
+            b.build()
+        };
+        let (forward, backward) = (hatch(1000.0), hatch(-1000.0));
+        let mut buffer = PixelBuffer::new(1000, 1000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+
+        let start = std::time::Instant::now();
+        canvas.clip_path(&forward, ClipOp::Intersect, false);
+        canvas.clip_path(&backward, ClipOp::Intersect, false);
+        canvas.save();
+        canvas.clip_path(&backward, ClipOp::Difference, false);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "clips took {elapsed:?}"
+        );
+        // Everything was subtracted again...
+        assert!(canvas.clip_bounds().is_empty());
+        canvas.restore();
+        // ...and the intersection of the hatches is back: where the stripes
+        // starting at x = 0 and x = 990 cross (row 495).
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 0, 255));
+        canvas.draw_paint(&paint);
+        drop(canvas);
+        assert_eq!(buffer.get_pixel(496, 495).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(500, 495).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(496, 400).unwrap().alpha(), 0);
+    }
+
+    /// A triangle whose edge functions overflow to NaN draws nothing rather
+    /// than flooding the clip.
+    #[test]
+    fn test_triangle_with_overflowing_edge_function_is_not_flooded() {
+        let mut buffer = PixelBuffer::new(20, 20);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 0, 255, 0));
+            canvas.draw_vertices(
+                VertexMode::Triangles,
+                &[
+                    Point::new(-3e38, -3e38),
+                    Point::new(3e38, 3e38),
+                    Point::new(3e38, -3e38),
+                ],
+                None,
+                &paint,
+            );
+        }
+        // The edge vectors overflow to infinity and the edge functions to
+        // `inf - inf`: the triangle cannot be resolved and is skipped.
+        // (5, 15) lies outside it in any case (below its diagonal edge).
+        assert_eq!(buffer.get_pixel(5, 15).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(15, 5).unwrap().alpha(), 0);
     }
 }

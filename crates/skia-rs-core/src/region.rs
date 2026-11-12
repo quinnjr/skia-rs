@@ -380,19 +380,7 @@ impl Region {
             return false;
         }
 
-        let mut result_rects = Vec::new();
-        for r1 in &self.rects {
-            for r2 in &other.rects {
-                if let Some(intersection) = r1.intersect(r2) {
-                    result_rects.push(intersection);
-                }
-            }
-        }
-
-        // Canonicalize to strict scanline form so PartialEq, is_rect(),
-        // rect_count() and iteration order match SkRegion semantics.
-        self.set_canonical(canonicalize_rects(&result_rects));
-        !self.is_empty()
+        self.sweep(other, |a, b| a && b)
     }
 
     /// Union this region with another.
@@ -404,28 +392,19 @@ impl Region {
             return self.set_region(other);
         }
 
-        // Combine all rects, then canonicalize to scanline form so overlapping
-        // and adjacent rects are merged.  Without this the rect list grows
-        // without bound on repeated unions, making all O(n) region ops slow.
-        let mut all_rects = std::mem::take(&mut self.rects);
-        all_rects.extend(other.rects.iter().copied());
-
-        self.set_canonical(canonicalize_rects(&all_rects));
-        !self.is_empty()
+        self.sweep(other, |a, b| a || b)
     }
 
     /// XOR this region with another.
     fn xor(&mut self, other: &Self) -> bool {
-        // XOR = (A - B) + (B - A)
-        let mut a_minus_b = self.clone();
-        a_minus_b.difference(other);
+        if other.is_empty() {
+            return !self.is_empty();
+        }
+        if self.is_empty() {
+            return self.set_region(other);
+        }
 
-        let mut b_minus_a = other.clone();
-        b_minus_a.difference(self);
-
-        a_minus_b.union(&b_minus_a);
-        *self = a_minus_b;
-        !self.is_empty()
+        self.sweep(other, |a, b| a != b)
     }
 
     /// Subtract another region from this one.
@@ -439,24 +418,211 @@ impl Region {
             return !self.is_empty();
         }
 
-        // For each rectangle in self, subtract all rectangles from other
-        let mut result_rects = Vec::new();
-        for rect in &self.rects {
-            let mut fragments = vec![*rect];
-            for other_rect in &other.rects {
-                let mut new_fragments = Vec::new();
-                for frag in fragments {
-                    new_fragments.extend(subtract_rect(&frag, other_rect));
-                }
-                fragments = new_fragments;
+        self.sweep(other, |a, b| a && !b)
+    }
+
+    /// Replace this region with `keep(in self, in other)` evaluated over the
+    /// plane, by a band-wise sweep of the two canonical scanline lists.
+    ///
+    /// Both regions are walked top to bottom once; within each horizontal
+    /// slab on which neither changes, their x-intervals are merged in one
+    /// left-to-right pass. The cost is linear in the number of rectangles of
+    /// the operands plus the result (like `SkRegion::Oper`), never their
+    /// product. `keep(false, false)` must be `false`.
+    ///
+    /// Returns whether the result is non-empty.
+    fn sweep(&mut self, other: &Self, keep: fn(bool, bool) -> bool) -> bool {
+        let mut writer = BandWriter::with_capacity(self.rects.len() + other.rects.len());
+        let mut merged: Vec<(i32, i32)> = Vec::new();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        // Sweep position: everything above it has been emitted.
+        let mut y = i64::MIN;
+
+        loop {
+            let band_a = self.band_from(ia);
+            let band_b = other.band_from(ib);
+            // Where each remaining band starts from the sweep position on.
+            let start_of =
+                |band: Option<&[IRect]>| band.map(|rects| i64::from(rects[0].top).max(y));
+            let top = match (start_of(band_a), start_of(band_b)) {
+                (None, None) => break,
+                (Some(t), None) | (None, Some(t)) => t,
+                (Some(ta), Some(tb)) => ta.min(tb),
+            };
+            // A band takes part in this slab if it has started by `top`.
+            let (act_a, act_b) = (band_started(band_a, top), band_started(band_b, top));
+            // The slab ends where an active band ends or a waiting one starts.
+            let edge_of = |band: Option<&[IRect]>, is_active: bool| {
+                band.map_or(i64::MAX, |rects| {
+                    i64::from(if is_active {
+                        rects[0].bottom
+                    } else {
+                        rects[0].top
+                    })
+                })
+            };
+            let bottom = edge_of(band_a, act_a.is_some()).min(edge_of(band_b, act_b.is_some()));
+
+            merged.clear();
+            merge_intervals(
+                act_a.unwrap_or(&[]),
+                act_b.unwrap_or(&[]),
+                keep,
+                &mut merged,
+            );
+            if !merged.is_empty()
+                && let (Ok(top), Ok(bottom)) = (i32::try_from(top), i32::try_from(bottom))
+            {
+                writer.push_band(top, bottom, &merged);
             }
-            result_rects.extend(fragments);
+
+            y = bottom;
+            if let Some(rects) = band_a
+                && i64::from(rects[0].bottom) <= y
+            {
+                ia += rects.len();
+            }
+            if let Some(rects) = band_b
+                && i64::from(rects[0].bottom) <= y
+            {
+                ib += rects.len();
+            }
         }
 
-        // Canonicalize to strict scanline form so PartialEq, is_rect(),
-        // rect_count() and iteration order match SkRegion semantics.
-        self.set_canonical(canonicalize_rects(&result_rects));
+        self.set_canonical(writer.finish());
         !self.is_empty()
+    }
+}
+
+/// `band` if its top is at or above `top` (it has started), else `None`.
+fn band_started(band: Option<&[IRect]>, top: i64) -> Option<&[IRect]> {
+    band.filter(|rects| i64::from(rects[0].top) <= top)
+}
+
+/// Merge the x-intervals of two bands (each sorted and disjoint) into the
+/// maximal runs on which `keep(in a, in b)` holds, appended to `out` (runs
+/// wider than `i32::MAX` are cut by [`push_split_run`]).
+fn merge_intervals(
+    a: &[IRect],
+    b: &[IRect],
+    keep: fn(bool, bool) -> bool,
+    out: &mut Vec<(i32, i32)>,
+) {
+    let (mut ia, mut ib) = (0usize, 0usize);
+    // Everything left of `x` has been classified.
+    let mut x = i64::MIN;
+    let mut run: Option<(i32, i32)> = None;
+
+    loop {
+        let (ra, rb) = (a.get(ia), b.get(ib));
+        if ra.is_none() && rb.is_none() {
+            break;
+        }
+        let in_a = ra.is_some_and(|r| i64::from(r.left) <= x);
+        let in_b = rb.is_some_and(|r| i64::from(r.left) <= x);
+        // The next x at which membership of either operand changes.
+        let edge_of = |rect: Option<&IRect>, inside: bool| {
+            rect.map_or(i64::MAX, |r| {
+                i64::from(if inside { r.right } else { r.left })
+            })
+        };
+        let end = edge_of(ra, in_a).min(edge_of(rb, in_b));
+
+        if keep(in_a, in_b)
+            && end > x
+            && let (Ok(left), Ok(right)) = (i32::try_from(x), i32::try_from(end))
+        {
+            run = match run {
+                Some((start, stop)) if stop == left => Some((start, right)),
+                Some(done) => {
+                    push_split_run(out, done);
+                    Some((left, right))
+                }
+                None => Some((left, right)),
+            };
+        }
+
+        x = end;
+        if ra.is_some_and(|r| i64::from(r.right) <= x) {
+            ia += 1;
+        }
+        if rb.is_some_and(|r| i64::from(r.right) <= x) {
+            ib += 1;
+        }
+    }
+
+    if let Some(done) = run {
+        push_split_run(out, done);
+    }
+}
+
+/// Collects scanline bands, given top to bottom, into canonical rectangles:
+/// a band whose x-intervals equal those of the band directly above it
+/// extends that band instead of starting a new one (never beyond a height
+/// of `i32::MAX`; see [`canonicalize_rects`]).
+struct BandWriter {
+    rects: Vec<IRect>,
+    /// The band still open for extension.
+    pending: Option<Band>,
+}
+
+impl BandWriter {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            rects: Vec::with_capacity(capacity),
+            pending: None,
+        }
+    }
+
+    fn flush(rects: &mut Vec<IRect>, (top, bottom, intervals): &Band) {
+        for &(l, r) in intervals {
+            rects.push(IRect::new(l, *top, r, *bottom));
+        }
+    }
+
+    /// Append the band `top..bottom` covering `intervals` (sorted, disjoint,
+    /// non-empty).
+    fn push_band(&mut self, band_top: i32, band_bottom: i32, intervals: &[(i32, i32)]) {
+        match self.pending.as_mut() {
+            Some((prev_top, prev_bottom, prev_intervals))
+                if *prev_bottom == band_top && prev_intervals.as_slice() == intervals =>
+            {
+                if !span_fits(*prev_top, band_bottom) {
+                    // The merged band would be taller than `i32::MAX`: cut it
+                    // at a fixed offset from its top (at or below `band_top`,
+                    // since the previous band fits), independent of where
+                    // the input bands happen to meet.
+                    let split = prev_top.saturating_add(i32::MAX);
+                    for &(l, r) in prev_intervals.iter() {
+                        self.rects.push(IRect::new(l, *prev_top, r, split));
+                    }
+                    *prev_top = split;
+                }
+                *prev_bottom = band_bottom;
+            }
+            Some(prev) => {
+                Self::flush(&mut self.rects, prev);
+                prev.0 = band_top;
+                prev.1 = band_bottom;
+                prev.2.clear();
+                prev.2.extend_from_slice(intervals);
+            }
+            None => {
+                self.pending = Some((band_top, band_bottom, intervals.to_vec()));
+            }
+        }
+    }
+
+    /// Close the open band (a vertical gap follows).
+    fn break_band(&mut self) {
+        if let Some(prev) = self.pending.take() {
+            Self::flush(&mut self.rects, &prev);
+        }
+    }
+
+    fn finish(mut self) -> Vec<IRect> {
+        self.break_band();
+        self.rects
     }
 }
 
@@ -506,53 +672,6 @@ fn push_split_run(out: &mut Vec<(i32, i32)>, (mut start, end): (i32, i32)) {
     out.push((start, end));
 }
 
-/// Subtract rect2 from rect1, returning the resulting fragments.
-fn subtract_rect(rect1: &IRect, rect2: &IRect) -> Vec<IRect> {
-    if rect1.intersect(rect2).is_none() {
-        return vec![*rect1];
-    }
-
-    let mut result = Vec::new();
-
-    // Top fragment
-    if rect1.top < rect2.top {
-        let top = IRect::new(rect1.left, rect1.top, rect1.right, rect2.top);
-        if !top.is_empty() {
-            result.push(top);
-        }
-    }
-
-    // Bottom fragment
-    if rect1.bottom > rect2.bottom {
-        let bottom = IRect::new(rect1.left, rect2.bottom, rect1.right, rect1.bottom);
-        if !bottom.is_empty() {
-            result.push(bottom);
-        }
-    }
-
-    // Left fragment (in the middle band)
-    let middle_top = rect1.top.max(rect2.top);
-    let middle_bottom = rect1.bottom.min(rect2.bottom);
-    if middle_top < middle_bottom {
-        if rect1.left < rect2.left {
-            let left = IRect::new(rect1.left, middle_top, rect2.left, middle_bottom);
-            if !left.is_empty() {
-                result.push(left);
-            }
-        }
-
-        // Right fragment (in the middle band)
-        if rect1.right > rect2.right {
-            let right = IRect::new(rect2.right, middle_top, rect1.right, middle_bottom);
-            if !right.is_empty() {
-                result.push(right);
-            }
-        }
-    }
-
-    result
-}
-
 /// A horizontal scanline band: `(top, bottom, x-intervals)`, where each
 /// x-interval is an inclusive-left/exclusive-right `(left, right)` pair.
 type Band = (i32, i32, Vec<(i32, i32)>);
@@ -597,8 +716,7 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
     y_edges.sort_unstable();
     y_edges.dedup();
 
-    let mut result: Vec<IRect> = Vec::with_capacity(pending.len());
-    let mut prev_band: Option<Band> = None;
+    let mut writer = BandWriter::with_capacity(pending.len());
 
     // Reusable buffers - allocate once, clear per-band.
     let mut active: Vec<IRect> = Vec::new();
@@ -625,11 +743,7 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
         intervals.extend(active.iter().map(|r| (r.left, r.right)));
 
         if intervals.is_empty() {
-            if let Some((top, bottom, ints)) = prev_band.take() {
-                for (l, r) in ints {
-                    result.push(IRect::new(l, top, r, bottom));
-                }
-            }
+            writer.break_band();
             continue;
         }
 
@@ -649,44 +763,11 @@ fn canonicalize_rects(input: &[IRect]) -> Vec<IRect> {
         }
         push_split_run(&mut merged, cur);
 
-        // Try to extend the previous band downward when x-intervals match.
-        match prev_band.take() {
-            Some((prev_top, prev_bottom, prev_intervals))
-                if prev_bottom == band_top && prev_intervals == merged =>
-            {
-                if span_fits(prev_top, band_bottom) {
-                    prev_band = Some((prev_top, band_bottom, prev_intervals));
-                } else {
-                    // The merged band would be taller than `i32::MAX`: cut it
-                    // at a fixed offset from its top (at or below `band_top`,
-                    // since the previous band fits), again independent of
-                    // where the input rects happen to meet.
-                    let split = prev_top.saturating_add(i32::MAX);
-                    for &(l, r) in &prev_intervals {
-                        result.push(IRect::new(l, prev_top, r, split));
-                    }
-                    prev_band = Some((split, band_bottom, prev_intervals));
-                }
-            }
-            Some((prev_top, prev_bottom, prev_intervals)) => {
-                for (l, r) in prev_intervals {
-                    result.push(IRect::new(l, prev_top, r, prev_bottom));
-                }
-                prev_band = Some((band_top, band_bottom, merged.clone()));
-            }
-            None => {
-                prev_band = Some((band_top, band_bottom, merged.clone()));
-            }
-        }
+        // Extends the previous band downward when the x-intervals match.
+        writer.push_band(band_top, band_bottom, &merged);
     }
 
-    if let Some((top, bottom, intervals)) = prev_band {
-        for (l, r) in intervals {
-            result.push(IRect::new(l, top, r, bottom));
-        }
-    }
-
-    result
+    writer.finish()
 }
 
 /// Iterator over the rectangles in a region.
@@ -1241,5 +1322,155 @@ mod tests {
         let mut region = Region::from_rect(IRect::new(0, 0, 10, 10));
         region.translate(i32::MAX, 0);
         assert!(region.is_empty());
+    }
+
+    /// Deterministic xorshift generator for the differential tests.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, bound: u32) -> i32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            i32::try_from(self.0 % u64::from(bound)).unwrap()
+        }
+    }
+
+    /// Every op, chained at random, agrees with a bitmap model: point
+    /// containment, the returned non-empty flag, the canonical form, and the
+    /// rect queries.
+    #[test]
+    fn test_ops_match_bitmap_model() {
+        const N: i32 = 40;
+        const OPS: [RegionOp; 6] = [
+            RegionOp::Difference,
+            RegionOp::Intersect,
+            RegionOp::Union,
+            RegionOp::Xor,
+            RegionOp::ReverseDifference,
+            RegionOp::Replace,
+        ];
+        let cell = |x: i32, y: i32| usize::try_from(y * N + x).unwrap();
+        let random_rect = |rng: &mut XorShift| {
+            let (l, t) = (rng.below(24), rng.below(24));
+            IRect::new(l, t, l + rng.below(10), t + rng.below(10))
+        };
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+
+        for chain in 0..3000 {
+            let mut region = Region::new();
+            let mut model = vec![false; cell(0, N)];
+            for _ in 0..=rng.below(6) {
+                let rects: Vec<IRect> = (0..=rng.below(3)).map(|_| random_rect(&mut rng)).collect();
+                let other = Region::from_rects(&rects);
+                let mut other_model = vec![false; model.len()];
+                for r in &rects {
+                    for y in r.top..r.bottom {
+                        for x in r.left..r.right {
+                            other_model[cell(x, y)] = true;
+                        }
+                    }
+                }
+                let op = OPS[usize::try_from(rng.below(6)).unwrap()];
+                let non_empty = region.op_region(&other, op);
+                for (m, &o) in model.iter_mut().zip(&other_model) {
+                    *m = match op {
+                        RegionOp::Difference => *m && !o,
+                        RegionOp::Intersect => *m && o,
+                        RegionOp::Union => *m || o,
+                        RegionOp::Xor => *m != o,
+                        RegionOp::ReverseDifference => o && !*m,
+                        RegionOp::Replace => o,
+                    };
+                }
+
+                assert_eq!(non_empty, model.contains(&true), "chain {chain} {op:?}");
+                let mut pixels = Vec::new();
+                for y in 0..N {
+                    for x in 0..N {
+                        assert_eq!(
+                            region.contains(x, y),
+                            model[cell(x, y)],
+                            "chain {chain} {op:?} at ({x}, {y})"
+                        );
+                        if model[cell(x, y)] {
+                            pixels.push(IRect::new(x, y, x + 1, y + 1));
+                        }
+                    }
+                }
+                assert_eq!(
+                    region,
+                    Region::from_rects(&pixels),
+                    "chain {chain} {op:?}: not canonical"
+                );
+
+                let query = random_rect(&mut rng);
+                let (mut all, mut any) = (!query.is_empty(), false);
+                for y in query.top..query.bottom {
+                    for x in query.left..query.right {
+                        let inside = model[cell(x, y)];
+                        all &= inside;
+                        any |= inside;
+                    }
+                }
+                assert_eq!(region.contains_rect(&query), all, "chain {chain}");
+                assert_eq!(region.intersects_rect(&query), any, "chain {chain}");
+            }
+        }
+    }
+
+    /// Two regions of 100,000 rects each (45-degree hatches, one span per
+    /// stripe per row) combine in time linear in their size. The pairwise
+    /// algorithm this replaces needed 10^10 rect tests here.
+    #[test]
+    fn test_ops_on_large_regions_are_linear() {
+        let hatch = |slant: i32| {
+            let mut rects = Vec::new();
+            for y in 0..1000 {
+                for stripe in 0..100 {
+                    let x = stripe * 10 + slant * y;
+                    rects.push(IRect::new(x, y, x + 3, y + 1));
+                }
+            }
+            Region::from_rects(&rects)
+        };
+        let (a, b) = (hatch(1), hatch(-1));
+        assert_eq!(a.rect_count(), 100_000);
+
+        let start = std::time::Instant::now();
+        for op in [
+            RegionOp::Intersect,
+            RegionOp::Difference,
+            RegionOp::Union,
+            RegionOp::Xor,
+            RegionOp::ReverseDifference,
+        ] {
+            let mut r = a.clone();
+            r.op_region(&b, op);
+            // Spot-check the result against the operands.
+            for (x, y) in [
+                (0, 0),
+                (3, 1),
+                (497, 500),
+                (500, 500),
+                (-200, 300),
+                (1500, 700),
+            ] {
+                let (in_a, in_b) = (a.contains(x, y), b.contains(x, y));
+                let expected = match op {
+                    RegionOp::Intersect => in_a && in_b,
+                    RegionOp::Difference => in_a && !in_b,
+                    RegionOp::Union => in_a || in_b,
+                    RegionOp::Xor => in_a != in_b,
+                    _ => in_b && !in_a,
+                };
+                assert_eq!(r.contains(x, y), expected, "{op:?} at ({x}, {y})");
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "region ops took {:?}",
+            start.elapsed()
+        );
     }
 }

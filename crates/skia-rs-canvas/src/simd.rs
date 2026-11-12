@@ -410,20 +410,24 @@ unsafe fn fill_span_blend_neon(dst: &mut [u8], src: Color) {
 // Batch pixel blending
 // ============================================================================
 
-/// Blend multiple source pixels onto destination pixels (SIMD-optimized).
+/// Blend a span of **premultiplied** source pixels onto premultiplied
+/// destination pixels with `SrcOver`.
 ///
-/// Both `src` and `dst` must have the same length (multiple of 4 bytes).
+/// Both slices hold RGBA bytes and should have the same length (a multiple
+/// of 4 bytes); extra bytes of the longer one are ignored. Each pixel uses
+/// the same formula as every other blitter of the raster pipeline,
+/// `out = src + SkMulDiv255Round(dst, 255 - srcA)` (`SkPMSrcOver`), so the
+/// result agrees bit-for-bit with [`fill_span_solid`] and the per-pixel
+/// blend.
 #[inline]
 pub fn blend_pixels_src_over(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     debug_assert_eq!(dst.len() % 4, 0);
 
-    // For now, use scalar implementation
-    // SIMD version would require more complex per-pixel alpha handling
     blend_pixels_src_over_scalar(dst, src);
 }
 
-/// Scalar fallback for pixel blending.
+/// Scalar premultiplied `SrcOver` of one span onto another.
 fn blend_pixels_src_over_scalar(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst
         .as_chunks_mut::<4>()
@@ -432,19 +436,15 @@ fn blend_pixels_src_over_scalar(dst: &mut [u8], src: &[u8]) {
         .zip(src.as_chunks::<4>().0)
     {
         let sa = u32::from(s[3]);
-        if sa == 0 {
-            continue; // Fully transparent source
-        }
         if sa == 255 {
             d.copy_from_slice(s); // Fully opaque source
             continue;
         }
 
         let inv_sa = 255 - sa;
-        d[0] = ((u32::from(s[0]) * 255 + u32::from(d[0]) * inv_sa) / 255).min(255) as u8;
-        d[1] = ((u32::from(s[1]) * 255 + u32::from(d[1]) * inv_sa) / 255).min(255) as u8;
-        d[2] = ((u32::from(s[2]) * 255 + u32::from(d[2]) * inv_sa) / 255).min(255) as u8;
-        d[3] = ((sa * 255 + u32::from(d[3]) * inv_sa) / 255).min(255) as u8;
+        for (out, &channel) in d.iter_mut().zip(s) {
+            *out = channel.saturating_add(mul_div_255_round(u32::from(*out), inv_sa));
+        }
     }
 }
 
@@ -739,6 +739,40 @@ mod tests {
             fill_span_blend_scalar(&mut expected[span.clone()], src);
 
             assert_eq!(buf, expected, "NEON vs scalar mismatch/OOB at len {}", len);
+        }
+    }
+
+    /// `blend_pixels_src_over` is the same premultiplied `SrcOver` as the
+    /// solid-span blitter and the per-pixel blend, for every alpha.
+    #[test]
+    fn test_blend_pixels_src_over_matches_the_other_blitters() {
+        for alpha in 0..=255u8 {
+            // A premultiplied source: channels never exceed alpha.
+            let src_px = [alpha, alpha / 2, alpha / 3, alpha];
+            let dst_px = [200u8, 90, 17, 230];
+            let src: Vec<u8> = src_px.repeat(9);
+            let mut blended: Vec<u8> = dst_px.repeat(9);
+            blend_pixels_src_over(&mut blended, &src);
+
+            let mut filled: Vec<u8> = dst_px.repeat(9);
+            let color = Color::from_argb(src_px[3], src_px[0], src_px[1], src_px[2]);
+            fill_span_solid(&mut filled, color);
+            assert_eq!(blended, filled, "alpha {alpha}");
+
+            let expected = src_over_premul(
+                color,
+                Color::from_argb(dst_px[3], dst_px[0], dst_px[1], dst_px[2]),
+            );
+            assert_eq!(
+                &blended[..4],
+                &[
+                    expected.red(),
+                    expected.green(),
+                    expected.blue(),
+                    expected.alpha()
+                ],
+                "alpha {alpha}"
+            );
         }
     }
 }

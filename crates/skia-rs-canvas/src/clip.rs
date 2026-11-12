@@ -19,6 +19,7 @@
 
 use skia_rs_core::{IRect, Point, Rect, Region, RegionOp};
 use skia_rs_path::Path;
+use std::sync::Arc;
 
 /// A coverage mask for anti-aliased clipping.
 ///
@@ -31,7 +32,11 @@ pub struct ClipMask {
     /// Height in pixels.
     height: i32,
     /// Coverage data (one byte per pixel).
-    coverage: Vec<u8>,
+    ///
+    /// Shared: cloning a mask (every [`ClipStack::save`] clones the current
+    /// clip) only bumps a reference count, and the bytes are copied the
+    /// first time one of the copies is modified.
+    coverage: Arc<Vec<u8>>,
     /// Bounds of the mask in device coordinates.
     bounds: IRect,
 }
@@ -60,13 +65,13 @@ impl ClipMask {
             || Self {
                 width: 0,
                 height: 0,
-                coverage: Vec::new(),
+                coverage: Arc::new(Vec::new()),
                 bounds: IRect::new(0, 0, 0, 0),
             },
             |coverage| Self {
                 width,
                 height,
-                coverage,
+                coverage: Arc::new(coverage),
                 bounds: IRect::new(0, 0, width, height),
             },
         )
@@ -144,7 +149,11 @@ impl ClipMask {
     pub fn from_path_aa(path: &Path, device_bounds: &IRect) -> Self {
         let mut mask = Self::zeroed_over(device_bounds);
         let bounds = mask.bounds;
-        crate::raster::rasterize_path_coverage(path, &bounds, &mut mask.coverage);
+        crate::raster::rasterize_path_coverage(
+            path,
+            &bounds,
+            Arc::make_mut(&mut mask.coverage).as_mut_slice(),
+        );
         mask
     }
 
@@ -173,7 +182,16 @@ impl ClipMask {
     /// Set the coverage value at (x, y).
     #[inline]
     pub fn set_coverage(&mut self, x: i32, y: i32, coverage: u8) {
-        if let Some(cell) = self.index(x, y).and_then(|i| self.coverage.get_mut(i)) {
+        let Some(index) = self.index(x, y) else {
+            return;
+        };
+        // Leave a shared buffer alone when the value would not change.
+        if self
+            .coverage
+            .get(index)
+            .is_some_and(|&cell| cell != coverage)
+            && let Some(cell) = Arc::make_mut(&mut self.coverage).get_mut(index)
+        {
             *cell = coverage;
         }
     }
@@ -204,7 +222,7 @@ impl ClipMask {
         // Find intersection bounds
         let Some(intersection) = self.bounds.intersect(&other.bounds) else {
             // No intersection - clear the mask
-            self.coverage.fill(0);
+            Arc::make_mut(&mut self.coverage).fill(0);
             return;
         };
 
@@ -1661,5 +1679,37 @@ mod tests {
         stack.clip_path(&circle_path(0.0, 0.0, 20.0), &device, false);
         assert_eq!(stack.get_coverage(-10, 0), 255);
         assert_eq!(stack.get_coverage(-30, 0), 0);
+    }
+
+    #[test]
+    fn test_saved_mask_is_shared_until_modified() {
+        let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let device = IRect::new(0, 0, 64, 64);
+        let mut stack = ClipStack::new(&bounds);
+        stack.clip_rect_aa(&Rect::new(4.5, 4.5, 60.5, 60.5), &device);
+        let ClipState::Mask(before) = stack.current() else {
+            panic!("an anti-aliased clip is a mask");
+        };
+        let before = Arc::clone(&before.coverage);
+
+        // Saving shares the coverage bytes instead of copying them.
+        stack.save();
+        stack.save();
+        let ClipState::Mask(current) = stack.current() else {
+            panic!("still a mask");
+        };
+        assert!(Arc::ptr_eq(&before, &current.coverage));
+        assert_eq!(Arc::strong_count(&before), 4);
+
+        // Clipping further copies on write and leaves the saved clip alone.
+        stack.clip_rect_aa(&Rect::new(20.5, 20.5, 40.5, 40.5), &device);
+        assert_eq!(stack.get_coverage(10, 10), 0);
+        assert_eq!(stack.get_coverage(30, 30), 255);
+        stack.restore();
+        assert_eq!(stack.get_coverage(10, 10), 255);
+        let ClipState::Mask(restored) = stack.current() else {
+            panic!("still a mask");
+        };
+        assert!(Arc::ptr_eq(&before, &restored.coverage));
     }
 }

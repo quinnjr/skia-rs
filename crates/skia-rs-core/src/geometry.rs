@@ -131,7 +131,8 @@ impl Point {
         self.x == 0.0 && self.y == 0.0
     }
 
-    /// Returns true if either coordinate is NaN or infinite.
+    /// Returns true if both coordinates are finite (neither NaN nor
+    /// infinite).
     #[inline]
     #[must_use]
     pub const fn is_finite(&self) -> bool {

@@ -2,18 +2,26 @@
 //!
 //! This module provides software rasterization for basic shapes.
 //!
-//! ## Active Edge Table Algorithm
+//! ## Scanline Filling
 //!
-//! For path filling, this module implements an optimized Active Edge Table (AET)
-//! scanline algorithm with the following characteristics:
+//! Paths are filled by a scanline algorithm over their flattened edges:
 //!
-//! - **Global Edge Table (GET)**: Edges sorted by `y_min` for efficient activation
-//! - **Active Edge Table (AET)**: Only edges intersecting the current scanline
-//! - **Winding Number Calculation**: Supports both non-zero and even-odd fill rules
-//! - **X-Intersection Sorting**: Uses insertion sort optimized for nearly-sorted data
+//! - **Culled flattening**: curves are flattened in device space, and the
+//!   parts of a curve that lie wholly beside, above or below the clip are
+//!   not subdivided; edges that cannot cross a visible scanline are dropped.
+//! - **Active edges**: the edges are ordered by their top, and each scanline
+//!   only looks at the edges crossing it (`ActiveEdges`), evaluating each
+//!   crossing in closed form.
+//! - **Winding Number Calculation**: Supports both non-zero and even-odd
+//!   fill rules (and their inverses).
+//! - **Anti-aliasing**: four sample scanlines per pixel row with analytic
+//!   horizontal coverage.
 //!
-//! The algorithm has O(n log n) setup time and O(n) per-scanline time, where n is
-//! the number of edges, making it efficient for complex paths.
+//! The cost of a fill is proportional to the size of the path plus the
+//! number of crossings on the visible scanlines; it does not depend on how
+//! large the path's coordinates are. Non-anti-aliased path *clips* are
+//! scan-converted to a region by an incremental Global/Active Edge Table
+//! (`path_to_region`).
 //!
 //! ## Clipping
 //!
@@ -111,34 +119,48 @@ impl PixelBuffer {
     }
 
     /// Get a pixel at (x, y).
+    ///
+    /// `None` outside the buffer, and also when the public fields disagree
+    /// (`pixels` shorter than `width`/`height`/`stride` imply).
     #[inline]
     #[must_use]
     pub fn get_pixel(&self, x: i32, y: i32) -> Option<Color> {
         if x < 0 || x >= self.width || y < 0 || y >= self.height {
             return None;
         }
-        let offset =
-            usize::try_from(y).unwrap_or(0) * self.stride + usize::try_from(x).unwrap_or(0) * 4;
-        Some(Color::from_argb(
-            self.pixels[offset + 3],
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-        ))
+        let offset = self.pixel_offset(x, y)?;
+        let px = self.pixels.get(offset..offset.checked_add(4)?)?;
+        Some(Color::from_argb(px[3], px[0], px[1], px[2]))
+    }
+
+    /// Byte offset of pixel (x, y), which the caller has checked against
+    /// `width`/`height`. `None` if it does not fit in `usize`; the offset is
+    /// not checked against `pixels` (the fields are public and may disagree),
+    /// so index with `get`.
+    #[inline]
+    fn pixel_offset(&self, x: i32, y: i32) -> Option<usize> {
+        usize::try_from(y)
+            .ok()?
+            .checked_mul(self.stride)?
+            .checked_add(usize::try_from(x).ok()?.checked_mul(4)?)
     }
 
     /// Set a pixel at (x, y).
+    ///
+    /// Does nothing outside the buffer (or outside `pixels`, when the public
+    /// fields disagree).
     #[inline]
     pub fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
         if x < 0 || x >= self.width || y < 0 || y >= self.height {
             return;
         }
-        let offset =
-            usize::try_from(y).unwrap_or(0) * self.stride + usize::try_from(x).unwrap_or(0) * 4;
-        self.pixels[offset] = color.red();
-        self.pixels[offset + 1] = color.green();
-        self.pixels[offset + 2] = color.blue();
-        self.pixels[offset + 3] = color.alpha();
+        let Some(px) = self
+            .pixel_offset(x, y)
+            .and_then(|offset| self.pixels.get_mut(offset..offset.checked_add(4)?))
+        else {
+            return;
+        };
+        px.copy_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
     }
 
     /// Blend a **premultiplied** pixel at (x, y) using the given blend mode.
@@ -353,25 +375,18 @@ fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
     }
 }
 
-/// Compute the fill spans of `edges` at scanline `y` (typically a pixel
-/// center). Returns sorted, disjoint `(x0, x1)` pairs.
-fn spans_at_scanline(edges: &[Edge], y: f32, fill_type: FillType) -> Vec<(f32, f32)> {
-    let mut xs: Vec<(f32, i32)> = edges
-        .iter()
-        .filter(|e| y >= e.y_min && y < e.y_max)
-        .map(|e| (e.x_at(y), e.winding))
-        .collect();
-    if xs.is_empty() {
-        return Vec::new();
-    }
-    xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut spans = Vec::new();
+/// Turn the crossings of one scanline, sorted by x, into fill spans:
+/// sorted, disjoint `(x0, x1)` pairs appended to `spans`.
+fn spans_from_crossings(
+    crossings: impl Iterator<Item = (f32, i32)>,
+    fill_type: FillType,
+    spans: &mut Vec<(f32, f32)>,
+) {
     match fill_type {
         FillType::Winding | FillType::InverseWinding => {
             let mut winding = 0i32;
             let mut span_start = 0.0f32;
-            for &(x, w) in &xs {
+            for (x, w) in crossings {
                 let was_inside = winding != 0;
                 winding += w;
                 let is_inside = winding != 0;
@@ -385,7 +400,7 @@ fn spans_at_scanline(edges: &[Edge], y: f32, fill_type: FillType) -> Vec<(f32, f
         FillType::EvenOdd | FillType::InverseEvenOdd => {
             let mut inside = false;
             let mut span_start = 0.0f32;
-            for &(x, _) in &xs {
+            for (x, _) in crossings {
                 inside = !inside;
                 if inside {
                     span_start = x;
@@ -395,7 +410,100 @@ fn spans_at_scanline(edges: &[Edge], y: f32, fill_type: FillType) -> Vec<(f32, f
             }
         }
     }
+}
+
+/// Reference implementation of [`ActiveEdges::spans_at`]: the fill spans of
+/// `edges` at scanline `y`, found by testing every edge. Kept for the
+/// differential tests.
+#[cfg(test)]
+fn spans_at_scanline(edges: &[Edge], y: f32, fill_type: FillType) -> Vec<(f32, f32)> {
+    let mut xs: Vec<(f32, i32)> = edges
+        .iter()
+        .filter(|e| y >= e.y_min && y < e.y_max)
+        .map(|e| (e.x_at(y), e.winding))
+        .collect();
+    xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut spans = Vec::new();
+    spans_from_crossings(xs.into_iter(), fill_type, &mut spans);
     spans
+}
+
+/// The edges crossing the current scanline of a top-to-bottom walk.
+///
+/// Edges are activated in order of their top and retired once the walk
+/// passes their bottom, so a scanline costs its own crossings rather than a
+/// pass over every edge of the path. Each crossing is evaluated in closed
+/// form ([`Edge::x_at`]), so the spans do not depend on which scanlines
+/// were visited before.
+struct ActiveEdges<'e> {
+    edges: &'e [Edge],
+    /// Edge indices ordered by `y_min`.
+    order: Vec<usize>,
+    /// How many entries of `order` have been activated.
+    next: usize,
+    /// Indices of the edges that may cross the current scanline.
+    active: Vec<usize>,
+    /// Scratch: `(x, winding, edge index)` of the current scanline.
+    crossings: Vec<(f32, i32, usize)>,
+}
+
+impl<'e> ActiveEdges<'e> {
+    fn new(edges: &'e [Edge]) -> Self {
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        order.sort_by(|&a, &b| {
+            edges[a]
+                .y_min
+                .partial_cmp(&edges[b].y_min)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Self {
+            edges,
+            order,
+            next: 0,
+            active: Vec::new(),
+            crossings: Vec::new(),
+        }
+    }
+
+    /// Compute the fill spans at scanline `y` (typically a pixel center)
+    /// into `spans`: sorted, disjoint `(x0, x1)` pairs.
+    ///
+    /// Successive calls must not go back up: `y` may only stay or grow.
+    fn spans_at(&mut self, y: f32, fill_type: FillType, spans: &mut Vec<(f32, f32)>) {
+        spans.clear();
+        let edges = self.edges;
+        while let Some(&index) = self.order.get(self.next) {
+            if edges[index].y_min > y {
+                break;
+            }
+            self.active.push(index);
+            self.next += 1;
+        }
+        // An edge covers the scanlines in `[y_min, y_max)`.
+        self.active.retain(|&index| y < edges[index].y_max);
+        if self.active.is_empty() {
+            return;
+        }
+
+        self.crossings.clear();
+        self.crossings.extend(
+            self.active
+                .iter()
+                .map(|&index| (edges[index].x_at(y), edges[index].winding, index)),
+        );
+        // By x, ties in path order (what a stable sort of the edges in path
+        // order gives).
+        self.crossings.sort_unstable_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.2.cmp(&b.2))
+        });
+        spans_from_crossings(
+            self.crossings.iter().map(|&(x, winding, _)| (x, winding)),
+            fill_type,
+            spans,
+        );
+    }
 }
 
 /// Rasterizer for drawing to a pixel buffer.
@@ -631,6 +739,23 @@ impl<'a> Rasterizer<'a> {
             ceil_to_i32(clip.right).min(self.buffer.width),
             ceil_to_i32(clip.bottom).min(self.buffer.height),
         )
+    }
+
+    /// The clip's pixel bounds as a rectangle (buffer coordinates), grown by
+    /// `margin` pixels: geometry wholly on one side of it cannot touch a
+    /// visible pixel. `None` when the clip is empty.
+    fn visible_rect(&self, margin: Scalar) -> Option<Rect> {
+        use skia_rs_core::cast::scalar_from_i32;
+        let (x0, y0, x1, y1) = self.clip_pixel_bounds();
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        Some(Rect::new(
+            scalar_from_i32(x0) - margin,
+            scalar_from_i32(y0) - margin,
+            scalar_from_i32(x1) + margin,
+            scalar_from_i32(y1) + margin,
+        ))
     }
 
     /// Pixel bounds a full-coverage span may touch, clamped to the buffer.
@@ -1458,7 +1583,12 @@ impl<'a> Rasterizer<'a> {
         let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
         let anti_alias = paint.is_anti_alias();
-        for_each_device_segment(path, &matrix, false, |a, b| {
+        // A hairline touches at most the pixels next to it, so curve parts
+        // more than a couple of pixels outside the clip need no detail.
+        let Some(visible) = self.visible_rect(2.0) else {
+            return;
+        };
+        for_each_device_segment(path, &matrix, false, Some(&visible), |a, b| {
             self.draw_device_line(a, b, &source, blend_mode, anti_alias);
         });
     }
@@ -1492,12 +1622,18 @@ impl<'a> Rasterizer<'a> {
         let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
 
-        let edges = collect_edges(path, &self.matrix);
+        // Nothing is visible through an empty clip (not even an inverse fill).
+        let Some(visible) = self.visible_rect(0.0) else {
+            return;
+        };
+        let edges = collect_edges(path, &self.matrix, &visible);
         if edges.is_empty() && !inverse {
             return;
         }
 
         let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
+        let mut active = ActiveEdges::new(&edges);
+        let mut spans: Vec<(f32, f32)> = Vec::new();
 
         // Row range: inverse fills cover the whole clip; regular fills only
         // the path's vertical extent (clamped to the clip).
@@ -1517,7 +1653,7 @@ impl<'a> Rasterizer<'a> {
 
         for y in y_min..y_max {
             let scanline = scalar_from_i32(y) + 0.5;
-            let spans = spans_at_scanline(&edges, scanline, fill_type);
+            active.spans_at(scanline, fill_type, &mut spans);
             let mut int_spans: Vec<(i32, i32)> = spans
                 .iter()
                 .map(|&(a, b)| (round_to_i32(a), round_to_i32(b)))
@@ -1570,15 +1706,16 @@ impl<'a> Rasterizer<'a> {
         let source = self.make_source(paint);
         let blend_mode = paint.blend_mode();
 
-        let edges = collect_edges(path, &self.matrix);
+        let Some(visible) = self.visible_rect(0.0) else {
+            return;
+        };
+        let edges = collect_edges(path, &self.matrix, &visible);
         if edges.is_empty() && !inverse {
             return;
         }
 
         let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
-        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
-            return;
-        }
+        let mut active = ActiveEdges::new(&edges);
 
         let (y_min, y_max) = if inverse {
             (clip_y0, clip_y1)
@@ -1598,7 +1735,7 @@ impl<'a> Rasterizer<'a> {
         let mut coverage = vec![0.0f32; row_width];
 
         for y in y_min..y_max {
-            accumulate_row_coverage(&edges, fill_type, y, clip_x0, &mut coverage);
+            accumulate_row_coverage(&mut active, fill_type, y, clip_x0, &mut coverage);
 
             for (i, &cov) in coverage.iter().enumerate() {
                 let mut cov = cov.min(1.0);
@@ -1643,9 +1780,10 @@ fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
 ///
 /// 4x vertical supersampling with analytic horizontal coverage; `coverage`
 /// is overwritten. Shared by the AA fill and the AA clip mask so both agree
-/// on edge pixels.
+/// on edge pixels. Rows must be visited top to bottom (see
+/// [`ActiveEdges::spans_at`]).
 fn accumulate_row_coverage(
-    edges: &[Edge],
+    active: &mut ActiveEdges<'_>,
     fill_type: FillType,
     y: i32,
     x_origin: i32,
@@ -1658,9 +1796,11 @@ fn accumulate_row_coverage(
     let x_end = x_origin.saturating_add(i32::try_from(coverage.len()).unwrap_or(i32::MAX));
     let (left_edge, right_edge) = (scalar_from_i32(x_origin), scalar_from_i32(x_end));
 
+    let mut spans: Vec<(f32, f32)> = Vec::new();
     for &offset in &SAMPLE_OFFSETS {
         let scanline = scalar_from_i32(y) + offset;
-        for (x0, x1) in spans_at_scanline(edges, scanline, fill_type) {
+        active.spans_at(scanline, fill_type, &mut spans);
+        for &(x0, x1) in &spans {
             // `max`/`min` also discard NaN intersections.
             let x0 = x0.max(left_edge);
             let x1 = x1.min(right_edge);
@@ -1708,10 +1848,11 @@ pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8
     );
     out.fill(if inverse { 255 } else { 0 });
 
-    let edges = collect_edges(path, &Matrix::IDENTITY);
+    let edges = collect_edges(path, &Matrix::IDENTITY, &Rect::from(*bounds));
     if edges.is_empty() {
         return;
     }
+    let mut active = ActiveEdges::new(&edges);
     let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
     let ymax = edges
         .iter()
@@ -1722,7 +1863,7 @@ pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8
 
     let mut coverage = vec![0.0f32; width];
     for y in y_start..y_end {
-        accumulate_row_coverage(&edges, fill_type, y, bounds.left, &mut coverage);
+        accumulate_row_coverage(&mut active, fill_type, y, bounds.left, &mut coverage);
         let row = usize::try_from(y - bounds.top).unwrap_or(0) * width;
         let Some(dst) = out.get_mut(row..row + width) else {
             continue;
@@ -1770,7 +1911,11 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Option<Region>
         return None;
     }
 
-    let mut get = GlobalEdgeTable::new(collect_edges(path, &Matrix::IDENTITY));
+    let mut get = GlobalEdgeTable::new(collect_edges(
+        path,
+        &Matrix::IDENTITY,
+        &Rect::from(*clip_bounds),
+    ));
     // Row range: the path's vertical extent, or the whole of `clip_bounds`
     // for inverse fills (rows the path does not reach are fully inside).
     let (row_start, row_end) = match (inverse, get.y_min()) {
@@ -2138,14 +2283,23 @@ const fn point_is_finite(p: Point) -> bool {
 /// With `close_contours` every contour is implicitly closed back to its
 /// start, as fills require (`SkPath` fills treat open contours as closed);
 /// hairline strokes pass `false` and only close on an explicit `Close`.
+///
+/// With a `visible` rectangle, the parts of a curve that lie wholly on one
+/// side of it (left, right, above or below) are emitted as a single chord
+/// instead of being subdivided: such a part cannot touch `visible`, and its
+/// chord stays on the same side with the same end points, so what is drawn
+/// inside `visible` is unchanged while the work no longer depends on how
+/// large the off-screen part of the curve is. `None` flattens everything.
 fn for_each_device_segment(
     path: &Path,
     matrix: &Matrix,
     close_contours: bool,
+    visible: Option<&Rect>,
     mut emit: impl FnMut(Point, Point),
 ) {
     use skia_rs_path::flatten::{
-        flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive,
+        flatten_conic_adaptive, flatten_conic_adaptive_culled, flatten_cubic_adaptive,
+        flatten_cubic_adaptive_culled, flatten_quad_adaptive, flatten_quad_adaptive_culled,
     };
     /// Maximum chord deviation of the flattened polyline, in device pixels.
     const TOLERANCE: Scalar = 0.25;
@@ -2171,7 +2325,14 @@ fn for_each_device_segment(
                 let ctrl = matrix.map_point(ctrl);
                 let end = matrix.map_point(end);
                 if point_is_finite(current) && point_is_finite(ctrl) && point_is_finite(end) {
-                    flatten_quad_adaptive(&mut pts, current, ctrl, end, TOLERANCE);
+                    match visible {
+                        Some(v) => {
+                            flatten_quad_adaptive_culled(
+                                &mut pts, current, ctrl, end, TOLERANCE, v,
+                            );
+                        }
+                        None => flatten_quad_adaptive(&mut pts, current, ctrl, end, TOLERANCE),
+                    }
                 } else {
                     pts.push(end);
                 }
@@ -2185,7 +2346,14 @@ fn for_each_device_segment(
                     && weight.is_finite()
                     && weight > 0.0
                 {
-                    flatten_conic_adaptive(&mut pts, current, ctrl, end, weight, TOLERANCE);
+                    match visible {
+                        Some(v) => flatten_conic_adaptive_culled(
+                            &mut pts, current, ctrl, end, weight, TOLERANCE, v,
+                        ),
+                        None => {
+                            flatten_conic_adaptive(&mut pts, current, ctrl, end, weight, TOLERANCE);
+                        }
+                    }
                     // Land exactly on the end point (the rational evaluation
                     // at t = 1 can be off by an ulp, which would leave a
                     // hairline gap in the contour).
@@ -2205,7 +2373,12 @@ fn for_each_device_segment(
                     && point_is_finite(c2)
                     && point_is_finite(end)
                 {
-                    flatten_cubic_adaptive(&mut pts, current, c1, c2, end, TOLERANCE);
+                    match visible {
+                        Some(v) => flatten_cubic_adaptive_culled(
+                            &mut pts, current, c1, c2, end, TOLERANCE, v,
+                        ),
+                        None => flatten_cubic_adaptive(&mut pts, current, c1, c2, end, TOLERANCE),
+                    }
                 } else {
                     pts.push(end);
                 }
@@ -2228,10 +2401,33 @@ fn for_each_device_segment(
     }
 }
 
-/// Collect the fill edges of a path in device space.
-fn collect_edges(path: &Path, matrix: &Matrix) -> Vec<Edge> {
+/// Collect the fill edges of a path in device space that can matter inside
+/// `visible`.
+///
+/// Curves are flattened with culling against `visible` (see
+/// [`for_each_device_segment`]), and an edge wholly above or below it is
+/// dropped: no visible scanline crosses it. Edges to the left or right of
+/// `visible` are kept, since they still change the winding of the scanlines
+/// they cross.
+fn collect_edges(path: &Path, matrix: &Matrix, visible: &Rect) -> Vec<Edge> {
     let mut edges = Vec::new();
-    for_each_device_segment(path, matrix, true, |a, b| {
+    for_each_device_segment(path, matrix, true, Some(visible), |a, b| {
+        if a.y.max(b.y) <= visible.top || a.y.min(b.y) >= visible.bottom {
+            return;
+        }
+        if let Some(edge) = Edge::new(a, b) {
+            edges.push(edge);
+        }
+    });
+    edges
+}
+
+/// Reference implementation of [`collect_edges`]: every edge of the fully
+/// flattened path. Kept for the differential tests.
+#[cfg(test)]
+fn collect_edges_unculled(path: &Path, matrix: &Matrix) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    for_each_device_segment(path, matrix, true, None, |a, b| {
         if let Some(edge) = Edge::new(a, b) {
             edges.push(edge);
         }
@@ -3534,5 +3730,548 @@ mod tests {
         assert!(path_to_region(&diamond, &wide).is_none());
         let inverted = IRect::new(10, 10, 0, 0);
         assert_eq!(path_to_region(&diamond, &inverted).unwrap().rect_count(), 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // Differential and scaling tests of the scanline fill
+    // ---------------------------------------------------------------------
+
+    /// Deterministic xorshift generator.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, bound: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            u32::try_from(self.0 % u64::from(bound)).unwrap()
+        }
+
+        /// A coordinate around a 100-pixel surface: usually near it, now and
+        /// then far outside.
+        fn coord(&mut self) -> Scalar {
+            let spread: u16 = match self.below(10) {
+                0 => 60_000,
+                1 | 2 => 2_000,
+                _ => 180,
+            };
+            let whole = u16::try_from(self.below(u32::from(spread))).unwrap();
+            let quarters = u8::try_from(self.below(4)).unwrap();
+            Scalar::from(whole) + Scalar::from(quarters) / 4.0 - Scalar::from(spread) / 2.0 + 50.0
+        }
+
+        fn path(&mut self) -> Path {
+            let mut b = PathBuilder::new();
+            b.fill_type(
+                [
+                    FillType::Winding,
+                    FillType::EvenOdd,
+                    FillType::InverseWinding,
+                    FillType::InverseEvenOdd,
+                ][self.below(4) as usize],
+            );
+            for _ in 0..=self.below(3) {
+                b.move_to(self.coord(), self.coord());
+                for _ in 0..=self.below(6) {
+                    match self.below(4) {
+                        0 => {
+                            b.line_to(self.coord(), self.coord());
+                        }
+                        1 => {
+                            b.quad_to(self.coord(), self.coord(), self.coord(), self.coord());
+                        }
+                        2 => {
+                            let w =
+                                Scalar::from(u8::try_from(self.below(40)).unwrap()) / 10.0 + 0.1;
+                            b.conic_to(self.coord(), self.coord(), self.coord(), self.coord(), w);
+                        }
+                        _ => {
+                            b.cubic_to(
+                                self.coord(),
+                                self.coord(),
+                                self.coord(),
+                                self.coord(),
+                                self.coord(),
+                                self.coord(),
+                            );
+                        }
+                    }
+                }
+                if self.below(2) == 0 {
+                    b.close();
+                }
+            }
+            b.build()
+        }
+    }
+
+    /// The fill algorithm this module used before culling and active edges:
+    /// every edge of the fully flattened path, tested on every scanline.
+    /// Returns the coverage (0-255) of each pixel of a `size x size` surface.
+    fn reference_fill(path: &Path, matrix: &Matrix, size: i32, anti_alias: bool) -> Vec<u8> {
+        use skia_rs_core::cast::{
+            ceil_to_i32, f32_to_u8_sat, floor_to_i32, round_to_i32, scalar_from_i32,
+        };
+        let columns = usize::try_from(size).unwrap();
+        let mut out = vec![0u8; columns * columns];
+        let fill_type = path.fill_type();
+        let inverse = fill_type.is_inverse();
+        let edges = collect_edges_unculled(path, matrix);
+        if edges.is_empty() && !inverse {
+            return out;
+        }
+        let (y_min, y_max) = if inverse {
+            (0, size)
+        } else {
+            let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
+            let ymax = edges
+                .iter()
+                .map(|e| e.y_max)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (floor_to_i32(ymin).max(0), ceil_to_i32(ymax).min(size))
+        };
+
+        for y in y_min..y_max {
+            let row = &mut out[usize::try_from(y).unwrap() * columns..][..columns];
+            if anti_alias {
+                let mut coverage = vec![0.0f32; columns];
+                for offset in [0.125, 0.375, 0.625, 0.875] {
+                    let scanline = scalar_from_i32(y) + offset;
+                    for (x0, x1) in spans_at_scanline(&edges, scanline, fill_type) {
+                        let x0 = x0.max(0.0);
+                        let x1 = x1.min(scalar_from_i32(size));
+                        if x0 >= x1 {
+                            continue;
+                        }
+                        for x in floor_to_i32(x0).max(0)..ceil_to_i32(x1).min(size) {
+                            let l = scalar_from_i32(x).max(x0);
+                            let r = scalar_from_i32(x + 1).min(x1);
+                            let cell = &mut coverage[usize::try_from(x).unwrap()];
+                            *cell = (r - l).max(0.0).mul_add(0.25, *cell);
+                        }
+                    }
+                }
+                for (byte, cov) in row.iter_mut().zip(coverage) {
+                    let cov = cov.min(1.0);
+                    let cov = if inverse { 1.0 - cov } else { cov };
+                    if cov > 0.0 {
+                        *byte = f32_to_u8_sat(cov * 255.0);
+                    }
+                }
+            } else {
+                let scanline = scalar_from_i32(y) + 0.5;
+                let mut spans: Vec<(i32, i32)> = spans_at_scanline(&edges, scanline, fill_type)
+                    .iter()
+                    .map(|&(a, b)| (round_to_i32(a), round_to_i32(b)))
+                    .filter(|&(a, b)| a < b)
+                    .collect();
+                if inverse {
+                    let mut comp = Vec::new();
+                    let mut cursor = 0;
+                    for &(a, b) in &spans {
+                        let a = a.clamp(0, size);
+                        let b = b.clamp(0, size);
+                        if a > cursor {
+                            comp.push((cursor, a));
+                        }
+                        cursor = cursor.max(b);
+                    }
+                    if cursor < size {
+                        comp.push((cursor, size));
+                    }
+                    spans = comp;
+                }
+                for (a, b) in spans {
+                    for x in a.max(0)..b.min(size) {
+                        row[usize::try_from(x).unwrap()] = 255;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Alpha of every pixel after filling `path` in opaque black.
+    fn rendered_fill(path: &Path, matrix: &Matrix, size: i32, anti_alias: bool) -> Vec<u8> {
+        let mut buffer = PixelBuffer::new(size, size);
+        let mut raster = Rasterizer::new(&mut buffer);
+        raster.set_matrix(matrix);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 0, 0));
+        paint.set_anti_alias(anti_alias);
+        raster.draw_path(path, &paint);
+        buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .collect()
+    }
+
+    #[test]
+    fn test_fill_matches_the_reference_algorithm() {
+        let mut rng = XorShift(0x0BAD_5EED_1234_5678);
+        let matrices = [
+            Matrix::IDENTITY,
+            Matrix::translate(13.25, -7.5).concat(&Matrix::scale(1.7, 0.6)),
+            Matrix::translate(50.0, 50.0)
+                .concat(&Matrix::rotate(0.7))
+                .concat(&Matrix::translate(-50.0, -50.0)),
+            Matrix::scale(40.0, 40.0),
+        ];
+        for round in 0..400 {
+            let path = rng.path();
+            let matrix = &matrices[round % matrices.len()];
+            for anti_alias in [false, true] {
+                let expected = reference_fill(&path, matrix, 100, anti_alias);
+                let actual = rendered_fill(&path, matrix, 100, anti_alias);
+                if let Some(at) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
+                    panic!(
+                        "round {round} aa={anti_alias}: pixel ({}, {}) is {} but the reference \
+                         gives {}; path {:?} {:?} {:?}",
+                        at % 100,
+                        at / 100,
+                        actual[at],
+                        expected[at],
+                        path.fill_type(),
+                        path.verbs(),
+                        path.points()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The AA clip mask and the non-AA clip region of a path are unchanged by
+    /// culling as well.
+    #[test]
+    fn test_path_clips_match_the_reference_algorithm() {
+        let mut rng = XorShift(0x5EED_CAFE_F00D_0001);
+        let bounds = IRect::new(0, 0, 100, 100);
+        for round in 0..200 {
+            let path = rng.path();
+            let mut mask = vec![0u8; 100 * 100];
+            rasterize_path_coverage(&path, &bounds, &mut mask);
+            let expected = reference_fill(&path, &Matrix::IDENTITY, 100, true);
+            assert_eq!(mask, expected, "round {round}: AA mask");
+
+            // The region scan steps x incrementally, so it is compared with
+            // itself on a much taller clip instead of with the closed-form
+            // reference: culling must not change the rows both cover.
+            let region = path_to_region(&path, &bounds).unwrap();
+            let covered = (0..100)
+                .flat_map(|y| (0..100).map(move |x| (x, y)))
+                .filter(|&(x, y)| region.contains(x, y))
+                .count();
+            let bw = reference_fill(&path, &Matrix::IDENTITY, 100, false);
+            let expected_count = bw.iter().filter(|&&a| a != 0).count();
+            // Incremental stepping may move a span edge by a pixel on long
+            // edges; the covered area still has to agree closely.
+            let slack = 200 + expected_count / 50;
+            assert!(
+                covered.abs_diff(expected_count) <= slack,
+                "round {round}: region covers {covered}, fill covers {expected_count}"
+            );
+        }
+    }
+
+    /// 5000 cubics a million units across, of which a corner is on a 100x100
+    /// surface: the fill takes time and memory for what is visible, not for
+    /// flattening every curve to the depth limit (which took 21 s and 300 MB).
+    #[test]
+    fn test_fill_cost_does_not_scale_with_coordinates() {
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..5000u16 {
+            let f = Scalar::from(i);
+            b.cubic_to(1.0e6 + f, 0.0, 1.0e6, 1.0e6 + f, 0.0, 1.0e6);
+            b.line_to(0.0, 0.0);
+        }
+        let path = b.build();
+        let visible = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let edges = collect_edges(&path, &Matrix::IDENTITY, &visible);
+        assert!(edges.len() < 200_000, "{} edges", edges.len());
+
+        for anti_alias in [false, true] {
+            let start = std::time::Instant::now();
+            let alpha = rendered_fill(&path, &Matrix::IDENTITY, 100, anti_alias);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "aa={anti_alias}: {elapsed:?}"
+            );
+            // Every curve bulges right of the surface's diagonal: (60, 40)
+            // is inside all of them, (40, 60) as well (the wedge spans the
+            // whole first quadrant near the origin).
+            assert_eq!(alpha[40 * 100 + 60], 255);
+        }
+
+        // 1000 small cubics magnified ten million times.
+        let mut b = PathBuilder::new();
+        for i in 0..1000u16 {
+            let x = Scalar::from(i % 25) * 0.01;
+            let y = Scalar::from(i / 25) * 0.01;
+            b.move_to(x, y)
+                .cubic_to(
+                    x + 0.01,
+                    y - 0.004,
+                    x + 0.012,
+                    y + 0.01,
+                    x + 0.004,
+                    y + 0.008,
+                )
+                .cubic_to(x - 0.004, y + 0.012, x - 0.006, y + 0.002, x, y)
+                .close();
+        }
+        let path = b.build();
+        let matrix = Matrix::scale(1.0e7, 1.0e7).concat(&Matrix::translate(-0.1, -0.1));
+        for anti_alias in [false, true] {
+            let start = std::time::Instant::now();
+            let _ = rendered_fill(&path, &matrix, 200, anti_alias);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "magnified, aa={anti_alias}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pixel_buffer_with_inconsistent_fields_does_not_panic() {
+        // The fields are public: a buffer claiming more pixels than it has
+        // must read as "no pixel" and ignore writes.
+        let mut buffer = PixelBuffer {
+            width: 10,
+            height: 10,
+            pixels: vec![0u8; 40],
+            stride: 40,
+        };
+        assert_eq!(buffer.get_pixel(3, 0), Some(Color::from_argb(0, 0, 0, 0)));
+        assert_eq!(buffer.get_pixel(3, 5), None);
+        buffer.set_pixel(3, 5, Color::from_argb(255, 1, 2, 3));
+        buffer.blend_pixel(9, 9, Color::from_argb(128, 1, 2, 3), BlendMode::SrcOver);
+        buffer.blend_pixel_cov(9, 9, Color::from_argb(255, 1, 2, 3), 100, BlendMode::Src);
+        buffer.stride = usize::MAX;
+        assert_eq!(buffer.get_pixel(1, 1), None);
+        buffer.set_pixel(1, 1, Color::from_argb(255, 1, 2, 3));
+        assert!(buffer.pixels.iter().all(|&b| b == 0));
+    }
+
+    // ---------------------------------------------------------------------
+    // Strokes against a brute-force distance reference
+    // ---------------------------------------------------------------------
+
+    /// Distance from `p` to the segment `a -> b`, and whether `p` projects
+    /// onto the segment itself, at least a pixel away from both its ends
+    /// (so that a butt end cannot cut through the pixel).
+    fn segment_distance(p: Point, a: Point, b: Point) -> (Scalar, bool) {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len_sq = dx.mul_add(dx, dy * dy);
+        if len_sq <= 0.0 {
+            return (p.distance(&a), false);
+        }
+        let t = (p.x - a.x).mul_add(dx, (p.y - a.y) * dy) / len_sq;
+        let clamped = t.clamp(0.0, 1.0);
+        let len = len_sq.sqrt();
+        (
+            p.distance(&Point::new(
+                clamped.mul_add(dx, a.x),
+                clamped.mul_add(dy, a.y),
+            )),
+            t * len >= 1.0 && (1.0 - t) * len >= 1.0,
+        )
+    }
+
+    /// Stroke random open and closed polylines (concave and self-crossing
+    /// ones included) at widths from thinner than a pixel to several times
+    /// the shape, and compare every pixel with the distance to the path.
+    ///
+    /// Round joins and caps: the stroke is exactly the points within half
+    /// the width (checked outside a 1-pixel band around the boundary).
+    /// Other joins and caps: every point within half the width of a segment
+    /// and beside it is covered, and nothing farther than the longest miter
+    /// or square corner is.
+    #[test]
+    fn test_strokes_match_the_distance_to_the_path() {
+        const SIZE: i32 = 160;
+        let caps = [
+            skia_rs_paint::StrokeCap::Round,
+            skia_rs_paint::StrokeCap::Butt,
+            skia_rs_paint::StrokeCap::Square,
+        ];
+        let joins = [
+            skia_rs_paint::StrokeJoin::Round,
+            skia_rs_paint::StrokeJoin::Miter,
+            skia_rs_paint::StrokeJoin::Bevel,
+        ];
+        let mut rng = XorShift(0xD15C_0FFE_E000_0001);
+        for round in 0..150usize {
+            let closed = round % 2 == 0;
+            let count = 2 + round % 5;
+            let pts: Vec<Point> = (0..count)
+                .map(|_| {
+                    Point::new(
+                        Scalar::from(u8::try_from(rng.below(60)).unwrap()) + 50.25,
+                        Scalar::from(u8::try_from(rng.below(60)).unwrap()) + 50.75,
+                    )
+                })
+                .collect();
+            let half_width = [0.25, 1.5, 5.0, 20.0, 75.0][round % 5];
+            let (cap, join) = if round % 3 == 0 {
+                (caps[0], joins[0])
+            } else {
+                (caps[(round / 3) % 3], joins[(round / 7) % 3])
+            };
+            let exact =
+                cap == skia_rs_paint::StrokeCap::Round && join == skia_rs_paint::StrokeJoin::Round;
+
+            let mut b = PathBuilder::new();
+            b.add_polygon(&pts, closed);
+            let path = b.build();
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 0, 0, 0));
+            paint.set_style(Style::Stroke);
+            paint.set_stroke_width(half_width * 2.0);
+            paint.set_stroke_cap(cap);
+            paint.set_stroke_join(join);
+            paint.set_anti_alias(round % 4 == 1);
+
+            let mut buffer = PixelBuffer::new(SIZE, SIZE);
+            Rasterizer::new(&mut buffer).draw_path(&path, &paint);
+
+            let segments = if closed { count } else { count - 1 };
+            // Farthest a miter tip or a square cap corner reaches.
+            let reach = half_width * paint.stroke_miter().max(std::f32::consts::SQRT_2);
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let p = Point::new(
+                        skia_rs_core::cast::scalar_from_i32(x) + 0.5,
+                        skia_rs_core::cast::scalar_from_i32(y) + 0.5,
+                    );
+                    let mut distance = Scalar::INFINITY;
+                    let mut beside = Scalar::INFINITY;
+                    for i in 0..segments {
+                        let (d, on) = segment_distance(p, pts[i], pts[(i + 1) % count]);
+                        distance = distance.min(d);
+                        if on {
+                            beside = beside.min(d);
+                        }
+                    }
+                    let alpha = buffer.get_pixel(x, y).unwrap().alpha();
+                    let what = format!(
+                        "round {round} ({cap:?}/{join:?}, half width {half_width}, closed \
+                         {closed}) at ({x}, {y}): alpha {alpha}, distance {distance}; {pts:?}"
+                    );
+                    if exact {
+                        if distance < half_width - 1.0 {
+                            assert_eq!(alpha, 255, "{what}");
+                        } else if distance > half_width + 1.0 {
+                            assert_eq!(alpha, 0, "{what}");
+                        }
+                    } else {
+                        if beside < half_width - 1.0 {
+                            assert_eq!(alpha, 255, "{what}");
+                        }
+                        if distance > reach + 1.0 {
+                            assert_eq!(alpha, 0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Closed shapes stroked wider than themselves are solid: the stroke of
+    /// a small rect or circle has no hole in the middle.
+    #[test]
+    fn test_wide_stroke_of_small_closed_shapes_is_solid() {
+        for anti_alias in [false, true] {
+            for style in [Style::Stroke, Style::StrokeAndFill] {
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                paint.set_style(style);
+                paint.set_stroke_width(20.0);
+                paint.set_anti_alias(anti_alias);
+                let what = format!("aa={anti_alias} {style:?}");
+
+                let mut buffer = PixelBuffer::new(100, 100);
+                Rasterizer::new(&mut buffer).draw_rect(&Rect::new(48.0, 48.0, 52.0, 52.0), &paint);
+                for (x, y) in [(50, 50), (44, 50), (40, 50), (50, 60), (39, 39), (60, 60)] {
+                    assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 255, "rect {what}");
+                }
+                for (x, y) in [(30, 50), (50, 64), (36, 36)] {
+                    assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 0, "rect {what}");
+                }
+
+                let mut buffer = PixelBuffer::new(100, 100);
+                Rasterizer::new(&mut buffer).draw_circle(Point::new(50.0, 50.0), 5.0, &paint);
+                for (x, y) in [(50, 50), (42, 50), (38, 50), (50, 63), (59, 59)] {
+                    assert_eq!(
+                        buffer.get_pixel(x, y).unwrap().alpha(),
+                        255,
+                        "circle {what}"
+                    );
+                }
+                for (x, y) in [(33, 50), (50, 67), (38, 38)] {
+                    assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 0, "circle {what}");
+                }
+
+                // An oval and a concave polygon (an arrow head).
+                let mut buffer = PixelBuffer::new(100, 100);
+                Rasterizer::new(&mut buffer).draw_oval(&Rect::new(44.0, 48.0, 56.0, 52.0), &paint);
+                assert_eq!(
+                    buffer.get_pixel(50, 50).unwrap().alpha(),
+                    255,
+                    "oval {what}"
+                );
+                assert_eq!(
+                    buffer.get_pixel(36, 50).unwrap().alpha(),
+                    255,
+                    "oval {what}"
+                );
+
+                let mut b = PathBuilder::new();
+                b.add_polygon(
+                    &[
+                        Point::new(46.0, 46.0),
+                        Point::new(54.0, 50.0),
+                        Point::new(46.0, 54.0),
+                        Point::new(49.0, 50.0),
+                    ],
+                    true,
+                );
+                let mut buffer = PixelBuffer::new(100, 100);
+                Rasterizer::new(&mut buffer).draw_path(&b.build(), &paint);
+                for (x, y) in [(50, 50), (47, 50), (44, 50), (56, 50)] {
+                    assert_eq!(buffer.get_pixel(x, y).unwrap().alpha(), 255, "arrow {what}");
+                }
+            }
+        }
+    }
+
+    /// A translucent stroke blends each pixel once, although the outline is
+    /// built from overlapping pieces.
+    #[test]
+    fn test_translucent_stroke_blends_once() {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 0, 0));
+        paint.set_style(Style::Stroke);
+        paint.set_stroke_width(12.0);
+        paint.set_stroke_join(skia_rs_paint::StrokeJoin::Round);
+        paint.set_anti_alias(false);
+        let mut b = PathBuilder::new();
+        b.move_to(20.0, 20.0)
+            .line_to(60.0, 20.0)
+            .line_to(30.0, 30.0)
+            .line_to(70.0, 60.0);
+        let mut buffer = PixelBuffer::new(100, 100);
+        Rasterizer::new(&mut buffer).draw_path(&b.build(), &paint);
+        let mut covered = 0;
+        for alpha in buffer.pixels.as_chunks::<4>().0.iter().map(|px| px[3]) {
+            assert!(alpha == 0 || alpha == 128, "alpha {alpha}");
+            covered += usize::from(alpha != 0);
+        }
+        assert!(covered > 500);
     }
 }

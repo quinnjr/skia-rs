@@ -610,6 +610,52 @@ const DISCRETE_MIN_SEG_LENGTH: Scalar = 1.0 / 4096.0;
 /// `kMaxReasonableIterations`).
 const DISCRETE_MAX_STEPS: i32 = 100_000;
 
+/// Maximum number of pieces, beyond one per line and four per curve, that
+/// the segments of one contour are cut into together (upstream caps each
+/// contour at `kMaxReasonableIterations`). Segments past the budget are cut
+/// into their minimum number of pieces.
+const DISCRETE_MAX_CONTOUR_STEPS: i32 = DISCRETE_MAX_STEPS;
+
+/// Maximum number of pieces, beyond one per line and four per curve, that
+/// one [`DiscreteEffect::apply`] call produces over all contours. Beyond it
+/// the effect fails rather than allocating without bound.
+const DISCRETE_MAX_APPLY_STEPS: i32 = 1_000_000;
+
+/// Step budgets of one [`DiscreteEffect::apply`] call.
+struct DiscreteBudget {
+    /// Extra pieces the current contour may still use.
+    contour: i32,
+    /// Extra pieces the whole call may still use.
+    apply: i32,
+}
+
+impl DiscreteBudget {
+    const fn new() -> Self {
+        Self {
+            contour: DISCRETE_MAX_CONTOUR_STEPS,
+            apply: DISCRETE_MAX_APPLY_STEPS,
+        }
+    }
+
+    /// Start a new contour.
+    const fn next_contour(&mut self) {
+        self.contour = DISCRETE_MAX_CONTOUR_STEPS;
+    }
+
+    /// Charge a segment that asks for `requested` pieces and needs at least
+    /// `min`. Returns the number of pieces to cut it into, or `None` when
+    /// the call's budget is exhausted.
+    fn charge(&mut self, requested: i32, min: i32) -> Option<i32> {
+        let extra = (requested - min).clamp(0, self.contour);
+        if extra > self.apply {
+            return None;
+        }
+        self.contour -= extra;
+        self.apply -= extra;
+        Some(min + extra)
+    }
+}
+
 /// Discrete path effect that adds random displacement (jitter).
 ///
 /// Corresponds to Skia's `SkDiscretePathEffect`.
@@ -683,6 +729,7 @@ impl PathEffect for DiscreteEffect {
         let mut builder = PathBuilder::new();
         let mut current_pos = Point::zero();
         let mut seed = self.seed;
+        let mut budget = DiscreteBudget::new();
 
         for element in path {
             match element {
@@ -693,10 +740,11 @@ impl PathEffect for DiscreteEffect {
                     seed = seed.wrapping_add(1);
                     builder.move_to(p.x + dx, p.y + dy);
                     current_pos = p;
+                    budget.next_contour();
                 }
                 PathElement::Line(end) => {
                     let length = current_pos.distance(&end);
-                    let num_segments = self.step_count(length, 1);
+                    let num_segments = budget.charge(self.step_count(length, 1), 1)?;
 
                     for i in 1..=num_segments {
                         let t = scalar_from_i32(i) / scalar_from_i32(num_segments);
@@ -717,7 +765,10 @@ impl PathEffect for DiscreteEffect {
                 }
                 // For curves, subdivide into lines first
                 PathElement::Quad(ctrl, end) => {
-                    let steps = self.step_count(quadratic_length(current_pos, ctrl, end), 4);
+                    let steps = budget.charge(
+                        self.step_count(quadratic_length(current_pos, ctrl, end), 4),
+                        4,
+                    )?;
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -733,7 +784,10 @@ impl PathEffect for DiscreteEffect {
                     current_pos = end;
                 }
                 PathElement::Conic(ctrl, end, w) => {
-                    let steps = self.step_count(quadratic_length(current_pos, ctrl, end), 4);
+                    let steps = budget.charge(
+                        self.step_count(quadratic_length(current_pos, ctrl, end), 4),
+                        4,
+                    )?;
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -751,7 +805,10 @@ impl PathEffect for DiscreteEffect {
                     current_pos = end;
                 }
                 PathElement::Cubic(ctrl1, ctrl2, end) => {
-                    let steps = self.step_count(cubic_length(current_pos, ctrl1, ctrl2, end), 4);
+                    let steps = budget.charge(
+                        self.step_count(cubic_length(current_pos, ctrl1, ctrl2, end), 4),
+                        4,
+                    )?;
 
                     for i in 1..=steps {
                         let t = scalar_from_i32(i) / scalar_from_i32(steps);
@@ -1042,6 +1099,12 @@ fn cubic_length(p0: Point, p1: Point, p2: Point, p3: Point) -> Scalar {
 /// (upstream `MAX_REASONABLE_ITERATIONS`).
 const PATH_1D_MAX_STAMPS: i32 = 100_000;
 
+/// Maximum number of points (or verbs) one [`Path1DEffect::apply`] call
+/// emits over all its stamps. The stamp count alone does not bound the
+/// output: a large stamp repeated 100,000 times does not fit in memory.
+/// Beyond it the effect fails rather than emitting part of the pattern.
+const PATH_1D_MAX_POINTS: usize = 4_000_000;
+
 /// Style for how the stamped path is placed along the input path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Path1DStyle {
@@ -1162,6 +1225,8 @@ impl PathEffect for Path1DEffect {
         // accumulated, so a small advance cannot stall below f32 resolution,
         // and the count is capped (upstream `MAX_REASONABLE_ITERATIONS`).
         let offset = self.initial_offset();
+        let stamp_size = self.path.point_count().max(self.path.verb_count());
+        let mut emitted = 0usize;
         for index in 0..PATH_1D_MAX_STAMPS {
             let distance = scalar_from_i32(index).mul_add(self.advance, offset);
             if distance >= length {
@@ -1172,6 +1237,10 @@ impl PathEffect for Path1DEffect {
             let tangent = measure.get_tangent_at(distance);
 
             if let (Some(pos), Some(tangent)) = (pos, tangent) {
+                emitted = emitted.saturating_add(stamp_size);
+                if emitted > PATH_1D_MAX_POINTS {
+                    return None;
+                }
                 let transform = match self.style {
                     Path1DStyle::Translate => skia_rs_core::Matrix::translate(pos.x, pos.y),
                     Path1DStyle::Rotate | Path1DStyle::Morph => {
@@ -2480,5 +2549,59 @@ mod tests {
             2,
             "Inverted trim should produce two contours"
         );
+    }
+
+    #[test]
+    fn test_discrete_budget_is_per_contour_and_per_apply() {
+        let effect = DiscreteEffect::new(1.0, 0.5, 1).unwrap();
+
+        // One contour of 300 lines, each asking for 10^6 pieces: the contour
+        // shares one budget instead of every line taking 100 000 pieces.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..300u16 {
+            b.line_to(if i % 2 == 0 { 1.0e6 } else { 0.0 }, Scalar::from(i));
+        }
+        let out = effect.apply(&b.build()).unwrap();
+        assert!(
+            out.point_count() <= 100_000 + 301,
+            "{} points",
+            out.point_count()
+        );
+
+        // The same lines as 300 contours exceed the budget of the call.
+        let mut b = PathBuilder::new();
+        for i in 0..300u16 {
+            b.move_to(0.0, Scalar::from(i));
+            b.line_to(1.0e6, Scalar::from(i));
+        }
+        assert!(effect.apply(&b.build()).is_none());
+
+        // A path of many short segments is not charged for its own size.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..20_000u16 {
+            b.line_to(Scalar::from(i % 2), Scalar::from(i) * 0.5);
+        }
+        let short = b.build();
+        let out = DiscreteEffect::new(10.0, 0.0, 1)
+            .unwrap()
+            .apply(&short)
+            .unwrap();
+        assert_eq!(out.verb_count(), short.verb_count());
+    }
+
+    #[test]
+    fn test_path_1d_caps_total_output_size() {
+        // 50 000 stamps of a 1 000-point path would be 5 * 10^7 points.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..1000u16 {
+            b.line_to(Scalar::from(i % 7), Scalar::from(i % 5));
+        }
+        let effect = Path1DEffect::new(b.build(), 1.0, 0.0, Path1DStyle::Translate).unwrap();
+        assert!(effect.apply(&hline(50_000.0)).is_none());
+        // The same stamp a few times is fine.
+        assert_eq!(effect.apply(&hline(9.5)).unwrap().contour_count(), 10);
     }
 }
