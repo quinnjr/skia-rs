@@ -1086,6 +1086,48 @@ const fn convert_stencil_face(f: crate::pipeline::StencilFaceState) -> wgpu::Ste
     }
 }
 
+/// Build the `wgpu` sampler description for an image paint.
+///
+/// `state` comes from [`crate::paint_bridge::image_sampler_state`]. Tile
+/// modes map to address modes (a `Decal` axis is already `ClampToEdge`
+/// there; the image fragment shader makes it transparent outside the
+/// image), the filter to the magnification and minification filters, and
+/// the mipmap mode to the mipmap filter -- with the level of detail pinned
+/// to the base level for [`crate::paint_bridge::SamplerMipmap::None`].
+#[must_use]
+pub fn image_sampler_descriptor(
+    state: &crate::paint_bridge::ImageSamplerState,
+) -> wgpu::SamplerDescriptor<'static> {
+    use crate::paint_bridge::{SamplerAddressMode, SamplerFilter, SamplerMipmap};
+
+    let address = |mode: SamplerAddressMode| match mode {
+        SamplerAddressMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+        SamplerAddressMode::Repeat => wgpu::AddressMode::Repeat,
+        SamplerAddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+    };
+    let filter = match state.filter {
+        SamplerFilter::Nearest => wgpu::FilterMode::Nearest,
+        SamplerFilter::Linear => wgpu::FilterMode::Linear,
+    };
+    let (mipmap_filter, lod_max_clamp) = match state.mipmap {
+        SamplerMipmap::None => (wgpu::FilterMode::Nearest, 0.0),
+        SamplerMipmap::Nearest => (wgpu::FilterMode::Nearest, 32.0),
+        SamplerMipmap::Linear => (wgpu::FilterMode::Linear, 32.0),
+    };
+    wgpu::SamplerDescriptor {
+        label: Some("skia-rs image shader sampler"),
+        address_mode_u: address(state.address_mode_u),
+        address_mode_v: address(state.address_mode_v),
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter,
+        lod_min_clamp: 0.0,
+        lod_max_clamp,
+        ..Default::default()
+    }
+}
+
 /// Cache of `wgpu::RenderPipeline` keyed by `PipelineKey`.
 ///
 /// The command-buffer executor looks up pipelines here before creating a
@@ -3051,8 +3093,23 @@ mod tests {
         );
     }
 
+    /// The image shader behind any `LocalMatrixShader` wrappers.
+    fn find_image_shader(
+        shader: &dyn skia_rs_paint::shader::Shader,
+    ) -> Option<&skia_rs_paint::shader::ImageShader> {
+        let any = shader.as_any()?;
+        if let Some(wrapper) = any.downcast_ref::<skia_rs_paint::shader::LocalMatrixShader>() {
+            return find_image_shader(wrapper.inner().as_ref());
+        }
+        any.downcast_ref()
+    }
+
     /// Draw `paint` over a transparent `size` x `size` target through its
     /// `paint_bridge` plan (a quad in pixel coordinates) and read it back.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear pipeline / buffers / bind group / draw / read-back sequence"
+    )]
     fn render_paint_plan(ctx: &WgpuContext, paint: &skia_rs_paint::Paint, size: u32) -> Vec<u8> {
         use crate::paint_bridge::{build_pipeline_descriptor, paint_to_pipeline};
         use wgpu::util::DeviceExt;
@@ -3113,20 +3170,76 @@ mod tests {
         let transform_buffer = make_uniform(&transform_bytes);
         let paint_buffer = make_uniform(&plan.uniforms.bytes);
         let pipeline = executor.pipeline(1).expect("registered pipeline");
-        let bind_group = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: transform_buffer.as_entire_binding(),
+        let layout = pipeline.get_bind_group_layout(0);
+        let transform_entry = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: transform_buffer.as_entire_binding(),
+        };
+        let bind_group = if plan.selection.shader == crate::paint_bridge::BuiltinShader::Image {
+            // An image paint: the image as a texture at binding 1, the
+            // sampler the bridge asks for at 2, the uniform block at 3.
+            let image = paint
+                .shader()
+                .and_then(|shader| find_image_shader(shader.as_ref()))
+                .expect("an image plan has an image shader");
+            let info = image.image_info().expect("test images carry pixels");
+            let texture = ctx.device().create_texture_with_data(
+                ctx.queue(),
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: u32::try_from(info.width()).unwrap(),
+                        height: u32::try_from(info.height()).unwrap(),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: paint_buffer.as_entire_binding(),
-                },
-            ],
-        });
+                wgpu::util::TextureDataOrder::LayerMajor,
+                image.pixels().expect("test images carry pixels"),
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let state = crate::paint_bridge::image_sampler_state(paint)
+                .expect("an image plan has a sampler state");
+            let sampler = ctx
+                .device()
+                .create_sampler(&image_sampler_descriptor(&state));
+            ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    transform_entry,
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: paint_buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        } else {
+            ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    transform_entry,
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: paint_buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        };
         executor.register_bind_group(20, bind_group);
 
         let mut commands = CommandBuffer::new();
@@ -3138,6 +3251,71 @@ mod tests {
         commands.draw_indexed(6, 1);
         executor.execute(&target, &commands).expect("draw the plan");
         read_rgba(&target)
+    }
+
+    /// Draw `shader` (with paint alpha `alpha`) through its paint-bridge
+    /// plan on the device and compare every pixel that is not on a
+    /// discontinuity with the CPU shader in `skia_rs_paint`.
+    fn assert_renders_like_cpu_shader(
+        ctx: &WgpuContext,
+        name: &str,
+        shader: &Arc<dyn skia_rs_paint::shader::Shader>,
+        alpha: f32,
+    ) {
+        let size = 32u32;
+        let mut paint = skia_rs_paint::Paint::new();
+        paint.set_shader(Some(shader.clone()));
+        paint.set_alpha(alpha);
+        assert_ne!(
+            crate::paint_bridge::paint_to_pipeline(&paint)
+                .selection
+                .shader,
+            crate::paint_bridge::BuiltinShader::Unsupported,
+            "{name}"
+        );
+        let pixels = render_paint_plan(ctx, &paint, size);
+
+        // CPU reference (premultiplied) at a pixel centre, with the
+        // paint alpha applied.
+        let reference = |x: f32, y: f32| {
+            let c = skia_rs_paint::shader::sample_with_local_matrix(shader.as_ref(), x, y);
+            [c.r * alpha, c.g * alpha, c.b * alpha, c.a * alpha]
+        };
+        let (mut compared, mut worst) = (0u32, 0.0f32);
+        for py in 0..size {
+            for px in 0..size {
+                #[allow(clippy::cast_precision_loss, reason = "pixel index below 32")]
+                let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                let expected = reference(x, y);
+                // Skip pixels on a discontinuity (a tile seam, a decal
+                // edge, a hard stop, the sweep centre), where a
+                // rounding difference legitimately picks either side.
+                let smooth = [(-0.2, 0.0), (0.2, 0.0), (0.0, -0.2), (0.0, 0.2)]
+                    .iter()
+                    .all(|(dx, dy)| {
+                        let near = reference(x + dx, y + dy);
+                        near.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.08)
+                    });
+                if !smooth {
+                    continue;
+                }
+                compared += 1;
+                let at = ((py * size + px) * 4) as usize;
+                for (channel, want) in expected.iter().enumerate() {
+                    let got = f32::from(pixels[at + channel]) / 255.0;
+                    let error = (got - want.clamp(0.0, 1.0)).abs();
+                    worst = worst.max(error);
+                    assert!(
+                        error <= 0.02,
+                        "{name}: pixel ({px}, {py}) channel {channel}: got {got}, CPU shader {want}"
+                    );
+                }
+            }
+        }
+        assert!(
+            compared > size * size / 3,
+            "{name}: only {compared} comparable pixels (worst error {worst})"
+        );
     }
 
     #[test]
@@ -3152,15 +3330,11 @@ mod tests {
         // stops, explicit positions, premultiplied interpolation, and sweep
         // gradients (which were drawn with the linear shader).
         use skia_rs_core::{Color4f, Matrix, Point};
-        use skia_rs_paint::Paint;
         use skia_rs_paint::shader::{
             GradientFlags, LinearGradient, RadialGradient, Shader, SweepGradient, TileMode,
-            sample_with_local_matrix,
         };
 
         let Some(ctx) = test_context() else { return };
-        let size = 32u32;
-
         let rgb = || {
             vec![
                 Color4f::new(1.0, 0.0, 0.0, 1.0),
@@ -3300,59 +3474,7 @@ mod tests {
         ));
 
         for (name, shader, alpha) in cases {
-            let mut paint = Paint::new();
-            paint.set_shader(Some(shader.clone()));
-            paint.set_alpha(alpha);
-            assert_ne!(
-                crate::paint_bridge::paint_to_pipeline(&paint)
-                    .selection
-                    .shader,
-                crate::paint_bridge::BuiltinShader::Unsupported,
-                "{name}"
-            );
-            let pixels = render_paint_plan(&ctx, &paint, size);
-
-            // CPU reference (premultiplied) at a pixel centre, with the
-            // paint alpha applied.
-            let reference = |x: f32, y: f32| {
-                let c = sample_with_local_matrix(shader.as_ref(), x, y);
-                [c.r * alpha, c.g * alpha, c.b * alpha, c.a * alpha]
-            };
-            let (mut compared, mut worst) = (0u32, 0.0f32);
-            for py in 0..size {
-                for px in 0..size {
-                    #[allow(clippy::cast_precision_loss, reason = "pixel index below 32")]
-                    let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
-                    let expected = reference(x, y);
-                    // Skip pixels on a discontinuity (a tile seam, a decal
-                    // edge, a hard stop, the sweep centre), where a
-                    // rounding difference legitimately picks either side.
-                    let smooth = [(-0.2, 0.0), (0.2, 0.0), (0.0, -0.2), (0.0, 0.2)]
-                        .iter()
-                        .all(|(dx, dy)| {
-                            let near = reference(x + dx, y + dy);
-                            near.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.08)
-                        });
-                    if !smooth {
-                        continue;
-                    }
-                    compared += 1;
-                    let at = ((py * size + px) * 4) as usize;
-                    for (channel, want) in expected.iter().enumerate() {
-                        let got = f32::from(pixels[at + channel]) / 255.0;
-                        let error = (got - want.clamp(0.0, 1.0)).abs();
-                        worst = worst.max(error);
-                        assert!(
-                            error <= 0.02,
-                            "{name}: pixel ({px}, {py}) channel {channel}: got {got}, CPU shader {want}"
-                        );
-                    }
-                }
-            }
-            assert!(
-                compared > size * size / 3,
-                "{name}: only {compared} comparable pixels (worst error {worst})"
-            );
+            assert_renders_like_cpu_shader(&ctx, &name, &shader, alpha);
         }
     }
 
@@ -3377,5 +3499,326 @@ mod tests {
         paint.set_shader(Some(Arc::new(gradient)));
         let pixels = render_paint_plan(&ctx, &paint, 8);
         assert!(pixels.iter().all(|&byte| byte == 0), "{:?}", &pixels[..16]);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one table of gradient cases checked by one comparison helper"
+    )]
+    fn test_conical_and_wrapped_gradient_plans_render_like_the_cpu_shaders() {
+        // Two-point conical gradients (well-behaved, focal, one circle
+        // outside the other, shrinking, equal radii, and the linear case of
+        // the quadratic) and gradients inside `LocalMatrixShader` wrappers,
+        // rendered on the device and compared with the CPU shaders.
+        use skia_rs_core::{Color4f, Matrix, Point};
+        use skia_rs_paint::shader::{
+            GradientFlags, LinearGradient, LocalMatrixShader, RadialGradient, Shader, TileMode,
+            TwoPointConicalGradient,
+        };
+
+        let Some(ctx) = test_context() else { return };
+        let rgb = || {
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 1.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ]
+        };
+        let tiles = [
+            TileMode::Clamp,
+            TileMode::Repeat,
+            TileMode::Mirror,
+            TileMode::Decal,
+        ];
+        let mut cases: Vec<(String, Arc<dyn Shader>, f32)> = Vec::new();
+
+        // (name, start centre, start radius, end centre, end radius)
+        let cones = [
+            (
+                "growing, offset centres",
+                (12.0, 14.0),
+                3.0,
+                (18.0, 17.0),
+                14.0,
+            ),
+            (
+                "focal (zero start radius)",
+                (13.0, 16.0),
+                0.0,
+                (17.0, 16.0),
+                12.0,
+            ),
+            (
+                "focal point on the end circle",
+                (6.0, 16.0),
+                0.0,
+                (16.0, 16.0),
+                10.0,
+            ),
+            ("circles apart (a cone)", (7.0, 9.0), 3.0, (24.0, 22.0), 6.0),
+            ("shrinking", (16.0, 16.0), 13.0, (19.0, 14.0), 2.0),
+            ("equal radii", (8.0, 16.0), 5.0, (24.0, 16.0), 5.0),
+            ("linear case", (10.0, 16.0), 2.0, (20.0, 16.0), 12.0),
+            ("concentric", (16.0, 16.0), 4.0, (16.0, 16.0), 15.0),
+        ];
+        for (name, (x0, y0), r0, (x1, y1), r1) in cones {
+            for tile in tiles {
+                let conical = || {
+                    TwoPointConicalGradient::new(
+                        Point::new(x0, y0),
+                        r0,
+                        Point::new(x1, y1),
+                        r1,
+                        rgb(),
+                        None,
+                        tile,
+                    )
+                };
+                cases.push((format!("conical {name} {tile:?}"), Arc::new(conical()), 1.0));
+            }
+            let positioned = TwoPointConicalGradient::new(
+                Point::new(x0, y0),
+                r0,
+                Point::new(x1, y1),
+                r1,
+                vec![
+                    Color4f::new(1.0, 0.0, 0.0, 0.3),
+                    Color4f::new(0.0, 0.0, 1.0, 1.0),
+                    Color4f::new(1.0, 1.0, 0.0, 1.0),
+                ],
+                Some(vec![0.0, 0.6, 1.0]),
+                TileMode::Mirror,
+            )
+            .with_flags(GradientFlags::INTERPOLATE_PREMUL)
+            .with_local_matrix(
+                Matrix::translate(3.0, -2.0)
+                    .concat(&Matrix::rotate(0.3).concat(&Matrix::scale(1.2, 0.8))),
+            );
+            cases.push((
+                format!("conical {name} premul, positions, local matrix, alpha"),
+                Arc::new(positioned),
+                0.6,
+            ));
+        }
+
+        // Local-matrix wrappers: one, nested, and around a gradient that
+        // has a local matrix of its own.
+        let w1 = || Matrix::translate(9.0, 5.0).concat(&Matrix::rotate(0.5));
+        let w2 = || Matrix::scale(1.6, 0.6);
+        for tile in tiles {
+            let linear = || {
+                LinearGradient::new(
+                    Point::new(0.0, 0.0),
+                    Point::new(9.0, 3.0),
+                    rgb(),
+                    None,
+                    tile,
+                )
+            };
+            let radial = || RadialGradient::new(Point::new(4.0, 3.0), 7.0, rgb(), None, tile);
+            cases.push((
+                format!("wrapped linear {tile:?}"),
+                Arc::new(LocalMatrixShader::new(Arc::new(linear()), w1())),
+                1.0,
+            ));
+            cases.push((
+                format!("nested wrappers, linear with own matrix {tile:?}"),
+                Arc::new(LocalMatrixShader::new(
+                    Arc::new(LocalMatrixShader::new(
+                        Arc::new(linear().with_local_matrix(Matrix::translate(-2.0, 4.0))),
+                        w2(),
+                    )),
+                    w1(),
+                )),
+                1.0,
+            ));
+            cases.push((
+                format!("nested wrappers, radial {tile:?}"),
+                Arc::new(LocalMatrixShader::new(
+                    Arc::new(LocalMatrixShader::new(Arc::new(radial()), w2())),
+                    w1(),
+                )),
+                0.5,
+            ));
+        }
+
+        for (name, shader, alpha) in cases {
+            assert_renders_like_cpu_shader(&ctx, &name, &shader, alpha);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one table of image-shader cases checked by one comparison helper"
+    )]
+    fn test_image_shader_plans_render_like_the_cpu_shader() {
+        // Image shaders through the paint bridge on the device: every tile
+        // mode on each axis (repeat / mirror / clamp through the sampler,
+        // decal in the fragment shader), nearest and linear filtering, a
+        // local matrix, and a `LocalMatrixShader` wrapper -- against
+        // `ImageShader::sample`.
+        use skia_rs_core::Matrix;
+        use skia_rs_core::pixel::ImageInfo;
+        use skia_rs_paint::shader::{
+            FilterMode, ImageShader, LocalMatrixShader, MipmapMode, SamplingOptions, Shader,
+            TileMode,
+        };
+
+        let Some(ctx) = test_context() else { return };
+
+        // A 4x3 premultiplied RGBA image, every texel different, some
+        // translucent.
+        let (width, height) = (4u8, 3u8);
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let alpha = if (x + y) % 3 == 0 { 128u8 } else { 255 };
+                let scale =
+                    |value: u8| u8::try_from(u16::from(value) * u16::from(alpha) / 255).unwrap();
+                pixels.extend_from_slice(&[
+                    scale(40 + x * 70),
+                    scale(30 + y * 100),
+                    scale(250 - x * 60),
+                    alpha,
+                ]);
+            }
+        }
+        let pixels = Arc::new(pixels);
+        let info = ImageInfo::new_rgba8888(
+            i32::from(width),
+            i32::from(height),
+            skia_rs_core::AlphaType::Premul,
+        )
+        .expect("image info");
+        let image = |tile_x: TileMode, tile_y: TileMode, filter: FilterMode| {
+            ImageShader::with_pixels(
+                pixels.clone(),
+                info.clone(),
+                tile_x,
+                tile_y,
+                SamplingOptions {
+                    filter,
+                    mipmap: MipmapMode::None,
+                },
+            )
+        };
+        // Four device pixels per texel, the image somewhere in the middle
+        // so every tile mode has room to show on all sides.
+        let placed = || Matrix::translate(9.0, 11.0).concat(&Matrix::scale(4.0, 4.0));
+        let rotated = || {
+            Matrix::translate(13.0, 6.0)
+                .concat(&Matrix::rotate(0.4).concat(&Matrix::scale(4.0, 5.0)))
+        };
+
+        let tiles = [
+            TileMode::Clamp,
+            TileMode::Repeat,
+            TileMode::Mirror,
+            TileMode::Decal,
+        ];
+        let mut cases: Vec<(String, Arc<dyn Shader>, f32)> = Vec::new();
+        for filter in [FilterMode::Nearest, FilterMode::Linear] {
+            for tile in tiles {
+                cases.push((
+                    format!("image {tile:?} {filter:?}"),
+                    Arc::new(image(tile, tile, filter).with_local_matrix(placed())),
+                    1.0,
+                ));
+                cases.push((
+                    format!("image {tile:?} {filter:?} rotated, alpha 0.5"),
+                    Arc::new(image(tile, tile, filter).with_local_matrix(rotated())),
+                    0.5,
+                ));
+            }
+            // Different modes per axis.
+            for (tile_x, tile_y) in [
+                (TileMode::Repeat, TileMode::Decal),
+                (TileMode::Decal, TileMode::Mirror),
+                (TileMode::Mirror, TileMode::Clamp),
+                (TileMode::Clamp, TileMode::Repeat),
+            ] {
+                cases.push((
+                    format!("image {tile_x:?} x {tile_y:?} {filter:?}"),
+                    Arc::new(image(tile_x, tile_y, filter).with_local_matrix(placed())),
+                    1.0,
+                ));
+            }
+            // Through a wrapper, around an image with its own matrix.
+            cases.push((
+                format!("wrapped image {filter:?}"),
+                Arc::new(LocalMatrixShader::new(
+                    Arc::new(
+                        image(TileMode::Mirror, TileMode::Decal, filter)
+                            .with_local_matrix(Matrix::scale(4.0, 4.0)),
+                    ),
+                    Matrix::translate(7.0, 12.0).concat(&Matrix::rotate(-0.25)),
+                )),
+                1.0,
+            ));
+        }
+        // No local matrix at all: the image sits at the origin, one device
+        // pixel per texel.
+        cases.push((
+            "image decal, no local matrix".into(),
+            Arc::new(image(TileMode::Decal, TileMode::Decal, FilterMode::Nearest)),
+            1.0,
+        ));
+        cases.push((
+            "image repeat, no local matrix".into(),
+            Arc::new(image(
+                TileMode::Repeat,
+                TileMode::Repeat,
+                FilterMode::Nearest,
+            )),
+            1.0,
+        ));
+
+        for (name, shader, alpha) in cases {
+            assert_eq!(
+                {
+                    let mut paint = skia_rs_paint::Paint::new();
+                    paint.set_shader(Some(shader.clone()));
+                    crate::paint_bridge::paint_to_pipeline(&paint)
+                        .selection
+                        .shader
+                },
+                crate::paint_bridge::BuiltinShader::Image,
+                "{name}"
+            );
+            assert_renders_like_cpu_shader(&ctx, &name, &shader, alpha);
+        }
+    }
+
+    #[test]
+    fn test_image_sampler_descriptor_mapping() {
+        use crate::paint_bridge::{
+            ImageSamplerState, SamplerAddressMode, SamplerFilter, SamplerMipmap,
+        };
+        let descriptor = image_sampler_descriptor(&ImageSamplerState {
+            address_mode_u: SamplerAddressMode::Repeat,
+            address_mode_v: SamplerAddressMode::MirrorRepeat,
+            filter: SamplerFilter::Linear,
+            mipmap: SamplerMipmap::Linear,
+        });
+        assert_eq!(descriptor.address_mode_u, wgpu::AddressMode::Repeat);
+        assert_eq!(descriptor.address_mode_v, wgpu::AddressMode::MirrorRepeat);
+        assert_eq!(descriptor.mag_filter, wgpu::FilterMode::Linear);
+        assert_eq!(descriptor.min_filter, wgpu::FilterMode::Linear);
+        assert_eq!(descriptor.mipmap_filter, wgpu::FilterMode::Linear);
+        assert!(descriptor.lod_max_clamp > 0.0);
+
+        let descriptor = image_sampler_descriptor(&ImageSamplerState {
+            address_mode_u: SamplerAddressMode::ClampToEdge,
+            address_mode_v: SamplerAddressMode::ClampToEdge,
+            filter: SamplerFilter::Nearest,
+            mipmap: SamplerMipmap::None,
+        });
+        assert_eq!(descriptor.address_mode_u, wgpu::AddressMode::ClampToEdge);
+        assert_eq!(descriptor.mag_filter, wgpu::FilterMode::Nearest);
+        // No mipmapping: only the base level is ever sampled.
+        assert_eq!(descriptor.mipmap_filter, wgpu::FilterMode::Nearest);
+        assert!(descriptor.lod_max_clamp.abs() < f32::EPSILON);
     }
 }

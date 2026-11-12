@@ -39,8 +39,9 @@ use crate::shader::builtin;
 use crate::texture::TextureFormat;
 use skia_rs_core::{Color4f, Matrix, Rect};
 use skia_rs_paint::shader::{
-    ImageShader, LinearGradient, RadialGradient, SamplingOptions, Shader, ShaderKind, ShaderRef,
-    SweepGradient, TileMode,
+    ColorShader, EmptyShader, FilterMode, GradientFlags, ImageShader, LinearGradient,
+    LocalMatrixShader, MipmapMode, RadialGradient, SamplingOptions, Shader, ShaderKind,
+    SweepGradient, TileMode, TwoPointConicalGradient,
 };
 use skia_rs_paint::{BlendMode, Paint, Style};
 
@@ -55,7 +56,10 @@ pub enum BuiltinShader {
     RadialGradient,
     /// Sweep (angular) gradient.
     SweepGradient,
-    /// Image/texture fill.
+    /// Two-point conical gradient.
+    TwoPointConicalGradient,
+    /// Image shader fill: the image is a texture, sampled per pixel at the
+    /// position the shader's local matrix and tile modes dictate.
     Image,
     /// The paint's shader cannot be drawn faithfully by the built-in
     /// library: a shader kind it has no GPU shader for, or a parameter it
@@ -77,7 +81,12 @@ impl BuiltinShader {
             Self::LinearGradient => (builtin::GRADIENT_VS, builtin::LINEAR_GRADIENT_FS),
             Self::RadialGradient => (builtin::GRADIENT_VS, builtin::RADIAL_GRADIENT_FS),
             Self::SweepGradient => (builtin::GRADIENT_VS, builtin::SWEEP_GRADIENT_FS),
-            Self::Image => (builtin::TEXTURED_VS, builtin::TEXTURED_FS),
+            Self::TwoPointConicalGradient => {
+                (builtin::GRADIENT_VS, builtin::TWO_POINT_CONICAL_GRADIENT_FS)
+            }
+            // The image shader computes its texture coordinate from the
+            // position, which `GRADIENT_VS` passes through.
+            Self::Image => (builtin::GRADIENT_VS, builtin::IMAGE_SHADER_FS),
         }
     }
 }
@@ -301,9 +310,10 @@ pub struct PipelineSelection {
 /// Flattened uniform bytes for a paint's shader.
 ///
 /// The layout matches the `@group(0) @binding(1)` struct in the chosen
-/// built-in WGSL source (`@binding(3)` for the textured shader). Callers copy
+/// built-in WGSL source (`@binding(3)` for the image shader). Callers copy
 /// this directly into a uniform buffer: 16 bytes of RGBA for the solid-color
-/// and textured shaders, [`GRADIENT_UNIFORM_SIZE`] bytes for the gradients.
+/// shader, [`GRADIENT_UNIFORM_SIZE`] bytes for the gradients and
+/// [`IMAGE_UNIFORM_SIZE`] bytes for the image shader.
 #[derive(Debug, Clone)]
 pub struct PaintUniforms {
     /// Raw bytes to upload.
@@ -343,25 +353,34 @@ pub struct PaintPlan {
 ///
 /// # What the plan carries
 ///
-/// * **No shader / color shader**: the solid-color pipeline.
-/// * **Linear, radial and sweep gradients**: every parameter is packed into
-///   the gradient uniform block ([`GRADIENT_UNIFORM_SIZE`] bytes, layout on
+/// * **No shader / `ColorShader`**: the solid-color pipeline. `EmptyShader`
+///   draws nothing (a transparent solid color).
+/// * **Linear, radial, sweep and two-point conical gradients**: every
+///   parameter is packed into the gradient uniform block
+///   ([`GRADIENT_UNIFORM_SIZE`] bytes, layout on
 ///   [`crate::shader::builtin::RADIAL_GRADIENT_FS`]): the geometry, up to
 ///   [`MAX_GRADIENT_STOPS`] color stops with their positions, the tile mode
 ///   (clamp, repeat, mirror, decal), the premultiplied-interpolation flag,
-///   the inverse of the local matrix and the paint alpha. A non-invertible
-///   local matrix draws nothing, as in Skia.
-/// * **Image shaders**: the textured pipeline with a tint uniform; the local
-///   matrix, tile modes and sampling options are the caller's to apply and
-///   are reported by [`image_shader_params`].
+///   the inverse of the local matrix and the paint alpha.
+/// * **Image shaders**: the image-shader pipeline
+///   ([`crate::shader::builtin::IMAGE_SHADER_FS`]). The uniform block
+///   ([`IMAGE_UNIFORM_SIZE`] bytes) carries the inverse local matrix, the
+///   image size, `Decal` tiling, the filter kind and the paint alpha; the
+///   caller binds the image as a texture and a sampler built from
+///   [`image_sampler_state`] (clamp / repeat / mirror address modes, filter
+///   and mipmap modes).
+/// * **`LocalMatrixShader`** wrappers, nested or not, are unwrapped: the
+///   wrapped shader is planned with the wrappers' matrices composed onto
+///   its own local matrix.
+///
+/// A non-invertible local matrix draws nothing, as in Skia.
 ///
 /// Anything else yields [`BuiltinShader::Unsupported`] (and the paint's own
-/// solid color) rather than an approximation: a gradient with more than
-/// [`MAX_GRADIENT_STOPS`] stops, a gradient or image local matrix with
-/// perspective, an image shader with `Decal` tiling, a gradient that is not
-/// one of `skia_rs_paint`'s own types, and every other shader kind
-/// (two-point conical gradients, blend, compose and local-matrix wrappers,
-/// Perlin noise).
+/// solid color) rather than an approximation: blend, compose, Perlin-noise
+/// and runtime (`SkSL`) shaders; a gradient with more than
+/// [`MAX_GRADIENT_STOPS`] stops; a local matrix with perspective; a chain
+/// of more than 64 local-matrix wrappers; and any shader that is not one of
+/// `skia_rs_paint`'s own types, whatever kind it reports.
 #[must_use]
 pub fn paint_to_pipeline(paint: &Paint) -> PaintPlan {
     let (blend, blend_class) = blend_mode_to_state(paint.blend_mode());
@@ -443,7 +462,7 @@ fn classify_paint_shader(paint: &Paint) -> (BuiltinShader, PaintUniforms) {
                 pack_solid_color(c.r, c.g, c.b, c.a),
             )
         },
-        |shader_ref| classify_shader_ref(shader_ref, paint),
+        |shader_ref| classify_shader(shader_ref.as_ref(), paint),
     )
 }
 
@@ -459,70 +478,199 @@ fn unsupported(paint: &Paint) -> (BuiltinShader, PaintUniforms) {
     )
 }
 
-fn classify_shader_ref(shader_ref: &ShaderRef, paint: &Paint) -> (BuiltinShader, PaintUniforms) {
-    let shader: &dyn Shader = shader_ref.as_ref();
-    match shader.shader_kind() {
-        ShaderKind::Color => {
-            // The *shader's* color is drawn, modulated by the paint's alpha
-            // (as in Skia, where a shader replaces the paint's rgb). The
-            // paint's own rgb is irrelevant here. `ColorShader` has no
-            // `as_any` hook, but a color shader is constant, so one sample
-            // recovers it; `sample` returns premultiplied color and the
-            // uniform is straight, hence the unpremultiply.
-            let c = shader.sample(0.0, 0.0).unpremul();
-            (
-                BuiltinShader::SolidColor,
-                pack_solid_color(c.r, c.g, c.b, c.a * paint.alpha()),
-            )
+/// A plan that draws nothing: the solid-color pipeline with a transparent
+/// color.
+fn draws_nothing() -> (BuiltinShader, PaintUniforms) {
+    (
+        BuiltinShader::SolidColor,
+        pack_solid_color(0.0, 0.0, 0.0, 0.0),
+    )
+}
+
+/// Deepest chain of `LocalMatrixShader` wrappers that is unwrapped; a
+/// deeper chain is [`BuiltinShader::Unsupported`]. (`skia_rs_paint` itself
+/// stops sampling at 192 levels of nesting.)
+const MAX_LOCAL_MATRIX_WRAPPERS: usize = 64;
+
+/// A shader with its `LocalMatrixShader` wrappers removed.
+struct Unwrapped<'a> {
+    /// The innermost shader that is not a local-matrix wrapper.
+    shader: &'a dyn Shader,
+    /// Its complete local matrix: the wrappers' matrices, outermost first,
+    /// times the shader's own. `None` when none of them has one.
+    local_matrix: Option<Matrix>,
+}
+
+/// Strip `LocalMatrixShader` wrappers and compose the local matrices.
+///
+/// Sampling a wrapper at a point `p` of the geometry removes the wrapper's
+/// matrix `W` and then the inner shader's own local matrix `L`
+/// (`inner.sample(L^-1 * W^-1 * p)`, per `sample_with_local_matrix`), so the
+/// inner shader behaves as if its local matrix were `W * L`; with nested
+/// wrappers `W1 * W2 * ... * L`. Each matrix is applied exactly once.
+///
+/// Returns `None` for a wrapper that cannot be read (not `skia_rs_paint`'s
+/// own type) or a chain deeper than [`MAX_LOCAL_MATRIX_WRAPPERS`].
+fn unwrap_local_matrix(shader: &dyn Shader) -> Option<Unwrapped<'_>> {
+    let mut current = shader;
+    let mut wrappers: Option<Matrix> = None;
+    for _ in 0..=MAX_LOCAL_MATRIX_WRAPPERS {
+        if current.shader_kind() != ShaderKind::LocalMatrix {
+            let local_matrix = match (wrappers, current.local_matrix()) {
+                (Some(outer), Some(own)) => Some(outer.concat(own)),
+                (Some(outer), None) => Some(outer),
+                (None, own) => own.copied(),
+            };
+            return Some(Unwrapped {
+                shader: current,
+                local_matrix,
+            });
         }
-        ShaderKind::LinearGradient => as_linear_gradient(shader).map_or_else(
+        let wrapper = current.as_any()?.downcast_ref::<LocalMatrixShader>()?;
+        wrappers = Some(
+            wrappers.map_or_else(|| *wrapper.matrix(), |outer| outer.concat(wrapper.matrix())),
+        );
+        current = wrapper.inner().as_ref();
+    }
+    None
+}
+
+/// Downcast to one of `skia_rs_paint`'s shader types. `None` for any other
+/// type, whatever kind it reports -- its parameters cannot be read, so it
+/// cannot be drawn faithfully.
+fn downcast<T: 'static>(shader: &dyn Shader) -> Option<&T> {
+    shader.as_any()?.downcast_ref::<T>()
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per shader kind; splitting the table would hide which kinds are handled"
+)]
+fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintUniforms) {
+    let Some(Unwrapped {
+        shader,
+        local_matrix,
+    }) = unwrap_local_matrix(shader)
+    else {
+        return unsupported(paint);
+    };
+    let space = local_space(local_matrix.as_ref());
+
+    match shader.shader_kind() {
+        // The kind alone is not trusted: `RuntimeShader` reports `Color` as
+        // its "closest" kind, and a foreign shader can report anything.
+        // Only a real `ColorShader` is a solid color.
+        ShaderKind::Color => downcast::<ColorShader>(shader).map_or_else(
+            || unsupported(paint),
+            |color| match space {
+                // A constant does not depend on where it is sampled, but a
+                // non-invertible local matrix still draws nothing.
+                LocalSpace::Singular => draws_nothing(),
+                LocalSpace::Affine(_) | LocalSpace::Perspective => {
+                    // The *shader's* color is drawn, modulated by the
+                    // paint's alpha (as in Skia, where a shader replaces
+                    // the paint's rgb). The uniform is straight alpha.
+                    let c = color.color();
+                    (
+                        BuiltinShader::SolidColor,
+                        pack_solid_color(c.r, c.g, c.b, c.a * paint.alpha()),
+                    )
+                }
+            },
+        ),
+        ShaderKind::Empty => {
+            downcast::<EmptyShader>(shader).map_or_else(|| unsupported(paint), |_| draws_nothing())
+        }
+        ShaderKind::LinearGradient => downcast::<LinearGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
                 gradient_plan(
                     BuiltinShader::LinearGradient,
-                    shader,
-                    LINEAR_GEOMETRY_BYTES,
-                    [g.start().x, g.start().y, g.end().x, g.end().y],
-                    g.colors(),
-                    g.positions(),
+                    &GradientDescription {
+                        geometry: [g.start().x, g.start().y, g.end().x, g.end().y],
+                        radii: [0.0, 0.0],
+                        colors: g.colors(),
+                        positions: g.positions(),
+                        tile_mode: g.tile_mode(),
+                        flags: g.flags(),
+                    },
+                    &space,
                     paint,
                 )
             },
         ),
-        ShaderKind::RadialGradient => as_radial_gradient(shader).map_or_else(
+        ShaderKind::RadialGradient => downcast::<RadialGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
                 gradient_plan(
                     BuiltinShader::RadialGradient,
-                    shader,
-                    RADIAL_GEOMETRY_BYTES,
-                    [g.center().x, g.center().y, g.radius(), 0.0],
-                    g.colors(),
-                    g.positions(),
+                    &GradientDescription {
+                        geometry: [g.center().x, g.center().y, g.radius(), 0.0],
+                        radii: [0.0, 0.0],
+                        colors: g.colors(),
+                        positions: g.positions(),
+                        tile_mode: g.tile_mode(),
+                        flags: g.flags(),
+                    },
+                    &space,
                     paint,
                 )
             },
         ),
-        ShaderKind::SweepGradient => as_sweep_gradient(shader).map_or_else(
+        ShaderKind::SweepGradient => downcast::<SweepGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
                 gradient_plan(
                     BuiltinShader::SweepGradient,
-                    shader,
-                    SWEEP_GEOMETRY_BYTES,
-                    [g.center().x, g.center().y, g.start_angle(), g.end_angle()],
-                    g.colors(),
-                    g.positions(),
+                    &GradientDescription {
+                        geometry: [g.center().x, g.center().y, g.start_angle(), g.end_angle()],
+                        radii: [0.0, 0.0],
+                        colors: g.colors(),
+                        positions: g.positions(),
+                        tile_mode: g.tile_mode(),
+                        flags: g.flags(),
+                    },
+                    &space,
                     paint,
                 )
             },
         ),
-        ShaderKind::Image => image_plan(shader, paint),
-        // Two-point conical gradients, blend / compose / local-matrix
-        // wrappers, Perlin noise and the empty shader have no built-in GPU
-        // shader. (`TwoPointConicalGradient` and `LocalMatrixShader` do not
-        // expose `as_any`, so their parameters cannot even be read here.)
-        _ => unsupported(paint),
+        ShaderKind::TwoPointConicalGradient => downcast::<TwoPointConicalGradient>(shader)
+            .map_or_else(
+                || unsupported(paint),
+                |g| {
+                    gradient_plan(
+                        BuiltinShader::TwoPointConicalGradient,
+                        &GradientDescription {
+                            geometry: [
+                                g.start_center().x,
+                                g.start_center().y,
+                                g.end_center().x,
+                                g.end_center().y,
+                            ],
+                            radii: [g.start_radius(), g.end_radius()],
+                            colors: g.colors(),
+                            positions: g.positions(),
+                            tile_mode: g.tile_mode(),
+                            flags: g.flags(),
+                        },
+                        &space,
+                        paint,
+                    )
+                },
+            ),
+        ShaderKind::Image => downcast::<ImageShader>(shader).map_or_else(
+            || unsupported(paint),
+            |image| image_plan(image, &space, paint),
+        ),
+        // Blend and compose shaders (which need their children evaluated
+        // and blended per pixel) and Perlin noise have no built-in GPU
+        // shader. They are reported, never approximated. (A local-matrix
+        // wrapper cannot reach this point: it was unwrapped above.)
+        ShaderKind::Blend
+        | ShaderKind::Compose
+        | ShaderKind::PerlinNoise
+        | ShaderKind::LocalMatrix => unsupported(paint),
     }
 }
 
@@ -549,6 +697,8 @@ pub const GRADIENT_UNIFORM_SIZE: usize = 224;
 /// Byte offset of the `geometry` vector in the gradient uniform block.
 pub const GRADIENT_GEOMETRY_OFFSET: usize = 0;
 /// Byte offset of the two inverse-local-matrix rows (`local_x`, `local_y`).
+/// The fourth component of each row is unused, except by the two-point
+/// conical gradient, which keeps its start and end radius there.
 pub const GRADIENT_LOCAL_MATRIX_OFFSET: usize = 16;
 /// Byte offset of `params`: tile mode, stop count, "stops are
 /// premultiplied" and paint alpha, each as `f32`.
@@ -557,17 +707,6 @@ pub const GRADIENT_PARAMS_OFFSET: usize = 48;
 pub const GRADIENT_POSITIONS_OFFSET: usize = 64;
 /// Byte offset of the 8 RGBA stop colors.
 pub const GRADIENT_COLORS_OFFSET: usize = 96;
-
-/// Bytes of shader-specific geometry between the kind byte and the common
-/// gradient block in `Shader::serialize` output: two points for a linear
-/// gradient, a point and a radius for a radial one, a point and two angles
-/// for a sweep.
-const LINEAR_GEOMETRY_BYTES: usize = 16;
-const RADIAL_GEOMETRY_BYTES: usize = 12;
-const SWEEP_GEOMETRY_BYTES: usize = 16;
-
-/// `GradientFlags::INTERPOLATE_PREMUL`.
-const GRADIENT_FLAG_INTERPOLATE_PREMUL: u32 = 1;
 
 /// Rows of an affine map `(x, y) -> (a*x + c*y + tx, b*x + d*y + ty)`, as
 /// `[[a, c, tx], [b, d, ty]]`.
@@ -599,33 +738,39 @@ fn local_space(matrix: Option<&Matrix>) -> LocalSpace {
     let Some(matrix) = matrix else {
         return LocalSpace::Affine(IDENTITY_ROWS);
     };
+    let Some(inverse) = matrix.invert() else {
+        return LocalSpace::Singular;
+    };
     let m = &matrix.values;
     if m[6] != 0.0 || m[7] != 0.0 || m[8] != 1.0 {
         return LocalSpace::Perspective;
     }
-    matrix.invert().map_or(LocalSpace::Singular, |inverse| {
-        let v = &inverse.values;
-        LocalSpace::Affine([[v[0], v[1], v[2]], [v[3], v[4], v[5]]])
-    })
+    let v = &inverse.values;
+    LocalSpace::Affine([[v[0], v[1], v[2]], [v[3], v[4], v[5]]])
 }
 
-/// Read the tile mode and flags of a built-in gradient.
-///
-/// `SweepGradient` has no tile-mode accessor and none of the gradients
-/// exposes its flags, but all three write them at the start of the common
-/// block of their serialized form: `[kind][geometry][tile mode: u8][flags:
-/// u32 LE]...`. Returns `None` if the shader does not serialize that way.
-fn gradient_header(shader: &dyn Shader, geometry_bytes: usize) -> Option<(u8, u32)> {
-    let bytes = shader.serialize()?;
-    let tile = *bytes.get(1 + geometry_bytes)?;
-    let flags = bytes.get(2 + geometry_bytes..6 + geometry_bytes)?;
-    let flags = u32::from_le_bytes(flags.try_into().ok()?);
-    (tile <= TILE_DECAL).then_some((tile, flags))
+/// Number of a tile mode in the shader uniform blocks: 0 = clamp,
+/// 1 = repeat, 2 = mirror, 3 = decal.
+const fn tile_mode_number(mode: TileMode) -> u8 {
+    match mode {
+        TileMode::Clamp => 0,
+        TileMode::Repeat => 1,
+        TileMode::Mirror => 2,
+        TileMode::Decal => 3,
+    }
 }
 
-/// Tile mode numbers of the gradient uniform block; they equal the
-/// discriminants of `skia_rs_paint::shader::TileMode`.
-const TILE_DECAL: u8 = 3;
+/// Everything a built-in gradient specifies, read through its accessors.
+struct GradientDescription<'a> {
+    /// The shader-specific `geometry` vector.
+    geometry: [f32; 4],
+    /// Start and end radius (two-point conical gradients only).
+    radii: [f32; 2],
+    colors: &'a [Color4f],
+    positions: Option<&'a [f32]>,
+    tile_mode: TileMode,
+    flags: GradientFlags,
+}
 
 /// Color stops as the gradient shader evaluates them: at most
 /// [`MAX_GRADIENT_STOPS`] `(position, rgba)` pairs with ascending positions.
@@ -711,27 +856,29 @@ impl GradientStops {
 /// [`BuiltinShader::Unsupported`].
 fn gradient_plan(
     kind: BuiltinShader,
-    shader: &dyn Shader,
-    geometry_bytes: usize,
-    geometry: [f32; 4],
-    colors: &[Color4f],
-    positions: Option<&[f32]>,
+    gradient: &GradientDescription<'_>,
+    space: &LocalSpace,
     paint: &Paint,
 ) -> (BuiltinShader, PaintUniforms) {
-    let Some((tile, flags)) = gradient_header(shader, geometry_bytes) else {
+    let premultiplied = gradient.flags.contains(GradientFlags::INTERPOLATE_PREMUL);
+    let Some(stops) = GradientStops::new(gradient.colors, gradient.positions, premultiplied) else {
         return unsupported(paint);
     };
-    let premultiplied = flags & GRADIENT_FLAG_INTERPOLATE_PREMUL != 0;
-    let Some(stops) = GradientStops::new(colors, positions, premultiplied) else {
-        return unsupported(paint);
+    // `skia_rs_paint` draws a single-color gradient as that color for every
+    // `t`, also outside `[0, 1]` under `Decal`.
+    let tile = if gradient.colors.len() == 1 {
+        0
+    } else {
+        tile_mode_number(gradient.tile_mode)
     };
-    match local_space(shader.local_matrix()) {
+    match space {
         LocalSpace::Perspective => unsupported(paint),
         // A non-invertible local matrix draws nothing, as in Skia.
         LocalSpace::Singular => (
             kind,
             pack_gradient(
-                geometry,
+                gradient.geometry,
+                gradient.radii,
                 IDENTITY_ROWS,
                 0,
                 &GradientStops::transparent(),
@@ -740,7 +887,14 @@ fn gradient_plan(
         ),
         LocalSpace::Affine(rows) => (
             kind,
-            pack_gradient(geometry, rows, tile, &stops, paint.alpha()),
+            pack_gradient(
+                gradient.geometry,
+                gradient.radii,
+                *rows,
+                tile,
+                &stops,
+                paint.alpha(),
+            ),
         ),
     }
 }
@@ -750,6 +904,7 @@ fn gradient_plan(
 /// [`crate::shader::builtin::RADIAL_GRADIENT_FS`]).
 fn pack_gradient(
     geometry: [f32; 4],
+    radii: [f32; 2],
     rows: AffineRows,
     tile: u8,
     stops: &GradientStops,
@@ -758,7 +913,9 @@ fn pack_gradient(
     let mut floats = [0.0f32; GRADIENT_UNIFORM_SIZE / 4];
     floats[..4].copy_from_slice(&geometry);
     floats[4..7].copy_from_slice(&rows[0]);
+    floats[7] = radii[0];
     floats[8..11].copy_from_slice(&rows[1]);
+    floats[11] = radii[1];
     floats[12] = f32::from(tile);
     floats[13] = crate::cast_util::scalar_from_usize(stops.stops.len());
     floats[14] = if stops.premultiplied { 1.0 } else { 0.0 };
@@ -772,123 +929,217 @@ fn pack_gradient(
     }
 }
 
-// Concrete-type extraction via the `Shader::as_any` downcast hook. The
-// built-in gradient shaders return `Some(self as &dyn Any)` from `as_any`,
-// so their exact geometry and color stops can be read. A `None` result
-// (foreign shader, or a shader kind without an `as_any` override) cannot be
-// drawn faithfully and maps to `BuiltinShader::Unsupported`.
-
-fn as_linear_gradient(shader: &dyn Shader) -> Option<&LinearGradient> {
-    shader.as_any()?.downcast_ref::<LinearGradient>()
-}
-
-fn as_radial_gradient(shader: &dyn Shader) -> Option<&RadialGradient> {
-    shader.as_any()?.downcast_ref::<RadialGradient>()
-}
-
-fn as_sweep_gradient(shader: &dyn Shader) -> Option<&SweepGradient> {
-    shader.as_any()?.downcast_ref::<SweepGradient>()
-}
-
-fn as_image_shader(shader: &dyn Shader) -> Option<&ImageShader> {
-    shader.as_any()?.downcast_ref::<ImageShader>()
-}
-
 // ----- Image shaders -----
 
-/// What an image shader asks of the texture pipeline beyond the tint
-/// uniform: where each geometry position samples the image, and how.
+/// Size in bytes of the uniform block of the built-in image shader
+/// ([`crate::shader::builtin::IMAGE_SHADER_FS`], which documents the layout).
+pub const IMAGE_UNIFORM_SIZE: usize = 64;
+
+/// How a sampler treats texture coordinates outside `[0, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerAddressMode {
+    /// Clamp to the edge texel.
+    ClampToEdge,
+    /// Repeat the texture.
+    Repeat,
+    /// Repeat the texture, mirroring every other repetition.
+    MirrorRepeat,
+}
+
+/// Texel filter of a sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerFilter {
+    /// Nearest texel.
+    Nearest,
+    /// Bilinear interpolation.
+    Linear,
+}
+
+/// Mipmap use of a sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerMipmap {
+    /// Sample the base level only.
+    None,
+    /// Sample the nearest mip level.
+    Nearest,
+    /// Interpolate between the two nearest mip levels.
+    Linear,
+}
+
+/// The sampler an image paint must be drawn with.
 ///
-/// The built-in textured shader takes its texture coordinates from the
-/// vertex buffer and its filtering / wrapping from the sampler the caller
-/// binds, so these are the caller's to apply; see [`image_shader_params`].
+/// With the `wgpu-backend` feature,
+/// `crate::wgpu_backend::image_sampler_descriptor` turns it into a
+/// `wgpu::SamplerDescriptor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageSamplerState {
+    /// Horizontal address mode. `Clamp`, `Repeat` and `Mirror` tiling map to
+    /// the address mode of the same name; a `Decal` axis clamps to edge and
+    /// is made transparent outside the image by the fragment shader.
+    pub address_mode_u: SamplerAddressMode,
+    /// Vertical address mode.
+    pub address_mode_v: SamplerAddressMode,
+    /// Magnification and minification filter (`FilterMode`).
+    pub filter: SamplerFilter,
+    /// Mipmap use (`MipmapMode`). Anything but [`SamplerMipmap::None`]
+    /// needs a texture with a mip chain.
+    pub mipmap: SamplerMipmap,
+}
+
+/// What an image shader specifies about sampling: where each geometry
+/// position samples the image, and how. See [`image_shader_params`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageShaderParams {
     /// Rows `[[a, c, tx], [b, d, ty]]` of the affine map from a geometry
     /// position to image pixel coordinates (the inverse of the shader's
-    /// local matrix; the identity when it has none):
+    /// complete local matrix; the identity when it has none):
     /// `u_px = a*x + c*y + tx`, `v_px = b*x + d*y + ty`. Divide by the image
     /// size for normalized texture coordinates.
     pub position_to_image: [[f32; 3]; 2],
-    /// Image bounds in the shader's coordinate space, when the shader
-    /// exposes them.
+    /// Image bounds in the shader's coordinate space.
     pub image_bounds: Option<Rect>,
-    /// Horizontal and vertical tile modes, when the shader exposes them.
-    /// `None` means they could not be read and the caller must supply them.
+    /// Horizontal and vertical tile modes.
     pub tile_modes: Option<(TileMode, TileMode)>,
-    /// Filter and mipmap modes, when the shader exposes them. `None` means
-    /// they could not be read and the caller must supply them.
+    /// Filter and mipmap modes.
     pub sampling: Option<SamplingOptions>,
+}
+
+/// The image shader of a paint, with its complete local matrix, when the
+/// paint's plan is [`BuiltinShader::Image`] with something to draw.
+fn drawable_image(paint: &Paint) -> Option<(&ImageShader, AffineRows)> {
+    let unwrapped = unwrap_local_matrix(paint.shader()?.as_ref())?;
+    if unwrapped.shader.shader_kind() != ShaderKind::Image {
+        return None;
+    }
+    let image = downcast::<ImageShader>(unwrapped.shader)?;
+    let LocalSpace::Affine(rows) = local_space(unwrapped.local_matrix.as_ref()) else {
+        return None;
+    };
+    image_size(image).map(|_| (image, rows))
+}
+
+/// Size in pixels of the image a shader samples: that of its pixel data,
+/// or of its bounds for a shader created without pixels. `None` if it is
+/// empty or not finite.
+fn image_size(image: &ImageShader) -> Option<[f32; 2]> {
+    let size = image.image_info().map_or_else(
+        || [image.bounds().width(), image.bounds().height()],
+        |info| {
+            [
+                skia_rs_core::cast::scalar_from_i32(info.width()),
+                skia_rs_core::cast::scalar_from_i32(info.height()),
+            ]
+        },
+    );
+    (size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0).then_some(size)
 }
 
 /// Sampling parameters of the paint's image shader.
 ///
-/// [`paint_to_pipeline`] can only put the tint in the uniform block of an
-/// image paint: the texture coordinates come from the vertex buffer and the
-/// wrap / filter modes from the sampler. This returns everything else the
-/// shader specifies so the caller can apply it -- compute each vertex's
-/// texture coordinate with [`ImageShaderParams::position_to_image`] and
-/// create the sampler from the tile and sampling modes.
+/// The plan of an image paint ([`paint_to_pipeline`]) already carries the
+/// local matrix and `Decal` tiling in its uniform block; this reports the
+/// same parameters in a form callers can inspect, together with the tile
+/// and sampling modes that [`image_sampler_state`] turns into a sampler.
 ///
-/// Returns `None` if the paint has no image shader, or if its plan is not
-/// [`BuiltinShader::Image`] (see [`paint_to_pipeline`]: a local matrix with
-/// perspective, or `Decal` tiling).
-///
-/// `tile_modes`, `sampling` and `image_bounds` are `None` when the shader
-/// does not expose them through `Shader::as_any`; that is currently the
-/// case for `skia_rs_paint::shader::ImageShader` itself, so callers must
-/// then take them from the image shader they created.
+/// Returns `None` if the paint's plan is not [`BuiltinShader::Image`] or
+/// draws nothing: no image shader (directly or inside `LocalMatrixShader`
+/// wrappers), an image shader that is not `skia_rs_paint`'s `ImageShader`,
+/// a local matrix that is not invertible or has perspective, or an empty
+/// image.
 #[must_use]
 pub fn image_shader_params(paint: &Paint) -> Option<ImageShaderParams> {
-    let shader: &dyn Shader = paint.shader()?.as_ref();
-    if shader.shader_kind() != ShaderKind::Image {
-        return None;
-    }
-    let LocalSpace::Affine(position_to_image) = local_space(shader.local_matrix()) else {
-        return None;
-    };
-    let image = as_image_shader(shader);
-    let tile_modes = image.map(|i| (i.tile_mode_x(), i.tile_mode_y()));
-    if tile_modes.is_some_and(|(x, y)| x == TileMode::Decal || y == TileMode::Decal) {
-        return None;
-    }
+    let (image, position_to_image) = drawable_image(paint)?;
     Some(ImageShaderParams {
         position_to_image,
-        image_bounds: image.map(ImageShader::bounds),
-        tile_modes,
-        sampling: image.map(ImageShader::sampling),
+        image_bounds: Some(image.bounds()),
+        tile_modes: Some((image.tile_mode_x(), image.tile_mode_y())),
+        sampling: Some(image.sampling()),
+    })
+}
+
+/// The sampler the paint's image shader must be drawn with.
+///
+/// `Clamp`, `Repeat` and `Mirror` tiling become sampler address modes. A
+/// `Decal` axis clamps to edge; the fragment shader makes it transparent
+/// outside the image. The filter and mipmap modes are the shader's
+/// `SamplingOptions`.
+///
+/// Returns `None` in the cases [`image_shader_params`] does.
+#[must_use]
+pub fn image_sampler_state(paint: &Paint) -> Option<ImageSamplerState> {
+    let (image, _) = drawable_image(paint)?;
+    let address = |mode: TileMode| match mode {
+        TileMode::Clamp | TileMode::Decal => SamplerAddressMode::ClampToEdge,
+        TileMode::Repeat => SamplerAddressMode::Repeat,
+        TileMode::Mirror => SamplerAddressMode::MirrorRepeat,
+    };
+    let sampling = image.sampling();
+    Some(ImageSamplerState {
+        address_mode_u: address(image.tile_mode_x()),
+        address_mode_v: address(image.tile_mode_y()),
+        filter: match sampling.filter {
+            FilterMode::Nearest => SamplerFilter::Nearest,
+            FilterMode::Linear => SamplerFilter::Linear,
+        },
+        mipmap: match sampling.mipmap {
+            MipmapMode::None => SamplerMipmap::None,
+            MipmapMode::Nearest => SamplerMipmap::Nearest,
+            MipmapMode::Linear => SamplerMipmap::Linear,
+        },
     })
 }
 
 /// Plan for an image shader.
 ///
-/// Image shaders are driven by a texture binding, not by uniform data; the
-/// uniform block is a 4-float tint multiplied into the sampled texel. An
+/// The image itself is a texture binding (`ImageShader::pixels`, uploaded
+/// by the caller) sampled through the sampler described by
+/// [`image_sampler_state`]. Everything else the shader specifies is in the
+/// uniform block ([`IMAGE_UNIFORM_SIZE`] bytes, layout on
+/// [`crate::shader::builtin::IMAGE_SHADER_FS`]): the inverse of the local
+/// matrix, the image size, which axes are `Decal`, whether filtering is
+/// linear (it decides how a `Decal` edge fades) and the paint alpha. An
 /// image shader replaces the paint's rgb and is only modulated by the
-/// paint's *alpha* -- tinting with the full paint color turned every image
-/// drawn with a default (opaque black) paint solid black. Textures are
-/// premultiplied, so fading by alpha scales all four channels.
+/// paint's *alpha*; textures are premultiplied, so that scales all four
+/// channels.
 ///
-/// The shader's local matrix, tile modes and sampling options are reported
-/// by [`image_shader_params`] for the caller to apply. Two cases cannot be
-/// drawn by the textured pipeline at all and are `Unsupported`: a local
-/// matrix with perspective (texture coordinates are interpolated affinely)
-/// and `Decal` tiling (no sampler address mode expresses it). A
-/// non-invertible local matrix draws nothing, as in Skia: the tint is zero.
-fn image_plan(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintUniforms) {
-    match local_space(shader.local_matrix()) {
+/// A non-invertible local matrix or an empty image draws nothing, as in
+/// Skia. A local matrix with perspective is `Unsupported`.
+fn image_plan(
+    image: &ImageShader,
+    space: &LocalSpace,
+    paint: &Paint,
+) -> (BuiltinShader, PaintUniforms) {
+    let nothing = || {
+        (
+            BuiltinShader::Image,
+            pack_image(IDENTITY_ROWS, [1.0, 1.0], [0.0; 4]),
+        )
+    };
+    match space {
         LocalSpace::Perspective => unsupported(paint),
-        LocalSpace::Singular => (BuiltinShader::Image, pack_solid_color(0.0, 0.0, 0.0, 0.0)),
-        LocalSpace::Affine(_) => {
-            let decal = as_image_shader(shader).is_some_and(|image| {
-                image.tile_mode_x() == TileMode::Decal || image.tile_mode_y() == TileMode::Decal
-            });
-            if decal {
-                return unsupported(paint);
-            }
-            let a = paint.alpha();
-            (BuiltinShader::Image, pack_solid_color(a, a, a, a))
-        }
+        LocalSpace::Singular => nothing(),
+        LocalSpace::Affine(rows) => image_size(image).map_or_else(nothing, |size| {
+            let flag = |on: bool| if on { 1.0 } else { 0.0 };
+            let params = [
+                flag(image.tile_mode_x() == TileMode::Decal),
+                flag(image.tile_mode_y() == TileMode::Decal),
+                flag(image.sampling().filter == FilterMode::Linear),
+                paint.alpha(),
+            ];
+            (BuiltinShader::Image, pack_image(*rows, size, params))
+        }),
+    }
+}
+
+/// Pack the uniform block of [`crate::shader::builtin::IMAGE_SHADER_FS`].
+fn pack_image(rows: AffineRows, size: [f32; 2], params: [f32; 4]) -> PaintUniforms {
+    let mut floats = [0.0f32; IMAGE_UNIFORM_SIZE / 4];
+    floats[..3].copy_from_slice(&rows[0]);
+    floats[4..7].copy_from_slice(&rows[1]);
+    floats[8..12].copy_from_slice(&[size[0], size[1], 1.0 / size[0], 1.0 / size[1]]);
+    floats[12..16].copy_from_slice(&params);
+    PaintUniforms {
+        bytes: floats.iter().flat_map(|f| f.to_le_bytes()).collect(),
     }
 }
 
@@ -900,8 +1151,7 @@ mod tests {
     use skia_rs_core::Point;
     use skia_rs_paint::Paint;
     use skia_rs_paint::shader::{
-        ColorShader, GradientFlags, LinearGradient as LG, RadialGradient as RG,
-        SweepGradient as SG, TileMode,
+        LinearGradient as LG, RadialGradient as RG, ShaderRef, SweepGradient as SG,
     };
     use std::sync::Arc;
 
@@ -1217,49 +1467,6 @@ mod tests {
         assert!((uniform_f32(&plan, 12) - 0.25).abs() < 1e-5);
     }
 
-    /// Minimal shader that only reports itself as an image shader.
-    #[derive(Debug)]
-    struct FakeImageShader;
-
-    impl Shader for FakeImageShader {
-        fn local_matrix(&self) -> Option<&skia_rs_core::Matrix> {
-            None
-        }
-        fn is_opaque(&self) -> bool {
-            true
-        }
-        fn shader_kind(&self) -> ShaderKind {
-            ShaderKind::Image
-        }
-        fn sample(&self, _x: f32, _y: f32) -> Color4f {
-            Color4f::new(1.0, 1.0, 1.0, 1.0)
-        }
-        fn serialize(&self) -> Option<Vec<u8>> {
-            None
-        }
-    }
-
-    #[test]
-    fn test_image_shader_tint_is_paint_alpha_not_paint_color() {
-        // Regression: the tint was the paint color; the default paint is
-        // opaque black, so `texel * tint` rendered every image black.
-        let mut paint = Paint::new();
-        paint.set_shader(Some(Arc::new(FakeImageShader)));
-        let plan = paint_to_pipeline(&paint);
-        assert_eq!(plan.selection.shader, BuiltinShader::Image);
-        assert_eq!(plan.uniforms.len(), 16);
-        for offset in [0, 4, 8, 12] {
-            assert!((uniform_f32(&plan, offset) - 1.0).abs() < 1e-6);
-        }
-
-        // Premultiplied fade: all four channels scale with paint alpha.
-        paint.set_alpha(0.25);
-        let plan = paint_to_pipeline(&paint);
-        for offset in [0, 4, 8, 12] {
-            assert!((uniform_f32(&plan, offset) - 0.25).abs() < 1e-6);
-        }
-    }
-
     fn plan_for(shader: impl Shader + 'static) -> PaintPlan {
         let mut paint = Paint::new();
         paint.set_shader(Some(Arc::new(shader)));
@@ -1375,12 +1582,6 @@ mod tests {
             assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET), number);
 
             let radial = RG::new(Point::new(0.0, 0.0), 5.0, rgb_stops(), None, tile);
-            // The serialized header the bridge reads agrees with the
-            // accessor (guards against a format change in `skia_rs_paint`).
-            assert_eq!(
-                gradient_header(&radial, RADIAL_GEOMETRY_BYTES),
-                Some((radial.tile_mode() as u8, 0))
-            );
             let plan = plan_for(radial);
             assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET), number);
 
@@ -1395,11 +1596,6 @@ mod tests {
                 "sweep centre and angles"
             );
         }
-        let lg = linear(rgb_stops(), None, TileMode::Mirror);
-        assert_eq!(
-            gradient_header(&lg, LINEAR_GEOMETRY_BYTES),
-            Some((lg.tile_mode() as u8, 0))
-        );
     }
 
     #[test]
@@ -1544,13 +1740,17 @@ mod tests {
 
     #[test]
     fn test_unreadable_shaders_are_unsupported_not_approximated() {
-        // A gradient whose parameters cannot be read used to be "recovered"
-        // from two samples; every other kind already fell back.
+        // A shader that is not one of `skia_rs_paint`'s types cannot be
+        // read, whatever kind it claims. (Gradients used to be "recovered"
+        // from two samples, a color from one, and an image shader was
+        // planned as a plain texture.)
         for kind in [
+            ShaderKind::Color,
             ShaderKind::LinearGradient,
             ShaderKind::RadialGradient,
             ShaderKind::SweepGradient,
             ShaderKind::TwoPointConicalGradient,
+            ShaderKind::Image,
             ShaderKind::LocalMatrix,
             ShaderKind::Blend,
             ShaderKind::Compose,
@@ -1571,75 +1771,348 @@ mod tests {
                 vec![0.25, 0.5, 0.75, 1.0],
                 "{kind:?} falls back to the paint color"
             );
+            assert!(image_shader_params(&paint).is_none());
+            assert!(image_sampler_state(&paint).is_none());
         }
     }
 
-    #[test]
-    fn test_image_shader_params_and_local_matrix() {
-        use skia_rs_paint::shader::ImageShader;
+    fn red() -> ShaderRef {
+        Arc::new(ColorShader::new(Color4f::new(1.0, 0.0, 0.0, 1.0)))
+    }
 
-        // No image shader: nothing to report.
-        assert!(image_shader_params(&Paint::new()).is_none());
-
-        // The local matrix is reported inverted, for the texture coordinates.
+    fn plan_of(shader: ShaderRef) -> PaintPlan {
         let mut paint = Paint::new();
-        paint.set_shader(Some(Arc::new(Opaque(
-            ShaderKind::Image,
-            Some(Matrix::translate(10.0, 20.0).concat(&Matrix::scale(2.0, 4.0))),
-        ))));
+        paint.set_color(Color4f::new(0.25, 0.5, 0.75, 1.0));
+        paint.set_shader(Some(shader));
+        paint_to_pipeline(&paint)
+    }
+
+    #[test]
+    fn test_composite_and_procedural_shaders_are_unsupported() {
+        use skia_rs_paint::shader::{BlendShader, ComposeShader, PerlinNoiseShader};
+        use skia_rs_paint::{RuntimeEffect, UniformData};
+
+        // Blend, compose and Perlin noise have no built-in GPU shader.
+        let blend: ShaderRef = Arc::new(BlendShader::new(BlendMode::Multiply, red(), red()));
+        let compose: ShaderRef = Arc::new(ComposeShader::new(red(), red(), BlendMode::SrcOver));
+        let noise: ShaderRef = Arc::new(PerlinNoiseShader::fractal_noise(0.1, 0.1, 2, 0.0));
+        // A runtime (SkSL) shader reports `ShaderKind::Color` as its
+        // "closest" kind; it used to be drawn as the solid color of its
+        // sample at the origin.
+        let effect = RuntimeEffect::make_for_shader(
+            "half4 main(float2 p) { return half4(p.x / 100.0, 0.0, 0.0, 1.0); }",
+        )
+        .expect("valid SkSL");
+        let effect = Arc::new(effect);
+        let uniforms = UniformData::new(effect.uniform_size());
+        let runtime: ShaderRef = Arc::new(effect.make_shader(&uniforms, &[]).expect("shader"));
+        assert_eq!(runtime.shader_kind(), ShaderKind::Color);
+
+        for (name, shader) in [
+            ("blend", blend),
+            ("compose", compose),
+            ("perlin noise", noise),
+            ("runtime", runtime),
+        ] {
+            // ...whether drawn directly or through a local-matrix wrapper.
+            let wrapped: ShaderRef = Arc::new(LocalMatrixShader::new(
+                shader.clone(),
+                Matrix::scale(2.0, 2.0),
+            ));
+            for plan in [plan_of(shader), plan_of(wrapped)] {
+                assert_eq!(plan.selection.shader, BuiltinShader::Unsupported, "{name}");
+                assert_eq!(
+                    uniform_floats(&plan, 0, 4),
+                    vec![0.25, 0.5, 0.75, 1.0],
+                    "{name} falls back to the paint color"
+                );
+            }
+        }
+
+        // The empty shader is exact: it draws nothing.
+        let plan = plan_of(Arc::new(EmptyShader::new()));
+        assert_eq!(plan.selection.shader, BuiltinShader::SolidColor);
+        assert_eq!(uniform_floats(&plan, 0, 4), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn test_local_matrix_shader_is_unwrapped_and_composed_once() {
+        // Outer wrapper W1, inner wrapper W2, gradient with its own L: the
+        // gradient is evaluated at L^-1 * W2^-1 * W1^-1 * p, i.e. its
+        // complete local matrix is W1 * W2 * L -- each applied once.
+        let w1 = Matrix::translate(10.0, 0.0);
+        let w2 = Matrix::scale(2.0, 4.0);
+        let own = Matrix::translate(0.0, 3.0);
+        let gradient = linear(rgb_stops(), None, TileMode::Mirror).with_local_matrix(own);
+        let inner: ShaderRef = Arc::new(LocalMatrixShader::new(Arc::new(gradient.clone()), w2));
+        let outer: ShaderRef = Arc::new(LocalMatrixShader::new(inner.clone(), w1));
+
+        let plan = plan_of(outer.clone());
+        assert_eq!(plan.selection.shader, BuiltinShader::LinearGradient);
+        // The gradient's own parameters are untouched.
+        assert_eq!(uniform_floats(&plan, 0, 4), vec![0.0, 0.0, 10.0, 0.0]);
+        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET), 2.0);
+        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 4), 3.0);
+        // x' = (x - 10) / 2, y' = y / 4 - 3.
+        let rows = uniform_floats(&plan, GRADIENT_LOCAL_MATRIX_OFFSET, 8);
+        let expected = [0.5, 0.0, -5.0, 0.0, 0.0, 0.25, -3.0, 0.0];
+        for (got, want) in rows.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{rows:?}");
+        }
+        // The packed rows agree with how `skia_rs_paint` samples the
+        // wrapper: the same point of the gradient's own space.
+        let apply = |x: f32, y: f32| {
+            (
+                rows[0].mul_add(x, rows[1] * y) + rows[2],
+                rows[4].mul_add(x, rows[5] * y) + rows[6],
+            )
+        };
+        for (x, y) in [(0.0, 0.0), (13.0, 7.0), (-4.0, 25.0)] {
+            let (gx, gy) = apply(x, y);
+            let direct = gradient.sample(gx, gy);
+            let through = skia_rs_paint::shader::sample_with_local_matrix(outer.as_ref(), x, y);
+            for (a, b) in [
+                (direct.r, through.r),
+                (direct.g, through.g),
+                (direct.b, through.b),
+            ] {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "({x}, {y}): {direct:?} vs {through:?}"
+                );
+            }
+        }
+
+        // One wrapper around a gradient without a matrix of its own.
+        let single_wrapper: ShaderRef = Arc::new(LocalMatrixShader::new(
+            Arc::new(linear(rgb_stops(), None, TileMode::Clamp)),
+            w2,
+        ));
+        let plan = plan_of(single_wrapper);
         assert_eq!(
-            paint_to_pipeline(&paint).selection.shader,
-            BuiltinShader::Image
+            uniform_floats(&plan, GRADIENT_LOCAL_MATRIX_OFFSET, 8),
+            vec![0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0]
         );
+
+        // A singular wrapper draws nothing -- even around a solid color.
+        let singular: ShaderRef = Arc::new(LocalMatrixShader::new(inner, Matrix::scale(0.0, 0.0)));
+        let plan = plan_of(singular);
+        assert_eq!(plan.selection.shader, BuiltinShader::LinearGradient);
+        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 12), 0.0);
+        let plan = plan_of(Arc::new(LocalMatrixShader::new(
+            red(),
+            Matrix::scale(0.0, 1.0),
+        )));
+        assert_eq!(plan.selection.shader, BuiltinShader::SolidColor);
+        assert_eq!(uniform_floats(&plan, 0, 4), vec![0.0; 4]);
+        // An invertible wrapper around a solid color changes nothing.
+        let plan = plan_of(Arc::new(LocalMatrixShader::new(red(), w2)));
+        assert_eq!(uniform_floats(&plan, 0, 4), vec![1.0, 0.0, 0.0, 1.0]);
+
+        // A chain too deep to unwrap is reported, not truncated.
+        let mut deep = red();
+        for _ in 0..=MAX_LOCAL_MATRIX_WRAPPERS {
+            deep = Arc::new(LocalMatrixShader::new(deep, Matrix::translate(1.0, 0.0)));
+        }
+        assert_eq!(plan_of(deep).selection.shader, BuiltinShader::Unsupported);
+    }
+
+    #[test]
+    fn test_two_point_conical_gradient_plan() {
+        use skia_rs_paint::shader::TwoPointConicalGradient as TPC;
+
+        let conical = TPC::new(
+            Point::new(1.0, 2.0),
+            3.0,
+            Point::new(10.0, 20.0),
+            30.0,
+            rgb_stops(),
+            Some(vec![0.0, 0.25, 1.0]),
+            TileMode::Repeat,
+        )
+        .with_flags(GradientFlags::INTERPOLATE_PREMUL)
+        .with_local_matrix(Matrix::scale(2.0, 2.0));
+        let plan = plan_for(conical);
+        assert_eq!(
+            plan.selection.shader,
+            BuiltinShader::TwoPointConicalGradient
+        );
+        assert_eq!(plan.uniforms.len(), GRADIENT_UNIFORM_SIZE);
+        // Centres in `geometry`, radii in the spare row components.
+        assert_eq!(uniform_floats(&plan, 0, 4), vec![1.0, 2.0, 10.0, 20.0]);
+        assert_eq!(
+            uniform_floats(&plan, GRADIENT_LOCAL_MATRIX_OFFSET, 8),
+            vec![0.5, 0.0, 0.0, 3.0, 0.0, 0.5, 0.0, 30.0]
+        );
+        assert_eq!(
+            uniform_floats(&plan, GRADIENT_PARAMS_OFFSET, 4),
+            vec![1.0, 3.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            uniform_floats(&plan, GRADIENT_POSITIONS_OFFSET, 3),
+            vec![0.0, 0.25, 1.0]
+        );
+        let (_, fs) = BuiltinShader::TwoPointConicalGradient.wgsl_sources();
+        assert!(fs.contains("local_y.w"));
+    }
+
+    #[test]
+    fn test_single_color_gradient_ignores_decal() {
+        // `skia_rs_paint` draws a one-color gradient as that color for
+        // every `t`, also outside [0, 1] under Decal.
+        let plan = plan_for(linear(
+            vec![Color4f::new(0.5, 0.5, 0.5, 1.0)],
+            None,
+            TileMode::Decal,
+        ));
+        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET), 0.0);
+        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 4), 1.0);
+    }
+
+    fn image(tile_x: TileMode, tile_y: TileMode, sampling: SamplingOptions) -> ImageShader {
+        ImageShader::new(Rect::new(0.0, 0.0, 8.0, 4.0), tile_x, tile_y, sampling)
+    }
+
+    fn sampling(filter: FilterMode, mipmap: MipmapMode) -> SamplingOptions {
+        SamplingOptions { filter, mipmap }
+    }
+
+    #[test]
+    fn test_image_shader_plan_carries_matrix_decal_filter_and_alpha() {
+        let nearest = sampling(FilterMode::Nearest, MipmapMode::None);
+        let mut paint = Paint::new(); // opaque black: must not tint the image
+        paint.set_shader(Some(Arc::new(
+            image(TileMode::Decal, TileMode::Repeat, nearest)
+                .with_local_matrix(Matrix::translate(10.0, 20.0).concat(&Matrix::scale(2.0, 4.0))),
+        )));
+        paint.set_alpha(0.25);
+        let plan = paint_to_pipeline(&paint);
+        assert_eq!(plan.selection.shader, BuiltinShader::Image);
+        assert_eq!(plan.uniforms.len(), IMAGE_UNIFORM_SIZE);
+        // Rows: position -> image pixels (the inverse local matrix).
+        let rows = uniform_floats(&plan, 0, 8);
+        for (got, want) in rows.iter().zip([0.5, 0.0, -5.0, 0.0, 0.0, 0.25, -5.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{rows:?}");
+        }
+        // Size and its reciprocal; decal x only, nearest, paint alpha.
+        assert_eq!(uniform_floats(&plan, 32, 4), vec![8.0, 4.0, 0.125, 0.25]);
+        assert_eq!(uniform_floats(&plan, 48, 4), vec![1.0, 0.0, 0.0, 0.25]);
+        let (vs, fs) = BuiltinShader::Image.wgsl_sources();
+        assert!(vs.contains("local_position") && fs.contains("decal_coverage"));
+
         let params = image_shader_params(&paint).expect("image shader");
-        let expected = [[0.5, 0.0, -5.0], [0.0, 0.25, -5.0]];
-        for (row, want) in params.position_to_image.iter().zip(expected) {
+        assert_eq!(params.tile_modes, Some((TileMode::Decal, TileMode::Repeat)));
+        assert_eq!(params.sampling, Some(nearest));
+        assert_eq!(params.image_bounds, Some(Rect::new(0.0, 0.0, 8.0, 4.0)));
+        for (row, want) in params
+            .position_to_image
+            .iter()
+            .zip([[0.5, 0.0, -5.0], [0.0, 0.25, -5.0]])
+        {
             for (got, want) in row.iter().zip(want) {
                 assert!((got - want).abs() < 1e-6, "{params:?}");
             }
         }
 
-        // A real `ImageShader`: identity mapping without a local matrix.
-        // Its tile and sampling modes are reported when it exposes them
-        // through `as_any`, and are `None` (the caller's to supply) when it
-        // does not; either way a `Decal` axis is never reported as drawable.
-        let image = ImageShader::with_tile_mode(
-            Rect::new(0.0, 0.0, 8.0, 8.0),
-            TileMode::Repeat,
-            SamplingOptions::default(),
-        );
-        let exposes_any = image.as_any().is_some();
-        let mut paint = Paint::new();
-        paint.set_shader(Some(Arc::new(image)));
-        let params = image_shader_params(&paint).expect("image shader");
-        assert_eq!(params.position_to_image, IDENTITY_ROWS);
-        assert_eq!(
-            params.tile_modes,
-            exposes_any.then_some((TileMode::Repeat, TileMode::Repeat))
-        );
-        assert_eq!(params.sampling.is_some(), exposes_any);
-        assert_eq!(params.image_bounds.is_some(), exposes_any);
+        // Linear filtering is flagged (it decides how a decal edge fades).
+        let linear_filter = sampling(FilterMode::Linear, MipmapMode::Linear);
+        let plan = plan_for(image(TileMode::Clamp, TileMode::Decal, linear_filter));
+        assert_eq!(uniform_floats(&plan, 48, 4), vec![0.0, 1.0, 1.0, 1.0]);
 
-        // Non-invertible local matrix: draws nothing (zero tint).
+        // Through a local-matrix wrapper the matrices compose.
+        let wrapped: ShaderRef = Arc::new(LocalMatrixShader::new(
+            Arc::new(
+                image(TileMode::Mirror, TileMode::Mirror, nearest)
+                    .with_local_matrix(Matrix::scale(2.0, 2.0)),
+            ),
+            Matrix::translate(6.0, 0.0),
+        ));
         let mut paint = Paint::new();
-        paint.set_shader(Some(Arc::new(Opaque(
-            ShaderKind::Image,
-            Some(Matrix::scale(0.0, 0.0)),
-        ))));
+        paint.set_shader(Some(wrapped));
         let plan = paint_to_pipeline(&paint);
         assert_eq!(plan.selection.shader, BuiltinShader::Image);
-        assert_eq!(uniform_floats(&plan, 0, 4), vec![0.0; 4]);
-        assert!(image_shader_params(&paint).is_none());
+        assert_eq!(uniform_floats(&plan, 0, 3), vec![0.5, 0.0, -3.0]);
+        assert_eq!(
+            image_shader_params(&paint).unwrap().position_to_image[0],
+            [0.5, 0.0, -3.0]
+        );
 
-        // Perspective cannot be expressed by interpolated texture coords.
+        // Non-invertible local matrix, or an empty image: draws nothing.
+        for shader in [
+            image(TileMode::Clamp, TileMode::Clamp, nearest)
+                .with_local_matrix(Matrix::scale(0.0, 0.0)),
+            ImageShader::new(
+                Rect::new(0.0, 0.0, 0.0, 4.0),
+                TileMode::Clamp,
+                TileMode::Clamp,
+                nearest,
+            ),
+        ] {
+            let mut paint = Paint::new();
+            paint.set_shader(Some(Arc::new(shader)));
+            let plan = paint_to_pipeline(&paint);
+            assert_eq!(plan.selection.shader, BuiltinShader::Image);
+            assert_eq!(uniform_f32(&plan, 60), 0.0, "zero alpha");
+            assert!(uniform_floats(&plan, 0, 16).iter().all(|f| f.is_finite()));
+            assert!(image_shader_params(&paint).is_none());
+            assert!(image_sampler_state(&paint).is_none());
+        }
+
+        // Perspective cannot be carried by the affine rows.
         let mut perspective = Matrix::IDENTITY;
         perspective.values[7] = 0.01;
         let mut paint = Paint::new();
-        paint.set_shader(Some(Arc::new(Opaque(ShaderKind::Image, Some(perspective)))));
+        paint.set_shader(Some(Arc::new(
+            image(TileMode::Clamp, TileMode::Clamp, nearest).with_local_matrix(perspective),
+        )));
         assert_eq!(
             paint_to_pipeline(&paint).selection.shader,
             BuiltinShader::Unsupported
         );
         assert!(image_shader_params(&paint).is_none());
+
+        // No image shader at all.
+        assert!(image_shader_params(&Paint::new()).is_none());
+        assert!(image_sampler_state(&Paint::new()).is_none());
+    }
+
+    #[test]
+    fn test_image_sampler_state_maps_tile_and_sampling_modes() {
+        let state_of = |tile_x, tile_y, filter, mipmap| {
+            let mut paint = Paint::new();
+            paint.set_shader(Some(Arc::new(image(
+                tile_x,
+                tile_y,
+                sampling(filter, mipmap),
+            ))));
+            image_sampler_state(&paint).expect("image shader")
+        };
+        for (tile, address) in [
+            (TileMode::Clamp, SamplerAddressMode::ClampToEdge),
+            (TileMode::Repeat, SamplerAddressMode::Repeat),
+            (TileMode::Mirror, SamplerAddressMode::MirrorRepeat),
+            // Decal clamps; the fragment shader cuts it off.
+            (TileMode::Decal, SamplerAddressMode::ClampToEdge),
+        ] {
+            let state = state_of(tile, TileMode::Clamp, FilterMode::Nearest, MipmapMode::None);
+            assert_eq!(state.address_mode_u, address, "{tile:?}");
+            assert_eq!(state.address_mode_v, SamplerAddressMode::ClampToEdge);
+            let state = state_of(TileMode::Clamp, tile, FilterMode::Nearest, MipmapMode::None);
+            assert_eq!(state.address_mode_v, address, "{tile:?}");
+        }
+        for (filter, expected) in [
+            (FilterMode::Nearest, SamplerFilter::Nearest),
+            (FilterMode::Linear, SamplerFilter::Linear),
+        ] {
+            for (mipmap, expected_mipmap) in [
+                (MipmapMode::None, SamplerMipmap::None),
+                (MipmapMode::Nearest, SamplerMipmap::Nearest),
+                (MipmapMode::Linear, SamplerMipmap::Linear),
+            ] {
+                let state = state_of(TileMode::Clamp, TileMode::Clamp, filter, mipmap);
+                assert_eq!(state.filter, expected);
+                assert_eq!(state.mipmap, expected_mipmap);
+            }
+        }
     }
 }

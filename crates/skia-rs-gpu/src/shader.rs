@@ -351,6 +351,141 @@ fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
 "
     );
 
+    /// Two-point conical gradient fragment shader.
+    ///
+    /// `geometry` is `(start.x, start.y, end.x, end.y)`, the centres of the
+    /// two circles; their radii travel in the otherwise unused fourth
+    /// components of `local_x` (start radius) and `local_y` (end radius).
+    /// The rest of the uniform block is described on [`RADIAL_GRADIENT_FS`].
+    ///
+    /// A pixel `P` takes the `t` for which it lies on the circle with centre
+    /// `mix(start, end, t)` and radius `r(t) = mix(r0, r1, t)`: the larger
+    /// root of the quadratic if `r(t) >= 0` there, else the smaller root if
+    /// its radius is non-negative. Pixels with no such `t` are outside the
+    /// cone and transparent. This is the solve of
+    /// `skia_rs_paint::shader::TwoPointConicalGradient`, which covers the
+    /// concentric, focal and "one circle inside the other" cases alike.
+    pub const TWO_POINT_CONICAL_GRADIENT_FS: &str = concat!(
+        gradient_common_wgsl!(),
+        r"
+@fragment
+fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
+    let p = gradient_local(local_position);
+    let c0 = gradient.geometry.xy;
+    let r0 = gradient.local_x.w;
+    let d = gradient.geometry.zw - c0;
+    let dr = gradient.local_y.w - r0;
+    let e = p - c0;
+
+    // |e - t*d|^2 = (r0 + t*dr)^2  =>  a*t^2 + b*t + c = 0
+    let a = dot(d, d) - dr * dr;
+    let b = -2.0 * (dot(e, d) + r0 * dr);
+    let c = dot(e, e) - r0 * r0;
+
+    var t = 0.0;
+    var inside = false;
+    if abs(a) < 1e-7 {
+        // Linear case: a single root, valid where the radius is not negative.
+        if abs(b) >= 1e-7 {
+            t = -c / b;
+            inside = r0 + t * dr >= 0.0;
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let root = sqrt(disc);
+            let t0 = (-b + root) / (2.0 * a);
+            let t1 = (-b - root) / (2.0 * a);
+            let larger = max(t0, t1);
+            let smaller = min(t0, t1);
+            if r0 + larger * dr >= 0.0 {
+                t = larger;
+                inside = true;
+            } else if r0 + smaller * dr >= 0.0 {
+                t = smaller;
+                inside = true;
+            }
+        }
+    }
+    if !inside {
+        return vec4<f32>(0.0);
+    }
+    return gradient_color(t);
+}
+"
+    );
+
+    /// Image shader fragment shader (pairs with [`GRADIENT_VS`], which
+    /// passes the vertex position through).
+    ///
+    /// Unlike [`TEXTURED_FS`], which samples at texture coordinates taken
+    /// from the vertex buffer, this evaluates an image *shader*: the texture
+    /// coordinate is computed per pixel from the geometry position, so the
+    /// shader's local matrix and `Decal` tiling are honored. Bind the image
+    /// (premultiplied) at `@binding(1)` and a sampler at `@binding(2)` whose
+    /// address modes implement clamp / repeat / mirror tiling and whose
+    /// filter is the shader's (see
+    /// [`crate::paint_bridge::image_sampler_state`]).
+    ///
+    /// Uniform block (`@group(0) @binding(3)`, 64 bytes of `f32`):
+    ///
+    /// | offset | field     | contents                                                |
+    /// |--------|-----------|---------------------------------------------------------|
+    /// | 0      | `local_x` | `(a, c, tx, _)`: image x in pixels = `a*x + c*y + tx`   |
+    /// | 16     | `local_y` | `(b, d, ty, _)`: image y in pixels = `b*x + d*y + ty`   |
+    /// | 32     | `size`    | `(width, height, 1/width, 1/height)` of the image       |
+    /// | 48     | `params`  | `(decal x, decal y, linear filter, paint alpha)`        |
+    ///
+    /// A `Decal` axis (flag 1) is transparent outside the image: with
+    /// nearest filtering wherever the pixel coordinate is outside
+    /// `[0, size)`, with linear filtering (flag 1) fading over the half
+    /// texel either side of the edge, exactly as bilinear filtering against
+    /// transparent neighbours does. The sampler of a `Decal` axis must clamp
+    /// to edge.
+    pub const IMAGE_SHADER_FS: &str = r"
+@group(0) @binding(1)
+var t_texture: texture_2d<f32>;
+@group(0) @binding(2)
+var s_sampler: sampler;
+
+struct ImageUniforms {
+    local_x: vec4<f32>,
+    local_y: vec4<f32>,
+    size: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(3)
+var<uniform> image: ImageUniforms;
+
+// Fraction of a decal axis' sample that comes from inside the image.
+fn decal_coverage(coord: f32, size: f32, bilinear: bool) -> f32 {
+    if bilinear {
+        return clamp(coord + 0.5, 0.0, 1.0) * clamp(size - coord + 0.5, 0.0, 1.0);
+    }
+    if coord >= 0.0 && coord < size {
+        return 1.0;
+    }
+    return 0.0;
+}
+
+@fragment
+fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
+    let h = vec3<f32>(local_position, 1.0);
+    let pixel = vec2<f32>(dot(image.local_x.xyz, h), dot(image.local_y.xyz, h));
+    let color = textureSample(t_texture, s_sampler, pixel * image.size.zw);
+    let bilinear = image.params.z > 0.5;
+    var coverage = image.params.w;
+    if image.params.x > 0.5 {
+        coverage = coverage * decal_coverage(pixel.x, image.size.x, bilinear);
+    }
+    if image.params.y > 0.5 {
+        coverage = coverage * decal_coverage(pixel.y, image.size.y, bilinear);
+    }
+    return color * coverage;
+}
+";
+
     /// Blur compute shader.
     pub const BLUR_CS: &str = r"
 @group(0) @binding(0)
@@ -667,6 +802,14 @@ impl ShaderLibrary {
             "sweep_gradient_fs".to_string(),
             builtin::SWEEP_GRADIENT_FS.to_string(),
         );
+        shaders.insert(
+            "two_point_conical_gradient_fs".to_string(),
+            builtin::TWO_POINT_CONICAL_GRADIENT_FS.to_string(),
+        );
+        shaders.insert(
+            "image_shader_fs".to_string(),
+            builtin::IMAGE_SHADER_FS.to_string(),
+        );
         shaders.insert("blur_cs".to_string(), builtin::BLUR_CS.to_string());
         shaders.insert("blit_vs".to_string(), builtin::BLIT_VS.to_string());
         shaders.insert("blit_fs".to_string(), builtin::BLIT_FS.to_string());
@@ -786,6 +929,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             ("LINEAR_GRADIENT_FS", builtin::LINEAR_GRADIENT_FS),
             ("RADIAL_GRADIENT_FS", builtin::RADIAL_GRADIENT_FS),
             ("SWEEP_GRADIENT_FS", builtin::SWEEP_GRADIENT_FS),
+            (
+                "TWO_POINT_CONICAL_GRADIENT_FS",
+                builtin::TWO_POINT_CONICAL_GRADIENT_FS,
+            ),
+            ("IMAGE_SHADER_FS", builtin::IMAGE_SHADER_FS),
             ("BLUR_CS", builtin::BLUR_CS),
             ("BLIT_VS", builtin::BLIT_VS),
             ("BLIT_FS", builtin::BLIT_FS),
@@ -911,6 +1059,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             ("linear", builtin::LINEAR_GRADIENT_FS),
             ("radial", builtin::RADIAL_GRADIENT_FS),
             ("sweep", builtin::SWEEP_GRADIENT_FS),
+            ("conical", builtin::TWO_POINT_CONICAL_GRADIENT_FS),
         ] {
             let module = naga::front::wgsl::parse_str(source).expect(name);
             let (_, uniforms) = module
@@ -939,5 +1088,32 @@ fn fs_main() -> @location(0) vec4<f32> {
             );
             assert_eq!(*span as usize, crate::paint_bridge::GRADIENT_UNIFORM_SIZE);
         }
+    }
+
+    #[test]
+    fn test_image_uniform_layout_matches_the_packed_block() {
+        let module = naga::front::wgsl::parse_str(builtin::IMAGE_SHADER_FS).expect("parses");
+        let (_, uniforms) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("ImageUniforms"))
+            .expect("ImageUniforms struct");
+        let naga::TypeInner::Struct { members, span } = &uniforms.inner else {
+            panic!("ImageUniforms is not a struct");
+        };
+        let offsets: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![
+                ("local_x", 0),
+                ("local_y", 16),
+                ("size", 32),
+                ("params", 48)
+            ]
+        );
+        assert_eq!(*span as usize, crate::paint_bridge::IMAGE_UNIFORM_SIZE);
     }
 }
