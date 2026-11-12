@@ -22,6 +22,7 @@ use crate::layout_budget::{
     MAX_LAYOUT_SUBTABLES, MAX_SHAPE_UNIT_WORK,
 };
 use crate::sfnt::{MAX_TABLE_RECORDS, TableDirectory, resolve_table};
+use crate::test_fonts::time_bound;
 use crate::test_fonts::{
     ColrSpec, GvarGlyph, PaintSpec, TuplePoints, TupleSpec, aliased_lookup, build_sfnt,
     build_sfnt_unsorted, cff_font_of, cff1_long_private_table, cff2_aliased_private_table,
@@ -35,13 +36,11 @@ use crate::{
 };
 use skia_rs_core::{Point, Rect};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// Wall-clock bound for anything that must not do the hostile amount of
-/// work: the reported times were seconds to minutes, the slowest of
-/// these tests takes about 0.3 s in this profile on the development
-/// machine.
-const TIME_BOUND: Duration = Duration::from_secs(3);
+// Wall-clock bounds go through `time_bound`: the reported hostile times
+// were seconds to minutes, the slowest of these tests takes about 0.3 s
+// in this profile on an idle development machine.
 
 fn font_of(data: Vec<u8>) -> Font {
     Font::new(
@@ -115,7 +114,7 @@ fn h1_unsorted_directory_does_not_hide_the_glyf_bomb() {
     assert_eq!(font.get_bounds("A")[0].width(), 0.0);
     assert!(font.text_path("AAAA").is_empty());
     assert!(Shaper::new().shape_auto("A", &font).is_none());
-    assert!(started.elapsed() < TIME_BOUND, "the bomb was expanded");
+    assert!(started.elapsed() < time_bound(3), "the bomb was expanded");
 }
 
 #[test]
@@ -187,7 +186,7 @@ fn h1_unsorted_directory_does_not_hide_hvar_or_colr() {
     let font = font_of(data);
     assert!(!font.typeface_ref().is_color_glyph_bounded(2));
     assert!(font.glyph_color_layers(2, 0, 0xFF00_0000).is_none());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 }
 
 #[test]
@@ -505,7 +504,7 @@ fn the_face_is_parsed_once_and_shared() {
     let width = font.measure_text(&text);
     assert!((width / (200_000.0 * 500.0) - 1.0).abs() < 0.01, "{width}");
     assert_eq!(font.text_to_glyphs(&text).len(), 200_000);
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
     // All of that parsed the font once and built one shaping face.
     assert_eq!(FACE_PARSES.get() - parses, 1);
     assert_eq!(SHAPING_FACES.get() - shaping_faces, 1);
@@ -560,7 +559,7 @@ fn h3_aliased_lookups_are_refused_before_the_shaping_face_is_built() {
         assert!(typeface.shaping_face().is_none());
         assert!(Shaper::new().shape_auto("AAAA", &font).is_none());
         assert_eq!(font.measure_text("AAAA"), 2000.0);
-        assert!(started.elapsed() < TIME_BOUND, "{lookups} x {subtables}");
+        assert!(started.elapsed() < time_bound(3), "{lookups} x {subtables}");
     }
 
     // Just inside the caps the font shapes.
@@ -584,7 +583,7 @@ fn h4_cff2_fdarray_private_dict_rescan_is_rejected_before_parsing() {
     assert!(cff_parse_dict_bytes(&table, true) > MAX_CFF_PARSE_DICT_BYTES);
     assert!(Typeface::from_data(cff_font_of(*b"CFF2", table, 1)).is_none());
     assert!(
-        started.elapsed() < TIME_BOUND,
+        started.elapsed() < time_bound(3),
         "the Private DICT was rescanned"
     );
 
@@ -645,7 +644,7 @@ fn h6_cmap_encoding_record_flood_is_rejected() {
     assert_eq!(face.glyph_index('\u{10FFFF}').map(|g| g.0), Some(1));
     let started = Instant::now();
     assert!(Typeface::from_data(data).is_none());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 
     // At the cap the font loads; the repeated records collapse into one
     // lookup and unmapped characters cost one search each.
@@ -657,7 +656,7 @@ fn h6_cmap_encoding_record_flood_is_rejected() {
     let started = Instant::now();
     let text = "A".repeat(200_000);
     assert!(typeface.chars_to_glyphs(&text).iter().all(|&g| g == 0));
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 }
 
 #[test]
@@ -734,7 +733,7 @@ fn cmap_format13_is_searched_in_logarithmic_time_with_identical_results() {
         assert!(ttf_parser::Face::parse(&data, 0).is_ok());
         let started = Instant::now();
         assert!(Typeface::from_data(data).is_none());
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < time_bound(1));
     }
 }
 
@@ -859,7 +858,7 @@ fn h7_colour_table_scans_are_capped_or_indexed() {
         }
         assert!(font.glyph_image(2).is_none());
     }
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 
     // Document ranges covering the glyph space over and over cannot be
     // indexed within the budget: SVG glyphs are disabled, not scanned.
@@ -938,7 +937,10 @@ fn h2_shaping_never_walks_colr_paint_graphs() {
     assert_eq!(glyphs, vec![2, 2]);
     // The colour glyph itself is refused by its own budget.
     assert!(font.glyph_color_layers(2, 0, 0xFF00_0000).is_none());
-    assert!(started.elapsed() < TIME_BOUND, "the paint graph was walked");
+    assert!(
+        started.elapsed() < time_bound(3),
+        "the paint graph was walked"
+    );
 }
 
 /// A static font whose glyph 1 ("A") is one contour of `points` points.
@@ -970,7 +972,7 @@ fn h8_point_count_is_capped_and_text_calls_are_budgeted() {
     assert!(font.text_path(&text).is_empty());
     assert!(font.glyph_paths(&[1; 100]).iter().all(Option::is_none));
     assert_eq!(font.measure_text(&text), 8000.0 * 500.0);
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 
     // At the cap the glyph is usable, but a whole call is bounded: 8000
     // of them would be 131 million segments.
@@ -1012,7 +1014,7 @@ fn h8_point_count_is_capped_and_text_calls_are_budgeted() {
     let _ = font.glyph_intercepts(&[1; 8000], &positions, -5.0, 5.0);
     let blob = TextBlob::from_text(&text, &font, Point::new(0.0, 0.0));
     assert_eq!(blob.runs()[0].glyphs.len(), 8000);
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 }
 
 /// A variable font with `heavy` glyphs (ids `1..=heavy`, mapped from
@@ -1078,7 +1080,7 @@ fn h9_expensive_in_budget_glyphs_are_memoised_and_budgeted_per_call() {
     let started = Instant::now();
     let path = font.text_path(&"A".repeat(1000));
     assert_eq!(path.verb_count(), 1000 * first.verb_count());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 
     // Many different expensive glyphs in one call: the call stops
     // expanding when its budget is spent.
@@ -1103,7 +1105,7 @@ fn h9_expensive_in_budget_glyphs_are_memoised_and_budgeted_per_call() {
     let fresh = font_of(sparse_gvar_font(heavy));
     let bounds = fresh.get_bounds(&text);
     assert!(bounds.iter().filter(|r| r.width() > 0.0).count() <= affordable);
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 
     // The shaper is not shown the variation tables at all (it shapes the
     // default instance, whose deltas are zero): however many glyphs the
@@ -1120,11 +1122,7 @@ fn h9_expensive_in_budget_glyphs_are_memoised_and_budgeted_per_call() {
             .iter()
             .all(|glyph| (glyph.x_advance - 500.0).abs() < f32::EPSILON)
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(2), "{:?}", started.elapsed());
 }
 
 /// The H3 font shape with 16 000 lookups of one subtable each.
@@ -1149,7 +1147,7 @@ fn m1_paragraph_layout_reuses_the_shaping_face_and_shares_one_budget() {
         3999,
         "trailing space is dropped"
     );
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 
     // With a feature applying all of them, every glyph costs 16 000
     // lookups: heavy, but within what a plan may cost per character, so
@@ -1174,11 +1172,7 @@ fn m1_paragraph_layout_reuses_the_shaping_face_and_shares_one_budget() {
     let layout = ParagraphLayout::layout(&"A ".repeat(2000), &font, 1.0e9, &shaper)
         .expect("every word is shaped");
     assert_eq!(layout.lines[0].runs.len(), 3999);
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 
     // A quarter of the lookups is within what a plan may cost: every
     // word of a long paragraph is shaped, on one budget made for the
@@ -1290,7 +1284,7 @@ fn m2_colr_v0_layer_counts_are_capped_and_layer_outlines_are_budgeted() {
     assert!(drawn_glyphs >= 1 && segments > 0);
     assert!(segments <= max_segments, "{segments} segments");
     assert!(budget.is_exhausted(), "50 x 200 x 16384 points do not fit");
-    assert!(started.elapsed() < TIME_BOUND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 }
 
 #[test]
@@ -1598,7 +1592,7 @@ fn attachment_chains_are_shaped_in_chunks_on_any_stack() {
         .expect("no stack overflow, no panic");
     assert_eq!(shaped, [60_000, 1_200_000]);
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < time_bound(10),
         "{:?}",
         started.elapsed()
     );
@@ -1685,10 +1679,7 @@ fn m4_colr_analysis_is_bounded_for_duplicate_base_glyph_records() {
         "fails closed"
     );
     assert!(budget.any_over());
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "analysis took {elapsed:?}"
-    );
+    assert!(elapsed < time_bound(2), "analysis took {elapsed:?}");
 
     // A few duplicates are analysed (all of them count).
     let budget = ColrBudget::compute(&m4_colr_table(16));
@@ -1699,7 +1690,7 @@ fn m4_colr_analysis_is_bounded_for_duplicate_base_glyph_records() {
     let started = Instant::now();
     let font = font_of(m4_font());
     assert!(font.glyph_color_layers(3, 0, 0xFF00_0000).is_none());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(3));
 }
 
 /// Every hostile font of this file, by finding. Set

@@ -9,7 +9,8 @@
 
 use crate::font::{Font, GlyphWorkBudget};
 use crate::shaper::{
-    ShapeBudget, ShapedGlyph, Shaper, TextDirection, detect_script, is_break_space,
+    ShapeBudget, ShapedGlyph, Shaper, TextDirection, detect_script, is_break_space, is_crlf,
+    is_hard_break, whitespace_for_shaping,
 };
 use crate::text_blob::{TextBlob, TextBlobBuilder};
 use skia_rs_core::{Point, Rect, Scalar};
@@ -45,7 +46,11 @@ pub struct ParagraphStyle {
     pub max_lines: usize,
     /// Ellipsis string for truncated text.
     pub ellipsis: Option<String>,
-    /// Line height multiplier.
+    /// Line height multiplier, applied to every line's
+    /// `ascent + descent + leading`. A value that is not a positive finite
+    /// number (0, negative, NaN, infinite) means "no multiplier" and is
+    /// treated as 1.0, so line boxes are never empty, inverted or
+    /// non-finite.
     pub height: Scalar,
     /// Whether to use height strictly.
     pub height_override: bool,
@@ -260,7 +265,8 @@ pub struct TextLine {
 /// A shaped cluster bundled with its style — the atomic unit fed to the
 /// line-break loop. A "cluster" is a maximal piece of one `TextRun` that
 /// has a single break-kind and a single bidi embedding level; it is shaped
-/// as a whole so ligatures/kerning survive, and is never broken inside.
+/// as a whole so ligatures/kerning survive. Only a cluster of a word wider
+/// than the line is ever broken inside (`Paragraph::split_cluster`).
 struct Cluster {
     /// Shaped glyphs in this cluster, in visual order.
     glyphs: Vec<ShapedGlyph>,
@@ -272,6 +278,12 @@ struct Cluster {
     kind: ClusterKind,
     /// Resolved bidi embedding level (UAX #9); odd means right-to-left.
     level: u8,
+    /// Where the cluster's text is: the index of its `TextRun` and the
+    /// byte range inside that run's text. Glyph `cluster` values are
+    /// relative to the start of this range.
+    run: usize,
+    start: usize,
+    end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,12 +293,13 @@ enum ClusterKind {
     /// One or more breaking whitespace characters — acts as a break
     /// opportunity. Non-breaking spaces (U+00A0 etc.) are `Glyph`.
     Space,
-    /// Hard newline — forces a line break; advance is 0.
+    /// Hard line break ([`is_hard_break`]) — forces a line break; advance
+    /// is 0.
     Newline,
 }
 
 const fn cluster_kind(ch: char) -> ClusterKind {
-    if ch == '\n' {
+    if is_hard_break(ch) {
         ClusterKind::Newline
     } else if is_break_space(ch) {
         ClusterKind::Space
@@ -361,14 +374,28 @@ impl Paragraph {
     /// lines preserve the original per-span [`TextStyle`] so that
     /// [`Self::to_text_blob`] can emit one glyph run per style.
     ///
-    /// Word-wrap happens at whitespace cluster boundaries; if a single
-    /// word exceeds `width` it is still placed on its own line (no
-    /// mid-word breaking). Hard newlines (`\n`) always force a line
-    /// break, and text ending in `\n` ends with an empty line, as in
-    /// Skia. Whitespace at the end of a line is dropped from the line and
-    /// never causes a break itself (it "hangs"), so laying a paragraph out
-    /// at its own [`Self::max_intrinsic_width`] never wraps. Non-breaking
-    /// spaces (U+00A0, U+2007, U+202F) are not break opportunities.
+    /// Word-wrap happens at whitespace: a word that does not fit on the
+    /// current line moves to the next one as a whole, whatever style runs
+    /// or bidi levels it spans. Only a word wider than the whole line is
+    /// broken, as in Skia's `TextWrapper`: between grapheme clusters
+    /// (never inside a ligature or between a base and its marks), as many
+    /// per line as fit and at least one. Such a word starts on the
+    /// current line when at least two of its grapheme clusters fit behind
+    /// the text already there, and on the next line otherwise. The pieces
+    /// keep the glyphs and advances of the word as it was shaped whole.
+    ///
+    /// Hard line breaks — `\n`, `\r\n` (one break), `\r`, VERTICAL TAB,
+    /// FORM FEED, U+0085 NEXT LINE, U+2028 LINE SEPARATOR and U+2029
+    /// PARAGRAPH SEPARATOR — always force a line break, and text ending
+    /// in one ends with an empty line, as in Skia. Empty text is laid out
+    /// as one empty line with the line height of the default font, also
+    /// as in Skia. Whitespace at the end of a line is dropped from the
+    /// line and never causes a break itself (it "hangs"), so laying a
+    /// paragraph out at its own [`Self::max_intrinsic_width`] never
+    /// wraps, and a line never consists of dropped whitespace alone
+    /// unless a hard break made it. A TAB is whitespace and takes the
+    /// advance of a SPACE. Non-breaking spaces (U+00A0, U+2007, U+202F)
+    /// are not break opportunities.
     ///
     /// A non-finite `width` (`INFINITY` is the usual "measure me" request,
     /// NaN is treated the same) disables wrapping; the paragraph's box
@@ -415,12 +442,19 @@ impl Paragraph {
 
         // Shape every run, flattening into a stream of styled clusters.
         let mut offset = 0usize;
-        for run in &self.runs {
+        for (index, run) in self.runs.iter().enumerate() {
             let end = offset + run.text.len();
             let levels = bidi.levels.get(offset..end).unwrap_or(&[]);
+            // The character after the run: a run ending in CR may be
+            // followed by the LF of the same break.
+            let following = self
+                .runs
+                .get(index + 1)
+                .and_then(|next| next.text.chars().next());
             Self::shape_run_into_clusters(
                 &shaper,
-                run,
+                (index, run),
+                following,
                 levels,
                 base_level,
                 &mut budgets,
@@ -466,14 +500,15 @@ impl Paragraph {
     /// `char_indices` boundaries.
     fn shape_run_into_clusters(
         shaper: &Shaper,
-        run: &TextRun,
+        (run_index, run): (usize, &TextRun),
+        following: Option<char>,
         levels: &[Level],
         base_level: Level,
         budgets: &mut (ShapeBudget, GlyphWorkBudget),
         out: &mut Vec<Cluster>,
     ) {
-        let mut emit = |seg: &str, kind: ClusterKind, level: Level| {
-            if seg.is_empty() {
+        let mut emit = |start: usize, end: usize, kind: ClusterKind, level: Level| {
+            if start >= end {
                 return;
             }
             if kind == ClusterKind::Newline {
@@ -483,9 +518,20 @@ impl Paragraph {
                     style: run.style.clone(),
                     kind,
                     level: level.number(),
+                    run: run_index,
+                    start,
+                    end,
                 });
                 return;
             }
+            // Whitespace is shaped with every TAB as a SPACE (same byte
+            // offsets): fonts have no glyph for a TAB.
+            let seg = if kind == ClusterKind::Space {
+                whitespace_for_shaping(&run.text[start..end])
+            } else {
+                std::borrow::Cow::Borrowed(&run.text[start..end])
+            };
+            let seg: &str = &seg;
 
             let font = &run.style.font;
             let direction = if level.is_rtl() {
@@ -528,31 +574,116 @@ impl Paragraph {
                 style: run.style.clone(),
                 kind,
                 level: level.number(),
+                run: run_index,
+                start,
+                end,
             });
         };
 
         let mut segment_start = 0usize;
         let mut current: Option<(ClusterKind, Level)> = None;
-        for (i, ch) in run.text.char_indices() {
+        let mut chars = run.text.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            let next = chars.peek().map(|&(_, c)| c).or(following);
+            if is_crlf(ch, next) {
+                // The CARRIAGE RETURN of a CR LF pair is no break of its
+                // own and has no glyph: it ends the cluster before it and
+                // belongs to none.
+                if let Some((kind, level)) = current.take() {
+                    emit(segment_start, i, kind, level);
+                }
+                segment_start = i + ch.len_utf8();
+                continue;
+            }
             let key = (
                 cluster_kind(ch),
                 levels.get(i).copied().unwrap_or(base_level),
             );
             if let Some((kind, level)) = current {
-                // Every newline is its own cluster; otherwise a cluster
+                // Every hard break is its own cluster; otherwise a cluster
                 // ends where the kind or the bidi level changes.
                 if key != (kind, level) || kind == ClusterKind::Newline {
-                    emit(&run.text[segment_start..i], kind, level);
+                    emit(segment_start, i, kind, level);
                     segment_start = i;
                 }
             }
             current = Some(key);
         }
         if let Some((kind, level)) = current {
-            emit(&run.text[segment_start..], kind, level);
+            emit(segment_start, run.text.len(), kind, level);
         }
     }
 
+    /// The pieces a visible cluster may be broken into when its word is
+    /// wider than the line: one per grapheme cluster of its text, in
+    /// logical order, each keeping the glyphs (in visual order) and
+    /// advances the cluster was shaped with. Glyphs the shaper tied to
+    /// several grapheme clusters (a ligature) stay in one piece.
+    fn split_cluster(&self, cluster: Cluster) -> Vec<Cluster> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let text = self
+            .runs
+            .get(cluster.run)
+            .and_then(|run| run.text.get(cluster.start..cluster.end));
+        let Some(text) = text.filter(|_| cluster.glyphs.len() > 1) else {
+            return vec![cluster];
+        };
+        let boundaries: Vec<usize> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+        let rtl = cluster.level % 2 == 1;
+        let Cluster {
+            mut glyphs,
+            style,
+            kind,
+            level,
+            run,
+            start,
+            end,
+            ..
+        } = cluster;
+        // Visual order is reversed logical order in a right-to-left run.
+        if rtl {
+            glyphs.reverse();
+        }
+        let mut pieces: Vec<Vec<ShapedGlyph>> = Vec::new();
+        let mut highest = 0u32;
+        for glyph in glyphs {
+            let at_boundary = glyph.cluster > highest
+                && usize::try_from(glyph.cluster)
+                    .is_ok_and(|at| boundaries.binary_search(&at).is_ok());
+            highest = highest.max(glyph.cluster);
+            match pieces.last_mut() {
+                Some(piece) if !at_boundary => piece.push(glyph),
+                _ => pieces.push(vec![glyph]),
+            }
+        }
+        pieces
+            .into_iter()
+            .map(|mut glyphs| {
+                if rtl {
+                    glyphs.reverse();
+                }
+                let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
+                let count = skia_rs_core::cast::scalar_from_i32(
+                    i32::try_from(glyphs.len()).unwrap_or(i32::MAX),
+                );
+                Cluster {
+                    advance: style.letter_spacing.mul_add(count, base),
+                    glyphs,
+                    style: style.clone(),
+                    kind,
+                    level,
+                    run,
+                    start,
+                    end,
+                }
+            })
+            .collect()
+    }
+
+    #[allow(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "`!(a > b)` keeps a NaN advance on the line, as `a <= b` would not"
+    )]
     fn pack_clusters_into_lines(&mut self, clusters: Vec<Cluster>, width: Scalar) {
         let mut pending: Vec<Cluster> = Vec::new();
         let mut pending_advance: Scalar = 0.0;
@@ -560,17 +691,24 @@ impl Paragraph {
 
         let max_lines = self.style.max_lines;
         let mut reached_max = false;
-        // True while the text so far ends in a hard newline: the (possibly
+        // True while the text so far ends in a hard break: the (possibly
         // empty) line after it still has to be emitted.
         let mut line_open = false;
 
-        // Emit `line_clusters` as a line. An empty line is only emitted
-        // for a forced (hard) break. Returns true once `max_lines` lines
-        // exist.
+        // Emit `line_clusters` as a line and leave it empty. Whitespace
+        // at the end of a line is not part of it, and a line that holds
+        // nothing else is only emitted for a forced (hard) break. Returns
+        // true once `max_lines` lines exist.
         let flush = |this: &mut Self,
                      line_clusters: &mut Vec<Cluster>,
                      y: &mut Scalar,
                      forced_break: bool| {
+            while line_clusters
+                .last()
+                .is_some_and(|c| matches!(c.kind, ClusterKind::Space))
+            {
+                line_clusters.pop();
+            }
             if line_clusters.is_empty() && !forced_break {
                 return false;
             }
@@ -580,56 +718,94 @@ impl Paragraph {
             max_lines > 0 && this.lines.len() >= max_lines
         };
 
-        for cluster in clusters {
+        let mut clusters = clusters.into_iter().peekable();
+        while let Some(cluster) = clusters.next() {
             if reached_max {
                 break;
             }
             line_open = cluster.kind == ClusterKind::Newline;
-            // Only a visible cluster can overflow the line. Whitespace
-            // never forces a break: it hangs past the right edge (and is
-            // stripped by `build_line` if it ends the line), so a space
-            // that happens to cross `width` just before a hard newline
-            // cannot produce a spurious empty line.
-            let overflows = pending_advance + cluster.advance > width && pending_advance > 0.0;
-
             match cluster.kind {
                 ClusterKind::Newline => {
                     reached_max = flush(self, &mut pending, &mut y, true);
                     pending_advance = 0.0;
                 }
-                ClusterKind::Glyph if overflows => {
-                    // Break at the last space cluster in `pending` if
-                    // there is one: everything before it stays on this
-                    // line, the space is dropped, everything after it
-                    // (the start of the current word, when a word spans
-                    // several style runs) moves to the next line. With no
-                    // space to break at, ship the current line as-is.
-                    let carried = pending
-                        .iter()
-                        .rposition(|c| matches!(c.kind, ClusterKind::Space))
-                        .map_or_else(Vec::new, |ix| {
-                            let after = pending.split_off(ix + 1);
-                            pending.pop();
-                            after
-                        });
-                    reached_max = flush(self, &mut pending, &mut y, false);
-                    pending = carried;
-                    pending_advance = pending.iter().map(|c| c.advance).sum();
-                    if !reached_max {
-                        pending_advance += cluster.advance;
-                        pending.push(cluster);
-                    }
-                }
-                ClusterKind::Space | ClusterKind::Glyph => {
+                // Whitespace never forces a break: it hangs past the
+                // right edge (and is stripped if it ends the line), so a
+                // space that happens to cross `width` just before a hard
+                // break cannot produce a spurious empty line.
+                ClusterKind::Space => {
                     pending_advance += cluster.advance;
                     pending.push(cluster);
+                }
+                ClusterKind::Glyph => {
+                    // A word: every visible cluster up to the next
+                    // whitespace or hard break, across style runs and
+                    // bidi levels.
+                    let mut word = vec![cluster];
+                    while let Some(part) = clusters.next_if(|c| c.kind == ClusterKind::Glyph) {
+                        word.push(part);
+                    }
+                    let word_advance: Scalar = word.iter().map(|c| c.advance).sum();
+
+                    if !(pending_advance + word_advance > width) {
+                        pending_advance += word_advance;
+                        pending.append(&mut word);
+                    } else if !(word_advance > width) {
+                        // The word fits on a line of its own: break
+                        // before it.
+                        reached_max = flush(self, &mut pending, &mut y, false);
+                        pending.clear();
+                        if !reached_max {
+                            pending_advance = word_advance;
+                            pending.append(&mut word);
+                        }
+                    } else {
+                        // A word wider than the line is broken between
+                        // grapheme clusters, as Skia's `TextWrapper`
+                        // does. It starts on this line when at least two
+                        // of its pieces fit behind what is there.
+                        let pieces: Vec<Cluster> = word
+                            .into_iter()
+                            .flat_map(|part| self.split_cluster(part))
+                            .collect();
+                        let mut reach = pending_advance;
+                        let fit_here = pieces
+                            .iter()
+                            .take_while(|piece| {
+                                reach += piece.advance;
+                                !(reach > width)
+                            })
+                            .count();
+                        if !pending.is_empty() && fit_here < 2 {
+                            reached_max = flush(self, &mut pending, &mut y, false);
+                            pending.clear();
+                            pending_advance = 0.0;
+                        }
+                        for piece in pieces {
+                            if reached_max {
+                                break;
+                            }
+                            // At least one piece per line.
+                            if pending_advance + piece.advance > width && !pending.is_empty() {
+                                reached_max = flush(self, &mut pending, &mut y, false);
+                                pending.clear();
+                                pending_advance = 0.0;
+                                if reached_max {
+                                    break;
+                                }
+                            }
+                            pending_advance += piece.advance;
+                            pending.push(piece);
+                        }
+                    }
                 }
             }
         }
 
-        if !reached_max && (line_open || !pending.is_empty()) {
-            // Flush final line. After a trailing hard newline this is an
-            // empty line, matching Skia (text "A\n" has two lines).
+        if !reached_max && (line_open || !pending.is_empty() || self.lines.is_empty()) {
+            // Flush the final line. After a trailing hard break this is
+            // an empty line, matching Skia (text "A\n" has two lines), and
+            // so is the only line of an empty paragraph.
             let line = self.build_line(pending, y);
             self.lines.push(line);
         }
@@ -719,8 +895,15 @@ impl Paragraph {
             leading = m.leading;
         }
 
-        let content_width: Scalar = clusters.iter().map(|c| c.advance).sum();
-        let line_height = (-ascent + descent + leading) * self.style.height;
+        // `+ 0.0`: an empty sum is -0.0.
+        let content_width: Scalar = clusters.iter().map(|c| c.advance).sum::<Scalar>() + 0.0;
+        // A multiplier that is not a positive finite number is ignored.
+        let multiplier = if self.style.height.is_finite() && self.style.height > 0.0 {
+            self.style.height
+        } else {
+            1.0
+        };
+        let line_height = (-ascent + descent + leading) * multiplier;
         let baseline = y - ascent;
         // With an unbounded box the line box is patched to the longest
         // line once all lines are known (see `layout`).
@@ -1260,7 +1443,8 @@ mod tests {
         let mut clusters = Vec::new();
         Paragraph::shape_run_into_clusters(
             &Shaper::new(),
-            &run,
+            (0, &run),
+            None,
             &bidi.levels,
             Level::ltr(),
             &mut (ShapeBudget::new(), GlyphWorkBudget::new()),
@@ -1402,9 +1586,14 @@ mod tests {
         assert_eq!(p.lines()[0].fragments[0].glyphs.len(), 5);
         assert_eq!(p.line_width(0), Some(30.0));
         assert_eq!(p.lines()[1].fragments[0].glyphs.len(), 2);
-        // Even at width 0 the NBSP never splits the word.
+        // At width 0 every word is wider than the line and is broken
+        // between grapheme clusters, one per line (as in Skia): the NBSP
+        // is then one of the seven pieces, the ordinary space is dropped.
         p.layout(0.0);
-        assert_eq!(p.line_count(), 2);
+        assert_eq!(p.line_count(), 7);
+        for line in p.lines() {
+            assert_eq!(line.fragments[0].glyphs.len(), 1);
+        }
 
         assert_eq!(LineBreaker::new("a\u{00A0}b c").breaks(), &[5, 6]);
     }
@@ -1426,14 +1615,30 @@ mod tests {
         p.layout(100.0);
         assert_eq!(p.line_count(), 1);
 
-        // No trailing newline, no extra line; empty paragraph has none.
+        // No trailing newline, no extra line.
         let mut p = paragraph(ParagraphStyle::default(), &[("A", TextStyle::default())]);
         p.layout(100.0);
         assert_eq!(p.line_count(), 1);
+    }
+
+    #[test]
+    fn empty_paragraph_is_one_empty_line_of_the_default_height() {
+        // Skia: an empty paragraph has one (empty) line with the default
+        // font's line height. Default font, size 12: 9.6 + 2.4 = 12.
         let mut p = paragraph(ParagraphStyle::default(), &[]);
         p.layout(100.0);
-        assert_eq!(p.line_count(), 0);
-        assert_eq!(p.height(), 0.0);
+        assert_eq!(p.line_count(), 1);
+        assert!(p.lines()[0].fragments.is_empty());
+        assert!((p.height() - 12.0).abs() < 1e-4, "{}", p.height());
+        assert!((p.lines()[0].baseline - 9.6).abs() < 1e-4);
+        assert_eq!(p.line_width(0), Some(0.0));
+        assert!(p.line_width(0).is_some_and(f32::is_sign_positive));
+        assert!(p.to_text_blob().is_none(), "nothing to draw");
+        // The simple layout agrees.
+        let font = demo_style(12.0).font;
+        let simple =
+            crate::ParagraphLayout::layout("", &font, 100.0, &Shaper::new()).expect("layout");
+        assert_eq!(simple.lines.len(), 1);
     }
 
     #[test]
@@ -1461,16 +1666,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_and_negative_widths_put_each_word_on_its_own_line() {
+    fn zero_and_negative_widths_put_each_grapheme_on_its_own_line() {
+        // Every word is wider than such a line, so each is broken between
+        // grapheme clusters with (at least) one per line, as in Skia.
         for width in [0.0, -50.0] {
             let mut p = paragraph(
                 ParagraphStyle::default(),
                 &[("AA BB CC", TextStyle::default())],
             );
             p.layout(width);
-            assert_eq!(p.line_count(), 3, "width {width}");
+            assert_eq!(p.line_count(), 6, "width {width}");
             for line in p.lines() {
-                assert_eq!(line.fragments[0].glyphs.len(), 2);
+                assert_eq!(line.fragments[0].glyphs.len(), 1);
             }
             assert_all_finite(&p);
         }
@@ -1529,9 +1736,10 @@ mod tests {
             ParagraphStyle::default(),
             &[("AA AA AA\nAAAA ", TextStyle::default())],
         );
+        // "AAAA" (24) is wider than the line and breaks as "AAA" / "A".
         p.layout(20.0);
-        assert_eq!(p.line_count(), 4);
-        assert_eq!(p.longest_line(), 24.0); // "AAAA"
+        assert_eq!(p.line_count(), 5);
+        assert_eq!(p.longest_line(), 18.0); // "AAA"
         assert_eq!(p.max_intrinsic_width(), 48.0); // "AA AA AA"
         // Unwrapped, the two agree.
         p.layout(1000.0);
@@ -1649,5 +1857,549 @@ mod tests {
         assert_eq!(Hyphenator::new(usize::MAX, 1).hyphenate("hello").len(), 0);
         assert_eq!(Hyphenator::new(1, usize::MAX).hyphenate("hello").len(), 0);
         assert_eq!(Hyphenator::default().hyphenate("").len(), 0);
+    }
+
+    /// Default (dataless) font at `size` in `color`: `size / 2` per
+    /// character, line height `size`.
+    fn sized(size: Scalar, color: u32) -> TextStyle {
+        TextStyle {
+            font: Font::from_size(size),
+            color,
+            ..TextStyle::default()
+        }
+    }
+
+    fn glyph_counts(p: &Paragraph) -> Vec<usize> {
+        p.lines()
+            .iter()
+            .map(|l| l.fragments.iter().map(|f| f.glyphs.len()).sum())
+            .collect()
+    }
+
+    fn line_widths(p: &Paragraph) -> Vec<Scalar> {
+        p.lines().iter().map(|l| l.width).collect()
+    }
+
+    #[test]
+    fn leading_whitespace_across_style_runs_makes_no_empty_line() {
+        // Regression: " " (6 px) + " hello world" at 24 px (12 px per
+        // character) in a 70 px box. "hello" (60) does not fit behind the
+        // two spaces (18) but does on its own; the break popped only the
+        // second space cluster and emitted the first as an empty line.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[(" ", sized(12.0, RED)), (" hello world", sized(24.0, BLUE))],
+        );
+        p.layout(70.0);
+        assert_eq!(glyph_counts(&p), vec![5, 5]);
+        assert_eq!(line_widths(&p), vec![60.0, 60.0]);
+        assert_eq!(p.height(), 48.0);
+
+        // The same after a hard break.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[
+                ("A\n", sized(12.0, RED)),
+                (" ", sized(12.0, GREEN)),
+                (" hello", sized(24.0, BLUE)),
+            ],
+        );
+        p.layout(70.0);
+        assert_eq!(glyph_counts(&p), vec![1, 5]);
+        assert_eq!(p.height(), 36.0);
+    }
+
+    #[test]
+    fn a_word_that_fits_a_line_is_never_broken_at_a_style_or_bidi_boundary() {
+        // "AA " (18) then a 36 px word made of two style runs, in a 40 px
+        // box: the whole word moves to the next line.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA BBB", colored(RED)), ("CCC", colored(BLUE))],
+        );
+        p.layout(40.0);
+        assert_eq!(glyph_counts(&p), vec![2, 6]);
+        assert_eq!(line_widths(&p), vec![12.0, 36.0]);
+        // And a word of two bidi levels (Latin + Hebrew).
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA BBB\u{5d0}\u{5d1}\u{5d2}", TextStyle::default())],
+        );
+        p.layout(40.0);
+        assert_eq!(glyph_counts(&p), vec![2, 6]);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_line_breaks_between_graphemes_whatever_its_runs() {
+        // Skia's `TextWrapper`: a word wider than the line is broken
+        // between grapheme clusters, as many per line as fit. "ABCDEFGHIJ"
+        // is 60 px, the box 40: six characters, then four.
+        let one_run: &[(&str, TextStyle)] = &[("ABCDEFGHIJ", TextStyle::default())];
+        let two_styles: &[(&str, TextStyle)] = &[("ABCDE", colored(RED)), ("FGHIJ", colored(BLUE))];
+        let two_levels: &[(&str, TextStyle)] = &[(
+            "ABCDE\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}",
+            TextStyle::default(),
+        )];
+        for spans in [one_run, two_styles, two_levels] {
+            let mut p = paragraph(ParagraphStyle::default(), spans);
+            p.layout(40.0);
+            assert_eq!(glyph_counts(&p), vec![6, 4], "{:?}", spans[0].0);
+            assert_eq!(line_widths(&p), vec![36.0, 24.0]);
+        }
+        // Regression: the two-style word broke at the style boundary
+        // (5 + 5) and the single-style one not at all.
+        let mut p = paragraph(ParagraphStyle::default(), two_styles);
+        p.layout(40.0);
+        assert_eq!(line_colors(&p.lines()[0]), vec![RED, BLUE]);
+        assert_eq!(line_colors(&p.lines()[1]), vec![BLUE]);
+    }
+
+    #[test]
+    fn an_over_long_word_starts_on_the_current_line_only_if_two_graphemes_fit() {
+        // "AA " leaves 22 px of 40: three characters of the 60 px word
+        // fit, so it starts there.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA ABCDEFGHIJ", TextStyle::default())],
+        );
+        p.layout(40.0);
+        assert_eq!(line_widths(&p), vec![36.0, 36.0, 6.0]);
+        assert_eq!(glyph_counts(&p), vec![6, 6, 1]);
+        // "AAAAA " leaves 4 px: nothing fits, so the word starts on the
+        // next line (and the space before it is dropped).
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AAAAA ABCDEFGHIJ", TextStyle::default())],
+        );
+        p.layout(40.0);
+        assert_eq!(line_widths(&p), vec![30.0, 36.0, 24.0]);
+        // A single character that fits is "very little space" too.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AAAA ABCDEFGHIJ", TextStyle::default())],
+        );
+        p.layout(40.0);
+        assert_eq!(line_widths(&p), vec![24.0, 36.0, 24.0]);
+    }
+
+    #[test]
+    fn an_over_long_word_is_never_broken_inside_a_grapheme_cluster() {
+        // Four "e + combining acute" clusters, 12 px each, in a 15 px
+        // box: one whole cluster (two glyphs) per line, never 2.5.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("e\u{301}e\u{301}e\u{301}e\u{301}", TextStyle::default())],
+        );
+        p.layout(15.0);
+        assert_eq!(glyph_counts(&p), vec![2, 2, 2, 2]);
+        // Narrower than one cluster: still one whole cluster per line.
+        p.layout(3.0);
+        assert_eq!(glyph_counts(&p), vec![2, 2, 2, 2]);
+        assert_all_finite(&p);
+    }
+
+    #[test]
+    fn every_hard_line_break_character_breaks_the_line() {
+        // LF, CR LF (one break), CR, VT, FF, NEL, LS, PS.
+        let text = "a\nb\r\nc\rd\u{0B}e\u{0C}f\u{85}g\u{2028}h\u{2029}i";
+        let mut p = paragraph(ParagraphStyle::default(), &[(text, TextStyle::default())]);
+        p.layout(1000.0);
+        assert_eq!(glyph_counts(&p), vec![1; 9]);
+        assert_eq!(p.max_intrinsic_width(), 6.0);
+        // CR LF split over two style runs is still one break.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("a\r", colored(RED)), ("\nb", colored(BLUE))],
+        );
+        p.layout(1000.0);
+        assert_eq!(glyph_counts(&p), vec![1, 1]);
+        // A trailing CR LF opens one empty line, not two.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("a\r\n", TextStyle::default())],
+        );
+        p.layout(1000.0);
+        assert_eq!(glyph_counts(&p), vec![1, 0]);
+    }
+
+    #[test]
+    fn a_tab_is_whitespace_with_the_glyph_and_advance_of_a_space() {
+        // A font that maps SPACE (250 units) but not TAB, whose missing
+        // glyph is 500 units wide.
+        let font = Font::new(alphabet_font(), 20.0);
+        let style = TextStyle {
+            font: font.clone(),
+            ..TextStyle::default()
+        };
+        let space = font.char_to_glyph(' ');
+        assert_ne!(space, 0);
+        assert_eq!(font.char_to_glyph('\t'), 0);
+        let mut tabbed = paragraph(ParagraphStyle::default(), &[("a\ta", style.clone())]);
+        tabbed.layout(1000.0);
+        let mut spaced = paragraph(ParagraphStyle::default(), &[("a a", style)]);
+        spaced.layout(1000.0);
+        assert_eq!(tabbed.lines()[0].fragments[0].glyphs[1], space);
+        assert_eq!(tabbed.line_width(0), spaced.line_width(0));
+        // "a" is 300 units, the space 250: (300 + 250 + 300) * 20 / 1000.
+        assert_eq!(tabbed.line_width(0), Some(17.0));
+        // It is a break opportunity and is dropped at the end of a line.
+        let mut p = paragraph(
+            ParagraphStyle::default(),
+            &[("AA\tBB\t", TextStyle::default())],
+        );
+        p.layout(20.0);
+        assert_eq!(glyph_counts(&p), vec![2, 2]);
+        assert_eq!(line_widths(&p), vec![12.0, 12.0]);
+    }
+
+    #[test]
+    fn a_line_height_multiplier_that_is_not_positive_and_finite_is_ignored() {
+        for height in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let style = ParagraphStyle {
+                height,
+                ..ParagraphStyle::default()
+            };
+            let mut p = paragraph(style, &[("A\nB", TextStyle::default())]);
+            p.layout(100.0);
+            assert_eq!(p.line_height(0), Some(12.0), "multiplier {height}");
+            assert_eq!(p.height(), 24.0, "multiplier {height}");
+            assert_all_finite(&p);
+        }
+        let style = ParagraphStyle {
+            height: 1.5,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("A\nB", TextStyle::default())]);
+        p.layout(100.0);
+        assert_eq!(p.height(), 36.0);
+    }
+
+    #[test]
+    fn an_empty_line_has_width_positive_zero() {
+        for text in [" ", "\n", "A\n\nB", "A\n "] {
+            let mut p = paragraph(ParagraphStyle::default(), &[(text, TextStyle::default())]);
+            p.layout(100.0);
+            for line in p.lines() {
+                assert!(line.width.is_sign_positive(), "{text:?}: {}", line.width);
+            }
+            assert!(p.longest_line().is_sign_positive());
+        }
+        assert!(Font::default().measure_text("").is_sign_positive());
+    }
+
+    // ------------------------------------------------------------------
+    // Differential test: random paragraphs against a reference breaker
+    // (whole words, greedy; a word wider than the line by graphemes) and
+    // `unicode-bidi`'s own line reordering.
+    // ------------------------------------------------------------------
+
+    /// The characters of the differential test and their advances in
+    /// font units (1000 per em), by glyph id minus one.
+    const ALPHABET: &str = "abcdefgh\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}0123,.-: ";
+
+    fn alphabet_advance(index: usize) -> u16 {
+        if ALPHABET.chars().nth(index) == Some(' ') {
+            250
+        } else {
+            300 + u16::try_from(index * 137 % 450).unwrap_or(0)
+        }
+    }
+
+    fn alphabet_font() -> crate::TypefaceRef {
+        use crate::test_fonts::{metrics_font, triangle_outline};
+        let count = ALPHABET.chars().count();
+        let glyphs = vec![triangle_outline(); count + 1];
+        let mut advances = vec![500u16];
+        advances.extend((0..count).map(alphabet_advance));
+        let chars: Vec<(u32, u16)> = {
+            let mut pairs: Vec<(u32, u16)> = ALPHABET
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (u32::from(c), u16::try_from(i + 1).unwrap_or(0)))
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        Arc::new(Typeface::from_data(metrics_font(&glyphs, &advances, &chars)).expect("font"))
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % (n as u64)).unwrap_or(0)
+        }
+    }
+
+    fn random_text(rng: &mut XorShift) -> String {
+        let groups: [&[char]; 4] = [
+            &['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'],
+            &[
+                '\u{5d0}', '\u{5d1}', '\u{5d2}', '\u{5d3}', '\u{5d4}', '\u{5d5}',
+            ],
+            &['0', '1', '2', '3'],
+            &[',', '.', '-', ':'],
+        ];
+        let mut text = String::new();
+        if rng.below(8) == 0 {
+            text.push_str([" ", "  ", "\n", " \n"][rng.below(4)]);
+        }
+        for _ in 0..rng.below(12) {
+            for _ in 0..=rng.below(2) {
+                let group = groups[rng.below(3)];
+                let long = rng.below(10) == 0;
+                for _ in 0..=rng.below(if long { 24 } else { 7 }) {
+                    text.push(group[rng.below(group.len())]);
+                }
+                if rng.below(5) == 0 {
+                    text.push(groups[3][rng.below(4)]);
+                }
+            }
+            text.push_str(
+                [
+                    " ", " ", " ", " ", " ", " ", "  ", "\n", " \n", "\n\n", "\n ",
+                ][rng.below(11)],
+            );
+        }
+        if rng.below(3) == 0 {
+            text.truncate(text.trim_end().len());
+        }
+        text
+    }
+
+    /// The reference breaker: the content byte range of every line
+    /// (`None` for an empty line), given the advance of every character.
+    #[allow(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "mirrors the comparisons of the layout under test"
+    )]
+    fn reference_lines(
+        text: &str,
+        advance: &dyn Fn(usize) -> Scalar,
+        width: Scalar,
+    ) -> Vec<Option<(usize, usize)>> {
+        #[derive(Default)]
+        struct Line {
+            start: Option<usize>,
+            content_end: Option<usize>,
+            width: Scalar,
+        }
+        impl Line {
+            fn take(&mut self) -> Option<(usize, usize)> {
+                let line = std::mem::take(self);
+                line.start.zip(line.content_end)
+            }
+            fn add(&mut self, at: usize, end: usize, width: Scalar, visible: bool) {
+                self.start.get_or_insert(at);
+                if visible {
+                    self.content_end = Some(end);
+                }
+                self.width += width;
+            }
+        }
+        let mut lines = Vec::new();
+        let mut line = Line::default();
+        let mut open = false;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let (at, ch) = chars[i];
+            if ch == '\n' {
+                lines.push(line.take());
+                open = true;
+                i += 1;
+                continue;
+            }
+            open = false;
+            if ch == ' ' {
+                line.add(at, at + 1, advance(at), false);
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < chars.len() && !matches!(chars[j].1, ' ' | '\n') {
+                j += 1;
+            }
+            let word = &chars[i..j];
+            let end = chars.get(j).map_or(text.len(), |c| c.0);
+            let word_width: Scalar = word.iter().map(|c| advance(c.0)).sum();
+            if !(line.width + word_width > width) {
+                line.add(at, end, word_width, true);
+            } else if !(word_width > width) {
+                if let Some(done) = line.take() {
+                    lines.push(Some(done));
+                }
+                line.add(at, end, word_width, true);
+            } else {
+                let mut reach = line.width;
+                let fit_here = word
+                    .iter()
+                    .take_while(|c| {
+                        reach += advance(c.0);
+                        !(reach > width)
+                    })
+                    .count();
+                if line.start.is_some()
+                    && fit_here < 2
+                    && let Some(done) = line.take()
+                {
+                    lines.push(Some(done));
+                }
+                for &(at, ch) in word {
+                    if line.width + advance(at) > width
+                        && line.start.is_some()
+                        && let Some(done) = line.take()
+                    {
+                        lines.push(Some(done));
+                    }
+                    line.add(at, at + ch.len_utf8(), advance(at), true);
+                }
+            }
+            i = j;
+        }
+        if open || line.start.is_some() || lines.is_empty() {
+            lines.push(line.take());
+        }
+        lines
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one differential loop: generate, lay out, compare line by line"
+    )]
+    fn random_paragraphs_match_a_reference_breaker_and_unicode_bidi_reordering() {
+        let typeface = alphabet_font();
+        let glyph_char: std::collections::HashMap<u16, char> = ALPHABET
+            .chars()
+            .map(|c| (typeface.char_to_glyph(c), c))
+            .collect();
+        assert_eq!(glyph_char.len(), ALPHABET.chars().count());
+        let styles = [
+            TextStyle {
+                font: Font::new(typeface.clone(), 10.0),
+                color: RED,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                font: Font::new(typeface.clone(), 20.0),
+                color: GREEN,
+                ..TextStyle::default()
+            },
+            TextStyle {
+                font: Font::new(typeface, 14.0),
+                color: BLUE,
+                ..TextStyle::default()
+            },
+        ];
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut broken_words = 0usize;
+        let mut reordered = 0usize;
+        for case in 0..600 {
+            let text = random_text(&mut rng);
+            if text.is_empty() {
+                continue;
+            }
+            // One to four style runs, cut at arbitrary characters.
+            let starts: Vec<usize> = text.char_indices().map(|c| c.0).collect();
+            let mut cuts: Vec<usize> = (0..rng.below(4))
+                .map(|_| starts[rng.below(starts.len())])
+                .collect();
+            cuts.extend([0, text.len()]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let spans: Vec<(&str, TextStyle)> = cuts
+                .windows(2)
+                .map(|w| (&text[w[0]..w[1]], styles[rng.below(styles.len())].clone()))
+                .collect();
+            let size_at = |at: usize| -> Scalar {
+                let mut offset = 0;
+                for (span, style) in &spans {
+                    offset += span.len();
+                    if at < offset {
+                        return style.font.size();
+                    }
+                }
+                0.0
+            };
+            let advance = |at: usize| -> Scalar {
+                let ch = text[at..].chars().next().unwrap_or(' ');
+                let index = ALPHABET.chars().position(|c| c == ch).unwrap_or(0);
+                Scalar::from(alphabet_advance(index)) * size_at(at) / 1000.0
+            };
+            let width = match rng.below(16) {
+                0 => f32::INFINITY,
+                1 => 0.0,
+                2 => -5.0,
+                _ => 5.0 + Scalar::from(u16::try_from(rng.below(2500)).unwrap_or(0)) / 10.0,
+            };
+            let rtl = rng.below(2) == 0;
+            let style = ParagraphStyle {
+                text_direction: if rtl {
+                    TextDirection::Rtl
+                } else {
+                    TextDirection::Ltr
+                },
+                ..ParagraphStyle::default()
+            };
+            let mut p = paragraph(style, &spans);
+            p.layout(width);
+
+            let expected = reference_lines(&text, &advance, width);
+            let base = if rtl { Level::rtl() } else { Level::ltr() };
+            let bidi = BidiInfo::new(&text, Some(base));
+            let context = format!("case {case}: {text:?} width {width} rtl {rtl}");
+            assert_eq!(p.line_count(), expected.len(), "{context}");
+            for (line, range) in p.lines().iter().zip(&expected) {
+                let ours: String = line
+                    .fragments
+                    .iter()
+                    .flat_map(|f| f.glyphs.iter().map(|g| glyph_char[g]))
+                    .collect();
+                let (visual, line_width) = range.map_or((String::new(), 0.0), |(start, end)| {
+                    let para = bidi
+                        .paragraphs
+                        .iter()
+                        .find(|para| para.range.start <= start && start < para.range.end)
+                        .expect("paragraph of the line");
+                    let logical = &text[start..end];
+                    let visual = bidi.reorder_line(para, start..end).into_owned();
+                    if visual != logical {
+                        reordered += 1;
+                    }
+                    let line_width: Scalar = logical
+                        .char_indices()
+                        .map(|(i, _)| advance(start + i))
+                        .sum();
+                    (visual, line_width)
+                });
+                assert_eq!(ours, visual, "{context}");
+                assert!(
+                    (line.width - line_width).abs() <= line_width.abs().mul_add(1e-4, 0.01),
+                    "{context}: line width {} expected {line_width}",
+                    line.width
+                );
+                let xs: Vec<Scalar> = line
+                    .fragments
+                    .iter()
+                    .flat_map(|f| f.positions.iter().map(|pos| pos.x))
+                    .collect();
+                assert!(xs.windows(2).all(|w| w[0] <= w[1]), "{context}: {xs:?}");
+                assert!(xs.first().is_none_or(|&x| x == 0.0), "{context}");
+            }
+            let words_broken = expected.windows(2).any(|w| match (w[0], w[1]) {
+                (Some((_, end)), Some((start, _))) => end == start,
+                _ => false,
+            });
+            if words_broken {
+                broken_words += 1;
+            }
+        }
+        // The corpus exercises what it is meant to.
+        assert!(broken_words > 20, "{broken_words} cases broke a word");
+        assert!(reordered > 100, "{reordered} lines were reordered");
     }
 }

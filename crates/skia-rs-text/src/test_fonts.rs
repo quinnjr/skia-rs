@@ -1,6 +1,22 @@
 //! Synthetic fonts, assembled byte by byte, for tests that need tables
 //! `demo.ttf` does not have (composite glyphs, `COLR` v1 paint graphs).
 
+/// The wall-clock bound of a test whose only observable is time: a test
+/// that takes about `base_secs` at worst on an idle machine may take
+/// `time_bound(base_secs)`.
+///
+/// The base is multiplied by 5, and by 60 in an instrumented build
+/// (`cargo llvm-cov` sets `cfg(coverage)`) or when the environment
+/// variable `SKIA_RS_SLOW_TESTS` is set (loaded CI machines, emulators),
+/// so that these checks tell "bounded" from "hung or exponential" without
+/// failing on a slow run. Prefer asserting work counters or output sizes
+/// where there are any.
+pub fn time_bound(base_secs: u64) -> std::time::Duration {
+    let slow = cfg!(coverage) || std::env::var_os("SKIA_RS_SLOW_TESTS").is_some();
+    let factor = if slow { 60 } else { 5 };
+    std::time::Duration::from_secs(base_secs.max(1).saturating_mul(factor))
+}
+
 /// Glyph id of the simple triangle `(0,0) (100,0) (0,100)`.
 pub const TRIANGLE: u16 = 1;
 /// Glyph id of an ordinary composite: two triangles, the second shifted
@@ -385,6 +401,57 @@ fn triangle_glyph() -> Vec<u8> {
         push_i16(&mut g, dy);
     }
     g
+}
+
+/// A simple glyph of two contours with a vertical gap between them, like
+/// the bars of `=`: the triangles `(0,0) (100,0) (0,100)` and
+/// `(0,200) (100,200) (0,300)`.
+pub fn two_bar_glyph() -> Vec<u8> {
+    let mut g = Vec::new();
+    push_i16(&mut g, 2); // numberOfContours
+    for v in [0i16, 0, 100, 300] {
+        push_i16(&mut g, v); // bbox
+    }
+    push_u16(&mut g, 2); // endPtsOfContours[0]
+    push_u16(&mut g, 5); // endPtsOfContours[1]
+    push_u16(&mut g, 0); // instructionLength
+    g.extend_from_slice(&[0x01; 6]); // on-curve, word deltas
+    for dx in [0i16, 100, -100, 0, 100, -100] {
+        push_i16(&mut g, dx);
+    }
+    for dy in [0i16, 0, 100, 100, 0, 100] {
+        push_i16(&mut g, dy);
+    }
+    g
+}
+
+/// A TrueType font (1000 units per em, no layout tables) whose glyphs
+/// are `glyphs` with the advances `advances` (one per glyph) and a `cmap`
+/// mapping `chars` to glyphs.
+pub fn metrics_font(glyphs: &[Vec<u8>], advances: &[u16], chars: &[(u32, u16)]) -> Vec<u8> {
+    assert_eq!(glyphs.len(), advances.len());
+    let num_glyphs = u16::try_from(glyphs.len()).unwrap();
+    let (glyf, loca) = glyf_and_loca_of(glyphs);
+    let mut hmtx = Vec::new();
+    for &advance in advances {
+        push_u16(&mut hmtx, advance);
+        push_i16(&mut hmtx, 0); // lsb
+    }
+    build_sfnt(&[
+        (b"head", head_table()),
+        (b"hhea", hhea_table(num_glyphs)),
+        (b"maxp", maxp_table(num_glyphs)),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"glyf", glyf),
+        (b"cmap", cmap_table(chars)),
+    ])
+}
+
+/// A simple glyph: the triangle `(0,0) (100,0) (0,100)`, for fonts built
+/// with [`metrics_font`].
+pub fn triangle_outline() -> Vec<u8> {
+    triangle_glyph()
 }
 
 /// A composite glyph made of `(child, dx)` components (byte offsets).

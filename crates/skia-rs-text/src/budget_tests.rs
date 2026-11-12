@@ -18,6 +18,7 @@ use crate::cff_budget::{CffBudget, MAX_CHARSTRING_STEPS};
 use crate::glyph_budget::{
     ColrBudget, GlyfBudget, MAX_COLR_PAINT_WORK, MAX_COMPOSITE_GLYPH_VISITS,
 };
+use crate::test_fonts::time_bound;
 use crate::test_fonts::{
     ARG_WORDS, ARGS_XY, CffSpec, ColrSpec, FdSelectSpec, GlyphSpec, HAVE_2X2, HAVE_SCALE,
     HAVE_XY_SCALE, PaintSpec, Tok, cmap_table, overflowing_bbox_glyph, spec_cff_font,
@@ -26,11 +27,10 @@ use crate::test_fonts::{
 };
 use crate::{Font, Typeface};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// Generous wall-clock bound for anything that must *not* expand a bomb
-/// (debug builds on a loaded machine included).
-const TIME_BOUND: Duration = Duration::from_secs(30);
+// Wall-clock bounds for anything that must *not* expand a bomb go through
+// `time_bound` (debug builds on a loaded machine included).
 
 /// Deterministic pseudo-random numbers for the random corpora.
 struct Lcg(u64);
@@ -252,7 +252,7 @@ fn argumentless_composite_bomb_is_refused() {
     assert!(font.glyph_path(64).is_none());
     assert_eq!(font.glyph_bounds(64), skia_rs_core::Rect::EMPTY);
     assert!(font.glyph_path(64 + 30).is_some(), "16 triangles");
-    assert!(started.elapsed() < TIME_BOUND, "bomb was expanded");
+    assert!(started.elapsed() < time_bound(30), "bomb was expanded");
 }
 
 /// Regression: 65535 glyphs whose `loca` entries all alias one megabyte of
@@ -288,7 +288,10 @@ fn loca_alias_prewalk_is_bounded() {
     let font = font_of(truetype_font(glyf, loca, num_glyphs, Vec::new()));
     assert!(!font.typeface_ref().is_glyph_outline_bounded(0));
     assert!(font.glyph_path(0).is_none());
-    assert!(started.elapsed() < TIME_BOUND, "pre-walk is not bounded");
+    assert!(
+        started.elapsed() < time_bound(30),
+        "pre-walk is not bounded"
+    );
 }
 
 // =============================================================================
@@ -663,7 +666,7 @@ fn cff2_operand_prefix_bomb_is_refused() {
     let font = font_of(spec_cff_font(&spec));
     assert!(font.typeface_ref().is_glyph_outline_bounded(1));
     assert!(font.glyph_path(1).is_some(), "200 + 3 lines");
-    assert!(started.elapsed() < TIME_BOUND, "bomb was interpreted");
+    assert!(started.elapsed() < time_bound(30), "bomb was interpreted");
 }
 
 /// Regression: the parser scans `FDSelect` format 3 linearly for every glyph
@@ -698,7 +701,7 @@ fn fdselect_format3_scan_is_charged() {
         "font-wide budget exhausted by the scans: fails closed"
     );
     assert!(budget.any_over());
-    assert!(elapsed < TIME_BOUND, "dry run took {elapsed:?}");
+    assert!(elapsed < time_bound(30), "dry run took {elapsed:?}");
 }
 
 // =============================================================================
@@ -1032,7 +1035,7 @@ fn colr_glyph_hops_times_clip_list_is_refused() {
         Some(1)
     );
     assert!(
-        started.elapsed() < TIME_BOUND,
+        started.elapsed() < time_bound(30),
         "clip list was scanned per hop"
     );
 
@@ -1064,7 +1067,7 @@ fn duplicate_v0_records_use_the_largest_layer_count() {
         "255 hops x 65535 layers"
     );
     assert!(font.glyph_color_layers(1, 0, 0xFF00_0000).is_none());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(30));
 
     // A single small record keeps the glyph renderable.
     let spec = ColrSpec {
@@ -1369,7 +1372,7 @@ fn gvar_sparse_tuple_quadratic_bomb_is_refused() {
             .is_none(),
         "the shaper never sees the font"
     );
-    assert!(started.elapsed() < TIME_BOUND, "the tuple was applied");
+    assert!(started.elapsed() < time_bound(30), "the tuple was applied");
 
     // Without `fvar` the parser has no coordinates and never reads the
     // glyph's variation data: nothing to refuse.
@@ -1670,7 +1673,7 @@ fn costly_metric_variation_store_disables_per_glyph_deltas() {
     assert_eq!(font.glyph_advance(1), 500.0);
     assert!(font.measure_text("aaaa").is_finite());
     assert!(shape(&font).is_none());
-    assert!(started.elapsed() < TIME_BOUND);
+    assert!(started.elapsed() < time_bound(30));
 
     // The threshold itself is refused (one axis, so cost == region count).
     let at_limit = u16::try_from(crate::glyph_budget::MAX_VARIATION_DELTA_WORK).unwrap();

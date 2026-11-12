@@ -995,7 +995,8 @@ impl Shaper {
             pieces.reverse();
         }
         let glyphs: Vec<ShapedGlyph> = pieces.into_iter().flatten().collect();
-        let width = glyphs.iter().map(|g| g.x_advance).sum();
+        // `+ 0.0`: an empty sum is -0.0.
+        let width = glyphs.iter().map(|g| g.x_advance).sum::<Scalar>() + 0.0;
 
         Some(vec![ShapedRun {
             glyphs,
@@ -1273,6 +1274,35 @@ pub(crate) const fn is_break_space(ch: char) -> bool {
     ch.is_whitespace() && !matches!(ch, '\u{00A0}' | '\u{2007}' | '\u{202F}')
 }
 
+/// Whether `ch` forces a line break (UAX #14 classes `BK`, `CR`, `LF` and
+/// `NL`): LINE FEED, VERTICAL TAB, FORM FEED, CARRIAGE RETURN, U+0085 NEXT
+/// LINE, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR. A CARRIAGE
+/// RETURN directly followed by a LINE FEED is one break, not two (see
+/// [`is_crlf`]).
+pub(crate) const fn is_hard_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Whether `ch`, followed by `next`, is the CARRIAGE RETURN of a CR LF
+/// pair: the pair is a single hard break, made by its LINE FEED.
+pub(crate) fn is_crlf(ch: char, next: Option<char>) -> bool {
+    ch == '\r' && next == Some('\n')
+}
+
+/// `text` as it is shaped when it is whitespace: a TAB has no glyph in
+/// most fonts (it would be drawn as the missing-glyph box), so it is
+/// shaped as a SPACE. Byte offsets are unchanged.
+pub(crate) fn whitespace_for_shaping(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\t') {
+        std::borrow::Cow::Owned(text.replace('\t', " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// Token class used by [`ParagraphLayout::layout`]'s word wrapping.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokenKind {
@@ -1282,7 +1312,7 @@ enum TokenKind {
 }
 
 const fn token_kind(ch: char) -> TokenKind {
-    if ch == '\n' {
+    if is_hard_break(ch) {
         TokenKind::Newline
     } else if is_break_space(ch) {
         TokenKind::Space
@@ -1292,13 +1322,22 @@ const fn token_kind(ch: char) -> TokenKind {
 }
 
 /// Split `text` into maximal word / whitespace tokens plus one token per
-/// newline, as `(kind, byte_start, byte_end)`.
+/// hard line break ([`is_hard_break`]; CR LF is one token), as
+/// `(kind, byte_start, byte_end)`.
 fn tokenize(text: &str) -> Vec<(TokenKind, usize, usize)> {
     let mut tokens = Vec::new();
     let mut start = 0usize;
     let mut current: Option<TokenKind> = None;
+    let mut after_cr = false;
     for (i, ch) in text.char_indices() {
         let kind = token_kind(ch);
+        // The LINE FEED of a CR LF pair extends the CARRIAGE RETURN's
+        // token instead of starting a second break.
+        let joins_cr = after_cr && ch == '\n';
+        after_cr = ch == '\r';
+        if joins_cr {
+            continue;
+        }
         if let Some(prev) = current
             && (prev != kind || kind == TokenKind::Newline)
         {
@@ -1320,7 +1359,12 @@ impl ParagraphLayout {
     /// [`ShapedRun`] whose `start`/`end` (and glyph clusters) are byte
     /// offsets into `text`. Lines are broken at whitespace when the next
     /// word would exceed `max_width` (a single over-long word still gets
-    /// a line of its own) and at every `\n`. Whitespace never forces a
+    /// a line of its own — unlike [`crate::Paragraph`], this simple layout
+    /// never breaks inside a word) and at every hard line break: `\n`,
+    /// `\r\n` (one break), `\r`, VERTICAL TAB, FORM FEED, U+0085, U+2028
+    /// and U+2029. A line exists after every hard break, also when only
+    /// whitespace (or nothing) follows it. A TAB is whitespace and is
+    /// shaped as a SPACE. Whitespace never forces a
     /// break and whitespace at the end of a line (soft break, hard break
     /// or end of text) is dropped, so it is not counted in the line's
     /// `width`. Non-breaking spaces are part of a word. Runs are stored in
@@ -1366,7 +1410,9 @@ impl ParagraphLayout {
 
         let mut lines = Vec::new();
         let mut current_line = new_line();
-        let mut ended_with_newline = false;
+        // A hard break opens a line that exists even when nothing but
+        // whitespace follows it.
+        let mut after_hard_break = false;
 
         // Shaping an empty string validates the font even when there are
         // no tokens, preserving the `None` result for dataless typefaces.
@@ -1374,14 +1420,19 @@ impl ParagraphLayout {
             shaper.shape_with_budget("", font, direction, Script::COMMON, None, &mut budget)?;
 
         for (kind, start, end) in tokenize(text) {
-            ended_with_newline = kind == TokenKind::Newline;
             if kind == TokenKind::Newline {
+                after_hard_break = true;
                 strip_trailing_space(&mut current_line);
                 lines.push(std::mem::replace(&mut current_line, new_line()));
                 continue;
             }
 
-            let token = &text[start..end];
+            let token = if kind == TokenKind::Space {
+                whitespace_for_shaping(&text[start..end])
+            } else {
+                std::borrow::Cow::Borrowed(&text[start..end])
+            };
+            let token: &str = &token;
             let mut run = shaper
                 .shape_with_budget(
                     token,
@@ -1419,7 +1470,7 @@ impl ParagraphLayout {
         }
 
         strip_trailing_space(&mut current_line);
-        if !current_line.runs.is_empty() || ended_with_newline {
+        if !current_line.runs.is_empty() || after_hard_break {
             lines.push(current_line);
         }
         if lines.is_empty() {
@@ -1507,5 +1558,89 @@ mod tests {
             .collect();
         assert_eq!(tokens, vec!["é", "  ", "שלום", "\n", "\n", "x"]);
         assert_eq!(tokenize("").len(), 0);
+    }
+
+    /// `a`..`d` (400 units each) and SPACE (250), 1000 units per em.
+    fn layout_font(size: Scalar) -> Font {
+        use crate::test_fonts::{metrics_font, triangle_outline};
+        let glyphs = vec![triangle_outline(); 6];
+        let chars: Vec<(u32, u16)> = [' ', 'a', 'b', 'c', 'd']
+            .iter()
+            .zip(1u16..)
+            .map(|(&c, glyph)| (u32::from(c), glyph))
+            .collect();
+        let data = metrics_font(&glyphs, &[500, 250, 400, 400, 400, 400], &chars);
+        Font::new(
+            Arc::new(crate::Typeface::from_data(data).expect("font")),
+            size,
+        )
+    }
+
+    fn layout_lines(text: &str, width: Scalar) -> Vec<String> {
+        let layout = ParagraphLayout::layout(text, &layout_font(10.0), width, &Shaper::new())
+            .expect("layout");
+        let line_height = layout_font(10.0).spacing();
+        let count = Scalar::from(u16::try_from(layout.lines.len()).expect("few lines"));
+        assert!(line_height.mul_add(-count, layout.height).abs() < 1e-3);
+        layout
+            .lines
+            .iter()
+            .map(|line| line.runs.iter().map(|r| &text[r.start..r.end]).collect())
+            .collect()
+    }
+
+    #[test]
+    fn simple_layout_keeps_the_line_after_a_newline_followed_by_whitespace() {
+        assert_eq!(layout_lines("a\n", 100.0), vec!["a", ""]);
+        // Regression: the trailing space made the last line disappear.
+        assert_eq!(layout_lines("a\n ", 100.0), vec!["a", ""]);
+        assert_eq!(layout_lines("a\n  \t ", 100.0), vec!["a", ""]);
+        assert_eq!(layout_lines("a\n \nb ", 100.0), vec!["a", "", "b"]);
+        assert_eq!(layout_lines(" ", 100.0), vec![""]);
+        assert_eq!(layout_lines("", 100.0), vec![""]);
+        // Without a hard break, whitespace alone opens no line.
+        assert_eq!(layout_lines("a ", 100.0), vec!["a"]);
+    }
+
+    #[test]
+    fn simple_layout_breaks_at_every_hard_line_break_and_treats_tab_as_space() {
+        let text = "a\nb\r\nc\rd\u{0B}a\u{0C}b\u{85}c\u{2028}d\u{2029}a";
+        assert_eq!(
+            layout_lines(text, 100.0),
+            vec!["a", "b", "c", "d", "a", "b", "c", "d", "a"]
+        );
+        assert_eq!(layout_lines("a\r\n", 100.0), vec!["a", ""]);
+        let tokens: Vec<&str> = tokenize("a\r\n\rb")
+            .iter()
+            .map(|&(_, start, end)| &"a\r\n\rb"[start..end])
+            .collect();
+        assert_eq!(tokens, vec!["a", "\r\n", "\r", "b"]);
+
+        // "a\tb": 4 + 2.5 + 4 px, the tab drawn as the space glyph.
+        let font = layout_font(10.0);
+        let layout = ParagraphLayout::layout("a\tb", &font, 100.0, &Shaper::new()).expect("layout");
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(layout.lines[0].width, 10.5);
+        assert_eq!(
+            layout.lines[0].runs[1].glyphs[0].glyph_id,
+            GlyphId(font.char_to_glyph(' '))
+        );
+        // The tab is a break opportunity: "aa\tbb" is 8 + 2.5 + 8.
+        assert_eq!(layout_lines("aa\tbb", 12.0), vec!["aa", "bb"]);
+    }
+
+    #[test]
+    fn an_empty_run_has_width_positive_zero() {
+        let runs = Shaper::new()
+            .shape(
+                "",
+                &layout_font(10.0),
+                TextDirection::Ltr,
+                Script::COMMON,
+                None,
+            )
+            .expect("runs");
+        assert_eq!(runs[0].width, 0.0);
+        assert!(runs[0].width.is_sign_positive());
     }
 }

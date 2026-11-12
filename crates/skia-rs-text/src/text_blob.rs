@@ -53,36 +53,44 @@ impl GlyphRun {
     /// `Paragraph::to_text_blob`) are fully covered. The horizontal extent
     /// spans every glyph position with the right edge extended by the
     /// actual per-glyph advance from `hmtx`.
+    ///
+    /// Glyphs with a non-finite position are ignored, and the result is
+    /// always finite ([`Rect::EMPTY`] when no glyph has a finite
+    /// position).
     #[must_use]
     pub fn bounds(&self) -> Rect {
-        if self.positions.is_empty() {
-            return Rect::EMPTY;
-        }
+        self.extent().unwrap_or(Rect::EMPTY)
+    }
 
+    /// [`Self::bounds`], or `None` for a run without any glyph at a
+    /// finite position. A run of zero-advance glyphs has an extent of
+    /// zero width, which is still where its ink is.
+    fn extent(&self) -> Option<Rect> {
         let metrics = self.font.metrics();
-
-        let mut left = self.origin.x + self.positions[0].x;
-        let mut right = left;
-        let mut min_y = self.positions[0].y;
-        let mut max_y = min_y;
-
         let mut budget = self.font.work_budget();
+        // left, right, lowest y, highest y
+        let mut extent: Option<(Scalar, Scalar, Scalar, Scalar)> = None;
         for (i, pos) in self.positions.iter().enumerate() {
+            if !(pos.x.is_finite() && pos.y.is_finite()) {
+                continue;
+            }
             let x = self.origin.x + pos.x;
-            left = left.min(x);
-            min_y = min_y.min(pos.y);
-            max_y = max_y.max(pos.y);
             let advance = self.glyphs.get(i).map_or_else(
                 || self.font.size() * 0.5,
                 |&g| self.font.glyph_advance_with_budget(g, &mut budget),
             );
-            right = right.max(x + advance);
+            let end = if advance.is_finite() { x + advance } else { x };
+            let (lo, hi) = (x.min(end), x.max(end));
+            extent = Some(extent.map_or((lo, hi, pos.y, pos.y), |(l, r, t, b)| {
+                (l.min(lo), r.max(hi), t.min(pos.y), b.max(pos.y))
+            }));
         }
-
+        let (left, right, min_y, max_y) = extent?;
         let top = self.origin.y + min_y + metrics.top;
         let bottom = self.origin.y + max_y + metrics.bottom;
-
-        Rect::new(left, top, right, bottom)
+        Some(crate::font::finite_rect(Rect::new(
+            left, top, right, bottom,
+        )))
     }
 }
 
@@ -103,15 +111,21 @@ impl TextBlob {
     /// Create a text blob from runs.
     #[must_use]
     pub fn from_runs(runs: Vec<GlyphRun>) -> Self {
-        let bounds = if runs.is_empty() {
-            Rect::EMPTY
-        } else {
-            let mut bounds = runs[0].bounds();
-            for run in &runs[1..] {
-                bounds = bounds.join(&run.bounds());
-            }
-            bounds
-        };
+        // The union of the runs' extents. Not `Rect::join`, which skips
+        // empty rectangles: a run of zero-advance glyphs (combining marks
+        // on their own) has zero width and is still part of the blob.
+        let bounds = runs
+            .iter()
+            .filter_map(GlyphRun::extent)
+            .reduce(|a, b| {
+                Rect::new(
+                    a.left.min(b.left),
+                    a.top.min(b.top),
+                    a.right.max(b.right),
+                    a.bottom.max(b.bottom),
+                )
+            })
+            .unwrap_or(Rect::EMPTY);
 
         Self {
             runs,
@@ -377,5 +391,77 @@ mod tests {
         let bounds = run.bounds();
         assert!(bounds.width() > 0.0);
         assert!(bounds.height() > 0.0);
+    }
+
+    #[test]
+    fn blob_bounds_include_a_run_of_zero_advance_glyphs() {
+        // Default font, size 12: top = -10.8, bottom = 3.6, advance 6.
+        let font = Font::from_size(12.0);
+        // A horizontal scale of 0 makes every advance 0 (as a combining
+        // mark's is) while the vertical metrics stay.
+        let mut marks = font.clone();
+        marks.set_scale_x(0.0);
+        let text = GlyphRun::new(font, vec![65], vec![Point::new(0.0, 0.0)], Point::zero());
+        let mark = GlyphRun::new(
+            marks,
+            vec![66],
+            vec![Point::new(100.0, 50.0)],
+            Point::zero(),
+        );
+        assert_eq!(mark.bounds().width(), 0.0);
+        // Regression: `Rect::join` skipped the zero-width run, leaving
+        // right = 6 and bottom = 3.6.
+        let blob = TextBlob::from_runs(vec![text.clone(), mark.clone()]);
+        let b = blob.bounds();
+        assert_eq!((b.left, b.right), (0.0, 100.0));
+        assert!(
+            (b.top + 10.8).abs() < 1e-4 && (b.bottom - 53.6).abs() < 1e-4,
+            "{b:?}"
+        );
+        // Alone, the run's own (zero-width) extent is the blob's.
+        let alone = TextBlob::from_runs(vec![mark]);
+        assert_eq!((alone.bounds().left, alone.bounds().right), (100.0, 100.0));
+        assert!((alone.bounds().bottom - 53.6).abs() < 1e-4);
+        // A run without glyphs contributes nothing.
+        let empty = GlyphRun::new(
+            Font::from_size(12.0),
+            vec![],
+            vec![],
+            Point::new(-500.0, -500.0),
+        );
+        let blob = TextBlob::from_runs(vec![empty, text]);
+        assert_eq!(blob.bounds().left, 0.0);
+        assert_eq!(TextBlob::from_runs(vec![]).bounds(), Rect::EMPTY);
+    }
+
+    #[test]
+    fn run_bounds_ignore_non_finite_positions_and_stay_finite() {
+        let font = Font::from_size(12.0);
+        let run = GlyphRun::new(
+            font.clone(),
+            vec![65, 66, 67, 68],
+            vec![
+                Point::new(f32::NAN, 0.0),
+                Point::new(5.0, 0.0),
+                Point::new(7.0, f32::INFINITY),
+                Point::new(f32::NEG_INFINITY, 1.0),
+            ],
+            Point::zero(),
+        );
+        // Only the glyph at (5, 0) counts: 5..11.
+        let b = run.bounds();
+        assert_eq!((b.left, b.right), (5.0, 11.0));
+        assert!((b.top + 10.8).abs() < 1e-4 && (b.bottom - 3.6).abs() < 1e-4);
+        // No finite position at all: empty, not NaN.
+        let none = GlyphRun::new(
+            font,
+            vec![65],
+            vec![Point::new(f32::NAN, 0.0)],
+            Point::zero(),
+        );
+        assert_eq!(none.bounds(), Rect::EMPTY);
+        // A size whose advances overflow.
+        let huge = TextBlob::from_text("ag", &Font::from_size(f32::MAX), Point::new(1.0, 2.0));
+        assert!(huge.bounds().is_finite(), "{:?}", huge.bounds());
     }
 }

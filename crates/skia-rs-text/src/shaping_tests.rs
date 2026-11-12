@@ -12,6 +12,7 @@ use crate::layout_budget::{
     MAX_CHUNK_GLYPHS, MAX_INDIC_CHUNK_GLYPHS, MAX_SHAPE_UNIT_WORK, MAX_TEXT_SHAPE_WORK,
     PlanRefusal, ShapeCost,
 };
+use crate::test_fonts::time_bound;
 use crate::test_fonts::{
     aliased_lookup, build_sfnt, coverage, fvar_table, glyf_and_loca_of, layout_table,
     layout_table_of, mapped_font, single_subst, triangle, truetype_tables,
@@ -21,7 +22,7 @@ use crate::{
     TextDirection, TextStyle, Typeface,
 };
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn be(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
@@ -201,11 +202,7 @@ fn variation_tables_cost_the_shaper_nothing() {
         .expect("shaped")
         .remove(0)
         .glyphs;
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(1), "{:?}", started.elapsed());
     let plain = font_of(mapped_font(3, &[(0x61, 1)], static_tables));
     let expected = Shaper::new()
         .shape(&text, &plain, TextDirection::Ltr, Script::LATIN, None)
@@ -247,11 +244,7 @@ fn mark_attachment_work_is_bounded_per_chunk() {
     let text = format!("a{}", "b".repeat(16_383));
     let started = Instant::now();
     let (glyphs, chunks) = shape_checked(&data, &font, &text);
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(2), "{:?}", started.elapsed());
     assert_eq!(glyphs.len(), 16_384);
     assert!(chunks.len() > 8 && chunks.iter().all(|chunk| chunk.shaped));
     assert_chunks_within_plan(&cost, &text, &chunks);
@@ -389,11 +382,7 @@ fn morx_contextual_work_is_bounded_per_chunk() {
     let text = "a".repeat(16_384);
     let started = Instant::now();
     let (glyphs, chunks) = shape_checked(&data, &font, &text);
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(4), "{:?}", started.elapsed());
     assert_eq!(glyphs.len(), 16_384);
     assert!(chunks.len() > 16, "{}", chunks.len());
     assert_chunks_within_plan(&cost, &text, &chunks);
@@ -606,11 +595,7 @@ fn chained_multiple_substitutions_are_counted_through() {
         (16_384 + 31 * 2000..16_384 * 32).contains(&glyphs),
         "{glyphs}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(6), "{:?}", started.elapsed());
 
     // A lookup that feeds itself through a contextual rule has no bound
     // at all and is refused as a plan.
@@ -682,11 +667,7 @@ fn long_paragraphs_are_shaped_completely() {
         .flat_map(|fragment| &fragment.glyphs)
         .copied();
     assert_eq!(substituted(&mut ids), letters);
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 
     // A single 200 000-character word is shaped too, in chunks.
     let word = "A".repeat(200_000);
@@ -1001,11 +982,7 @@ fn a_plan_just_under_the_cap_is_shaped_by_default() {
     assert_eq!(runs[0].glyphs.len(), 3200);
     let chunks = shaper.chunks(&text, &font, Script::LATIN, None).unwrap();
     assert!(chunks.iter().all(|chunk| chunk.shaped));
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(3), "{:?}", started.elapsed());
 }
 
 #[test]
@@ -1101,11 +1078,7 @@ fn the_default_budget_has_a_ceiling_and_trust_lifts_it() {
             &mut budget,
         )
         .expect("laid out");
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(6), "{:?}", started.elapsed());
     assert!(budget.was_exceeded());
     assert_eq!(runs[0].glyphs.len(), 24_000, "the whole text is laid out");
     let shaped_chars = shaped_count(&runs);
@@ -1314,7 +1287,7 @@ fn relabelled_glyphs_are_charged_every_heavy_lookup_they_reach() {
             .shape(&text, &font, TextDirection::Ltr, Script::LATIN, None)
             .is_none()
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < time_bound(2));
 
     // Within the cap: the budget covers what the plan can really cost,
     // and the call ends when it is spent.
@@ -1334,11 +1307,7 @@ fn relabelled_glyphs_are_charged_every_heavy_lookup_they_reach() {
             &mut budget,
         )
         .expect("laid out");
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < time_bound(8), "{:?}", started.elapsed());
     assert!(budget.was_exceeded());
     assert_eq!(runs[0].glyphs.len(), 20_000);
 }

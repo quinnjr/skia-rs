@@ -448,7 +448,17 @@ impl Font {
         self.embolden
     }
 
-    /// Set emboldening.
+    /// Set the emboldening ("fake bold") flag.
+    ///
+    /// The flag is stored, compared when text styles are merged, and
+    /// reported by [`Self::is_embolden`], but this crate does not apply
+    /// it: [`Self::glyph_path`], [`Self::text_path`], the glyph bounds
+    /// and the advances of an emboldened font are those of the plain
+    /// font. Skia's fake bold strokes-and-fills every outline with a
+    /// stroke of `size * k` (`k` interpolated from 1/24 at 9 px to 1/32
+    /// at 36 px), which needs a path stroker and a union the text crate
+    /// does not depend on; a renderer that wants fake bold applies that
+    /// stroke to the glyph paths itself, or loads a bold face.
     #[inline]
     pub const fn set_embolden(&mut self, embolden: bool) -> &mut Self {
         self.embolden = embolden;
@@ -669,9 +679,11 @@ impl Font {
     #[must_use]
     pub fn measure_text(&self, text: &str) -> Scalar {
         let mut budget = self.work_budget();
+        // `+ 0.0`: an empty sum is -0.0.
         text.chars()
             .map(|c| self.glyph_advance_with_budget(self.char_to_glyph(c), &mut budget))
-            .sum()
+            .sum::<Scalar>()
+            + 0.0
     }
 
     /// Get glyph widths for text.
@@ -739,7 +751,7 @@ impl Font {
                 )
             };
 
-            out.push(rect);
+            out.push(finite_rect(rect));
             x_offset += advance;
         }
 
@@ -759,17 +771,63 @@ impl Font {
         if upem == 0 || !budget.charge(1) {
             return None;
         }
-        let bbox = self
-            .typeface
-            .outline(glyph, |work| budget.charge(work))?
-            .bbox?;
+        let outline = self.typeface.outline(glyph, |work| budget.charge(work))?;
+        let bbox = outline.bbox?;
         // Font-space bbox is y-up; flip to y-down screen space (negate y
-        // and swap top/bottom).
+        // and swap top/bottom). The points are mapped exactly as
+        // `glyph_path` maps them (`GlyphOutlineBuilder::map`), so the box
+        // bounds the path whatever `scale_x` and `skew_x` are.
         let scale = self.size / Scalar::from(upem);
-        let left = Scalar::from(bbox.x_min) * scale * self.scale_x;
-        let right = Scalar::from(bbox.x_max) * scale * self.scale_x;
-        let top = -Scalar::from(bbox.y_max) * scale;
-        let bottom = -Scalar::from(bbox.y_min) * scale;
+        let map = |x: f32, y: f32| {
+            let px = x * scale;
+            let py = -y * scale;
+            (self.scale_x.mul_add(px, self.skew_x * py), py)
+        };
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        let add = |bounds: &mut Option<(f32, f32, f32, f32)>, (x, y): (f32, f32)| {
+            *bounds = Some(bounds.map_or((x, y, x, y), |(l, t, r, b)| {
+                (l.min(x), t.min(y), r.max(x), b.max(y))
+            }));
+        };
+        let segments = u64::try_from(outline.ops.len()).unwrap_or(u64::MAX);
+        if self.skew_x != 0.0
+            && !outline.truncated
+            && budget.charge(segments.saturating_mul(OUTLINE_SEGMENT_WORK))
+        {
+            // A sheared outline: the box of its sheared points (control
+            // points included, as in the font's own bounding box).
+            use crate::typeface::OutlineOp;
+            for op in &outline.ops {
+                match *op {
+                    OutlineOp::Move(x, y) | OutlineOp::Line(x, y) => add(&mut bounds, map(x, y)),
+                    OutlineOp::Quad(x1, y1, x, y) => {
+                        add(&mut bounds, map(x1, y1));
+                        add(&mut bounds, map(x, y));
+                    }
+                    OutlineOp::Cubic(x1, y1, x2, y2, x, y) => {
+                        add(&mut bounds, map(x1, y1));
+                        add(&mut bounds, map(x2, y2));
+                        add(&mut bounds, map(x, y));
+                    }
+                    OutlineOp::Close => {}
+                }
+            }
+        }
+        if bounds.is_none() {
+            // The box of the (sheared) corners of the font's bounding
+            // box: exact without skew, and still a bound with it.
+            let (x_min, x_max) = (Scalar::from(bbox.x_min), Scalar::from(bbox.x_max));
+            let (y_min, y_max) = (Scalar::from(bbox.y_min), Scalar::from(bbox.y_max));
+            for corner in [
+                (x_min, y_min),
+                (x_min, y_max),
+                (x_max, y_min),
+                (x_max, y_max),
+            ] {
+                add(&mut bounds, map(corner.0, corner.1));
+            }
+        }
+        let (left, top, right, bottom) = bounds?;
         Some(skia_rs_core::Rect::new(left, top, right, bottom))
     }
 
@@ -844,8 +902,10 @@ impl Font {
     ///
     /// Returns the tight visual bounds around the glyph's outline, as the
     /// font parser reports them, converted from font-space (y-up) into
-    /// screen-space (y-down) with the same `size/upem` scale used for
-    /// glyph paths.
+    /// screen-space (y-down) with the same `size/upem` scale, horizontal
+    /// scale and skew used for glyph paths: the box bounds
+    /// [`Self::glyph_path`]. With a skew it is the box of the sheared
+    /// outline points (control points included).
     ///
     /// For the dataless default typeface, falls back to an ascent×descent
     /// rectangle sized by the measured advance; a glyph without an
@@ -1227,7 +1287,9 @@ impl Font {
     ///   want to implement the full Porter-Duff set.
     ///
     /// `palette` selects which `CPAL` palette to use; pass 0 for the
-    /// default palette. `foreground_color` is used for layers that
+    /// default palette. An index the font has no palette for selects
+    /// palette 0, as in Skia (and as the `CPAL` specification asks of
+    /// applications), instead of leaving layers without a colour. `foreground_color` is used for layers that
     /// reference the "foreground" palette index (0xFFFF); pass the
     /// paragraph foreground color for that span.
     ///
@@ -1301,6 +1363,15 @@ impl Font {
         // records the effective transform at the paint node and any
         // active clip shape.
         let fg = ttf_rgba_from_argb(foreground_color);
+        // A palette the font does not have is the default palette.
+        let palette = if face
+            .color_palettes()
+            .is_some_and(|count| palette < count.get())
+        {
+            palette
+        } else {
+            0
+        };
         let mut walker = ColorLayerWalker {
             layers: Vec::new(),
             current_glyph: None,
@@ -1358,10 +1429,12 @@ impl Font {
     /// intervals are returned sorted in the form `[enter_1, exit_1,
     /// enter_2, exit_2, ...]` so callers can walk the list in pairs.
     ///
-    /// When the underlying typeface has no font data (the default
-    /// typeface), the function falls back to the glyph's bounding box:
+    /// Only when the underlying typeface has no font data (the default
+    /// typeface) does the function fall back to the glyph's bounding box:
     /// if the box overlaps the band its `[left, right]` extent is reported
-    /// as a single intercept pair.
+    /// as a single intercept pair. A glyph of a real font whose outline
+    /// does not reach into the band contributes nothing, even when the
+    /// band lies between two of its contours.
     ///
     /// Intervals from different glyphs that overlap are merged, so the
     /// result is always a sorted list of disjoint `[enter, exit]` pairs.
@@ -1412,10 +1485,17 @@ impl Font {
                         )
                     });
 
-            if glyph_xs.is_empty() {
-                // Fallback: bounding box test. For the dataless default
-                // typeface (no outline) this preserves the previous
-                // placeholder behaviour so callers still get *something*.
+            if !glyph_xs.is_empty() {
+                for (lo, hi) in glyph_xs {
+                    intervals.push((pos.x + lo, pos.x + hi));
+                }
+            } else if self.typeface.face().is_none() {
+                // Fallback for the dataless default typeface only, which
+                // has no outlines: a bounding box test, so callers still
+                // get *something*. A real glyph whose outline misses the
+                // band (the gap between the bars of `=`, or between an
+                // `i` and its dot) contributes nothing, even though its
+                // bounding box spans the band.
                 let bounds = self.glyph_bounds_with_budget(glyph, &mut budget);
                 if !bounds.is_empty() {
                     let glyph_top = pos.y + bounds.top;
@@ -1423,10 +1503,6 @@ impl Font {
                     if glyph_bottom >= top && glyph_top <= bottom {
                         intervals.push((pos.x + bounds.left, pos.x + bounds.right));
                     }
-                }
-            } else {
-                for (lo, hi) in glyph_xs {
-                    intervals.push((pos.x + lo, pos.x + hi));
                 }
             }
         }
@@ -1436,6 +1512,26 @@ impl Font {
         // flattened endpoints would re-pair unrelated values.)
         merge_intervals(intervals, 0.0)
     }
+}
+
+/// `rect` with every coordinate made finite: NaN becomes 0 and an
+/// infinity the largest finite value of its sign. Bounds computed from
+/// absurd but finite inputs (a font size near `f32::MAX`) overflow; a
+/// caller that unions or allocates by them must not meet NaN or infinity.
+pub(crate) fn finite_rect(rect: skia_rs_core::Rect) -> skia_rs_core::Rect {
+    let finite = |v: Scalar| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(Scalar::MIN, Scalar::MAX)
+        }
+    };
+    skia_rs_core::Rect::new(
+        finite(rect.left),
+        finite(rect.top),
+        finite(rect.right),
+        finite(rect.bottom),
+    )
 }
 
 /// Sort `[lo, hi]` intervals by their start and merge every pair that
@@ -2963,7 +3059,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
+            started.elapsed() < crate::test_fonts::time_bound(20),
             "bomb must be rejected without being expanded"
         );
     }
@@ -2991,7 +3087,7 @@ mod tests {
         assert!(!tf.is_color_glyph_bounded(BOMB));
         assert!(font.glyph_color_layers(BOMB, 0, 0xFF_00_00_00).is_none());
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
+            started.elapsed() < crate::test_fonts::time_bound(20),
             "bomb must be rejected without being expanded"
         );
     }
@@ -3051,7 +3147,7 @@ mod tests {
             );
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
+            started.elapsed() < crate::test_fonts::time_bound(20),
             "bomb must be rejected without being interpreted"
         );
     }
@@ -3300,5 +3396,123 @@ mod tests {
     fn underline_thickness_falls_back_when_absent() {
         let (_pos, thick) = underline_metrics_from_post(-100, None, 1.0, 20.0);
         assert_eq!(thick, 0.05 * 20.0);
+    }
+
+    /// Glyph 1 is the two-bar glyph (`=`), glyph 2 the triangle (`A`);
+    /// 1000 units per em.
+    fn two_bar_font(size: Scalar) -> Font {
+        use crate::test_fonts::{metrics_font, triangle_outline, two_bar_glyph};
+        let data = metrics_font(
+            &[triangle_outline(), two_bar_glyph(), triangle_outline()],
+            &[500, 500, 500],
+            &[(u32::from('='), 1), (u32::from('A'), 2)],
+        );
+        Font::new(Arc::new(Typeface::from_data(data).expect("font")), size)
+    }
+
+    #[test]
+    fn glyph_intercepts_of_a_real_glyph_are_empty_between_its_contours() {
+        // The bars of the glyph are at y = -100..0 and -300..-200 (screen
+        // space, size = upem). Regression: a band in the gap fell back to
+        // the bounding box and reported its whole width, [10, 110].
+        let font = two_bar_font(1000.0);
+        let at = [skia_rs_core::Point::new(10.0, 0.0)];
+        assert_eq!(
+            font.glyph_intercepts(&[1], &at, -160.0, -140.0),
+            Vec::<Scalar>::new()
+        );
+        assert_eq!(
+            font.glyph_intercepts(&[1], &at, 20.0, 40.0),
+            Vec::<Scalar>::new()
+        );
+        // A band through the lower bar, the triangle (0,0) (100,0)
+        // (0,100): at y = 40 it is 60 wide.
+        let hit = font.glyph_intercepts(&[1], &at, -60.0, -40.0);
+        assert_eq!(hit.len(), 2);
+        assert!(
+            (hit[0] - 10.0).abs() < 1e-3 && (hit[1] - 70.0).abs() < 1e-3,
+            "{hit:?}"
+        );
+        // The dataless typeface has no outlines and keeps the box test.
+        let dataless = Font::from_size(12.0);
+        assert_eq!(
+            dataless.glyph_intercepts(&[65], &[skia_rs_core::Point::new(0.0, 0.0)], -1.0, 1.0),
+            vec![0.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn glyph_bounds_bound_the_scaled_and_skewed_glyph_path() {
+        // The triangle (0,0) (100,0) (0,100) at size = upem with
+        // scale_x 2 and skew_x 0.5: (0,0), (200,0), (-50,-100).
+        // Regression: the skew was ignored, giving left = 0.
+        let mut font = two_bar_font(1000.0);
+        let plain = font.glyph_bounds(2);
+        assert_eq!(plain, skia_rs_core::Rect::new(0.0, -100.0, 100.0, 0.0));
+        font.set_scale_x(2.0).set_skew_x(0.5);
+        let expected = skia_rs_core::Rect::new(-50.0, -100.0, 200.0, 0.0);
+        assert_eq!(font.glyph_bounds(2), expected);
+        assert_eq!(font.glyph_bounds_batch(&[2]), vec![expected]);
+        assert_eq!(font.get_bounds("A"), vec![expected]);
+        assert_eq!(font.glyph_path(2).expect("path").bounds(), expected);
+        // A budget too small to walk the outline still gets a bound: the
+        // box of the sheared corners of the font's bounding box.
+        let mut budget = GlyphWorkBudget::with_limit(1);
+        let coarse = font.glyph_bounds_with_budget(2, &mut budget);
+        assert!(
+            coarse.is_empty()
+                || (coarse.left <= expected.left
+                    && coarse.right >= expected.right
+                    && coarse.top <= expected.top
+                    && coarse.bottom >= expected.bottom),
+            "{coarse:?}"
+        );
+        // A negative horizontal scale still yields left <= right.
+        font.set_scale_x(-1.0).set_skew_x(0.0);
+        assert_eq!(
+            font.glyph_bounds(2),
+            skia_rs_core::Rect::new(-100.0, -100.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_palette_index_selects_the_default_palette() {
+        use crate::test_fonts::COMPOSITE;
+        let font = bomb_font(1000.0);
+        assert_eq!(font.color_palette_count(), Some(1));
+        let default = font
+            .glyph_color_layers(COMPOSITE, 0, 0xFF_00_00_00)
+            .expect("layers");
+        assert_eq!(default.len(), 2);
+        // Regression: the layers lost their colour and were dropped.
+        for palette in [1, 2, 9999, u16::MAX] {
+            assert_eq!(
+                font.glyph_color_layers(COMPOSITE, palette, 0xFF_00_00_00),
+                Some(default.clone()),
+                "palette {palette}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_stay_finite_for_absurd_font_sizes() {
+        for size in [f32::MAX, 1e38, f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            let font = two_bar_font(size);
+            for rect in font.get_bounds("A=A") {
+                assert!(rect.is_finite(), "size {size}: {rect:?}");
+            }
+            assert!(font.glyph_bounds(2).is_finite());
+        }
+    }
+
+    #[test]
+    fn set_embolden_only_stores_the_flag() {
+        // Documented on the setter: fake bold is not applied here.
+        let plain = two_bar_font(100.0);
+        let mut bold = plain.clone();
+        bold.set_embolden(true);
+        assert!(bold.is_embolden() && !plain.is_embolden());
+        assert_eq!(bold.glyph_advance(2), plain.glyph_advance(2));
+        assert_eq!(bold.glyph_bounds(2), plain.glyph_bounds(2));
     }
 }
