@@ -1039,6 +1039,10 @@ fn noto_nastaliq_urdu_is_shaped_like_the_shaper_does() {
     clippy::too_many_lines,
     reason = "one font and one text through every budget"
 )]
+#[cfg_attr(
+    coverage,
+    ignore = "drives a worst-case font to the shaping ceiling: about 20 minutes under coverage instrumentation"
+)]
 fn the_default_budget_has_a_ceiling_and_trust_lifts_it() {
     // 16 000 lookups at every glyph: about 40 000 units per character,
     // so the default budget's ceiling is reached after some 20 000

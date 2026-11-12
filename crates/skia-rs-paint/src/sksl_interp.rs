@@ -2556,7 +2556,7 @@ mod tests {
             Value::Vec2([0.0, 0.0]),
         );
         assert_eq!(v.as_vec4(), [0.0, 0.0, 0.0, 0.0]);
-        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        assert!(start.elapsed() < crate::time_bound(60));
     }
 
     #[test]

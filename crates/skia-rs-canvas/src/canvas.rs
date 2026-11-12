@@ -4065,7 +4065,7 @@ mod tests {
         );
         drop(canvas);
 
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < crate::time_bound(10));
         for &(x, y) in &[(0, 0), (15, 15), (8, 3)] {
             let p = buffer.get_pixel(x, y).unwrap();
             assert_eq!((p.red(), p.green(), p.alpha()), (255, 0, 255), "({x}, {y})");
@@ -4097,7 +4097,7 @@ mod tests {
         canvas.restore();
         drop(canvas);
 
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < crate::time_bound(10));
         let p = buffer.get_pixel(16, 16).unwrap();
         assert_eq!((p.red(), p.green(), p.alpha()), (0, 255, 255));
     }
@@ -4925,7 +4925,7 @@ mod tests {
         assert_eq!(buffer.get_pixel(505, 500).unwrap().red(), 255);
         assert_eq!(buffer.get_pixel(505, 501).unwrap().alpha(), 0);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
+            start.elapsed() < crate::time_bound(20),
             "3000 clipped draws took {:?}",
             start.elapsed()
         );
@@ -4961,7 +4961,7 @@ mod tests {
         assert_eq!(buffer.get_pixel(100, 100).unwrap().alpha(), 0);
         assert_eq!(buffer.get_pixel(1000, 5).unwrap().alpha(), 0);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(30),
+            start.elapsed() < crate::time_bound(30),
             "clip + fill took {:?}",
             start.elapsed()
         );
@@ -4985,7 +4985,7 @@ mod tests {
         canvas.clip_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), ClipOp::Intersect, false);
         assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
         canvas.restore();
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < crate::time_bound(10));
     }
 
     #[test]
@@ -5279,10 +5279,7 @@ mod tests {
         let blob = skia_rs_text::TextBlob::from_text(&text, &font, Point::zero());
         canvas.draw_text_blob(&blob, 0.0, 0.0, &paint);
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "drawing took {elapsed:?}"
-        );
+        assert!(elapsed < crate::time_bound(3), "drawing took {elapsed:?}");
     }
 
     /// Two non-anti-aliased clips to 45-degree hatches (about 100 000 spans
@@ -5312,10 +5309,7 @@ mod tests {
         canvas.save();
         canvas.clip_path(&backward, ClipOp::Difference, false);
         let elapsed = start.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "clips took {elapsed:?}"
-        );
+        assert!(elapsed < crate::time_bound(3), "clips took {elapsed:?}");
         // Everything was subtracted again...
         assert!(canvas.clip_bounds().is_empty());
         canvas.restore();

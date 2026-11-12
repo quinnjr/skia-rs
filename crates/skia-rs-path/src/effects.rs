@@ -2323,7 +2323,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
+            start.elapsed() < crate::time_bound(2),
             "refusal took {:?}",
             start.elapsed()
         );

@@ -1466,7 +1466,7 @@ mod tests {
         assert!(!stack.contains(2000, 2000));
         assert!(stack.contains(2000, 500));
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
+            start.elapsed() < crate::time_bound(20),
             "non-AA path clip took {:?}",
             start.elapsed()
         );
@@ -1510,7 +1510,7 @@ mod tests {
         stack.clip_path_with_op(&diamond, &huge, crate::ClipOp::Difference, false);
         assert!(stack.contains(1_000_000, 1_000_000));
 
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < crate::time_bound(10));
     }
 
     #[test]
@@ -1576,7 +1576,7 @@ mod tests {
         assert_eq!(stack.get_coverage(15, 15), 0);
         assert_eq!(stack.get_coverage(50, 50), 255);
 
-        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        assert!(start.elapsed() < crate::time_bound(20));
     }
 
     #[test]

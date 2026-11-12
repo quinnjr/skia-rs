@@ -2788,7 +2788,7 @@ mod tests {
         }
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(20),
+            elapsed < crate::time_bound(20),
             "two frames of a {LAYERS}-layer parent chain took {elapsed:?}"
         );
 

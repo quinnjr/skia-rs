@@ -4092,7 +4092,7 @@ mod tests {
         let start = std::time::Instant::now();
         big.apply(&mut px, 256, 256);
         assert!(px.iter().all(|&v| v == 128));
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(start.elapsed() < crate::time_bound(2));
         // Its input filter is still applied.
         let with_input = MatrixConvolutionImageFilter::new(
             (128, 128),

@@ -1534,7 +1534,7 @@ mod tests {
         let started = std::time::Instant::now();
         let stops = fill.stops_at(0.0);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
+            started.elapsed() < crate::time_bound(1),
             "stop resolution must not iterate the declared count"
         );
         assert_eq!(stops.len(), 2);

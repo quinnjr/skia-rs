@@ -2966,7 +2966,7 @@ mod tests {
             RuntimeEffect::make_for_shader(&silent),
             Err(RuntimeEffectError::ParseError(_))
         ));
-        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        assert!(start.elapsed() < crate::time_bound(20));
         // A chain of macros longer than the expansion depth.
         let mut chain = String::from("#define N0 1.0\n");
         for level in 1..200 {
@@ -3043,7 +3043,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         assert_eq!(rgba(shader.sample(0.0, 0.0)), [0.0; 4]);
-        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        assert!(start.elapsed() < crate::time_bound(60));
 
         // i32::MIN / -1 and % -1: used to panic in release builds too.
         let shader = shader_from(
@@ -3646,7 +3646,7 @@ mod tests {
         // 50 + 9,999 * 12.5.
         assert_eq!(color, [125_037.5, 2.0, 3.0, 1.0]);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
+            start.elapsed() < crate::time_bound(20),
             "250,000 array reads took {:?}",
             start.elapsed()
         );

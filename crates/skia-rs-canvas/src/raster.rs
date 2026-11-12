@@ -3213,7 +3213,7 @@ mod tests {
         assert!(path_to_region(&wild, &IRect::new(0, 0, 64, 64)).is_some());
 
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
+            start.elapsed() < crate::time_bound(10),
             "huge geometry must be clipped before rasterizing"
         );
 
@@ -3998,7 +3998,7 @@ mod tests {
             let alpha = rendered_fill(&path, &Matrix::IDENTITY, 100, anti_alias);
             let elapsed = start.elapsed();
             assert!(
-                elapsed < std::time::Duration::from_secs(3),
+                elapsed < crate::time_bound(3),
                 "aa={anti_alias}: {elapsed:?}"
             );
             // Every curve bulges right of the surface's diagonal: (60, 40)
@@ -4031,7 +4031,7 @@ mod tests {
             let _ = rendered_fill(&path, &matrix, 200, anti_alias);
             let elapsed = start.elapsed();
             assert!(
-                elapsed < std::time::Duration::from_secs(3),
+                elapsed < crate::time_bound(3),
                 "magnified, aa={anti_alias}: {elapsed:?}"
             );
         }

@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(canvas.save(), 1);
         let picture = recorder.finish_recording().unwrap();
         assert_eq!(picture.approximate_op_count(), 800_000 + 7);
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < crate::time_bound(10));
 
         // A new recording starts from save count 1 again.
         let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));

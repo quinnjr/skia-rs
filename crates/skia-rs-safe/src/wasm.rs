@@ -22,6 +22,14 @@
 //! ```
 
 #![cfg(target_arch = "wasm32")]
+#![allow(
+    clippy::missing_const_for_fn,
+    reason = "`#[wasm_bindgen]` exports cannot be `const fn`: the macro generates non-const glue around them"
+)]
+#![allow(
+    clippy::must_use_candidate,
+    reason = "these functions are called from JavaScript, where `#[must_use]` has no effect"
+)]
 
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
@@ -40,8 +48,13 @@ impl WasmSurface {
     ///
     /// Fails if either dimension is zero or the surface would need more
     /// than `i32::MAX` bytes of pixels (`width * height * 4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a string `JsValue` describing the problem if the dimensions
+    /// are invalid or the pixel buffer cannot be allocated.
     #[wasm_bindgen(constructor)]
-    pub fn new(width: u32, height: u32) -> Result<WasmSurface, JsValue> {
+    pub fn new(width: u32, height: u32) -> Result<Self, JsValue> {
         let (w, h) = crate::pixel_convert::checked_surface_dimensions(width, height)
             .ok_or_else(|| {
                 JsValue::from_str(
@@ -56,13 +69,15 @@ impl WasmSurface {
     /// Get the width.
     #[wasm_bindgen(getter)]
     pub fn width(&self) -> u32 {
-        self.inner.width() as u32
+        // Surface dimensions are positive by construction.
+        u32::try_from(self.inner.width()).unwrap_or(0)
     }
 
     /// Get the height.
     #[wasm_bindgen(getter)]
     pub fn height(&self) -> u32 {
-        self.inner.height() as u32
+        // Surface dimensions are positive by construction.
+        u32::try_from(self.inner.height()).unwrap_or(0)
     }
 
     /// Clear the surface with a color (ARGB).
@@ -112,16 +127,20 @@ impl WasmSurface {
         crate::pixel_convert::premul_rgba_to_image_data(self.inner.pixels())
     }
 
-    /// Get as ImageData for direct canvas rendering.
+    /// Get as `ImageData` for direct canvas rendering.
     ///
     /// The surface stores premultiplied RGBA8888 pixels; `ImageData`
     /// expects unpremultiplied (straight-alpha) RGBA8888. No channel
     /// reordering is needed — the surface is already RGBA, matching
     /// `ImageData`'s byte order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exception thrown by the `ImageData` constructor, if any.
     pub fn get_image_data(&self) -> Result<ImageData, JsValue> {
         let pixels = self.inner.pixels();
-        let width = self.inner.width() as u32;
-        let height = self.inner.height() as u32;
+        let width = self.width();
+        let height = self.height();
 
         let rgba = crate::pixel_convert::premul_rgba_to_image_data(pixels);
 
@@ -129,6 +148,12 @@ impl WasmSurface {
     }
 
     /// Draw to an HTML canvas element.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `JsValue` if there is no window or document, no element
+    /// with id `canvas_id`, the element is not a canvas or has no 2D
+    /// context, or the browser rejects the image data.
     pub fn draw_to_canvas(&self, canvas_id: &str) -> Result<(), JsValue> {
         let document = web_sys::window()
             .ok_or_else(|| JsValue::from_str("No window"))?
@@ -194,6 +219,12 @@ impl WasmPaint {
     }
 }
 
+impl Default for WasmPaint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// WASM-friendly path builder.
 #[wasm_bindgen]
 pub struct WasmPathBuilder {
@@ -247,6 +278,12 @@ impl WasmPathBuilder {
     }
 }
 
+impl Default for WasmPathBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Install a panic hook that reports Rust panics to the browser console.
 ///
 /// Without a hook a panic surfaces in JavaScript only as
@@ -278,30 +315,30 @@ pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
 /// Opaque black (`0xFF000000`).
 #[wasm_bindgen]
 pub fn color_black() -> u32 {
-    0xFF000000
+    0xFF00_0000
 }
 /// Opaque white (`0xFFFFFFFF`).
 #[wasm_bindgen]
 pub fn color_white() -> u32 {
-    0xFFFFFFFF
+    0xFFFF_FFFF
 }
 /// Opaque red (`0xFFFF0000`).
 #[wasm_bindgen]
 pub fn color_red() -> u32 {
-    0xFFFF0000
+    0xFFFF_0000
 }
 /// Opaque green (`0xFF00FF00`).
 #[wasm_bindgen]
 pub fn color_green() -> u32 {
-    0xFF00FF00
+    0xFF00_FF00
 }
 /// Opaque blue (`0xFF0000FF`).
 #[wasm_bindgen]
 pub fn color_blue() -> u32 {
-    0xFF0000FF
+    0xFF00_00FF
 }
 /// Fully transparent black (`0x00000000`).
 #[wasm_bindgen]
 pub fn color_transparent() -> u32 {
-    0x00000000
+    0x0000_0000
 }

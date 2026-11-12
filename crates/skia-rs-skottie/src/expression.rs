@@ -772,7 +772,7 @@ mod tests {
         }
         let started = std::time::Instant::now();
         assert!(eval_number(&source).is_none());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(started.elapsed() < crate::time_bound(2));
     }
 
     #[test]

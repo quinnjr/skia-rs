@@ -971,7 +971,7 @@ mod tests {
 
         let elapsed = start.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < crate::time_bound(2),
             "region build + queries took {elapsed:?}"
         );
     }
@@ -1468,7 +1468,7 @@ mod tests {
             }
         }
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
+            start.elapsed() < crate::time_bound(5),
             "region ops took {:?}",
             start.elapsed()
         );

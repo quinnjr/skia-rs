@@ -57,6 +57,13 @@ impl SimdCapabilities {
     /// Detect SIMD capabilities at runtime.
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64")),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "x86 detection calls `is_x86_feature_detected!` at run time, so this cannot be `const` there; the signature must be the same on every target"
+        )
+    )]
     pub fn detect() -> Self {
         Self {
             sse42: Self::has_sse42(),
@@ -78,7 +85,7 @@ impl SimdCapabilities {
     }
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    fn has_sse42() -> bool {
+    const fn has_sse42() -> bool {
         false
     }
 
@@ -95,18 +102,18 @@ impl SimdCapabilities {
     }
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    fn has_avx2() -> bool {
+    const fn has_avx2() -> bool {
         false
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn has_neon() -> bool {
+    const fn has_neon() -> bool {
         // NEON is mandatory on AArch64
         true
     }
 
     #[cfg(target_arch = "arm")]
-    fn has_neon() -> bool {
+    const fn has_neon() -> bool {
         #[cfg(target_feature = "neon")]
         {
             true

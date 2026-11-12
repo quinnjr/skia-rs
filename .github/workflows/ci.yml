@@ -199,6 +199,31 @@ jobs:
         run: cargo test --workspace --all-features
 
   # ==========================================================================
+  # WebAssembly (check + lint)
+  # ==========================================================================
+  # skia-rs-safe is the crate wasm-pack packages (scripts/build-wasm.sh). Its
+  # `wasm` module and the wasm32 branches of the other crates are compiled by
+  # no other job, so without this one the web build can break - or collect
+  # lint errors - unnoticed. Default features only: the optional C-backed
+  # codecs (WebP, AVIF) do not build for wasm32-unknown-unknown.
+  wasm:
+    name: WebAssembly (check + clippy)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo check -p skia-rs-safe --target wasm32-unknown-unknown
+      - name: Clippy
+        run: cargo clippy -p skia-rs-safe --target wasm32-unknown-unknown -- -D warnings
+
+  # ==========================================================================
   # MSRV Check (Minimum Supported Rust Version)
   # ==========================================================================
   # Blocking: `rust-version` in Cargo.toml is a promise to users, and a
@@ -278,7 +303,9 @@ jobs:
   # ==========================================================================
   coverage:
     name: Code Coverage
-    timeout-minutes: 60
+    # Instrumented tests are slow: the heaviest shaping tests alone take
+    # several minutes each (see the `time_bound` test helpers).
+    timeout-minutes: 120
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -296,6 +323,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      # cargo-llvm-cov builds with `--cfg coverage`. Instrumented code runs
+      # many times slower, so the tests that bound wall-clock time scale
+      # their limits on `cfg!(coverage)` (the `time_bound` test helpers);
+      # nothing has to be set here for that.
       - name: Generate coverage
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       # The report is always kept as a workflow artifact, so it is available
