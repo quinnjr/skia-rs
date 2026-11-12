@@ -12,7 +12,7 @@
 - Nice-to-have gaps resolved: 12/12 ✅
 - Test coverage gaps resolved: 7/7 ✅
 
-Test count grew from 17 → 145 tests (all passing).
+Test count grew from 17 → 145 tests during that phase (the crate has more than 300 now).
 
 ## Files Reviewed
 - [x] lib.rs (26 lines)
@@ -250,47 +250,22 @@ Test count grew from 17 → 145 tests (all passing).
 
 ## Implementation Notes
 
+The gap list above is a historical record: every entry is resolved, and the
+descriptions say what was missing at the time, not what is missing now. The
+notes below describe the crate as it stands.
+
 ### Architecture
-The crate follows a clean trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. This is good for extensibility but makes serialization harder (C-2).
+The crate follows a trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. Built-in shaders and filters serialize; runtime (SkSL) shaders do not, and neither does anything nested deeper than the reader accepts (32 levels).
 
-### Pattern: Data containers without operations
-Many types (especially in `filter.rs`) are well-structured data containers with correct field definitions but lack the operational methods to actually perform their function. The `filter_bounds()` implementations are correct and non-trivial, showing good understanding of each filter's spatial behavior. The gap is in pixel-level application.
+### Shaders and filters
+Every built-in shader samples (solid color, the four gradients, image, Perlin noise, blend, compose, local matrix) and every blend mode is implemented. Image and mask filters apply to pixel buffers. Known simplifications:
 
-### SkSL pipeline quality
-The SkSL lexer and parser are genuinely functional -- they correctly tokenize and parse real SkSL programs with uniforms, functions, expressions, and control flow. The GLSL code generation backend is complete and produces valid output. The WGSL and MSL backends are partial.
+- `MergeImageFilter`, `BlendImageFilter` and `ArithmeticImageFilter` need several input buffers; their single-buffer `apply()` is a documented no-op.
+- `LightingImageFilter` modulates by the light color and surface scale; it does not derive normals from the alpha channel.
+- `PerlinNoiseShader` produces grayscale noise and ignores its tile size (no stitching).
+- `MatrixConvolutionImageFilter` applies kernels of at most 256 taps; larger (and otherwise invalid) kernels are a no-op.
 
-### Shader sampling
-The gradient shaders (Linear, Radial, Sweep) have correct, non-trivial sample() implementations that properly handle tile modes and color interpolation. The helper functions `apply_tile_mode()` and `interpolate_gradient_color()` are correct. The gap is in the remaining shader types (Conical, Blend, Noise, Compose, LocalMatrix, Image).
+### SkSL pipeline
+Source goes through a comment-aware preprocessor (object-like `#define` with rescanning, `#ifdef` / `#ifndef` / `#else` / `#endif`), the parser, and a validator that also makes SkSL's integer-literal coercions explicit. The software interpreter evaluates everything the validator accepts, within a step budget and a depth limit per sample. Not supported, and rejected with an error: structs, function overloads, non-constant globals, function-like macros, `#if` / `#elif` expressions, the comma operator, `colorFilter` / `blender` children, and built-ins the interpreter does not implement.
 
-### Compiler warnings
-15 compiler warnings are emitted, all in `filter.rs` and `runtime_effect.rs`. Predominantly dead-code warnings for fields that exist but are only used for construction, not computation.
-
-## Recommendations
-
-### Priority 1: Make the Paint usable (C-1, C-6)
-1. Add `mask_filter`, `color_filter`, `image_filter` fields to `Paint` with getters/setters (C-1)
-2. Implement `BlendMode::apply(src, dst) -> Color4f` for all 29 modes (C-6)
-
-These two changes unlock the rest of the system. Estimated effort: 1-2 days.
-
-### Priority 2: Complete shader sample() implementations (C-3, C-4, C-5, C-7, C-8)
-1. `TwoPointConicalGradient::sample()` -- medium math (C-3)
-2. `LocalMatrixShader::sample()` -- small, needs matrix inverse (C-7)
-3. `BlendShader::sample()` -- small once C-6 is done (C-4)
-4. `ComposeShader::sample()` -- small once C-6 is done (C-7)
-5. `PerlinNoiseShader::sample()` -- high, standalone algorithm (C-5)
-6. `ImageShader` -- high, needs pixel data type (C-8)
-
-Estimated effort: 3-5 days.
-
-### Priority 3: Complete cross-compilation backends (C-11, C-12)
-1. WGSL statement/expression codegen (C-11)
-2. MSL dedicated codegen (C-12)
-
-Estimated effort: 1-2 days (GLSL backend provides reference).
-
-### Priority 4: Test coverage (T-1 through T-7)
-Add tests for blend modes, filters, shader sampling, and SkSL edge cases. The proptest dependency is already available. Estimated effort: 2-3 days.
-
-### Priority 5: Runtime shader interpretation (C-9, C-10)
-Implementing a SkSL interpreter is a large undertaking. Consider whether software fallback is needed or if GPU compilation (GLSL/WGSL/MSL) is sufficient. Estimated effort: 1-2 weeks if pursued.
+GLSL, WGSL and MSL emitters cover every statement and expression kind. SPIR-V is produced by lowering the WGSL through `naga`, which does not accept everything the emitter writes: `void` helper functions, `mod`, child sampling and a few GLSL-only overloads (for example `clamp` of a vector with scalar bounds) make `compile_to_spirv` return an error.

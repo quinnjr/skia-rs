@@ -1,6 +1,8 @@
 //! Color, mask, and image filters.
 
-use crate::shader::{MAX_DESERIALIZE_DEPTH, TileMode, has_bytes, sample_with_local_matrix};
+use crate::shader::{
+    MAX_DESERIALIZE_DEPTH, TileMode, has_bytes, sample_with_local_matrix, serialize_nested,
+};
 use skia_rs_core::cast::{
     f32_to_u8_sat, floor_to_i32, round_to_i32, saturate_to_i32, scalar_from_i32,
 };
@@ -80,6 +82,19 @@ pub(crate) const IMAGE_FILTER_KIND_MATRIX_CONVOLUTION: u8 = 10;
 pub(crate) const IMAGE_FILTER_KIND_TILE: u8 = 11;
 pub(crate) const IMAGE_FILTER_KIND_BLEND: u8 = 12;
 pub(crate) const IMAGE_FILTER_KIND_ARITHMETIC: u8 = 13;
+
+thread_local! {
+    /// Nesting level of the image filter being serialized on this thread.
+    static IMAGE_FILTER_SERIALIZE_DEPTH: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Serialize an input of an image filter, or `None` if it cannot be
+/// serialized or sits deeper than the reader accepts
+/// ([`MAX_DESERIALIZE_DEPTH`]).
+fn serialize_nested_filter(filter: &ImageFilterRef) -> Option<Vec<u8>> {
+    serialize_nested(&IMAGE_FILTER_SERIALIZE_DEPTH, || filter.serialize())
+}
 
 /// A color filter that transforms colors.
 pub trait ColorFilter: Send + Sync + std::fmt::Debug {
@@ -840,7 +855,7 @@ impl ImageFilter for MorphologyImageFilter {
         // Serialize input filter if present
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -918,7 +933,7 @@ impl ImageFilter for ColorFilterImageFilter {
         // Serialize input filter if present
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1038,14 +1053,14 @@ impl ImageFilter for DisplacementMapImageFilter {
         });
         buf.extend_from_slice(&self.scale.to_le_bytes());
         // Serialize displacement filter
-        let displacement_data = self.displacement.serialize()?;
+        let displacement_data = serialize_nested_filter(&self.displacement)?;
         let len = u32::try_from(displacement_data.len()).unwrap_or(u32::MAX);
         buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(&displacement_data);
         // Serialize color filter if present
         match &self.color {
             Some(color) => {
-                let color_data = color.serialize()?;
+                let color_data = serialize_nested_filter(color)?;
                 buf.push(1);
                 let len = u32::try_from(color_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1247,7 +1262,7 @@ impl ImageFilter for LightingImageFilter {
         // Serialize input filter if present
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1307,8 +1322,8 @@ impl ImageFilter for ComposeImageFilter {
 
     fn serialize(&self) -> Option<Vec<u8>> {
         let mut buf = vec![IMAGE_FILTER_KIND_COMPOSE];
-        let outer_data = self.outer.serialize()?;
-        let inner_data = self.inner.serialize()?;
+        let outer_data = serialize_nested_filter(&self.outer)?;
+        let inner_data = serialize_nested_filter(&self.inner)?;
         let len = u32::try_from(outer_data.len()).unwrap_or(u32::MAX);
         buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(&outer_data);
@@ -1358,7 +1373,7 @@ impl ImageFilter for MergeImageFilter {
         for input in &self.inputs {
             match input {
                 Some(filter) => {
-                    let filter_data = filter.serialize()?;
+                    let filter_data = serialize_nested_filter(filter)?;
                     buf.push(1);
                     let len = u32::try_from(filter_data.len()).unwrap_or(u32::MAX);
                     buf.extend_from_slice(&len.to_le_bytes());
@@ -1414,7 +1429,7 @@ impl ImageFilter for OffsetImageFilter {
         buf.extend_from_slice(&self.dy.to_le_bytes());
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1457,9 +1472,24 @@ impl ImageFilter for OffsetImageFilter {
     }
 }
 
+/// Largest kernel area (`width * height`) a
+/// [`MatrixConvolutionImageFilter`] applies.
+///
+/// Every output pixel reads the whole kernel, so the kernel area multiplies
+/// the cost of the filter. Skia caps it too (`kMaxKernelSize` in
+/// `SkMatrixConvolutionImageFilter`), returning no filter for a larger
+/// kernel.
+pub const MAX_CONVOLUTION_KERNEL_AREA: usize = 256;
+
 /// A matrix convolution image filter.
 ///
 /// Corresponds to Skia's `SkMatrixConvolutionImageFilter`.
+///
+/// Like `SkImageFilters::MatrixConvolution`, which returns no filter for
+/// them, a filter with invalid parameters does nothing: a kernel whose
+/// length is not `width * height`, an empty kernel, a kernel offset outside
+/// the kernel, or a kernel of more than [`MAX_CONVOLUTION_KERNEL_AREA`]
+/// taps. Its input filter (if any) is still applied.
 #[derive(Debug, Clone)]
 pub struct MatrixConvolutionImageFilter {
     kernel_size: (i32, i32),
@@ -1474,6 +1504,10 @@ pub struct MatrixConvolutionImageFilter {
 
 impl MatrixConvolutionImageFilter {
     /// Create a matrix convolution filter.
+    ///
+    /// Invalid parameters — including a kernel larger than
+    /// [`MAX_CONVOLUTION_KERNEL_AREA`] — are accepted here and make the
+    /// filter a no-op (see the type's documentation).
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -1531,7 +1565,7 @@ impl ImageFilter for MatrixConvolutionImageFilter {
         buf.push(u8::from(self.convolve_alpha));
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1553,14 +1587,16 @@ impl ImageFilter for MatrixConvolutionImageFilter {
         let (kw, kh) = self.kernel_size;
         let (ox, oy) = self.kernel_offset;
         // SkImageFilters::MatrixConvolution rejects (returns no filter for) a
-        // kernel whose size does not match its dimensions or whose offset
-        // lies outside it; such a filter leaves the image untouched.
+        // kernel whose size does not match its dimensions, whose offset
+        // lies outside it or which is larger than the cap; such a filter
+        // leaves the image untouched.
         let kernel_len = usize::try_from(kw)
             .ok()
             .zip(usize::try_from(kh).ok())
             .and_then(|(w, h)| w.checked_mul(h));
-        if kernel_len.is_none_or(|len| len == 0 || len != self.kernel.len())
-            || !(0..kw).contains(&ox)
+        if kernel_len.is_none_or(|len| {
+            len == 0 || len != self.kernel.len() || len > MAX_CONVOLUTION_KERNEL_AREA
+        }) || !(0..kw).contains(&ox)
             || !(0..kh).contains(&oy)
         {
             return;
@@ -1696,7 +1732,7 @@ impl ImageFilter for TileImageFilter {
         buf.extend_from_slice(&self.dst_rect.bottom.to_le_bytes());
         match &self.input {
             Some(input) => {
-                let input_data = input.serialize()?;
+                let input_data = serialize_nested_filter(input)?;
                 buf.push(1);
                 let len = u32::try_from(input_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1795,7 +1831,7 @@ impl ImageFilter for BlendImageFilter {
         buf.push(self.mode as u8);
         match &self.background {
             Some(bg) => {
-                let bg_data = bg.serialize()?;
+                let bg_data = serialize_nested_filter(bg)?;
                 buf.push(1);
                 let len = u32::try_from(bg_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1805,7 +1841,7 @@ impl ImageFilter for BlendImageFilter {
         }
         match &self.foreground {
             Some(fg) => {
-                let fg_data = fg.serialize()?;
+                let fg_data = serialize_nested_filter(fg)?;
                 buf.push(1);
                 let len = u32::try_from(fg_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1886,7 +1922,7 @@ impl ImageFilter for ArithmeticImageFilter {
         buf.push(u8::from(self.enforce_pm_color));
         match &self.background {
             Some(bg) => {
-                let bg_data = bg.serialize()?;
+                let bg_data = serialize_nested_filter(bg)?;
                 buf.push(1);
                 let len = u32::try_from(bg_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -1896,7 +1932,7 @@ impl ImageFilter for ArithmeticImageFilter {
         }
         match &self.foreground {
             Some(fg) => {
-                let fg_data = fg.serialize()?;
+                let fg_data = serialize_nested_filter(fg)?;
                 buf.push(1);
                 let len = u32::try_from(fg_data.len()).unwrap_or(u32::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
@@ -2524,7 +2560,11 @@ fn decode_image_filter(r: &mut Reader<'_>, depth: usize) -> Option<ImageFilterRe
         IMAGE_FILTER_KIND_MATRIX_CONVOLUTION => {
             let kernel_size = (r.i32()?, r.i32()?);
             let count = usize::try_from(r.u32()?).ok()?;
-            if count.checked_mul(4).is_none_or(|n| n > r.remaining()) {
+            // A kernel above the cap is never applied; refuse it instead
+            // of carrying it around.
+            if count > MAX_CONVOLUTION_KERNEL_AREA
+                || count.checked_mul(4).is_none_or(|n| n > r.remaining())
+            {
                 return None;
             }
             let mut kernel = Vec::with_capacity(count);
@@ -3807,20 +3847,68 @@ mod tests {
 
     #[test]
     fn test_deserialize_image_filter_limits_nesting_depth() {
-        fn nested(levels: usize) -> Vec<u8> {
+        // Hand-built bytes: `serialize` itself refuses such nesting.
+        fn nested_bytes(levels: usize) -> Vec<u8> {
+            let leaf = blur_none().serialize().unwrap();
+            let mut bytes = leaf.clone();
+            for _ in 0..levels {
+                let mut outer = vec![IMAGE_FILTER_KIND_COMPOSE];
+                outer.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+                outer.extend_from_slice(&bytes);
+                outer.extend_from_slice(&u32::try_from(leaf.len()).unwrap().to_le_bytes());
+                outer.extend_from_slice(&leaf);
+                bytes = outer;
+            }
+            bytes
+        }
+        let mut offset = 0;
+        assert!(deserialize_image_filter(&nested_bytes(8), &mut offset).is_some());
+        let mut offset = 0;
+        assert!(
+            deserialize_image_filter(&nested_bytes(MAX_DESERIALIZE_DEPTH), &mut offset).is_some()
+        );
+        let mut offset = 0;
+        assert!(
+            deserialize_image_filter(&nested_bytes(MAX_DESERIALIZE_DEPTH + 1), &mut offset)
+                .is_none(),
+            "nesting beyond the depth cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_serialize_refuses_nesting_the_reader_rejects() {
+        fn nested(levels: usize) -> ImageFilterRef {
             let mut filter = blur_none();
             for _ in 0..levels {
                 filter = Arc::new(ComposeImageFilter::new(filter, blur_none()));
             }
-            filter.serialize().unwrap()
+            filter
         }
+        // The deepest nesting the reader accepts is written and read back.
+        let bytes = nested(MAX_DESERIALIZE_DEPTH).serialize().unwrap();
         let mut offset = 0;
-        assert!(deserialize_image_filter(&nested(8), &mut offset).is_some());
-        let mut offset = 0;
-        assert!(
-            deserialize_image_filter(&nested(MAX_DESERIALIZE_DEPTH + 8), &mut offset).is_none(),
-            "nesting beyond the depth cap must be rejected"
-        );
+        let restored = deserialize_image_filter(&bytes, &mut offset).unwrap();
+        assert_eq!(restored.serialize().unwrap(), bytes);
+        // One level more could not be read back, so it is not written.
+        assert!(nested(MAX_DESERIALIZE_DEPTH + 1).serialize().is_none());
+        assert!(nested(MAX_DESERIALIZE_DEPTH + 500).serialize().is_none());
+        // The refusal leaves no state behind on this thread.
+        assert!(nested(MAX_DESERIALIZE_DEPTH).serialize().is_some());
+        // Every other kind of input slot is counted the same way.
+        let mut chain: ImageFilterRef = blur_none();
+        for i in 0..=MAX_DESERIALIZE_DEPTH {
+            chain = match i % 4 {
+                0 => Arc::new(OffsetImageFilter::new(1.0, 0.0, Some(chain))),
+                1 => Arc::new(MorphologyImageFilter::dilate(1.0, 1.0, Some(chain))),
+                2 => Arc::new(MergeImageFilter::new(vec![None, Some(chain)])),
+                _ => Arc::new(BlendImageFilter::new(
+                    crate::BlendMode::SrcOver,
+                    None,
+                    Some(chain),
+                )),
+            };
+        }
+        assert!(chain.serialize().is_none());
     }
 
     #[test]
@@ -3942,5 +4030,80 @@ mod tests {
         LightingImageFilter::diffuse(light(), 50.0, 1.0, Color4f::new(1.0, 1.0, 1.0, 1.0), None)
             .apply(&mut pixels, 1, 1);
         assert_eq!(pixels, [200, 200, 200, 255]);
+    }
+    #[test]
+    fn test_matrix_convolution_kernel_area_is_capped() {
+        let shifted = |filter: &MatrixConvolutionImageFilter| {
+            let mut px: Vec<u8> = (0..32u8 * 4).collect();
+            let before = px.clone();
+            filter.apply(&mut px, 32, 1);
+            px != before
+        };
+        // A kernel of exactly the cap applies (a 256x1 kernel whose only
+        // non-zero tap reads the pixel to the right).
+        let mut kernel = vec![0.0; MAX_CONVOLUTION_KERNEL_AREA];
+        kernel[1] = 1.0;
+        let at_cap = MatrixConvolutionImageFilter::new(
+            (256, 1),
+            kernel,
+            1.0,
+            0.0,
+            (0, 0),
+            TileMode::Clamp,
+            true,
+            None,
+        );
+        assert!(shifted(&at_cap));
+        let bytes = at_cap.serialize().unwrap();
+        let mut offset = 0;
+        assert!(deserialize_image_filter(&bytes, &mut offset).is_some());
+
+        // One tap more is a no-op, like every other invalid kernel, and is
+        // refused by the reader.
+        let mut kernel = vec![0.0; MAX_CONVOLUTION_KERNEL_AREA + 1];
+        kernel[1] = 1.0;
+        let over = MatrixConvolutionImageFilter::new(
+            (257, 1),
+            kernel,
+            1.0,
+            0.0,
+            (0, 0),
+            TileMode::Clamp,
+            true,
+            None,
+        );
+        assert!(!shifted(&over));
+        let bytes = over.serialize().unwrap();
+        let mut offset = 0;
+        assert!(deserialize_image_filter(&bytes, &mut offset).is_none());
+
+        // A large kernel costs nothing: 128x128 on 256x256 took over 30 s.
+        let big = MatrixConvolutionImageFilter::new(
+            (128, 128),
+            vec![0.0001; 128 * 128],
+            1.0,
+            0.0,
+            (0, 0),
+            TileMode::Clamp,
+            false,
+            None,
+        );
+        let mut px = vec![128u8; 256 * 256 * 4];
+        let start = std::time::Instant::now();
+        big.apply(&mut px, 256, 256);
+        assert!(px.iter().all(|&v| v == 128));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Its input filter is still applied.
+        let with_input = MatrixConvolutionImageFilter::new(
+            (128, 128),
+            vec![0.0001; 128 * 128],
+            1.0,
+            0.0,
+            (0, 0),
+            TileMode::Clamp,
+            false,
+            Some(Arc::new(OffsetImageFilter::new(1.0, 0.0, None))),
+        );
+        assert!(shifted(&with_input));
     }
 }

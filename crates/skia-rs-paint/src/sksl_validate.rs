@@ -32,31 +32,39 @@
 //!   support this (the [`SkslProgram::functions`] vector is a flat
 //!   name->decl map), so the validator doesn't either. Built-ins are
 //!   checked against the argument shapes the interpreter implements.
-//! - **Implicit numeric conversions beyond equal types** — `float` and
-//!   `int` are not silently interchanged. Code that mixes them should
-//!   wrap the value explicitly (`float(i)` or `int(f)`). This matches
-//!   strict `SkSL` semantics and keeps the checker simple.
+//! - **Implicit numeric conversions other than literal coercion** — as in
+//!   `SkSL`, an integer *literal* (or an expression built only from integer
+//!   literals, such as `-1` or `2 * 3`) may stand wherever a `float` is
+//!   expected: `float x = 1;`, `x * 2`, `clamp(x, 0, 1)`, `vec3(0, 2, 4)`,
+//!   `return 0;`. [`elaborate_program`] rewrites such a literal into the
+//!   `float` literal it stands for, so the interpreter and the code
+//!   generators only ever see explicitly typed programs. `int` *values*
+//!   (variables, call results) are never converted implicitly; wrap them
+//!   (`float(i)`, `int(f)`), exactly as `SkSL` requires.
 //! - **Array bounds** — uniform arrays can only be indexed, and the
 //!   index is not range-checked statically; an out-of-range read yields
 //!   a zero element at run time.
 //!
 //! ## Guarantee
 //!
-//! Everything this module accepts is something the software interpreter
-//! evaluates faithfully. Constructs the interpreter cannot evaluate
+//! Everything this module accepts is, once elaborated by
+//! [`elaborate_program`], something the software interpreter evaluates
+//! faithfully. Constructs the interpreter cannot evaluate
 //! (recursion, `colorFilter`/`blender` children, unimplemented built-ins,
 //! mismatched vector/matrix shapes, writes to uniforms, ...) are rejected
 //! here instead of producing garbage at run time.
 //!
-//! The hook point is [`validate_program`], called from
+//! The hook point is [`elaborate_program`], called from
 //! `crate::runtime_effect::RuntimeEffect::compile` after
 //! `validate_entry_point` so callers see a single coherent validation
 //! pass.
 
 use crate::sksl::{
-    BinaryOp, Expr, FnDecl, MAX_AST_HEIGHT, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp,
+    BinaryOp, Expr, FnDecl, GlobalDecl, MAX_AST_HEIGHT, ParamQualifier, SkslProgram, SkslType,
+    Stmt, UnaryOp,
 };
 use crate::sksl_interp::{MAX_CALL_DEPTH, MAX_EVAL_DEPTH};
+use skia_rs_core::cast::scalar_from_i32;
 use std::collections::HashMap;
 
 /// A semantic error discovered while validating an `SkSL` program.
@@ -184,14 +192,61 @@ impl std::error::Error for ValidationError {}
 /// Walk `program` and return the first semantic error encountered, or
 /// `Ok(())` if the program is well-typed.
 ///
+/// This checks a private copy of the program: the integer literals that
+/// [`elaborate_program`] would turn into `float` literals are accepted, but
+/// `program` itself is left as it was. To evaluate or generate code for a
+/// program that relies on literal coercion, use [`elaborate_program`].
+///
 /// # Errors
 ///
 /// Returns a [`ValidationError`] describing the first type or scoping
 /// violation found (undeclared variable, arity/type mismatch, missing
 /// return, etc.).
 pub fn validate_program(program: &SkslProgram) -> Result<(), ValidationError> {
-    let mut v = Validator::new(program);
-    v.validate()
+    // Cloning recurses over the tree, so bound its height first.
+    check_tree_heights(program)?;
+    let mut copy = program.clone();
+    elaborate_program(&mut copy)
+}
+
+/// Validate `program` and make its literal coercions explicit, in place.
+///
+/// Checks exactly what [`validate_program`] checks and rewrites the program
+/// into the explicitly typed form the interpreter and the code generators
+/// work on: every integer-literal expression that `SkSL` coerces to `float`
+/// (`float x = 1;`, `x * 2`, `clamp(x, 0, 1)`, `vec3(0, 2, 4)`, ...) is
+/// replaced by the equivalent `float` literal.
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] describing the first type or scoping
+/// violation found. The program may then be partially rewritten; a rewritten
+/// literal has the same meaning as the original, so it is still a faithful
+/// form of the source.
+pub fn elaborate_program(program: &mut SkslProgram) -> Result<(), ValidationError> {
+    // Everything below recurses over the syntax tree. The parser never
+    // produces a tree taller than `MAX_AST_HEIGHT`, but `SkslProgram` is
+    // a public type that can be built by hand, so establish the bound
+    // (iteratively) before the first recursive walk.
+    check_tree_heights(program)?;
+    let mut v = Validator::new(program)?;
+    v.check_call_graph(program)?;
+
+    let mut globals = std::mem::take(&mut program.globals);
+    let checked = v.validate_globals(&mut globals);
+    program.globals = globals;
+    checked?;
+
+    let mut functions = std::mem::take(&mut program.functions);
+    let mut checked = Ok(());
+    for f in &mut functions {
+        checked = v.validate_function(f);
+        if checked.is_err() {
+            break;
+        }
+    }
+    program.functions = functions;
+    checked
 }
 
 /// Statement return "signal": when a statement definitely returns a
@@ -200,17 +255,29 @@ pub fn validate_program(program: &SkslProgram) -> Result<(), ValidationError> {
 /// of `None` means the statement fell through.
 type ReturnSignal = Option<SkslType>;
 
-struct Validator<'a> {
-    program: &'a SkslProgram,
+/// The part of a function declaration a call site is checked against.
+struct FnSig {
+    params: Vec<(SkslType, ParamQualifier)>,
+    return_type: SkslType,
+}
+
+struct Validator {
     /// Stack of lexical scopes. The outermost element is the function's
     /// parameter scope; pushes happen on `{}` blocks, `if`, `for`, etc.
     scopes: Vec<HashMap<String, SkslType>>,
-    /// Top-level user functions indexed by name.
-    functions: HashMap<String, &'a FnDecl>,
+    /// Signatures of the top-level user functions, by name.
+    functions: HashMap<String, FnSig>,
     /// Uniforms (including child shader slots) indexed by name. These are
     /// visible from all function bodies. Array uniforms are recorded as
     /// [`SkslType::Array`].
     uniforms: HashMap<String, SkslType>,
+    /// Top-level constants checked so far, by name. Visible from every
+    /// function body and from the initializers of later constants.
+    globals: HashMap<String, SkslType>,
+    /// Set while the initializer of a top-level constant is checked: it
+    /// may only use literals, operators, constructors, built-ins and
+    /// earlier constants.
+    in_global_init: bool,
     /// Name of the function currently being checked. Populated while
     /// walking `validate_function`.
     current_fn: Option<String>,
@@ -218,11 +285,90 @@ struct Validator<'a> {
     current_ret: SkslType,
 }
 
-impl<'a> Validator<'a> {
-    fn new(program: &'a SkslProgram) -> Self {
+/// Value of an expression built only from integer literals and integer
+/// operators (`1`, `-1`, `2 * 3`, `1 << 4`), or `None` for anything else.
+///
+/// These are the expressions `SkSL` types as "integer literal" and lets
+/// stand in for a `float`. The arithmetic is the interpreter's (wrapping,
+/// division by zero yields 0), so folding one does not change its value.
+fn fold_int_literal(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::IntLit(n) => Some(*n),
+        Expr::Unary { op, expr } => {
+            let v = fold_int_literal(expr)?;
+            match op {
+                UnaryOp::Neg => Some(v.wrapping_neg()),
+                UnaryOp::BitNot => Some(!v),
+                UnaryOp::Not => None,
+            }
+        }
+        Expr::Binary { left, op, right } => {
+            let l = fold_int_literal(left)?;
+            let r = fold_int_literal(right)?;
+            // The shift amount is taken modulo the bit width, as in the
+            // interpreter: reinterpret the count's bits as unsigned.
+            let shift = u32::from_ne_bytes(r.to_ne_bytes());
+            match op {
+                BinaryOp::Add => Some(l.wrapping_add(r)),
+                BinaryOp::Sub => Some(l.wrapping_sub(r)),
+                BinaryOp::Mul => Some(l.wrapping_mul(r)),
+                BinaryOp::Div => Some(if r == 0 { 0 } else { l.wrapping_div(r) }),
+                BinaryOp::Mod => Some(if r == 0 { 0 } else { l.wrapping_rem(r) }),
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitXor => Some(l ^ r),
+                BinaryOp::Shl => Some(l.wrapping_shl(shift)),
+                BinaryOp::Shr => Some(l.wrapping_shr(shift)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `SkSL` literal coercion: if a `float` (or `half`) is wanted and `expr`
+/// is an integer-literal expression, replace it by the `float` literal of
+/// the same value. Returns the type `expr` has afterwards.
+///
+/// Only literals coerce. An `int` variable or call result never does;
+/// that needs an explicit `float(i)`.
+fn coerce_literal(wanted: &SkslType, actual: SkslType, expr: &mut Expr) -> SkslType {
+    if is_float_scalar(wanted)
+        && is_integer(&actual)
+        && let Some(value) = fold_int_literal(expr)
+    {
+        *expr = Expr::FloatLit(scalar_from_i32(value));
+        return SkslType::Float;
+    }
+    actual
+}
+
+/// `float`/`half`, a vector or a matrix: the types an integer literal next
+/// to them is read as a `float` for.
+const fn is_float_valued(ty: &SkslType) -> bool {
+    is_float_scalar(ty) || ty.is_vector() || ty.is_matrix()
+}
+
+impl Validator {
+    fn new(program: &SkslProgram) -> Result<Self, ValidationError> {
         let mut functions = HashMap::new();
         for f in &program.functions {
-            functions.insert(f.name.clone(), f);
+            functions.insert(
+                f.name.clone(),
+                FnSig {
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| (p.ty.clone(), p.qualifier))
+                        .collect(),
+                    return_type: f.return_type.clone(),
+                },
+            );
+        }
+        if program.functions.len() != functions.len() {
+            return Err(ValidationError::Unsupported(
+                "duplicate function definition (overloads are not supported)".into(),
+            ));
         }
         let mut uniforms = HashMap::new();
         for u in &program.uniforms {
@@ -232,31 +378,45 @@ impl<'a> Validator<'a> {
             );
             uniforms.insert(u.name.clone(), ty);
         }
-        Self {
-            program,
+        Ok(Self {
             scopes: Vec::new(),
             functions,
             uniforms,
+            globals: HashMap::new(),
+            in_global_init: false,
             current_fn: None,
             current_ret: SkslType::Void,
-        }
+        })
     }
 
-    fn validate(&mut self) -> Result<(), ValidationError> {
-        let program = self.program;
-        if program.functions.len() != self.functions.len() {
-            return Err(ValidationError::Unsupported(
-                "duplicate function definition (overloads are not supported)".into(),
-            ));
-        }
-        // Everything below recurses over the syntax tree. The parser never
-        // produces a tree taller than `MAX_AST_HEIGHT`, but `SkslProgram` is
-        // a public type that can be built by hand, so establish the bound
-        // (iteratively) before the first recursive walk.
-        check_tree_heights(program)?;
-        self.check_call_graph()?;
-        for f in &program.functions {
-            self.validate_function(f)?;
+    /// Check the top-level constants in declaration order.
+    fn validate_globals(&mut self, globals: &mut [GlobalDecl]) -> Result<(), ValidationError> {
+        for global in globals {
+            if !is_value_type(&global.ty) {
+                return Err(ValidationError::Unsupported(format!(
+                    "constant '{}' has unsupported type {}",
+                    global.name, global.ty
+                )));
+            }
+            if self.globals.contains_key(&global.name) || self.uniforms.contains_key(&global.name) {
+                return Err(ValidationError::Unsupported(format!(
+                    "duplicate declaration of '{}'",
+                    global.name
+                )));
+            }
+            self.scopes.clear();
+            self.in_global_init = true;
+            let checked = self.validate_expr(&mut global.init);
+            self.in_global_init = false;
+            let init_ty = coerce_literal(&global.ty, checked?, &mut global.init);
+            if !types_compatible(&global.ty, &init_ty) {
+                return Err(ValidationError::TypeMismatch {
+                    expected: global.ty.to_string(),
+                    actual: init_ty.to_string(),
+                    context: format!("constant '{}' initializer", global.name),
+                });
+            }
+            self.globals.insert(global.name.clone(), global.ty.clone());
         }
         Ok(())
     }
@@ -265,12 +425,11 @@ impl<'a> Validator<'a> {
     /// interpreter would never terminate) and call chains deeper than the
     /// interpreter's limits, so that everything accepted here can actually
     /// be evaluated.
-    fn check_call_graph(&self) -> Result<(), ValidationError> {
+    fn check_call_graph(&self, program: &SkslProgram) -> Result<(), ValidationError> {
         const UNVISITED: u8 = 0;
         const ACTIVE: u8 = 1;
         const DONE: u8 = 2;
 
-        let program = self.program;
         let mut callees: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut heights: HashMap<&str, usize> = HashMap::new();
         for f in &program.functions {
@@ -335,7 +494,7 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn validate_function(&mut self, f: &FnDecl) -> Result<(), ValidationError> {
+    fn validate_function(&mut self, f: &mut FnDecl) -> Result<(), ValidationError> {
         if !matches!(f.return_type, SkslType::Void) && !is_value_type(&f.return_type) {
             return Err(ValidationError::Unsupported(format!(
                 "function '{}' returns unsupported type {}",
@@ -356,7 +515,7 @@ impl<'a> Validator<'a> {
             self.declare(&p.name, p.ty.clone());
         }
 
-        let returned = self.validate_stmt(&f.body)?;
+        let returned = self.validate_stmt(&mut f.body)?;
         self.pop_scope();
         self.current_fn = None;
 
@@ -368,7 +527,7 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn validate_stmts(&mut self, stmts: &[Stmt]) -> Result<ReturnSignal, ValidationError> {
+    fn validate_stmts(&mut self, stmts: &mut [Stmt]) -> Result<ReturnSignal, ValidationError> {
         let mut acc: ReturnSignal = None;
         for s in stmts {
             let r = self.validate_stmt(s)?;
@@ -379,7 +538,7 @@ impl<'a> Validator<'a> {
         Ok(acc)
     }
 
-    fn validate_stmt(&mut self, stmt: &Stmt) -> Result<ReturnSignal, ValidationError> {
+    fn validate_stmt(&mut self, stmt: &mut Stmt) -> Result<ReturnSignal, ValidationError> {
         match stmt {
             Stmt::Expr(e) => {
                 self.validate_expr(e)?;
@@ -393,6 +552,7 @@ impl<'a> Validator<'a> {
                 }
                 if let Some(init_expr) = init {
                     let init_ty = self.validate_expr(init_expr)?;
+                    let init_ty = coerce_literal(ty, init_ty, init_expr);
                     if !types_compatible(ty, &init_ty) {
                         return Err(ValidationError::TypeMismatch {
                             expected: ty.to_string(),
@@ -402,6 +562,19 @@ impl<'a> Validator<'a> {
                     }
                 }
                 self.declare(name, ty.clone());
+                Ok(None)
+            }
+            Stmt::Decls(decls) => {
+                // No scope of its own: the variables belong to the
+                // enclosing one, each visible to the declarators after it.
+                for decl in decls {
+                    if !matches!(decl, Stmt::VarDecl { .. }) {
+                        return Err(ValidationError::Unsupported(
+                            "a declaration group may only contain variable declarations".into(),
+                        ));
+                    }
+                    self.validate_stmt(decl)?;
+                }
                 Ok(None)
             }
             Stmt::Block(stmts) => {
@@ -414,18 +587,21 @@ impl<'a> Validator<'a> {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.validate_if(cond, then_branch, else_branch.as_deref()),
+            } => self.validate_if(cond, then_branch, else_branch.as_deref_mut()),
             Stmt::For {
                 init,
                 cond,
                 update,
                 body,
-            } => self.validate_for(init.as_deref(), cond.as_ref(), update.as_ref(), body),
+            } => self.validate_for(init.as_deref_mut(), cond.as_mut(), update.as_mut(), body),
             Stmt::While { cond, body } => self.validate_while(cond, body),
             Stmt::DoWhile { body, cond } => self.validate_do_while(body, cond),
             Stmt::Return(expr_opt) => {
                 let ty = match expr_opt {
-                    Some(e) => self.validate_expr(e)?,
+                    Some(e) => {
+                        let ty = self.validate_expr(e)?;
+                        coerce_literal(&self.current_ret, ty, e)
+                    }
                     None => SkslType::Void,
                 };
                 // Check every return where it appears, not only the one
@@ -445,9 +621,9 @@ impl<'a> Validator<'a> {
 
     fn validate_if(
         &mut self,
-        cond: &Expr,
-        then_branch: &Stmt,
-        else_branch: Option<&Stmt>,
+        cond: &mut Expr,
+        then_branch: &mut Stmt,
+        else_branch: Option<&mut Stmt>,
     ) -> Result<ReturnSignal, ValidationError> {
         let ct = self.validate_expr(cond)?;
         if !matches!(ct, SkslType::Bool) {
@@ -480,10 +656,10 @@ impl<'a> Validator<'a> {
 
     fn validate_for(
         &mut self,
-        init: Option<&Stmt>,
-        cond: Option<&Expr>,
-        update: Option<&Expr>,
-        body: &Stmt,
+        init: Option<&mut Stmt>,
+        cond: Option<&mut Expr>,
+        update: Option<&mut Expr>,
+        body: &mut Stmt,
     ) -> Result<ReturnSignal, ValidationError> {
         self.push_scope();
         if let Some(i) = init {
@@ -515,8 +691,8 @@ impl<'a> Validator<'a> {
 
     fn validate_while(
         &mut self,
-        cond: &Expr,
-        body: &Stmt,
+        cond: &mut Expr,
+        body: &mut Stmt,
     ) -> Result<ReturnSignal, ValidationError> {
         let ct = self.validate_expr(cond)?;
         if !matches!(ct, SkslType::Bool) {
@@ -534,8 +710,8 @@ impl<'a> Validator<'a> {
 
     fn validate_do_while(
         &mut self,
-        body: &Stmt,
-        cond: &Expr,
+        body: &mut Stmt,
+        cond: &mut Expr,
     ) -> Result<ReturnSignal, ValidationError> {
         self.push_scope();
         let _ = self.validate_stmt(body)?;
@@ -551,7 +727,7 @@ impl<'a> Validator<'a> {
         Ok(None)
     }
 
-    fn validate_expr(&mut self, expr: &Expr) -> Result<SkslType, ValidationError> {
+    fn validate_expr(&mut self, expr: &mut Expr) -> Result<SkslType, ValidationError> {
         match expr {
             Expr::IntLit(_) => Ok(SkslType::Int),
             Expr::FloatLit(_) => Ok(SkslType::Float),
@@ -573,8 +749,25 @@ impl<'a> Validator<'a> {
             }
 
             Expr::Binary { left, op, right } => {
-                let lt = self.validate_expr(left)?;
-                let rt = self.validate_expr(right)?;
+                let mut lt = self.validate_expr(left)?;
+                let mut rt = self.validate_expr(right)?;
+                // An integer literal next to a float value is a float.
+                if !matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                ) {
+                    if is_float_valued(&lt) {
+                        rt = coerce_literal(&SkslType::Float, rt, right);
+                    } else if is_float_valued(&rt) {
+                        lt = coerce_literal(&SkslType::Float, lt, left);
+                    }
+                }
                 result_type_for_binop(*op, &lt, &rt).ok_or_else(|| {
                     ValidationError::InvalidOperator {
                         op: op.glsl_str().to_string(),
@@ -643,14 +836,22 @@ impl<'a> Validator<'a> {
     ///   truncation)
     /// - matrix from one scalar (diagonal), from scalars/vectors supplying
     ///   exactly its element count, or from one matrix of the same size
+    ///
+    /// Integer literals among the arguments of a `float`, vector or matrix
+    /// constructor become `float` literals.
     fn validate_constructor(
         &mut self,
         ty: &SkslType,
-        args: &[Expr],
+        args: &mut [Expr],
     ) -> Result<SkslType, ValidationError> {
         let mut arg_types = Vec::with_capacity(args.len());
-        for a in args {
-            arg_types.push(self.validate_expr(a)?);
+        for a in args.iter_mut() {
+            let arg_ty = self.validate_expr(a)?;
+            arg_types.push(if is_float_valued(ty) {
+                coerce_literal(&SkslType::Float, arg_ty, a)
+            } else {
+                arg_ty
+            });
         }
         let bad = || ValidationError::TypeMismatch {
             expected: format!("valid arguments for {ty}"),
@@ -701,8 +902,13 @@ impl<'a> Validator<'a> {
         &mut self,
         receiver: &Expr,
         method: &str,
-        args: &[Expr],
+        args: &mut [Expr],
     ) -> Result<SkslType, ValidationError> {
+        if self.in_global_init {
+            return Err(ValidationError::Unsupported(
+                "a constant initializer cannot sample a child".into(),
+            ));
+        }
         // `child.eval(coord)` on a child shader. Color-filter and blender
         // children are not evaluable by the interpreter, so they are
         // rejected rather than sampled as if they were shaders.
@@ -718,7 +924,7 @@ impl<'a> Validator<'a> {
                             actual: args.len(),
                         });
                     }
-                    let at = self.validate_expr(&args[0])?;
+                    let at = self.validate_expr(&mut args[0])?;
                     if !types_compatible(&SkslType::Vec2, &at) {
                         return Err(ValidationError::TypeMismatch {
                             expected: "vec2".into(),
@@ -743,7 +949,11 @@ impl<'a> Validator<'a> {
         })
     }
 
-    fn validate_field(&mut self, expr: &Expr, field: &str) -> Result<SkslType, ValidationError> {
+    fn validate_field(
+        &mut self,
+        expr: &mut Expr,
+        field: &str,
+    ) -> Result<SkslType, ValidationError> {
         let base_ty = self.validate_expr(expr)?;
         swizzle_result_type(&base_ty, field).ok_or_else(|| ValidationError::InvalidSwizzle {
             field: field.to_string(),
@@ -751,15 +961,22 @@ impl<'a> Validator<'a> {
         })
     }
 
-    fn validate_index(&mut self, expr: &Expr, index: &Expr) -> Result<SkslType, ValidationError> {
+    fn validate_index(
+        &mut self,
+        expr: &mut Expr,
+        index: &mut Expr,
+    ) -> Result<SkslType, ValidationError> {
         // An array is not a value, but naming one as the base of an index
         // expression is exactly how it is meant to be used.
-        let base_ty = match expr {
-            Expr::Var(name) => match self.lookup(name) {
-                Some(ty @ SkslType::Array(..)) => ty,
-                _ => self.validate_expr(expr)?,
-            },
-            _ => self.validate_expr(expr)?,
+        let array_ty = match &*expr {
+            Expr::Var(name) => self
+                .lookup(name)
+                .filter(|ty| matches!(ty, SkslType::Array(..))),
+            _ => None,
+        };
+        let base_ty = match array_ty {
+            Some(ty) => ty,
+            None => self.validate_expr(expr)?,
         };
         let idx_ty = self.validate_expr(index)?;
         if !matches!(idx_ty, SkslType::Int) {
@@ -778,9 +995,9 @@ impl<'a> Validator<'a> {
 
     fn validate_ternary(
         &mut self,
-        cond: &Expr,
-        then_expr: &Expr,
-        else_expr: &Expr,
+        cond: &mut Expr,
+        then_expr: &mut Expr,
+        else_expr: &mut Expr,
     ) -> Result<SkslType, ValidationError> {
         let ct = self.validate_expr(cond)?;
         if !matches!(ct, SkslType::Bool) {
@@ -790,8 +1007,14 @@ impl<'a> Validator<'a> {
                 context: "ternary condition".into(),
             });
         }
-        let tt = self.validate_expr(then_expr)?;
-        let et = self.validate_expr(else_expr)?;
+        let mut tt = self.validate_expr(then_expr)?;
+        let mut et = self.validate_expr(else_expr)?;
+        // `c ? 1 : x` with a float `x`: the literal arm is a float.
+        if is_float_scalar(&tt) {
+            et = coerce_literal(&tt, et, else_expr);
+        } else if is_float_scalar(&et) {
+            tt = coerce_literal(&et, tt, then_expr);
+        }
         if types_compatible(&tt, &et) {
             Ok(tt)
         } else {
@@ -805,12 +1028,13 @@ impl<'a> Validator<'a> {
 
     fn validate_assign(
         &mut self,
-        target: &Expr,
-        value: &Expr,
+        target: &mut Expr,
+        value: &mut Expr,
     ) -> Result<SkslType, ValidationError> {
         self.check_lvalue(target)?;
         let tt = self.validate_expr(target)?;
         let vt = self.validate_expr(value)?;
+        let vt = coerce_literal(&tt, vt, value);
         if !types_compatible(&tt, &vt) {
             return Err(ValidationError::TypeMismatch {
                 expected: tt.to_string(),
@@ -823,13 +1047,18 @@ impl<'a> Validator<'a> {
 
     fn validate_compound_assign(
         &mut self,
-        target: &Expr,
+        target: &mut Expr,
         op: BinaryOp,
-        value: &Expr,
+        value: &mut Expr,
     ) -> Result<SkslType, ValidationError> {
         self.check_lvalue(target)?;
         let tt = self.validate_expr(target)?;
         let vt = self.validate_expr(value)?;
+        let vt = if is_float_valued(&tt) {
+            coerce_literal(&SkslType::Float, vt, value)
+        } else {
+            vt
+        };
         let invalid = || ValidationError::InvalidOperator {
             op: format!("{}=", op.glsl_str()),
             lhs: tt.to_string(),
@@ -846,8 +1075,8 @@ impl<'a> Validator<'a> {
 
     /// Check that `expr` is something the interpreter can write to: a
     /// local variable or parameter, optionally narrowed by index or by a
-    /// swizzle that names each component at most once. Uniforms are
-    /// read-only.
+    /// swizzle that names each component at most once. Uniforms and
+    /// top-level constants are read-only.
     fn check_lvalue(&self, expr: &Expr) -> Result<(), ValidationError> {
         match expr {
             Expr::Var(name) => {
@@ -856,6 +1085,10 @@ impl<'a> Validator<'a> {
                 } else if self.uniforms.contains_key(name) {
                     Err(ValidationError::NotAssignable(format!(
                         "uniform '{name}' is read-only"
+                    )))
+                } else if self.globals.contains_key(name) {
+                    Err(ValidationError::NotAssignable(format!(
+                        "constant '{name}' is read-only"
                     )))
                 } else {
                     Err(ValidationError::UndeclaredVariable(name.clone()))
@@ -880,32 +1113,44 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn validate_call(&mut self, name: &str, args: &[Expr]) -> Result<SkslType, ValidationError> {
+    fn validate_call(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+    ) -> Result<SkslType, ValidationError> {
         // User-declared functions are looked up first so users can
         // shadow built-ins (the interpreter resolves in the same order).
-        if let Some(func) = self.functions.get(name).copied() {
-            if args.len() != func.params.len() {
+        if let Some(sig) = self.functions.get(name) {
+            if self.in_global_init {
+                return Err(ValidationError::Unsupported(format!(
+                    "a constant initializer cannot call the user function '{name}'"
+                )));
+            }
+            if args.len() != sig.params.len() {
                 return Err(ValidationError::ArityMismatch {
                     function: name.to_string(),
-                    expected: func.params.len(),
+                    expected: sig.params.len(),
                     actual: args.len(),
                 });
             }
-            for (arg, param) in args.iter().zip(func.params.iter()) {
+            let params = sig.params.clone();
+            let return_type = sig.return_type.clone();
+            for (arg, (param_ty, qualifier)) in args.iter_mut().zip(params.iter()) {
                 // `out`/`inout` arguments are written back by the callee.
-                if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
+                if matches!(qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
                     self.check_lvalue(arg)?;
                 }
                 let actual = self.validate_expr(arg)?;
-                if !types_compatible(&param.ty, &actual) {
+                let actual = coerce_literal(param_ty, actual, arg);
+                if !types_compatible(param_ty, &actual) {
                     return Err(ValidationError::TypeMismatch {
-                        expected: param.ty.to_string(),
+                        expected: param_ty.to_string(),
                         actual: actual.to_string(),
                         context: format!("argument to '{name}'"),
                     });
                 }
             }
-            return Ok(func.return_type.clone());
+            return Ok(return_type);
         }
 
         // Built-in SkSL/GLSL functions — exactly the set the interpreter
@@ -919,8 +1164,17 @@ impl<'a> Validator<'a> {
                 });
             }
             let mut arg_types = Vec::with_capacity(args.len());
-            for a in args {
+            for a in args.iter_mut() {
                 arg_types.push(self.validate_expr(a)?);
+            }
+            // Integer literals are floats here, unless the call is one of
+            // the integer overloads (all arguments `int`).
+            let int_overload = matches!(name, "abs" | "sign" | "min" | "max" | "clamp")
+                && arg_types.iter().all(is_integer);
+            if !int_overload {
+                for (arg, ty) in args.iter_mut().zip(arg_types.iter_mut()) {
+                    *ty = coerce_literal(&SkslType::Float, ty.clone(), arg);
+                }
             }
             return builtin_result_type(name, &arg_types).ok_or_else(|| {
                 ValidationError::InvalidOperator {
@@ -954,13 +1208,22 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// Type of a name: innermost local first, then uniforms, then
+    /// top-level constants. Inside a constant initializer only the
+    /// constants declared before it are visible.
     fn lookup(&self, name: &str) -> Option<SkslType> {
+        if self.in_global_init {
+            return self.globals.get(name).cloned();
+        }
         for scope in self.scopes.iter().rev() {
             if let Some(t) = scope.get(name) {
                 return Some(t.clone());
             }
         }
-        self.uniforms.get(name).cloned()
+        self.uniforms
+            .get(name)
+            .or_else(|| self.globals.get(name))
+            .cloned()
     }
 }
 
@@ -978,6 +1241,19 @@ enum Node<'a> {
 /// code generators) may then recurse freely.
 fn check_tree_heights(program: &SkslProgram) -> Result<(), ValidationError> {
     let mut work: Vec<(Node<'_>, usize)> = Vec::new();
+    for g in &program.globals {
+        work.clear();
+        work.push((Node::Expr(&g.init), 1));
+        while let Some((node, level)) = work.pop() {
+            if level > MAX_AST_HEIGHT {
+                return Err(ValidationError::Unsupported(format!(
+                    "constant '{}' nests too deeply (more than {MAX_AST_HEIGHT} levels)",
+                    g.name
+                )));
+            }
+            push_children(&node, level + 1, &mut work);
+        }
+    }
     for f in &program.functions {
         work.clear();
         work.push((Node::Stmt(&f.body), 1));
@@ -1038,7 +1314,7 @@ fn push_children<'a>(node: &Node<'a>, level: usize, work: &mut Vec<(Node<'a>, us
             Stmt::VarDecl { init, .. } => init.iter().for_each(expr),
             Stmt::Return(e) => e.iter().for_each(expr),
             Stmt::Break | Stmt::Continue | Stmt::Discard => {}
-            Stmt::Block(stmts) => {
+            Stmt::Block(stmts) | Stmt::Decls(stmts) => {
                 for s in stmts {
                     work.push((Node::Stmt(s), level));
                 }
@@ -1084,7 +1360,7 @@ fn collect_calls_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
                 collect_calls_expr(e, out);
             }
         }
-        Stmt::Block(stmts) => {
+        Stmt::Block(stmts) | Stmt::Decls(stmts) => {
             for s in stmts {
                 collect_calls_stmt(s, out);
             }
@@ -1179,13 +1455,25 @@ fn collect_calls_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     }
 }
 
+/// Height of the tallest syntax tree in `program` (function bodies and
+/// constant initializers): how deep a recursive walk over it goes.
+///
+/// Recursive itself, so only for programs already bounded by
+/// [`MAX_AST_HEIGHT`] (everything [`elaborate_program`] accepted).
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn program_height(program: &SkslProgram) -> usize {
+    let functions = program.functions.iter().map(|f| stmt_height(&f.body));
+    let globals = program.globals.iter().map(|g| expr_height(&g.init));
+    functions.chain(globals).max().unwrap_or(0)
+}
+
 /// Height of a statement tree (statements and expressions), i.e. how deep
 /// the interpreter recurses while evaluating it.
 fn stmt_height(stmt: &Stmt) -> usize {
     let inner = match stmt {
         Stmt::Expr(e) => expr_height(e),
         Stmt::VarDecl { init, .. } => init.as_ref().map_or(0, expr_height),
-        Stmt::Block(stmts) => stmts.iter().map(stmt_height).max().unwrap_or(0),
+        Stmt::Block(stmts) | Stmt::Decls(stmts) => stmts.iter().map(stmt_height).max().unwrap_or(0),
         Stmt::If {
             cond,
             then_branch,

@@ -7,11 +7,27 @@
 //! - Type system for `SkSL` types
 //! - Compilation to target languages (GLSL, SPIR-V, MSL, WGSL)
 
-/// Preprocess `SkSL` source: handle #define, #ifdef, #ifndef, #endif.
+/// Preprocess `SkSL` source: comments, `#define`, `#undef`, `#ifdef`,
+/// `#ifndef`, `#else` and `#endif`.
 ///
-/// This is a minimal preprocessor that does NOT support macro functions,
-/// token pasting, or recursive expansion. Values are substituted as plain
-/// text. Complex cases are out of scope for baseline support.
+/// This is a minimal preprocessor:
+///
+/// - Comments (`//` and `/* */`) are removed first, as in C, so a comment
+///   after a `#define` is not part of the macro and a directive inside a
+///   block comment is not executed. Line breaks are kept (also the ones
+///   inside block comments and those of directive lines), so the output has
+///   the same line numbering as the input.
+/// - Object-like macros are substituted as text, whole identifiers only, and
+///   the replacement is rescanned, so one macro may use another
+///   (`#define TAU (2.0 * PI)`). A macro is never expanded inside its own
+///   expansion.
+/// - Function-like macros, token pasting, `#if` and `#elif` are not
+///   supported. An `#if` / `#elif` that would have to be evaluated is an
+///   error; inside a region that is skipped anyway they only take part in
+///   the nesting.
+///
+/// Returns an empty string if the source cannot be preprocessed (see
+/// [`preprocess_bounded`] for the error cases).
 #[must_use]
 pub fn preprocess(src: &str) -> String {
     preprocess_impl(src, usize::MAX).unwrap_or_default()
@@ -27,121 +43,239 @@ pub fn preprocess(src: &str) -> String {
 /// # Errors
 ///
 /// Returns an error string if the preprocessed output would exceed
-/// `max_len` bytes.
+/// `max_len` bytes, if macro expansion nests or costs too much, or if the
+/// source uses an `#if` / `#elif` that would have to be evaluated.
 pub fn preprocess_bounded(src: &str, max_len: usize) -> Result<String, String> {
     preprocess_impl(src, max_len)
 }
 
-fn preprocess_impl(src: &str, max_len: usize) -> Result<String, String> {
-    let mut defines: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut out = String::with_capacity(src.len());
-    // Stack of "currently emitting" flags; top-of-stack controls whether lines are included
-    let mut emit_stack: Vec<bool> = vec![true];
+/// Maximum nesting of macro expansions (a macro whose replacement uses a
+/// macro whose replacement uses a macro, ...). Expansion recurses once per
+/// level.
+const MAX_EXPANSION_DEPTH: usize = 32;
 
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        let currently_emitting = *emit_stack.last().unwrap_or(&true);
+/// Upper bound on the bytes of macro replacement text scanned while
+/// preprocessing one source. Rescanning lets macros that expand to nothing
+/// multiply work without producing output, so the output limit alone does
+/// not bound the time spent.
+const MAX_EXPANSION_WORK: usize = 16 * 1024 * 1024;
 
-        if let Some(rest) = trimmed.strip_prefix("#define") {
-            if currently_emitting {
-                let rest = rest.trim_start();
-                if let Some(space) = rest.find(char::is_whitespace) {
-                    let name = rest[..space].trim().to_string();
-                    let value = rest[space..].trim().to_string();
-                    defines.insert(name, value);
-                } else if !rest.is_empty() {
-                    // #define NAME with no value: register as empty
-                    defines.insert(rest.trim().to_string(), String::new());
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("#undef") {
-            if currently_emitting {
-                defines.remove(rest.trim());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("#ifdef") {
-            let name = rest.trim();
-            let cond = defines.contains_key(name);
-            emit_stack.push(currently_emitting && cond);
-        } else if let Some(rest) = trimmed.strip_prefix("#ifndef") {
-            let name = rest.trim();
-            let cond = !defines.contains_key(name);
-            emit_stack.push(currently_emitting && cond);
-        } else if trimmed.starts_with("#else") {
-            if !emit_stack.is_empty() {
-                let parent = if emit_stack.len() > 1 {
-                    emit_stack[emit_stack.len() - 2]
-                } else {
-                    true
-                };
-                let idx = emit_stack.len() - 1;
-                emit_stack[idx] = parent && !emit_stack[idx];
-            }
-        } else if trimmed.starts_with("#endif") {
-            emit_stack.pop();
-            if emit_stack.is_empty() {
-                emit_stack.push(true);
-            }
-        } else if currently_emitting {
-            // Substitute any defined names in the line (whole-word match)
-            // The remaining budget also bounds the expansion of this one
-            // line, so a single line cannot balloon before the check.
-            let budget = max_len.saturating_sub(out.len());
-            let Some(substituted) = substitute_defines(line, &defines, budget) else {
-                return Err(format!(
-                    "preprocessed source exceeds the limit of {max_len} bytes"
-                ));
-            };
-            out.push_str(&substituted);
-            out.push('\n');
-        }
-    }
-    Ok(out)
+/// One open conditional (`#ifdef` ... `#endif`).
+struct Conditional {
+    /// Whether lines of the current branch are emitted.
+    emitting: bool,
+    /// Whether this or an earlier branch of the conditional was selected.
+    taken: bool,
+    /// Whether the enclosing region is emitted.
+    parent: bool,
 }
 
-/// Substitute defined names in `line`. Returns `None` if the result would
-/// be longer than `max_len` bytes.
-fn substitute_defines(
-    line: &str,
-    defines: &std::collections::HashMap<String, String>,
-    max_len: usize,
-) -> Option<String> {
-    if line.len() > max_len {
-        return None;
-    }
-    if defines.is_empty() {
-        return Some(line.to_string());
-    }
-    // Walk the line, replacing identifier tokens that match a define.
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.char_indices().peekable();
-    while let Some((start, c)) = chars.next() {
-        if c.is_ascii_alphabetic() || c == '_' {
-            let mut end = start + c.len_utf8();
-            while let Some(&(_, nc)) = chars.peek() {
-                if nc.is_ascii_alphanumeric() || nc == '_' {
-                    let (_, _) = chars.next().unwrap();
-                    end += nc.len_utf8();
-                } else {
+/// Remove `//` and `/* */` comments. A block comment becomes one space plus
+/// the line breaks it contained, so tokens stay separated and line numbers
+/// are unchanged. `SkSL` has no string or character literals, so comment
+/// markers cannot occur inside one.
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            while chars.peek().is_some_and(|&n| n != '\n') {
+                chars.next();
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push(' ');
+            let mut previous = '\0';
+            for n in chars.by_ref() {
+                if n == '/' && previous == '*' {
                     break;
                 }
-            }
-            let ident = &line[start..end];
-            if let Some(value) = defines.get(ident) {
-                out.push_str(value);
-            } else {
-                out.push_str(ident);
-            }
-            if out.len() > max_len {
-                return None;
+                if n == '\n' {
+                    out.push('\n');
+                }
+                previous = n;
             }
         } else {
             out.push(c);
         }
     }
-    if out.len() > max_len {
-        return None;
+    out
+}
+
+/// Split a directive line into its name and the rest of the line
+/// (`"  # define X 1"` gives `("define", " X 1")`). `None` if the line is
+/// not a directive.
+fn split_directive(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    Some(rest.split_at(end))
+}
+
+fn preprocess_impl(src: &str, max_len: usize) -> Result<String, String> {
+    let too_long = || format!("preprocessed source exceeds the limit of {max_len} bytes");
+    let unsupported = |directive: &str| {
+        format!("#{directive} is not supported (only #ifdef, #ifndef, #else and #endif are)")
+    };
+    let stripped = strip_comments(src);
+    let mut defines: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = String::with_capacity(stripped.len());
+    let mut conditionals: Vec<Conditional> = Vec::new();
+    let mut work = 0usize;
+
+    for line in stripped.lines() {
+        let emitting = conditionals.last().is_none_or(|c| c.emitting);
+        match split_directive(line) {
+            Some(("define", rest)) => {
+                if emitting {
+                    let rest = rest.trim_start();
+                    if let Some(space) = rest.find(char::is_whitespace) {
+                        let name = rest[..space].trim().to_string();
+                        let value = rest[space..].trim().to_string();
+                        defines.insert(name, value);
+                    } else if !rest.is_empty() {
+                        // #define NAME with no value: register as empty
+                        defines.insert(rest.trim().to_string(), String::new());
+                    }
+                }
+            }
+            Some(("undef", rest)) => {
+                if emitting {
+                    defines.remove(rest.trim());
+                }
+            }
+            Some((directive @ ("ifdef" | "ifndef"), rest)) => {
+                let is_defined = defines.contains_key(rest.trim());
+                let selected = is_defined == (directive == "ifdef");
+                conditionals.push(Conditional {
+                    emitting: emitting && selected,
+                    taken: selected,
+                    parent: emitting,
+                });
+            }
+            Some(("if", _)) => {
+                if emitting {
+                    return Err(unsupported("if"));
+                }
+                // Skipped anyway: it only has to pair with its #endif.
+                conditionals.push(Conditional {
+                    emitting: false,
+                    taken: true,
+                    parent: false,
+                });
+            }
+            Some(("elif", _)) => {
+                if let Some(conditional) = conditionals.last_mut() {
+                    if conditional.parent && !conditional.taken {
+                        return Err(unsupported("elif"));
+                    }
+                    conditional.emitting = false;
+                }
+            }
+            Some(("else", _)) => {
+                if let Some(conditional) = conditionals.last_mut() {
+                    conditional.emitting = conditional.parent && !conditional.taken;
+                    conditional.taken = true;
+                }
+            }
+            Some(("endif", _)) => {
+                conditionals.pop();
+            }
+            _ => {
+                if emitting {
+                    // The output limit also bounds the expansion of this
+                    // one line, so a single line cannot balloon before the
+                    // check.
+                    let mut active = Vec::new();
+                    expand_macros(line, &defines, &mut active, &mut out, max_len, &mut work)
+                        .map_err(|e| match e {
+                            ExpansionError::OutputLimit => too_long(),
+                            ExpansionError::Depth => format!(
+                                "macro expansion nests more than {MAX_EXPANSION_DEPTH} levels"
+                            ),
+                            ExpansionError::Work => "macro expansion is too expensive".to_string(),
+                        })?;
+                }
+            }
+        }
+        // Every input line yields one output line, so line numbers survive.
+        out.push('\n');
+        if out.len() > max_len {
+            return Err(too_long());
+        }
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Why macro expansion was abandoned.
+enum ExpansionError {
+    /// The output would exceed the caller's length limit.
+    OutputLimit,
+    /// Macros nest deeper than [`MAX_EXPANSION_DEPTH`].
+    Depth,
+    /// More than [`MAX_EXPANSION_WORK`] bytes of replacement text scanned.
+    Work,
+}
+
+/// Append `text` to `out` with every defined name replaced by its (rescanned)
+/// replacement. `active` holds the macros currently being expanded, which
+/// are not expanded again.
+fn expand_macros<'d>(
+    text: &str,
+    defines: &'d std::collections::HashMap<String, String>,
+    active: &mut Vec<&'d str>,
+    out: &mut String,
+    max_len: usize,
+    work: &mut usize,
+) -> Result<(), ExpansionError> {
+    if defines.is_empty() {
+        out.push_str(text);
+        return if out.len() > max_len {
+            Err(ExpansionError::OutputLimit)
+        } else {
+            Ok(())
+        };
+    }
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c.is_ascii_alphabetic() || c == '_' || c.is_ascii_digit() {
+            let mut end = start + c.len_utf8();
+            while let Some(&(pos, next)) = chars.peek() {
+                // A number takes its digits, letters and dots with it
+                // (`1e5`, `2.0f`), so no part of it is taken for a name.
+                if is_word(next) || (c.is_ascii_digit() && next == '.') {
+                    chars.next();
+                    end = pos + next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let token = &text[start..end];
+            match defines.get_key_value(token) {
+                Some((name, value)) if !c.is_ascii_digit() && !active.contains(&name.as_str()) => {
+                    *work = work.saturating_add(value.len() + 1);
+                    if *work > MAX_EXPANSION_WORK {
+                        return Err(ExpansionError::Work);
+                    }
+                    if active.len() >= MAX_EXPANSION_DEPTH {
+                        return Err(ExpansionError::Depth);
+                    }
+                    active.push(name.as_str());
+                    expand_macros(value, defines, active, out, max_len, work)?;
+                    active.pop();
+                }
+                _ => out.push_str(token),
+            }
+        } else {
+            out.push(c);
+        }
+        if out.len() > max_len {
+            return Err(ExpansionError::OutputLimit);
+        }
+    }
+    Ok(())
 }
 
 /// `SkSL` token types.
@@ -321,6 +455,9 @@ pub struct Lexer<'a> {
     source: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
     current_pos: usize,
+    /// Whether the previous token was `-`. Only then is the literal
+    /// `2147483648` an integer (see [`Lexer::scan_number`]).
+    after_minus: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -331,11 +468,18 @@ impl<'a> Lexer<'a> {
             source,
             chars: source.char_indices().peekable(),
             current_pos: 0,
+            after_minus: false,
         }
     }
 
     /// Get the next token.
     pub fn next_token(&mut self) -> Token {
+        let token = self.scan_token();
+        self.after_minus = matches!(token, Token::Minus);
+        token
+    }
+
+    fn scan_token(&mut self) -> Token {
         self.skip_whitespace_and_comments();
 
         let Some(&(pos, ch)) = self.chars.peek() else {
@@ -514,8 +658,42 @@ impl<'a> Lexer<'a> {
         chars_clone.peek().map(|&(_, c)| c)
     }
 
+    /// Scan a numeric literal.
+    ///
+    /// Integer literals follow GLSL: a leading `0x` / `0X` is hexadecimal, a
+    /// leading `0` followed by more digits is octal, anything else decimal.
+    /// A hexadecimal or octal literal may use all 32 bits (`0xFFFFFFFF` is
+    /// the `int` with that bit pattern, `-1`). A decimal literal must fit an
+    /// `int`, with one exception: `2147483648` directly after a `-` is the
+    /// bit pattern of the most negative `int`, so that `-2147483648` can be
+    /// written (negating or subtracting that pattern wraps to the intended
+    /// value).
+    ///
+    /// A literal that does not parse (out of range, a digit the radix does
+    /// not have, a dangling exponent, ...) is a lex error, surfaced as an
+    /// `Unknown` token so the parser rejects the program instead of silently
+    /// reading 0.
     fn scan_number(&mut self) -> Token {
         let start = self.current_pos;
+        let first = self.source[start..].chars().next().unwrap_or('0');
+        let from_bits = |bits: u32| Token::IntLit(i32::from_ne_bytes(bits.to_ne_bytes()));
+
+        if self.source[start..].starts_with("0x") || self.source[start..].starts_with("0X") {
+            self.chars.next();
+            self.chars.next();
+            // Take the whole word, so that `0xZZ` is one bad literal.
+            while self
+                .chars
+                .peek()
+                .is_some_and(|&(_, c)| c.is_ascii_alphanumeric() || c == '_')
+            {
+                self.chars.next();
+            }
+            let end = self.chars.peek().map_or(self.source.len(), |&(pos, _)| pos);
+            let digits = &self.source[start + 2..end];
+            return u32::from_str_radix(digits, 16).map_or(Token::Unknown(first), from_bits);
+        }
+
         let mut has_dot = false;
         let mut has_exp = false;
 
@@ -546,16 +724,18 @@ impl<'a> Lexer<'a> {
         }
 
         let end = self.chars.peek().map_or(self.source.len(), |&(pos, _)| pos);
-        let text = &self.source[start..end].trim_end_matches(['f', 'F']);
+        let text = self.source[start..end].trim_end_matches(['f', 'F']);
 
-        // A literal that does not parse (out-of-range integer, dangling
-        // exponent, ...) is a lex error, surfaced as an `Unknown` token so
-        // the parser rejects the program instead of silently reading 0.
-        let first = self.source[start..].chars().next().unwrap_or('0');
         if has_dot || has_exp {
-            text.parse().map_or(Token::Unknown(first), Token::FloatLit)
-        } else {
-            text.parse().map_or(Token::Unknown(first), Token::IntLit)
+            return text.parse().map_or(Token::Unknown(first), Token::FloatLit);
+        }
+        if text.len() > 1 && text.starts_with('0') {
+            return u32::from_str_radix(&text[1..], 8).map_or(Token::Unknown(first), from_bits);
+        }
+        match text.parse::<u32>() {
+            Ok(value) if i32::try_from(value).is_ok() => from_bits(value),
+            Ok(value) if value == i32::MIN.unsigned_abs() && self.after_minus => from_bits(value),
+            _ => Token::Unknown(first),
         }
     }
 
@@ -977,6 +1157,11 @@ pub enum Stmt {
         /// Initial value.
         init: Option<Expr>,
     },
+    /// Several variables declared by one statement
+    /// (`float a = 1.0, b = 2.0;`). Every element is a [`Stmt::VarDecl`] of
+    /// the same type. Unlike a [`Stmt::Block`] it opens no scope: the
+    /// variables belong to the enclosing one.
+    Decls(Vec<Self>),
     /// Block of statements.
     Block(Vec<Self>),
     /// If statement.
@@ -1089,6 +1274,18 @@ pub struct StructDecl {
     pub fields: Vec<StructField>,
 }
 
+/// A top-level constant (`const float PI = 3.14159;`).
+#[derive(Debug, Clone)]
+pub struct GlobalDecl {
+    /// Declared type.
+    pub ty: SkslType,
+    /// Constant name.
+    pub name: String,
+    /// Initializer: a constant expression (literals, operators,
+    /// constructors, built-in functions and earlier constants).
+    pub init: Expr,
+}
+
 /// `SkSL` program (complete parsed shader).
 #[derive(Debug, Clone, Default)]
 pub struct SkslProgram {
@@ -1100,6 +1297,8 @@ pub struct SkslProgram {
     pub functions: Vec<FnDecl>,
     /// Child shader declarations.
     pub children: Vec<UniformDecl>,
+    /// Top-level constants, in declaration order.
+    pub globals: Vec<GlobalDecl>,
 }
 
 /// `SkSL` parser.
@@ -1270,10 +1469,14 @@ impl<'a> Parser<'a> {
                 program.structs.push(self.parse_struct()?);
             } else if self.check(&Token::Uniform) {
                 let uniform = self.parse_uniform()?;
-                if program.uniforms.iter().any(|u| u.name == uniform.name) {
+                if program.uniforms.iter().any(|u| u.name == uniform.name)
+                    || program.globals.iter().any(|g| g.name == uniform.name)
+                {
                     return Err(format!("Duplicate uniform '{}'", uniform.name));
                 }
                 program.uniforms.push(uniform);
+            } else if self.check(&Token::Const) {
+                self.parse_global_constants(&mut program)?;
             } else if self.is_type_token() {
                 // Function declaration. Overloads are not supported, so a
                 // repeated name is an error rather than a silent override.
@@ -1288,6 +1491,40 @@ impl<'a> Parser<'a> {
         }
 
         Ok(program)
+    }
+
+    /// Parse `const <type> <name> = <expr> [, <name> = <expr>]... ;` at the
+    /// top level and append the constants to `program.globals`.
+    fn parse_global_constants(&mut self, program: &mut SkslProgram) -> Result<(), String> {
+        self.expect(&Token::Const)?;
+        let ty = self.parse_type()?;
+        loop {
+            let name = match self.advance() {
+                Token::Ident(name) => name,
+                t => return Err(format!("Expected constant name, got {t:?}")),
+            };
+            if program.globals.iter().any(|g| g.name == name)
+                || program.uniforms.iter().any(|u| u.name == name)
+            {
+                return Err(format!("Duplicate declaration of '{name}'"));
+            }
+            if !self.check(&Token::Eq) {
+                return Err(format!("Constant '{name}' needs an initializer"));
+            }
+            self.advance();
+            let init = self.parse_expression()?;
+            program.globals.push(GlobalDecl {
+                ty: ty.clone(),
+                name,
+                init,
+            });
+            if !self.check(&Token::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(&Token::Semi)?;
+        Ok(())
     }
 
     fn skip_layout_qualifier(&mut self) {
@@ -1584,24 +1821,46 @@ impl<'a> Parser<'a> {
             };
 
             let ty = self.parse_type()?;
-            let name = match self.advance() {
-                Token::Ident(name) => name,
-                t => return Err(format!("Expected variable name, got {t:?}")),
-            };
+            // One statement may declare several variables of this type.
+            let mut decls = Vec::new();
+            let mut tallest_decl = 0;
+            loop {
+                let name = match self.advance() {
+                    Token::Ident(name) => name,
+                    t => return Err(format!("Expected variable name, got {t:?}")),
+                };
 
-            let mut tallest = 0;
-            let init = if self.check(&Token::Eq) {
+                let mut tallest = 0;
+                let init = if self.check(&Token::Eq) {
+                    self.advance();
+                    let init = self.parse_expression()?;
+                    tallest = self.last_height;
+                    Some(init)
+                } else {
+                    None
+                };
+                self.node(tallest)?;
+                tallest_decl = tallest_decl.max(self.last_height);
+                decls.push(Stmt::VarDecl {
+                    ty: ty.clone(),
+                    name,
+                    init,
+                });
+                if !self.check(&Token::Comma) {
+                    break;
+                }
                 self.advance();
-                let init = self.parse_expression()?;
-                tallest = self.last_height;
-                Some(init)
-            } else {
-                None
-            };
+            }
 
             self.expect(&Token::Semi)?;
-            self.node(tallest)?;
-            return Ok(Stmt::VarDecl { ty, name, init });
+            if decls.len() == 1
+                && let Some(decl) = decls.pop()
+            {
+                return Ok(decl);
+            }
+            // The group is one more level above its declarations.
+            self.node(tallest_decl)?;
+            return Ok(Stmt::Decls(decls));
         }
 
         // Expression statement
@@ -2672,5 +2931,105 @@ mod tests {
             format!("{expr:?}"),
             "Unary { op: Neg, expr: Unary { op: Not, expr: Var(\"x\") } }"
         );
+    }
+    #[test]
+    fn test_integer_literal_radixes_follow_glsl() {
+        fn int(src: &str) -> Token {
+            let mut lexer = Lexer::new(src);
+            let token = lexer.next_token();
+            assert_eq!(lexer.next_token(), Token::Eof, "{src}");
+            token
+        }
+        assert_eq!(int("0"), Token::IntLit(0));
+        assert_eq!(int("10"), Token::IntLit(10));
+        // A leading zero is octal.
+        assert_eq!(int("010"), Token::IntLit(8));
+        assert_eq!(int("0777"), Token::IntLit(511));
+        assert_eq!(int("00"), Token::IntLit(0));
+        assert!(matches!(int("08"), Token::Unknown(_)));
+        assert!(matches!(int("019"), Token::Unknown(_)));
+        // Hexadecimal, either case, with all 32 bits.
+        assert_eq!(int("0x1F"), Token::IntLit(31));
+        assert_eq!(int("0Xff"), Token::IntLit(255));
+        assert_eq!(int("0xFFFFFFFF"), Token::IntLit(-1));
+        assert_eq!(int("037777777777"), Token::IntLit(-1));
+        assert!(matches!(int("0x"), Token::Unknown(_)));
+        assert!(matches!(int("0xZZ"), Token::Unknown(_)));
+        assert!(matches!(int("0x100000000"), Token::Unknown(_)));
+        // Floats are decimal whatever they start with.
+        assert_eq!(int("010.5"), Token::FloatLit(10.5));
+        assert_eq!(int("08.0"), Token::FloatLit(8.0));
+        assert_eq!(int("0e1"), Token::FloatLit(0.0));
+        // Decimal literals must fit an int ...
+        assert_eq!(int("2147483647"), Token::IntLit(i32::MAX));
+        assert!(matches!(int("2147483648"), Token::Unknown(_)));
+        assert!(matches!(int("4294967295"), Token::Unknown(_)));
+        assert!(matches!(int("99999999999999999999"), Token::Unknown(_)));
+    }
+
+    #[test]
+    fn test_most_negative_int_literal() {
+        // ... except directly after a minus sign.
+        let mut lexer = Lexer::new("-2147483648 - 2147483648 2147483648 -2147483649");
+        assert_eq!(lexer.next_token(), Token::Minus);
+        assert_eq!(lexer.next_token(), Token::IntLit(i32::MIN));
+        assert_eq!(lexer.next_token(), Token::Minus);
+        assert_eq!(lexer.next_token(), Token::IntLit(i32::MIN));
+        assert!(matches!(lexer.next_token(), Token::Unknown(_)));
+        assert_eq!(lexer.next_token(), Token::Minus);
+        assert!(matches!(lexer.next_token(), Token::Unknown(_)));
+
+        let source = "half4 main(float2 c) { int i = -2147483648; int j = 5 -2147483648; return half4(0.0); }";
+        let program = Parser::new(source).parse_program().unwrap();
+        let Stmt::Block(body) = &program.functions[0].body else {
+            panic!("body is a block");
+        };
+        // `-2147483648`: negating the pattern wraps to the value itself.
+        assert!(matches!(
+            &body[0],
+            Stmt::VarDecl { init: Some(Expr::Unary { op: UnaryOp::Neg, expr }), .. }
+                if matches!(**expr, Expr::IntLit(i32::MIN))
+        ));
+        assert!(matches!(
+            &body[1],
+            Stmt::VarDecl { init: Some(Expr::Binary { op: BinaryOp::Sub, right, .. }), .. }
+                if matches!(**right, Expr::IntLit(i32::MIN))
+        ));
+        assert!(
+            Parser::new("half4 main(float2 c) { int i = 2147483648; return half4(0.0); }")
+                .parse_program()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_parse_global_constants_and_declaration_groups() {
+        let source = "const float PI = 3.14159, TAU = 2.0 * PI;\nconst int N = 4;\n\
+                      half4 main(float2 c) { float a = 1.0, b, d = a; int single = 1; return half4(a); }";
+        let program = Parser::new(source).parse_program().unwrap();
+        let names: Vec<&str> = program.globals.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["PI", "TAU", "N"]);
+        assert_eq!(program.globals[1].ty, SkslType::Float);
+        assert_eq!(program.globals[2].ty, SkslType::Int);
+        let Stmt::Block(body) = &program.functions[0].body else {
+            panic!("body is a block");
+        };
+        let Stmt::Decls(decls) = &body[0] else {
+            panic!("a declaration group, got {:?}", body[0]);
+        };
+        assert_eq!(decls.len(), 3);
+        assert!(matches!(&decls[1], Stmt::VarDecl { name, init: None, .. } if name == "b"));
+        // A single declarator stays a plain declaration.
+        assert!(matches!(&body[1], Stmt::VarDecl { name, .. } if name == "single"));
+
+        for bad in [
+            "const float A;",
+            "const float A = 1.0, A = 2.0;",
+            "const float = 1.0;",
+            "const float A = 1.0",
+            "half4 main(float2 c) { float a = 1.0, ; return half4(a); }",
+        ] {
+            assert!(Parser::new(bad).parse_program().is_err(), "{bad}");
+        }
     }
 }

@@ -17,11 +17,12 @@
 //! - No matrix inverse beyond what's exposed as a builtin
 //! - Integer arithmetic collapses into float for most operations (`SkSL` is a
 //!   high-level shader language; most meaningful uses involve floats)
-//! - Loops are capped at `10_000` iterations to prevent runaway evaluation
 //!
 //! Resource limits (the program text is untrusted input):
 //! - One invocation may evaluate at most [`STEP_BUDGET`] statements and
-//!   expressions in total, across all loops and calls
+//!   expressions in total, across all loops and calls. Loops have no
+//!   iteration cap of their own: a loop either runs to completion or
+//!   exhausts this budget
 //! - Calls nest at most [`MAX_CALL_DEPTH`] deep and evaluation recursion at
 //!   most [`MAX_EVAL_DEPTH`] deep
 //!
@@ -31,11 +32,14 @@
 //! The limits cover a whole top-level sample, not one program: when a
 //! program evaluates a child (`child.eval(coord)`) that is itself a runtime
 //! shader — directly or inside a composite shader — the child continues on
-//! the parent's remaining step budget and at the parent's evaluation depth
-//! (see [`AmbientBudget`]). A consequence is that a child sampled from deep
-//! inside its parent can run out of evaluation depth, and then samples as
-//! transparent black, even though each program on its own is within the
-//! limits.
+//! the parent's remaining step budget (see [`AmbientGuard`]) and at the
+//! parent's evaluation depth plus [`NESTED_SAMPLE_COST`], which pays for
+//! the stack frames between the two interpreters. Every composite shader
+//! on the way (blend, compose, local matrix) costs one more level (see
+//! [`enter_child_sample`]). A consequence is that a child sampled from deep
+//! inside its parent, or below a tall stack of composite shaders, can run
+//! out of evaluation depth, and then samples as transparent black, even
+//! though each program on its own is within the limits.
 
 use crate::shader::{Shader, sample_with_local_matrix};
 use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslType, Stmt, UnaryOp};
@@ -44,13 +48,10 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Maximum loop iterations. Prevents runaway evaluation if a shader
-/// contains an unbounded loop or a mistake in the update expression.
-const LOOP_LIMIT: usize = 10_000;
-
 /// Total number of statements and expressions a single top-level
-/// invocation may evaluate. `LOOP_LIMIT` alone bounds each loop statement
-/// separately, so nested loops would otherwise multiply.
+/// invocation may evaluate. This is the only bound on loops: every
+/// iteration evaluates at least one statement or expression, so a loop
+/// that does not finish exhausts the budget and halts the invocation.
 pub const STEP_BUDGET: usize = 1_000_000;
 
 /// Maximum depth of nested user-function calls. The validator rejects
@@ -69,53 +70,95 @@ pub const MAX_CALL_DEPTH: usize = 32;
 /// 490 KiB — under half of a 1 MiB stack.
 pub const MAX_EVAL_DEPTH: usize = 192;
 
-/// The part of an interpreter's resource budget that is handed on to
-/// runtime shaders sampled from inside it.
+/// Evaluation depth charged for sampling a child from inside a program, on
+/// top of the depth the program has reached.
 ///
-/// `Shader::sample` has no parameter through which a budget could be passed,
-/// so the evaluating interpreter publishes it in a thread-local for the
-/// duration of the child sample (sampling is synchronous and stays on the
-/// calling thread). A nested [`Interp::run_function`] starts from the
-/// published values instead of a fresh budget and writes the steps it has
-/// left back when it finishes.
-#[derive(Clone, Copy)]
-struct AmbientBudget {
-    /// Steps the nested evaluation may still spend.
-    steps_left: usize,
-    /// Evaluation depth already in use on this thread's stack.
-    eval_depth: usize,
-}
+/// It pays for the frames between the two interpreters (the method call,
+/// `Shader::sample`, the nested interpreter's set-up), which measure about
+/// 3 KiB in unoptimised builds — a little more than one evaluation level —
+/// with a wide margin. With the three levels the smallest sampling program
+/// uses itself and the one [`enter_child_sample`] adds, runtime shaders can
+/// nest about 19 deep.
+pub const NESTED_SAMPLE_COST: usize = 6;
+
+/// Sampling depth up to which an interpreter starts with its full
+/// [`MAX_EVAL_DEPTH`].
+///
+/// The first few composite shaders above a runtime shader (the usual
+/// local-matrix or blend wrapper) are free, so that every program the
+/// validator accepted — it may need the whole depth — still evaluates
+/// below them. They cost well under 1 KiB of stack each.
+const TOP_LEVEL_SLACK: usize = 8;
 
 thread_local! {
-    /// Budget published by the interpreter currently sampling a child on
-    /// this thread, if any.
-    static AMBIENT_BUDGET: Cell<Option<AmbientBudget>> = const { Cell::new(None) };
+    /// Step budget published by the interpreter currently sampling a child
+    /// on this thread, if any. `Shader::sample` has no parameter through
+    /// which a budget could be passed (sampling is synchronous and stays on
+    /// the calling thread), so a nested [`Interp::run_function`] picks it up
+    /// here instead of starting a fresh budget and writes the steps it has
+    /// left back when it finishes.
+    static AMBIENT_STEPS: Cell<Option<usize>> = const { Cell::new(None) };
+
+    /// Depth, in evaluation levels, of the shader sampling in progress on
+    /// this thread's stack: the levels of the interpreters that are in the
+    /// middle of sampling a child, [`NESTED_SAMPLE_COST`] per such child
+    /// and one level per [`enter_child_sample`].
+    static SAMPLE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Publishes an [`AmbientBudget`] and restores the previous one when
-/// dropped (also on unwind, so a panicking child cannot leave a stale
-/// budget behind for unrelated samples on the same thread).
+/// Restores [`SAMPLE_DEPTH`] when dropped (also on unwind).
+pub struct SampleDepthGuard {
+    previous: usize,
+}
+
+impl Drop for SampleDepthGuard {
+    fn drop(&mut self) {
+        SAMPLE_DEPTH.set(self.previous);
+    }
+}
+
+/// Charge one level of sampling depth for a shader that samples another
+/// one (see `sample_with_local_matrix`), until the returned guard is
+/// dropped. `None` once [`MAX_EVAL_DEPTH`] is reached: the caller must then
+/// not sample (and yields transparent black), which is what keeps
+/// arbitrarily nested shaders off the end of the stack.
+pub fn enter_child_sample() -> Option<SampleDepthGuard> {
+    let previous = SAMPLE_DEPTH.get();
+    if previous >= MAX_EVAL_DEPTH {
+        return None;
+    }
+    SAMPLE_DEPTH.set(previous + 1);
+    Some(SampleDepthGuard { previous })
+}
+
+/// Publishes an interpreter's remaining steps and its depth for the
+/// duration of a child sample and restores the previous values when dropped
+/// (also on unwind, so a panicking child cannot leave a stale budget behind
+/// for unrelated samples on the same thread).
 struct AmbientGuard {
-    previous: Option<AmbientBudget>,
+    previous_steps: Option<usize>,
+    previous_depth: usize,
 }
 
 impl AmbientGuard {
-    fn publish(budget: AmbientBudget) -> Self {
+    fn publish(steps_left: usize, depth: usize) -> Self {
         Self {
-            previous: AMBIENT_BUDGET.replace(Some(budget)),
+            previous_steps: AMBIENT_STEPS.replace(Some(steps_left)),
+            previous_depth: SAMPLE_DEPTH.replace(depth),
         }
     }
 
     /// Steps left after the child sample, as written back by any nested
     /// interpreter.
     fn steps_left() -> Option<usize> {
-        AMBIENT_BUDGET.get().map(|b| b.steps_left)
+        AMBIENT_STEPS.get()
     }
 }
 
 impl Drop for AmbientGuard {
     fn drop(&mut self) {
-        AMBIENT_BUDGET.set(self.previous);
+        AMBIENT_STEPS.set(self.previous_steps);
+        SAMPLE_DEPTH.set(self.previous_depth);
     }
 }
 
@@ -358,6 +401,26 @@ enum ControlFlow {
     Discard,
 }
 
+/// Read-only parts of an evaluation that outlive a single sample: what a
+/// runtime effect and a shader made from it prepare once and every sample
+/// then borrows, instead of rebuilding name tables and decoding uniforms per
+/// sample.
+#[derive(Clone, Copy)]
+pub struct SharedEnv<'a> {
+    /// Index into `decls` of every user function, by name.
+    pub functions: &'a HashMap<String, usize>,
+    /// The program's function declarations.
+    pub decls: &'a [FnDecl],
+    /// Decoded uniform values, by name.
+    pub uniforms: &'a HashMap<String, Value>,
+    /// Values of the top-level constants, by name.
+    pub globals: &'a HashMap<String, Value>,
+    /// Child shaders in declaration order.
+    pub children: &'a [Arc<dyn Shader>],
+    /// Maps child name to its index in `children`.
+    pub children_by_name: &'a HashMap<String, usize>,
+}
+
 /// Interpreter environment: variable scopes, uniforms, functions, children.
 pub struct Interp<'a> {
     /// User-defined functions available for invocation by name.
@@ -368,6 +431,8 @@ pub struct Interp<'a> {
     pub children: Vec<Arc<dyn Shader>>,
     /// Maps child name to its index in `children`.
     pub children_by_name: HashMap<String, usize>,
+    /// Prepared environment consulted after the tables above.
+    pub shared: Option<SharedEnv<'a>>,
     /// Scope stack of the function being evaluated, innermost last.
     scopes: Vec<HashMap<String, Value>>,
     /// Remaining evaluation steps for the current top-level invocation.
@@ -381,13 +446,14 @@ pub struct Interp<'a> {
     halted: bool,
 }
 
-impl Interp<'_> {
+impl<'a> Interp<'a> {
     pub fn new() -> Self {
         Self {
             functions: HashMap::new(),
             uniforms: HashMap::new(),
             children: Vec::new(),
             children_by_name: HashMap::new(),
+            shared: None,
             scopes: vec![HashMap::new()],
             steps_left: STEP_BUDGET,
             call_depth: 0,
@@ -411,14 +477,45 @@ impl Interp<'_> {
         true
     }
 
-    /// Find a variable or uniform without copying it.
+    /// An interpreter over a prepared environment.
+    pub fn with_shared(shared: SharedEnv<'a>) -> Self {
+        let mut interp = Self::new();
+        interp.shared = Some(shared);
+        interp
+    }
+
+    /// Find a variable, uniform or top-level constant without copying it.
     fn lookup_ref(&self, name: &str) -> Option<&Value> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
                 return Some(v);
             }
         }
-        self.uniforms.get(name)
+        self.uniforms.get(name).or_else(|| {
+            let shared = self.shared.as_ref()?;
+            shared
+                .uniforms
+                .get(name)
+                .or_else(|| shared.globals.get(name))
+        })
+    }
+
+    /// Find a user function by name.
+    fn function(&self, name: &str) -> Option<&'a FnDecl> {
+        self.functions.get(name).copied().or_else(|| {
+            let shared = self.shared?;
+            shared.decls.get(*shared.functions.get(name)?)
+        })
+    }
+
+    /// Evaluate a constant expression (the initializer of a top-level
+    /// constant) on a fresh budget. `None` if evaluation was halted.
+    pub fn eval_constant(&mut self, expr: &Expr) -> Option<Value> {
+        self.steps_left = STEP_BUDGET;
+        self.eval_depth = 0;
+        self.halted = false;
+        let value = self.compute_expr(expr);
+        if self.halted { None } else { Some(value) }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -455,32 +552,27 @@ impl Interp<'_> {
     ///
     /// A top-level call starts a fresh step budget — unless it runs inside
     /// another interpreter's child sample, in which case it continues on
-    /// that interpreter's budget (see [`AmbientBudget`]). If the invocation
-    /// is halted (`discard`, or a resource limit), the top-level result is
-    /// transparent black.
+    /// that interpreter's budget (see [`AmbientGuard`]) — and at the
+    /// sampling depth already in use on this thread's stack. If the
+    /// invocation is halted (`discard`, or a resource limit), the top-level
+    /// result is transparent black.
     pub fn run_function(&mut self, name: &str, args: Vec<Value>) -> Value {
-        let Some(func) = self.functions.get(name).copied() else {
+        let Some(func) = self.function(name) else {
             return Value::Void;
         };
         let top_level = self.call_depth == 0;
-        let ambient = if top_level {
-            AMBIENT_BUDGET.get()
-        } else {
-            None
-        };
+        let ambient_steps = if top_level { AMBIENT_STEPS.get() } else { None };
         if top_level {
-            self.steps_left = ambient.map_or(STEP_BUDGET, |b| b.steps_left);
-            self.eval_depth = ambient.map_or(0, |b| b.eval_depth);
+            let depth = SAMPLE_DEPTH.get();
+            self.steps_left = ambient_steps.unwrap_or(STEP_BUDGET);
+            self.eval_depth = if depth <= TOP_LEVEL_SLACK { 0 } else { depth };
             self.halted = false;
         }
         let (value, _) = self.call_function(func, args);
         if top_level {
-            if let Some(budget) = ambient {
+            if ambient_steps.is_some() {
                 // Report what is left to the interpreter that sampled us.
-                AMBIENT_BUDGET.set(Some(AmbientBudget {
-                    steps_left: self.steps_left,
-                    eval_depth: budget.eval_depth,
-                }));
+                AMBIENT_STEPS.set(Some(self.steps_left));
             }
             if self.halted {
                 return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
@@ -582,6 +674,13 @@ impl Interp<'_> {
                 self.compute_expr(e);
                 ControlFlow::Normal
             }
+            Stmt::Decls(decls) => {
+                // Declared into the current scope, one after the other.
+                for decl in decls {
+                    self.run_stmt(decl);
+                }
+                ControlFlow::Normal
+            }
             Stmt::VarDecl { ty, name, init } => {
                 // No initializer: the variable holds a zero of its type.
                 let v = init
@@ -630,7 +729,7 @@ impl Interp<'_> {
                     }
                 }
                 let mut result = ControlFlow::Normal;
-                for _ in 0..LOOP_LIMIT {
+                loop {
                     let cond_true = cond.as_ref().is_none_or(|c| self.compute_expr(c).as_bool());
                     if !cond_true {
                         break;
@@ -652,7 +751,10 @@ impl Interp<'_> {
             }
             Stmt::While { cond, body } => {
                 let mut result = ControlFlow::Normal;
-                for _ in 0..LOOP_LIMIT {
+                // No iteration cap: every pass charges the step budget
+                // (the condition at least), and a halted invocation
+                // evaluates every condition to false.
+                loop {
                     if !self.compute_expr(cond).as_bool() {
                         break;
                     }
@@ -669,7 +771,7 @@ impl Interp<'_> {
             }
             Stmt::DoWhile { body, cond } => {
                 let mut result = ControlFlow::Normal;
-                for _ in 0..LOOP_LIMIT {
+                loop {
                     match self.run_scoped(body) {
                         ControlFlow::Normal | ControlFlow::Continue => {}
                         ControlFlow::Break => break,
@@ -789,7 +891,7 @@ impl Interp<'_> {
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Value {
         // User functions first: they shadow built-ins, exactly as the
         // validator resolves them.
-        let Some(func) = self.functions.get(name).copied() else {
+        let Some(func) = self.function(name) else {
             let arg_vals: Vec<Value> = args.iter().map(|a| self.compute_expr(a)).collect();
             return call_builtin(name, &arg_vals).unwrap_or(Value::Void);
         };
@@ -832,23 +934,34 @@ impl Interp<'_> {
         let Expr::Var(name) = receiver else {
             return Value::Void;
         };
-        let Some(&idx) = self.children_by_name.get(name.as_str()) else {
+        let shared = self.shared;
+        let Some(idx) = self
+            .children_by_name
+            .get(name.as_str())
+            .or_else(|| shared.and_then(|s| s.children_by_name.get(name.as_str())))
+            .copied()
+        else {
             return Value::Void;
         };
         let coord = args
             .first()
             .map_or(Value::Vec2([0.0, 0.0]), |a| self.compute_expr(a));
         let xy = coord.as_vec2();
-        let Some(child) = self.children.get(idx) else {
+        let Some(child) = self
+            .children
+            .get(idx)
+            .or_else(|| shared.and_then(|s| s.children.get(idx)))
+        else {
             // Unbound child: transparent black.
             return Value::Vec4([0.0, 0.0, 0.0, 0.0]);
         };
         // A child that is (or contains) a runtime shader continues on this
-        // invocation's budget instead of starting a fresh one.
-        let guard = AmbientGuard::publish(AmbientBudget {
-            steps_left: self.steps_left,
-            eval_depth: self.eval_depth,
-        });
+        // invocation's budget instead of starting a fresh one, and deeper
+        // on the stack than this program has got.
+        let guard = AmbientGuard::publish(
+            self.steps_left,
+            self.eval_depth.saturating_add(NESTED_SAMPLE_COST),
+        );
         // The child is sampled in the space outside its local matrix, like
         // the children of the built-in composite shaders.
         let c = sample_with_local_matrix(child.as_ref(), xy[0], xy[1]);

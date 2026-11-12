@@ -34,16 +34,54 @@ pub(crate) const SHADER_KIND_EMPTY: u8 = 11;
 // Helper Functions for Serialization
 // =============================================================================
 
+thread_local! {
+    /// Nesting level of the shader being serialized on this thread.
+    static SHADER_SERIALIZE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `serialize` for a nested shader or filter, one level below the one
+/// being serialized, or return `None` without running it if that level is
+/// deeper than [`MAX_DESERIALIZE_DEPTH`].
+///
+/// The reader refuses anything nested deeper than that, so writing it would
+/// only produce bytes that can never be read back; refusing here keeps
+/// `serialize` and `deserialize` in agreement (and bounds the recursion of
+/// `serialize` over a very deep, host-built tree). `depth` is the
+/// thread-local counter of the kind of object being nested.
+pub(crate) fn serialize_nested(
+    depth: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+    serialize: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    /// Restores the level on the way out, also on unwind.
+    struct Restore(
+        &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        usize,
+    );
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    let level = depth.get();
+    if level >= MAX_DESERIALIZE_DEPTH {
+        return None;
+    }
+    depth.set(level + 1);
+    let _restore = Restore(depth, level);
+    serialize()
+}
+
 /// Serialize a child shader (recursively).
 ///
 /// Format: [1 byte present] [4 bytes length] [data]
 ///
 /// Returns `None` if the child cannot be serialized (or is too large for the
-/// 32-bit length prefix). A composite shader with such a child is itself not
+/// 32-bit length prefix, or nested deeper than [`MAX_DESERIALIZE_DEPTH`]). A composite shader with such a child is itself not
 /// serializable: writing an "absent" marker instead would produce bytes that
 /// [`deserialize_shader`] can never read back.
 fn serialize_child_shader(buf: &mut Vec<u8>, shader: &ShaderRef) -> Option<()> {
-    let child_data = shader.serialize()?;
+    let child_data = serialize_nested(&SHADER_SERIALIZE_DEPTH, || shader.serialize())?;
     let len = u32::try_from(child_data.len()).ok()?;
     buf.push(1);
     buf.extend_from_slice(&len.to_le_bytes());
@@ -117,7 +155,7 @@ fn apply_tile_mode(t: Scalar, mode: TileMode) -> Scalar {
     }
 }
 
-/// Interpolate a gradient color at position t.
+/// Color stops of a gradient, prepared once for sampling.
 ///
 /// Positions are handled like `SkGradientBaseShader`: each explicit stop is
 /// pinned monotonic into `[prev, 1]` (`SkTPin`), a first stop greater than 0
@@ -125,68 +163,91 @@ fn apply_tile_mode(t: Scalar, mode: TileMode) -> Scalar {
 /// (`fFirstStopIsImplicit`), and a last stop below 1 implies an extra stop at
 /// t=1 carrying the last color (`fLastStopIsImplicit`).
 ///
-/// Interpolation happens in the color space of `colors` as given — callers
-/// choose premultiplied or straight stops.
-#[inline]
-fn interpolate_gradient_color(
-    colors: &[Color4f],
-    positions: Option<&[Scalar]>,
-    t: Scalar,
-) -> Color4f {
-    if colors.is_empty() {
-        return Color4f::transparent();
-    }
-    if colors.len() == 1 {
-        return colors[0];
+/// Pinning the positions and premultiplying the colors used to be redone for
+/// every sample, which made the cost of one sample proportional to the
+/// number of stops (a number serialized data can choose). Prepared stops are
+/// looked up by binary search instead.
+#[derive(Debug, Clone)]
+struct GradientStops {
+    /// The stop colors, premultiplied (for `INTERPOLATE_PREMUL`).
+    premul: Vec<Color4f>,
+    /// Pinned positions, one per color; `None` for uniformly spaced stops
+    /// (no positions given, or a list whose length does not match).
+    pinned: Option<Vec<Scalar>>,
+}
+
+impl GradientStops {
+    fn new(colors: &[Color4f], positions: Option<&[Scalar]>) -> Self {
+        let pinned = positions
+            .filter(|p| p.len() == colors.len())
+            .map(|positions| {
+                // Pin positions monotonic into [0, 1] (SkTPin semantics).
+                let mut prev: Scalar = 0.0;
+                positions
+                    .iter()
+                    .map(|&p| {
+                        let cur = if p.is_nan() { prev } else { p.clamp(prev, 1.0) };
+                        prev = cur;
+                        cur
+                    })
+                    .collect()
+            });
+        Self {
+            premul: colors.iter().map(Color4f::premul).collect(),
+            pinned,
+        }
     }
 
-    // Handle out-of-bounds for decal mode
-    if !(0.0..=1.0).contains(&t) {
-        return Color4f::transparent();
-    }
-
-    if let Some(pos) = positions.filter(|p| p.len() == colors.len()) {
-        // Pin positions monotonic into [0, 1] (SkTPin semantics).
-        let mut pinned: Vec<Scalar> = Vec::with_capacity(pos.len());
-        let mut prev: Scalar = 0.0;
-        for &p in pos {
-            let cur = if p.is_nan() { prev } else { p.clamp(prev, 1.0) };
-            pinned.push(cur);
-            prev = cur;
+    /// Interpolate `colors` (the gradient's own colors or [`Self::premul`])
+    /// at position `t`, in the space the colors are given in.
+    fn interpolate(&self, colors: &[Color4f], t: Scalar) -> Color4f {
+        let Some(&last) = colors.last() else {
+            return Color4f::transparent();
+        };
+        if colors.len() == 1 {
+            return last;
         }
 
-        // Implicit stop at t=0: everything below the first explicit stop
-        // takes the first color.
-        if t <= pinned[0] {
-            return colors[0];
+        // Handle out-of-bounds for decal mode
+        if !(0.0..=1.0).contains(&t) {
+            return Color4f::transparent();
         }
-        // Find the segment containing t.
-        for i in 0..pinned.len() - 1 {
-            if t <= pinned[i + 1] {
-                let segment_t = if pinned[i + 1] > pinned[i] {
-                    (t - pinned[i]) / (pinned[i + 1] - pinned[i])
-                } else {
-                    0.0
-                };
-                return colors[i].lerp(&colors[i + 1], segment_t);
+
+        if let Some(pinned) = self.pinned.as_deref().filter(|p| p.len() == colors.len()) {
+            // Implicit stop at t=0: everything below the first explicit stop
+            // takes the first color.
+            if t <= pinned[0] {
+                return colors[0];
             }
+            // The segment containing t is the first one whose end is not
+            // below t. The positions are sorted, so count the stops after
+            // the first that lie below t.
+            let i = pinned[1..].partition_point(|&p| p < t);
+            if i + 1 >= pinned.len() {
+                // Implicit stop at t=1: everything past the last explicit
+                // stop takes the last color.
+                return last;
+            }
+            let segment_t = if pinned[i + 1] > pinned[i] {
+                (t - pinned[i]) / (pinned[i + 1] - pinned[i])
+            } else {
+                0.0
+            };
+            return colors[i].lerp(&colors[i + 1], segment_t);
         }
-        // Implicit stop at t=1: everything past the last explicit stop
-        // takes the last color.
-        return colors[colors.len() - 1];
-    }
 
-    // Uniform positions
-    let stops = i32::try_from(colors.len() - 1).unwrap_or(i32::MAX);
-    let scaled = t * scalar_from_i32(stops);
-    let idx_i32 = saturate_to_i32(scaled.floor());
-    let idx = usize::try_from(idx_i32).unwrap_or(0);
-    let frac = scaled - scalar_from_i32(idx_i32);
+        // Uniform positions
+        let stops = i32::try_from(colors.len() - 1).unwrap_or(i32::MAX);
+        let scaled = t * scalar_from_i32(stops);
+        let idx_i32 = saturate_to_i32(scaled.floor());
+        let idx = usize::try_from(idx_i32).unwrap_or(0);
+        let frac = scaled - scalar_from_i32(idx_i32);
 
-    if idx >= colors.len() - 1 {
-        colors[colors.len() - 1]
-    } else {
-        colors[idx].lerp(&colors[idx + 1], frac)
+        if idx >= colors.len() - 1 {
+            last
+        } else {
+            colors[idx].lerp(&colors[idx + 1], frac)
+        }
     }
 }
 
@@ -197,26 +258,23 @@ fn interpolate_gradient_color(
 /// interpolation (Skia's `kInterpolateColorsInPremul`); otherwise stops are
 /// interpolated in straight (unpremultiplied) space — Skia's default — and
 /// the result is premultiplied on output.
+///
+/// `prepared` caches the [`GradientStops`] of `colors` and `positions`,
+/// which a gradient never changes after construction.
 #[inline]
 fn interpolate_gradient_color_with_flags(
+    prepared: &std::sync::OnceLock<GradientStops>,
     colors: &[Color4f],
     positions: Option<&[Scalar]>,
     t: Scalar,
     flags: GradientFlags,
 ) -> Color4f {
+    let stops = prepared.get_or_init(|| GradientStops::new(colors, positions));
     if flags.contains(GradientFlags::INTERPOLATE_PREMUL) {
-        if colors.is_empty() {
-            return Color4f::transparent();
-        }
-        if colors.len() == 1 {
-            return colors[0].premul();
-        }
-
-        let premul: Vec<Color4f> = colors.iter().map(skia_rs_core::Color4f::premul).collect();
         // Already premultiplied — return as-is.
-        interpolate_gradient_color(&premul, positions, t)
+        stops.interpolate(&stops.premul, t)
     } else {
-        interpolate_gradient_color(colors, positions, t).premul()
+        stops.interpolate(colors, t).premul()
     }
 }
 
@@ -397,7 +455,10 @@ pub trait Shader: Send + Sync + std::fmt::Debug {
     ///
     /// Returns `None` for shader types that do not support serialization
     /// (e.g., runtime shaders with `SkSL` source). Built-in shaders override
-    /// this to return `Some(bytes)`.
+    /// this to return `Some(bytes)`. A composite shader also returns `None`
+    /// if any shader inside it cannot be serialized, or if it nests shaders
+    /// more than 32 levels deep — deserialization refuses such nesting, so
+    /// the bytes could not be read back.
     fn serialize(&self) -> Option<Vec<u8>> {
         None
     }
@@ -405,11 +466,15 @@ pub trait Shader: Send + Sync + std::fmt::Debug {
     /// Concrete-type downcast hook.
     ///
     /// Returns `Some(self as &dyn Any)` for shaders that support exact
-    /// parameter extraction (the built-in gradients), enabling consumers such
-    /// as the GPU paint bridge to read real geometry — endpoints, radius,
-    /// angles, color stops — rather than probing via [`Shader::sample`].
-    /// Defaults to `None`; a `None` result means the caller must fall back to
-    /// sampling. Kept as an explicit accessor (rather than an `Any`
+    /// parameter extraction, enabling consumers such as the GPU paint bridge
+    /// to read real parameters — endpoints, radius, angles, color stops,
+    /// tile modes, flags, pixels, children — through the concrete type's
+    /// accessors rather than probing via [`Shader::sample`] or decoding
+    /// [`Shader::serialize`]. Every shader type of this crate answers
+    /// `Some`, including the composite ones and
+    /// [`RuntimeShader`](crate::RuntimeShader). The default is `None` (for
+    /// shader types defined elsewhere); a `None` result means the caller
+    /// must fall back to sampling. Kept as an explicit accessor (rather than an `Any`
     /// supertrait) to stay within the crate's MSRV, which predates trait
     /// upcasting.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -427,8 +492,18 @@ pub trait Shader: Send + Sync + std::fmt::Debug {
 ///
 /// A non-invertible local matrix draws nothing (transparent), matching Skia.
 /// The returned color is premultiplied.
+///
+/// Every call that is in progress on the current thread counts as one level
+/// of sampling depth, shared with the evaluation depth of runtime (`SkSL`)
+/// shaders. Shaders nested more than 192 levels deep in total — composite
+/// shaders inside composite shaders, runtime shaders sampling runtime
+/// shaders — sample as transparent beyond that point instead of overflowing
+/// the stack.
 #[must_use]
 pub fn sample_with_local_matrix(shader: &dyn Shader, x: Scalar, y: Scalar) -> Color4f {
+    let Some(_depth) = crate::sksl_interp::enter_child_sample() else {
+        return Color4f::transparent();
+    };
     shader.local_matrix().map_or_else(
         || shader.sample(x, y),
         |matrix| {
@@ -504,6 +579,10 @@ impl Shader for ColorShader {
         ShaderKind::Color
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn sample(&self, _x: Scalar, _y: Scalar) -> Color4f {
         // sample() returns premultiplied color; the stored color is straight.
         self.color.premul()
@@ -532,6 +611,8 @@ pub struct LinearGradient {
     tile_mode: TileMode,
     flags: GradientFlags,
     local_matrix: Option<Matrix>,
+    /// Stops prepared for sampling on first use.
+    stops: std::sync::OnceLock<GradientStops>,
 }
 
 impl LinearGradient {
@@ -552,6 +633,7 @@ impl LinearGradient {
             tile_mode,
             flags: GradientFlags::empty(),
             local_matrix: None,
+            stops: std::sync::OnceLock::new(),
         }
     }
 
@@ -603,6 +685,14 @@ impl LinearGradient {
     pub const fn tile_mode(&self) -> TileMode {
         self.tile_mode
     }
+
+    /// Get the gradient flags (e.g. whether colors are interpolated in
+    /// premultiplied space, [`GradientFlags::INTERPOLATE_PREMUL`]).
+    #[inline]
+    #[must_use]
+    pub const fn flags(&self) -> GradientFlags {
+        self.flags
+    }
 }
 
 impl Shader for LinearGradient {
@@ -649,6 +739,7 @@ impl Shader for LinearGradient {
 
         // Interpolate color
         interpolate_gradient_color_with_flags(
+            &self.stops,
             &self.colors,
             self.positions.as_deref(),
             t,
@@ -694,6 +785,8 @@ pub struct RadialGradient {
     tile_mode: TileMode,
     flags: GradientFlags,
     local_matrix: Option<Matrix>,
+    /// Stops prepared for sampling on first use.
+    stops: std::sync::OnceLock<GradientStops>,
 }
 
 impl RadialGradient {
@@ -714,6 +807,7 @@ impl RadialGradient {
             tile_mode,
             flags: GradientFlags::empty(),
             local_matrix: None,
+            stops: std::sync::OnceLock::new(),
         }
     }
 
@@ -765,6 +859,14 @@ impl RadialGradient {
     pub const fn tile_mode(&self) -> TileMode {
         self.tile_mode
     }
+
+    /// Get the gradient flags (e.g. whether colors are interpolated in
+    /// premultiplied space, [`GradientFlags::INTERPOLATE_PREMUL`]).
+    #[inline]
+    #[must_use]
+    pub const fn flags(&self) -> GradientFlags {
+        self.flags
+    }
 }
 
 impl Shader for RadialGradient {
@@ -806,6 +908,7 @@ impl Shader for RadialGradient {
 
         // Interpolate color
         interpolate_gradient_color_with_flags(
+            &self.stops,
             &self.colors,
             self.positions.as_deref(),
             t,
@@ -851,6 +954,8 @@ pub struct SweepGradient {
     tile_mode: TileMode,
     flags: GradientFlags,
     local_matrix: Option<Matrix>,
+    /// Stops prepared for sampling on first use.
+    stops: std::sync::OnceLock<GradientStops>,
 }
 
 impl SweepGradient {
@@ -875,6 +980,7 @@ impl SweepGradient {
             tile_mode,
             flags: GradientFlags::empty(),
             local_matrix: None,
+            stops: std::sync::OnceLock::new(),
         }
     }
 
@@ -936,6 +1042,21 @@ impl SweepGradient {
     pub fn positions(&self) -> Option<&[Scalar]> {
         self.positions.as_deref()
     }
+
+    /// Get the tile mode.
+    #[inline]
+    #[must_use]
+    pub const fn tile_mode(&self) -> TileMode {
+        self.tile_mode
+    }
+
+    /// Get the gradient flags (e.g. whether colors are interpolated in
+    /// premultiplied space, [`GradientFlags::INTERPOLATE_PREMUL`]).
+    #[inline]
+    #[must_use]
+    pub const fn flags(&self) -> GradientFlags {
+        self.flags
+    }
 }
 
 impl Shader for SweepGradient {
@@ -980,6 +1101,7 @@ impl Shader for SweepGradient {
 
         // Interpolate color
         interpolate_gradient_color_with_flags(
+            &self.stops,
             &self.colors,
             self.positions.as_deref(),
             t,
@@ -1028,6 +1150,8 @@ pub struct TwoPointConicalGradient {
     tile_mode: TileMode,
     flags: GradientFlags,
     local_matrix: Option<Matrix>,
+    /// Stops prepared for sampling on first use.
+    stops: std::sync::OnceLock<GradientStops>,
 }
 
 impl TwoPointConicalGradient {
@@ -1052,6 +1176,7 @@ impl TwoPointConicalGradient {
             tile_mode,
             flags: GradientFlags::empty(),
             local_matrix: None,
+            stops: std::sync::OnceLock::new(),
         }
     }
 
@@ -1117,6 +1242,14 @@ impl TwoPointConicalGradient {
     pub const fn tile_mode(&self) -> TileMode {
         self.tile_mode
     }
+
+    /// Get the gradient flags (e.g. whether colors are interpolated in
+    /// premultiplied space, [`GradientFlags::INTERPOLATE_PREMUL`]).
+    #[inline]
+    #[must_use]
+    pub const fn flags(&self) -> GradientFlags {
+        self.flags
+    }
 }
 
 impl Shader for TwoPointConicalGradient {
@@ -1132,6 +1265,10 @@ impl Shader for TwoPointConicalGradient {
 
     fn shader_kind(&self) -> ShaderKind {
         ShaderKind::TwoPointConicalGradient
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     #[allow(
@@ -1216,6 +1353,7 @@ impl Shader for TwoPointConicalGradient {
         // e.g. INTERPOLATE_PREMUL, like the other gradient kinds).
         let t_tiled = apply_tile_mode(t, self.tile_mode);
         interpolate_gradient_color_with_flags(
+            &self.stops,
             &self.colors,
             self.positions.as_deref(),
             t_tiled,
@@ -1420,6 +1558,31 @@ impl ImageShader {
     pub const fn sampling(&self) -> SamplingOptions {
         self.sampling
     }
+
+    /// Get the layout of the pixel data (dimensions, color type, alpha
+    /// type), or `None` for a shader created without pixels.
+    #[inline]
+    #[must_use]
+    pub const fn image_info(&self) -> Option<&skia_rs_core::pixel::ImageInfo> {
+        self.image_info.as_ref()
+    }
+
+    /// Borrow the pixel data (row-major, rows `image_info().min_row_bytes()`
+    /// apart), or `None` for a shader created without pixels. Nothing is
+    /// copied.
+    #[inline]
+    #[must_use]
+    pub fn pixels(&self) -> Option<&[u8]> {
+        self.pixels.as_deref().map(Vec::as_slice)
+    }
+
+    /// Get the shared pixel buffer itself, for consumers that want to keep
+    /// it alive without copying (e.g. a texture upload queue).
+    #[inline]
+    #[must_use]
+    pub const fn shared_pixels(&self) -> Option<&Arc<Vec<u8>>> {
+        self.pixels.as_ref()
+    }
 }
 
 impl Shader for ImageShader {
@@ -1511,6 +1674,10 @@ impl Shader for ImageShader {
 
     fn shader_kind(&self) -> ShaderKind {
         ShaderKind::Image
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -1619,6 +1786,10 @@ impl Shader for BlendShader {
 
     fn shader_kind(&self) -> ShaderKind {
         ShaderKind::Blend
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
@@ -1745,7 +1916,7 @@ impl PerlinNoiseGenerator {
         let mut max_val = 0.0_f32;
         for _ in 0..octaves {
             let (sx, sy) = (x * freq, y * freq);
-            if !sx.is_finite() || !sy.is_finite() {
+            if !sx.is_finite() || !sy.is_finite() || octave_is_negligible(amp, max_val) {
                 break;
             }
             total = self.noise_2d(sx, sy).mul_add(amp, total);
@@ -1764,7 +1935,7 @@ impl PerlinNoiseGenerator {
         let mut max_val = 0.0_f32;
         for _ in 0..octaves {
             let (sx, sy) = (x * freq, y * freq);
-            if !sx.is_finite() || !sy.is_finite() {
+            if !sx.is_finite() || !sy.is_finite() || octave_is_negligible(amp, max_val) {
                 break;
             }
             total = self.noise_2d(sx, sy).abs().mul_add(amp, total);
@@ -1780,6 +1951,19 @@ impl PerlinNoiseGenerator {
     }
 }
 
+/// Whether an octave of amplitude `amp` can no longer change a sum whose
+/// weights so far add up to `max_val`.
+///
+/// Amplitudes halve per octave, so after about 25 octaves a further one is
+/// below the resolution of an `f32` sum (and the octaves after it together
+/// add less than it does). Stopping there bounds the work per sample
+/// however many octaves were requested — up to 255 are accepted — while
+/// changing the result by less than one part in ten million.
+#[inline]
+fn octave_is_negligible(amp: f32, max_val: f32) -> bool {
+    amp < max_val * (f32::EPSILON / 2.0)
+}
+
 #[inline]
 fn fade(t: f32) -> f32 {
     // Ken Perlin's improved fade: 6t^5 - 15t^4 + 10t^3
@@ -1791,7 +1975,9 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     (b - a).mul_add(t, a)
 }
 
-/// Largest octave count evaluated per sample (Skia's `kMaxOctaves`).
+/// Largest octave count accepted (Skia's `kMaxOctaves`). Fewer are
+/// evaluated per sample once they stop contributing (see
+/// [`octave_is_negligible`]).
 const MAX_PERLIN_OCTAVES: i32 = 255;
 
 /// Perlin noise shader.
@@ -1893,6 +2079,12 @@ impl PerlinNoiseShader {
     pub const fn seed(&self) -> Scalar {
         self.seed
     }
+
+    /// Get the tile size set with [`Self::with_tile_size`], if any.
+    #[inline]
+    pub const fn tile_size(&self) -> Option<(i32, i32)> {
+        self.tile_size
+    }
 }
 
 impl Shader for PerlinNoiseShader {
@@ -1906,6 +2098,10 @@ impl Shader for PerlinNoiseShader {
 
     fn shader_kind(&self) -> ShaderKind {
         ShaderKind::PerlinNoise
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     #[allow(
@@ -2019,6 +2215,10 @@ impl Shader for LocalMatrixShader {
         ShaderKind::LocalMatrix
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
         // Per the `Shader::sample` contract the caller has already removed
         // this shader's matrix (it is reported by `local_matrix()`), so it
@@ -2109,6 +2309,10 @@ impl Shader for ComposeShader {
         ShaderKind::Compose
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
         // Children are sampled through their own local matrices.
         let dst = sample_with_local_matrix(self.inner.as_ref(), x, y);
@@ -2156,6 +2360,10 @@ impl Shader for EmptyShader {
 
     fn shader_kind(&self) -> ShaderKind {
         ShaderKind::Empty
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn serialize(&self) -> Option<Vec<u8>> {
@@ -3560,20 +3768,137 @@ mod tests {
 
     #[test]
     fn test_deserialize_shader_limits_nesting_depth() {
-        fn nested(levels: usize) -> Vec<u8> {
-            let mut shader: ShaderRef = Arc::new(EmptyShader::new());
+        // Hand-built bytes: `serialize` itself refuses such nesting.
+        fn nested_bytes(levels: usize) -> Vec<u8> {
+            let mut bytes = vec![SHADER_KIND_EMPTY];
             for _ in 0..levels {
-                shader = Arc::new(LocalMatrixShader::new(shader, Matrix::identity()));
+                let mut outer = vec![SHADER_KIND_LOCAL_MATRIX];
+                for value in Matrix::identity().values {
+                    outer.extend_from_slice(&value.to_le_bytes());
+                }
+                outer.push(1);
+                outer.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+                outer.extend_from_slice(&bytes);
+                bytes = outer;
             }
-            shader.serialize().unwrap()
+            bytes
         }
         let mut offset = 0;
-        assert!(deserialize_shader(&nested(8), &mut offset).is_some());
+        assert!(deserialize_shader(&nested_bytes(8), &mut offset).is_some());
+        let mut offset = 0;
+        assert!(deserialize_shader(&nested_bytes(MAX_DESERIALIZE_DEPTH), &mut offset).is_some());
         let mut offset = 0;
         assert!(
-            deserialize_shader(&nested(MAX_DESERIALIZE_DEPTH + 8), &mut offset).is_none(),
+            deserialize_shader(&nested_bytes(MAX_DESERIALIZE_DEPTH + 1), &mut offset).is_none(),
             "nesting beyond the depth cap must be rejected"
         );
+    }
+
+    #[test]
+    fn test_serialize_refuses_nesting_the_reader_rejects() {
+        fn nested(levels: usize) -> ShaderRef {
+            let mut shader: ShaderRef = Arc::new(EmptyShader::new());
+            for i in 0..levels {
+                shader = match i % 3 {
+                    0 => Arc::new(LocalMatrixShader::new(shader, Matrix::identity())),
+                    1 => Arc::new(BlendShader::new(
+                        crate::BlendMode::SrcOver,
+                        Arc::new(EmptyShader::new()),
+                        shader,
+                    )),
+                    _ => Arc::new(ComposeShader::new(
+                        shader,
+                        Arc::new(EmptyShader::new()),
+                        crate::BlendMode::SrcOver,
+                    )),
+                };
+            }
+            shader
+        }
+        // The deepest nesting the reader accepts is written and read back.
+        let bytes = nested(MAX_DESERIALIZE_DEPTH).serialize().unwrap();
+        let mut offset = 0;
+        let restored = deserialize_shader(&bytes, &mut offset).unwrap();
+        assert_eq!(restored.serialize().unwrap(), bytes);
+        // One level more could not be read back, so it is not written.
+        assert!(nested(MAX_DESERIALIZE_DEPTH + 1).serialize().is_none());
+        assert!(nested(MAX_DESERIALIZE_DEPTH + 5000).serialize().is_none());
+        // The refusal leaves no state behind on this thread.
+        assert!(nested(MAX_DESERIALIZE_DEPTH).serialize().is_some());
+    }
+
+    #[test]
+    fn test_gradient_with_many_stops_matches_a_linear_scan() {
+        // The prepared stops are searched by bisection; compare with the
+        // definition (first segment whose end is not below t).
+        let n = 257usize;
+        let colors: Vec<Color4f> = (0..n)
+            .map(|i| {
+                let v = scalar_from_i32(i32::try_from(i % 7).unwrap()) / 7.0;
+                Color4f::new(v, 1.0 - v, 0.5, 1.0)
+            })
+            .collect();
+        // Non-monotonic, repeated and out-of-range positions get pinned.
+        let positions: Vec<Scalar> = (0..n)
+            .map(|i| {
+                let base = scalar_from_i32(i32::try_from(i).unwrap()) / 300.0;
+                match i % 5 {
+                    0 => base - 0.01,
+                    1 | 2 => base,
+                    3 => Scalar::NAN,
+                    _ => base + 0.002,
+                }
+            })
+            .collect();
+        let mut pinned = Vec::new();
+        let mut prev = 0.0f32;
+        for &p in &positions {
+            let cur = if p.is_nan() { prev } else { p.clamp(prev, 1.0) };
+            pinned.push(cur);
+            prev = cur;
+        }
+        let reference = |t: Scalar| -> Color4f {
+            if t <= pinned[0] {
+                return colors[0];
+            }
+            for i in 0..n - 1 {
+                if t <= pinned[i + 1] {
+                    let f = if pinned[i + 1] > pinned[i] {
+                        (t - pinned[i]) / (pinned[i + 1] - pinned[i])
+                    } else {
+                        0.0
+                    };
+                    return colors[i].lerp(&colors[i + 1], f);
+                }
+            }
+            colors[n - 1]
+        };
+        let gradient = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(1000.0, 0.0),
+            colors.clone(),
+            Some(positions),
+            TileMode::Clamp,
+        );
+        for step in 0..=4000 {
+            let t = scalar_from_i32(step) / 4000.0;
+            let got = gradient.sample(t * 1000.0, 0.0);
+            let want = reference(t).premul();
+            assert!(
+                (got.r - want.r).abs() < 1e-5
+                    && (got.g - want.g).abs() < 1e-5
+                    && (got.b - want.b).abs() < 1e-5
+                    && (got.a - want.a).abs() < 1e-5,
+                "t = {t}: {got:?} vs {want:?}"
+            );
+        }
+        // Flags set after a first sample still take effect (the cache
+        // does not depend on them): premultiplied interpolation of opaque
+        // stops gives the same colors.
+        let premul = gradient.with_flags(GradientFlags::INTERPOLATE_PREMUL);
+        let got = premul.sample(500.0, 0.0);
+        let want = reference(0.5);
+        assert!((got.r - want.r).abs() < 1e-5 && (got.g - want.g).abs() < 1e-5);
     }
 
     #[test]
@@ -4328,5 +4653,398 @@ mod tests {
             // A translucent child is never reported opaque.
             assert!(!ComposeShader::new(a.clone(), translucent.clone(), mode).is_opaque());
         }
+    }
+
+    #[test]
+    fn test_perlin_octaves_beyond_f32_resolution_are_skipped() {
+        // 255 octaves give the same picture as 32: the extra ones are
+        // below the resolution of the sum and are not evaluated.
+        for turbulence in [false, true] {
+            let make = |octaves: i32| {
+                if turbulence {
+                    PerlinNoiseShader::turbulence(0.013, 0.021, octaves, 5.0)
+                } else {
+                    PerlinNoiseShader::fractal_noise(0.013, 0.021, octaves, 5.0)
+                }
+            };
+            let (few, many, most) = (make(32), make(255), make(i32::MAX));
+            // Fewer octaves than the cut-off are all evaluated.
+            let (three, four) = (make(3), make(4));
+            let mut differs = false;
+            for i in 0..2000 {
+                let (x, y) = (scalar_from_i32(i) * 0.37, scalar_from_i32(i) * 1.13);
+                let a = few.sample(x, y).r;
+                assert!((a - many.sample(x, y).r).abs() < 1e-6);
+                assert!((a - most.sample(x, y).r).abs() < 1e-6);
+                differs |= (three.sample(x, y).r - four.sample(x, y).r).abs() > 1e-4;
+            }
+            assert!(differs, "the fourth octave must still contribute");
+        }
+    }
+    /// Cursor over serialized shader bytes, for comparing with accessors.
+    struct Wire<'a>(&'a [u8]);
+
+    impl Wire<'_> {
+        fn u8(&mut self) -> u8 {
+            let (head, rest) = self.0.split_at(1);
+            self.0 = rest;
+            head[0]
+        }
+        fn u32(&mut self) -> u32 {
+            let (head, rest) = self.0.split_at(4);
+            self.0 = rest;
+            u32::from_le_bytes(head.try_into().unwrap())
+        }
+        fn i32(&mut self) -> i32 {
+            i32::from_ne_bytes(self.u32().to_ne_bytes())
+        }
+        fn f32(&mut self) -> f32 {
+            f32::from_bits(self.u32())
+        }
+        fn point(&mut self) -> Point {
+            Point::new(self.f32(), self.f32())
+        }
+        fn matrix(&mut self) -> [f32; 9] {
+            std::array::from_fn(|_| self.f32())
+        }
+        /// A length-prefixed child shader block.
+        fn child(&mut self) -> Vec<u8> {
+            assert_eq!(self.u8(), 1);
+            let len = usize::try_from(self.u32()).unwrap();
+            let (head, rest) = self.0.split_at(len);
+            self.0 = rest;
+            head.to_vec()
+        }
+        /// The gradient fields every gradient kind ends with, compared with
+        /// what the accessors report.
+        fn expect_gradient_common(
+            &mut self,
+            tile_mode: TileMode,
+            flags: GradientFlags,
+            colors: &[Color4f],
+            positions: Option<&[Scalar]>,
+            local_matrix: Option<&Matrix>,
+        ) {
+            assert_eq!(self.u8(), tile_mode as u8);
+            assert_eq!(self.u32(), flags.bits());
+            assert_eq!(usize::try_from(self.u32()).unwrap(), colors.len());
+            for c in colors {
+                assert_eq!(
+                    [self.f32(), self.f32(), self.f32(), self.f32()],
+                    [c.r, c.g, c.b, c.a]
+                );
+            }
+            match positions {
+                Some(positions) => {
+                    assert_eq!(self.u8(), 1);
+                    for p in positions {
+                        assert_eq!(self.f32().to_bits(), p.to_bits());
+                    }
+                }
+                None => assert_eq!(self.u8(), 0),
+            }
+            match local_matrix {
+                Some(m) => {
+                    assert_eq!(self.u8(), 1);
+                    assert_eq!(self.matrix(), m.values);
+                }
+                None => assert_eq!(self.u8(), 0),
+            }
+            assert!(self.0.is_empty(), "trailing bytes");
+        }
+    }
+
+    /// Downcast through the trait object, the way a consumer holding a
+    /// `ShaderRef` does.
+    fn concrete<T: 'static>(shader: &ShaderRef) -> &T {
+        shader
+            .as_any()
+            .expect("every shader of this crate answers as_any")
+            .downcast_ref::<T>()
+            .expect("as_any returns the shader itself")
+    }
+
+    fn stops() -> (Vec<Color4f>, Option<Vec<Scalar>>) {
+        (
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 1.0, 0.0, 0.5),
+                Color4f::new(0.0, 0.0, 1.0, 0.25),
+            ],
+            Some(vec![0.0, 0.3, 1.0]),
+        )
+    }
+
+    #[test]
+    fn test_color_shader_accessors_agree_with_serialize() {
+        let shader: ShaderRef = Arc::new(ColorShader::new(Color4f::new(0.1, 0.2, 0.3, 0.4)));
+        let s = concrete::<ColorShader>(&shader);
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_COLOR);
+        let c = s.color();
+        assert_eq!([w.f32(), w.f32(), w.f32(), w.f32()], [c.r, c.g, c.b, c.a]);
+        assert_eq!(w.0, [0u8; 0]);
+    }
+
+    #[test]
+    fn test_linear_gradient_accessors_agree_with_serialize() {
+        let (colors, positions) = stops();
+        let shader: ShaderRef = Arc::new(
+            LinearGradient::new(
+                Point::new(1.0, 2.0),
+                Point::new(30.0, 40.0),
+                colors,
+                positions,
+                TileMode::Mirror,
+            )
+            .with_flags(GradientFlags::INTERPOLATE_PREMUL)
+            .with_local_matrix(Matrix::scale(2.0, 3.0)),
+        );
+        let s = concrete::<LinearGradient>(&shader);
+        assert_eq!(s.flags(), GradientFlags::INTERPOLATE_PREMUL);
+        assert_eq!(s.tile_mode(), TileMode::Mirror);
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_LINEAR_GRADIENT);
+        assert_eq!(w.point(), s.start());
+        assert_eq!(w.point(), s.end());
+        w.expect_gradient_common(
+            s.tile_mode(),
+            s.flags(),
+            s.colors(),
+            s.positions(),
+            s.local_matrix(),
+        );
+    }
+
+    #[test]
+    fn test_radial_gradient_accessors_agree_with_serialize() {
+        let (colors, positions) = stops();
+        let shader: ShaderRef = Arc::new(
+            RadialGradient::new(
+                Point::new(5.0, 6.0),
+                7.0,
+                colors,
+                positions,
+                TileMode::Repeat,
+            )
+            .with_flags(GradientFlags::INTERPOLATE_PREMUL),
+        );
+        let s = concrete::<RadialGradient>(&shader);
+        assert!(s.flags().contains(GradientFlags::INTERPOLATE_PREMUL));
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_RADIAL_GRADIENT);
+        assert_eq!(w.point(), s.center());
+        assert_eq!(w.f32(), s.radius());
+        w.expect_gradient_common(
+            s.tile_mode(),
+            s.flags(),
+            s.colors(),
+            s.positions(),
+            s.local_matrix(),
+        );
+    }
+
+    #[test]
+    fn test_sweep_gradient_accessors_agree_with_serialize() {
+        let (colors, positions) = stops();
+        let shader: ShaderRef = Arc::new(
+            SweepGradient::new(
+                Point::new(5.0, 6.0),
+                15.0,
+                270.0,
+                colors,
+                positions,
+                TileMode::Decal,
+            )
+            .with_flags(GradientFlags::INTERPOLATE_PREMUL)
+            .with_local_matrix(Matrix::translate(1.0, 2.0)),
+        );
+        let s = concrete::<SweepGradient>(&shader);
+        assert_eq!(s.tile_mode(), TileMode::Decal);
+        assert_eq!(s.flags(), GradientFlags::INTERPOLATE_PREMUL);
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_SWEEP_GRADIENT);
+        assert_eq!(w.point(), s.center());
+        assert_eq!(w.f32(), s.start_angle());
+        assert_eq!(w.f32(), s.end_angle());
+        w.expect_gradient_common(
+            s.tile_mode(),
+            s.flags(),
+            s.colors(),
+            s.positions(),
+            s.local_matrix(),
+        );
+        // The default flags are reported as empty.
+        let plain = SweepGradient::new_full(Point::new(0.0, 0.0), vec![], None);
+        assert_eq!(plain.flags(), GradientFlags::empty());
+        assert_eq!(plain.tile_mode(), TileMode::Clamp);
+    }
+
+    #[test]
+    fn test_two_point_conical_accessors_agree_with_serialize() {
+        let (colors, positions) = stops();
+        let shader: ShaderRef = Arc::new(
+            TwoPointConicalGradient::new(
+                Point::new(1.0, 2.0),
+                3.0,
+                Point::new(4.0, 5.0),
+                6.0,
+                colors,
+                positions,
+                TileMode::Repeat,
+            )
+            .with_flags(GradientFlags::INTERPOLATE_PREMUL)
+            .with_local_matrix(Matrix::scale(0.5, 0.25)),
+        );
+        let s = concrete::<TwoPointConicalGradient>(&shader);
+        assert_eq!(s.flags(), GradientFlags::INTERPOLATE_PREMUL);
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_TWO_POINT_CONICAL);
+        assert_eq!(w.point(), s.start_center());
+        assert_eq!(w.f32(), s.start_radius());
+        assert_eq!(w.point(), s.end_center());
+        assert_eq!(w.f32(), s.end_radius());
+        w.expect_gradient_common(
+            s.tile_mode(),
+            s.flags(),
+            s.colors(),
+            s.positions(),
+            s.local_matrix(),
+        );
+    }
+
+    #[test]
+    fn test_image_shader_accessors_agree_with_serialize() {
+        use skia_rs_core::color::{AlphaType, ColorType};
+        let pixels = Arc::new((0..24u8).collect::<Vec<u8>>());
+        let info =
+            skia_rs_core::pixel::ImageInfo::new(3, 2, ColorType::Bgra8888, AlphaType::Unpremul)
+                .unwrap();
+        let shader: ShaderRef = Arc::new(
+            ImageShader::with_pixels(
+                Arc::clone(&pixels),
+                info,
+                TileMode::Mirror,
+                TileMode::Decal,
+                SamplingOptions::TRILINEAR,
+            )
+            .with_local_matrix(Matrix::scale(2.0, 2.0)),
+        );
+        let s = concrete::<ImageShader>(&shader);
+        // The view borrows the shader's buffer: same allocation, no copy.
+        assert!(std::ptr::eq(s.pixels().unwrap().as_ptr(), pixels.as_ptr()));
+        assert!(Arc::ptr_eq(s.shared_pixels().unwrap(), &pixels));
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_IMAGE);
+        let b = s.bounds();
+        assert_eq!(
+            [w.f32(), w.f32(), w.f32(), w.f32()],
+            [b.left, b.top, b.right, b.bottom]
+        );
+        assert_eq!(w.u8(), s.tile_mode_x() as u8);
+        assert_eq!(w.u8(), s.tile_mode_y() as u8);
+        assert_eq!(w.u8(), s.sampling().filter as u8);
+        assert_eq!(w.u8(), s.sampling().mipmap as u8);
+        assert_eq!(w.u8(), 1);
+        assert_eq!(w.matrix(), s.local_matrix().unwrap().values);
+        let info = s.image_info().unwrap();
+        assert_eq!(w.u8(), 1);
+        assert_eq!(w.i32(), info.width());
+        assert_eq!(w.i32(), info.height());
+        assert_eq!(w.u8(), color_type_tag(info.color_type));
+        assert_eq!(w.u8(), info.alpha_type as u8);
+        assert_eq!(usize::try_from(w.u32()).unwrap(), s.pixels().unwrap().len());
+        assert_eq!(w.0, s.pixels().unwrap());
+
+        // Without pixels both views are absent, as in the serialized form.
+        let bare: ShaderRef = Arc::new(ImageShader::with_tile_mode(
+            Rect::from_xywh(0.0, 0.0, 4.0, 4.0),
+            TileMode::Repeat,
+            SamplingOptions::NEAREST,
+        ));
+        let s = concrete::<ImageShader>(&bare);
+        assert!(s.pixels().is_none() && s.image_info().is_none() && s.shared_pixels().is_none());
+        assert_eq!(bare.serialize().unwrap().last(), Some(&0));
+    }
+
+    #[test]
+    fn test_perlin_noise_accessors_agree_with_serialize() {
+        let shader: ShaderRef =
+            Arc::new(PerlinNoiseShader::turbulence(0.1, 0.2, 5, 9.0).with_tile_size(64, 32));
+        let s = concrete::<PerlinNoiseShader>(&shader);
+        let bytes = shader.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_PERLIN_NOISE);
+        assert_eq!(w.u8(), u8::from(s.noise_type() == NoiseType::Turbulence));
+        assert_eq!(w.f32(), s.base_frequency_x());
+        assert_eq!(w.f32(), s.base_frequency_y());
+        assert_eq!(w.i32(), s.num_octaves());
+        assert_eq!(w.f32(), s.seed());
+        assert_eq!(w.u8(), 1);
+        assert_eq!(Some((w.i32(), w.i32())), s.tile_size());
+        assert_eq!(w.0, [0u8; 0]);
+        assert_eq!(
+            PerlinNoiseShader::fractal_noise(0.1, 0.1, 1, 0.0).tile_size(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_composite_shader_accessors_agree_with_serialize() {
+        let red: ShaderRef = Arc::new(ColorShader::new(Color4f::new(1.0, 0.0, 0.0, 1.0)));
+        let empty: ShaderRef = Arc::new(EmptyShader::new());
+
+        let blend: ShaderRef = Arc::new(BlendShader::new(
+            crate::BlendMode::Multiply,
+            Arc::clone(&empty),
+            Arc::clone(&red),
+        ));
+        let s = concrete::<BlendShader>(&blend);
+        let bytes = blend.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_BLEND);
+        assert_eq!(w.u8(), s.blend_mode() as u8);
+        assert_eq!(w.child(), s.src().serialize().unwrap());
+        assert_eq!(w.child(), s.dst().serialize().unwrap());
+        assert_eq!(w.0, [0u8; 0]);
+        assert!(Arc::ptr_eq(s.src(), &red) && Arc::ptr_eq(s.dst(), &empty));
+
+        let compose: ShaderRef = Arc::new(ComposeShader::new(
+            Arc::clone(&red),
+            Arc::clone(&empty),
+            crate::BlendMode::Screen,
+        ));
+        let s = concrete::<ComposeShader>(&compose);
+        let bytes = compose.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_COMPOSE);
+        assert_eq!(w.u8(), s.blend_mode() as u8);
+        assert_eq!(w.child(), s.outer().serialize().unwrap());
+        assert_eq!(w.child(), s.inner().serialize().unwrap());
+        assert_eq!(w.0, [0u8; 0]);
+
+        let local: ShaderRef = Arc::new(LocalMatrixShader::new(
+            Arc::clone(&red),
+            Matrix::translate(3.0, 4.0),
+        ));
+        let s = concrete::<LocalMatrixShader>(&local);
+        let bytes = local.serialize().unwrap();
+        let mut w = Wire(&bytes);
+        assert_eq!(w.u8(), SHADER_KIND_LOCAL_MATRIX);
+        assert_eq!(w.matrix(), s.matrix().values);
+        assert_eq!(w.child(), s.inner().serialize().unwrap());
+        assert_eq!(w.0, [0u8; 0]);
+        assert!(Arc::ptr_eq(s.inner(), &red));
+        // The nested shader is reachable the same way.
+        assert_eq!(concrete::<ColorShader>(s.inner()).color().r, 1.0);
+
+        assert!(empty.as_any().unwrap().is::<EmptyShader>());
+        assert_eq!(empty.serialize().unwrap(), [SHADER_KIND_EMPTY]);
     }
 }
