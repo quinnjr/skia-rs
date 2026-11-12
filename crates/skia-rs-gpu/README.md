@@ -18,22 +18,42 @@ GPU backends for [skia-rs](https://github.com/quinnjr/skia-rs), a pure Rust impl
 
 ## Usage
 
+The wgpu types below need the `wgpu-backend` feature:
+
+```toml
+[dependencies]
+skia-rs-gpu = { version = "0.4", features = ["wgpu-backend"] }
+```
+
 ```rust
-use skia_rs_gpu::{WgpuContext, WgpuSurface};
+use skia_rs_core::Color;
+use skia_rs_gpu::{GpuContext, GpuSurface, GpuSurfaceProps, TextureFormat, WgpuContext};
 
-// Create a GPU context
-let context = WgpuContext::new()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create a GPU context (`WgpuContext::new` is the async equivalent)
+    let context = WgpuContext::new_blocking()?;
+    println!("Adapter: {}", context.adapter_info().name);
 
-// Create a GPU-backed surface
-let surface = WgpuSurface::new(&context, 800, 600)?;
+    // Create an offscreen GPU surface
+    let props = GpuSurfaceProps {
+        width: 800,
+        height: 600,
+        format: TextureFormat::Rgba8Unorm,
+        sample_count: 1,
+        srgb: false,
+    };
+    let mut surface = context.create_surface(&props)?;
 
-// Draw on the canvas (same API as CPU)
-let canvas = surface.canvas();
-canvas.clear(Color::WHITE);
-canvas.draw_rect(&rect, &paint);
+    // Clear it and read the pixels back
+    surface.clear(Color::from_rgb(41, 128, 185));
+    let row_bytes = 800 * 4;
+    let mut pixels = vec![0u8; row_bytes * 600];
+    if surface.read_pixels(&mut pixels, row_bytes) {
+        println!("First pixel: {:?}", &pixels[..4]);
+    }
 
-// Present to screen
-surface.present();
+    Ok(())
+}
 ```
 
 ## Status

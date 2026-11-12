@@ -32,7 +32,8 @@
 
 - [ ] **Publishing** (manual steps)
   - [ ] Create git tag `v0.1.0`
-  - [ ] Publish crates in dependency order:
+  - [ ] Publish crates in dependency order (`./scripts/publish.sh --execute`
+        does this, skipping versions that are already on crates.io):
     1. `cargo publish -p skia-rs-core`
     2. `cargo publish -p skia-rs-path`
     3. `cargo publish -p skia-rs-paint`
@@ -42,8 +43,10 @@
     7. `cargo publish -p skia-rs-gpu`
     8. `cargo publish -p skia-rs-svg`
     9. `cargo publish -p skia-rs-pdf`
-    10. `cargo publish -p skia-rs-ffi`
-    11. `cargo publish -p skia-rs-safe`
+    10. `cargo publish -p skia-rs-skottie`
+    11. `cargo publish -p skia-rs-ffi`
+    12. `cargo publish -p skia-rs-safe`
+    13. `cargo publish -p skia-rs` (the umbrella crate, always last)
   - [ ] Create GitHub release with changelog
   - [ ] Announce release
 
@@ -76,9 +79,9 @@
 - Text shaping via rustybuzz integration with full Unicode support
 - GPU backends: wgpu (WebGPU), Vulkan (ash), OpenGL (glow), Metal (metal-rs)
 - Comprehensive benchmark suite (47-68x performance improvements)
-- 17 fuzz targets covering all major subsystems
-- Full CI/CD pipeline with GitHub Actions (5 workflows)
-- Conformance testing framework with visual diff comparison
+- 23 fuzz targets covering all major subsystems
+- CI/CD pipeline with GitHub Actions (6 workflows: ci, audit, benchmark, codeql, fuzz, release)
+- Conformance image generator (`conformance_gen` example) and comparison sink; no reference images are committed and no CI job compares against Skia yet
 - C FFI with auto-generated headers via cbindgen
 - Python bindings (PyO3) and Node.js bindings (napi-rs)
 - Color space conversion (sRGB, linear, Display P3, XYZ, Lab)
@@ -220,11 +223,12 @@ See individual GAPS.md files for complete list:
   └── tests/
       └── conformance/      # Pixel-perfect conformance tests
   ```
-- [x] Set up CI/CD with conformance testing against original Skia
-  - GitHub Actions workflows: ci.yml, conformance.yml, fuzz.yml, benchmark.yml, release.yml
-  - Conformance test framework with JSON test case definitions
-- [x] Create benchmarking infrastructure (criterion-based, 8 benchmark suites)
-- [x] Create fuzzing infrastructure (17 fuzz targets)
+- [x] Set up CI/CD
+  - GitHub Actions workflows: ci.yml, audit.yml, benchmark.yml, codeql.yml, fuzz.yml, release.yml
+- [ ] Conformance testing against original Skia in CI
+  - The generator (`cargo run --example conformance_gen`) and the comparison sink in skia-rs-bench exist, but no reference images are committed and there is no conformance workflow (see `tests/conformance/README.md`)
+- [x] Create benchmarking infrastructure (criterion-based, 9 benchmark suites)
+- [x] Create fuzzing infrastructure (23 fuzz targets)
 
 ---
 

@@ -87,9 +87,13 @@ Runnable examples live in [`crates/skia-rs-safe/examples/`](crates/skia-rs-safe/
 and [`examples/`](examples/). From the repository root:
 
 ```bash
-cargo run --example basic_drawing   # draws shapes and writes basic_drawing_output.png
+cargo run --example basic_drawing   # draws shapes and writes target/basic_drawing_output.png
 cargo run --example animation --release
 ```
+
+Examples that produce a file write it under `target/` (git-ignored); pass a
+path as the first argument to write somewhere else
+(`cargo run --example basic_drawing -- out.png`).
 
 ## Features
 

@@ -99,6 +99,14 @@ perf(rasterizer): optimize rectangle fill with SIMD
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
+   CI additionally lints and tests every optional feature (GPU backends,
+   WebP/AVIF/RAW codecs, `serde`, ...). If your change touches feature-gated
+   code, run the same commands with `--all-features` (see Prerequisites for
+   the CMake/NASM requirement of the AVIF codec):
+   ```bash
+   cargo clippy --workspace --all-targets --all-features -- -D warnings
+   cargo test --workspace --all-features
+   ```
 5. **Submit** a pull request against `develop` (only `release/*` and `hotfix/*` branches target `main`)
 
 ### Code Style

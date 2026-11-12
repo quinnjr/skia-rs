@@ -169,6 +169,14 @@ lto = "thin"
 # attributes at item/module scope override this where a lint is a false
 # positive for a faithful Skia port. Each member crate opts in via
 # `[lints] workspace = true`.
+# `cfg(coverage)` is set by cargo-llvm-cov for every crate it builds (the CI
+# Coverage job; `--no-cfg-coverage` turns it off), and `cfg(coverage_nightly)`
+# additionally on a nightly compiler. Declaring them here lets tests adapt to
+# an instrumented build (`#[cfg(coverage)]`, `cfg!(coverage)`) without
+# tripping the `unexpected_cfgs` lint, which `-D warnings` makes an error.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }

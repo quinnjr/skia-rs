@@ -84,9 +84,20 @@ fn main() {
                             println!("First pixel: rgba({r}, {g}, {b}, {a})");
 
                             // Save to file
-                            let output_path = "gpu_rendering_output.png";
+                            // Written to `target/` (git-ignored) unless a path is given as the
+                            // first command-line argument.
+                            let output_path = std::env::args()
+                                .nth(1)
+                                .unwrap_or_else(|| "target/gpu_rendering_output.png".to_string());
+                            if let Some(dir) = std::path::Path::new(&output_path)
+                                .parent()
+                                .filter(|dir| !dir.as_os_str().is_empty())
+                            {
+                                std::fs::create_dir_all(dir)
+                                    .expect("Failed to create output directory");
+                            }
                             let file =
-                                File::create(output_path).expect("Failed to create output file");
+                                File::create(&output_path).expect("Failed to create output file");
                             let mut writer = BufWriter::new(file);
 
                             let img_info = ImageInfo::new(

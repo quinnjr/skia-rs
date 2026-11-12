@@ -93,7 +93,7 @@ fn text_rendering_main() {
             let blob = TextBlob::from_text(&text, &font, Point::zero());
             canvas.draw_text_blob(&blob, 50.0, y, &paint);
 
-            y += size * 1.5;
+            y = size.mul_add(1.5, y);
         }
         println!("Drew text in {} different sizes", sizes.len());
     }
@@ -215,8 +215,18 @@ fn text_rendering_main() {
     let stride = usize::try_from(width).expect("width is non-negative") * 4;
 
     // Save using codec
-    let output_path = "text_rendering_output.png";
-    let file = File::create(output_path).expect("Failed to create output file");
+    // Written to `target/` (git-ignored) unless a path is given as the
+    // first command-line argument.
+    let output_path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "target/text_rendering_output.png".to_string());
+    if let Some(dir) = std::path::Path::new(&output_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).expect("Failed to create output directory");
+    }
+    let file = File::create(&output_path).expect("Failed to create output file");
     let mut writer = BufWriter::new(file);
 
     // Create image info and encode

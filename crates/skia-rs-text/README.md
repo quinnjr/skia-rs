@@ -14,23 +14,35 @@ Text layout and rendering for [skia-rs](https://github.com/quinnjr/skia-rs), a p
 ## Usage
 
 ```rust
-use skia_rs_text::{Font, Typeface, TextBlobBuilder};
+use std::sync::Arc;
 
-// Create a font
-let typeface = Typeface::default_typeface();
-let font = Font::new(typeface, 24.0);
+use skia_rs_core::Point;
+use skia_rs_text::{Font, TextBlobBuilder, Typeface};
 
-// Shape text into glyphs
-let glyphs = font.text_to_glyphs("Hello, world!");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Load a font
+    let data = std::fs::read("font.ttf")?;
+    let typeface = Typeface::from_data(data).ok_or("not a usable font")?;
+    let font = Font::new(Arc::new(typeface), 24.0);
 
-// Build a text blob
-let mut builder = TextBlobBuilder::new();
-builder.alloc_run(&font, glyphs.len(), 0.0, 0.0);
-let blob = builder.build();
+    // Map text to glyphs and measure it
+    let glyphs = font.text_to_glyphs("Hello, world!");
+    let width = font.measure_text("Hello, world!");
+    println!("{} glyphs, {width} px wide", glyphs.len());
 
-// Draw with canvas
-canvas.draw_text_blob(&blob, 100.0, 100.0, &paint);
+    // Build a text blob
+    let mut builder = TextBlobBuilder::new();
+    builder.add_text("Hello, world!", &font, Point::new(0.0, 0.0));
+    let blob = builder.build().ok_or("the blob is empty")?;
+    println!("blob bounds: {:?}", blob.bounds());
+
+    Ok(())
+}
 ```
+
+To draw text, enable the `text` feature of `skia-rs-canvas` and call
+`canvas.draw_text_blob(&blob, 100.0, 100.0, &paint)` or
+`canvas.draw_string("Hello, world!", 100.0, 100.0, &font, &paint)`.
 
 ## License
 
