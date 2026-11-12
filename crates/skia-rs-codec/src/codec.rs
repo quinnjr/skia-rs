@@ -99,6 +99,31 @@ fn ftyp_declares_avif(data: &[u8]) -> bool {
         .is_some_and(|brands| brands.as_chunks::<4>().0.iter().any(|brand| is_avif(brand)))
 }
 
+/// Returns true if `data` starts with the signature of a camera RAW
+/// container: a TIFF header (`II*\0` / `MM\0*`, which DNG, NEF, CR2, ARW,
+/// PEF and most other RAW formats use), or one of the vendor-specific
+/// signatures (Olympus ORF, Panasonic RW2, Canon CRW, Fujifilm RAF, Minolta
+/// MRW, Sigma X3F).
+///
+/// A plain TIFF image shares the TIFF header; it is reported as RAW too and
+/// then rejected by the RAW decoder, which is the only TIFF-based decoder
+/// this crate has.
+fn is_raw_container(data: &[u8]) -> bool {
+    const SIGNATURES: [&[u8]; 10] = [
+        b"II*\0",
+        b"MM\0*",
+        b"IIRO",
+        b"IIRS",
+        b"MMOR",
+        b"IIU\0",
+        b"II\x1A\0\0\0HEAPCCDR",
+        b"FUJIFILMCCD-RAW",
+        b"\0MRM",
+        b"FOVb",
+    ];
+    SIGNATURES.iter().any(|sig| data.starts_with(sig))
+}
+
 /// Detected image format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageFormat {
@@ -128,9 +153,9 @@ impl ImageFormat {
     /// Detect format from magic bytes.
     #[must_use]
     pub fn from_magic(data: &[u8]) -> Self {
-        if data.len() < 8 {
-            return Self::Unknown;
-        }
+        // Every test below is a prefix comparison, so inputs shorter than a
+        // signature simply fail to match it: there is no minimum length (a
+        // 1x1 WBMP is five bytes).
 
         // PNG: 89 50 4E 47 0D 0A 1A 0A
         if data.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -173,6 +198,10 @@ impl ImageFormat {
         // dimensions must be non-zero for a valid WBMP. The previous check
         // only accepted single-byte (< 128) dimensions and rejected any
         // image wider or taller than 127 pixels.
+        if is_raw_container(data) {
+            return Self::Raw;
+        }
+
         if data.len() >= 4 && data[0] == 0 && data[1] == 0 {
             let mut offset = 2;
             if let (Some(width), Some(height)) = (
@@ -353,7 +382,12 @@ fn encode_source(image: &Image) -> CodecResult<EncodeSource> {
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(size).map_err(|_| too_large())?;
     rgba.resize(size, 0);
-    if !image.read_pixels(&info, &mut rgba, row_bytes, 0, 0) {
+    // `Image::read_pixels` covers every layout the core pixel converter
+    // handles; the packed layouts it does not (`Rgb888x`, `Argb4444`,
+    // `Rgba1010102`) are unpacked here.
+    if !image.read_pixels(&info, &mut rgba, row_bytes, 0, 0)
+        && !unpack_to_straight_rgba(image, width, height, &mut rgba)
+    {
         return Err(CodecError::Unsupported(format!(
             "color type {:?} cannot be converted to RGBA8888 for encoding",
             image.color_type()
@@ -372,6 +406,111 @@ fn encode_source(image: &Image) -> CodecResult<EncodeSource> {
         rgba,
         width,
         height,
+    })
+}
+
+/// Scale an `bits`-bit channel value to 8 bits with rounding
+/// (`round(v * 255 / max)`).
+fn scale_to_u8(value: u32, max: u32) -> u8 {
+    u8::try_from((value * 255 + max / 2) / max).unwrap_or(255)
+}
+
+/// Undo premultiplication of one 8-bit channel (`round(c * 255 / a)`,
+/// clamped); a zero alpha yields zero.
+fn unpremul_u8(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    let (c, a) = (u32::from(channel), u32::from(alpha));
+    u8::try_from(((c * 255 + a / 2) / a).min(255)).unwrap_or(255)
+}
+
+/// Fill `rgba` (tightly packed, `width * height * 4` bytes) with the
+/// straight-alpha RGBA8888 pixels of an image whose color type the core
+/// pixel converter does not handle: `Rgb888x` (bytes R, G, B, padding),
+/// `Argb4444` (little-endian `rrrr gggg bbbb aaaa`) and `Rgba1010102`
+/// (little-endian, R in bits 0..10, G 10..20, B 20..30, A 30..32).
+///
+/// Returns `false` for any other color type or if the image's buffer is
+/// shorter than its layout requires.
+fn unpack_to_straight_rgba(image: &Image, width: usize, height: usize, rgba: &mut [u8]) -> bool {
+    use skia_rs_core::ColorType;
+
+    let color_type = image.color_type();
+    if !matches!(
+        color_type,
+        ColorType::Rgb888x | ColorType::Argb4444 | ColorType::Rgba1010102
+    ) {
+        return false;
+    }
+    let Some(pixels) = image.peek_pixels() else {
+        return false;
+    };
+    let bpp = color_type.bytes_per_pixel();
+    let src_stride = image.row_bytes();
+    let premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+
+    for (y, dst_row) in rgba.chunks_exact_mut(width * 4).take(height).enumerate() {
+        let Some(src_row) = pixels.get(y * src_stride..y * src_stride + width * bpp) else {
+            return false;
+        };
+        for (src, dst) in src_row
+            .chunks_exact(bpp)
+            .zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            let mut px = match color_type {
+                ColorType::Rgb888x => [src[0], src[1], src[2], 255],
+                ColorType::Argb4444 => {
+                    let v = u32::from(u16::from_le_bytes([src[0], src[1]]));
+                    [
+                        scale_to_u8((v >> 12) & 0xF, 15),
+                        scale_to_u8((v >> 8) & 0xF, 15),
+                        scale_to_u8((v >> 4) & 0xF, 15),
+                        scale_to_u8(v & 0xF, 15),
+                    ]
+                }
+                _ => {
+                    let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                    [
+                        scale_to_u8(v & 0x3FF, 1023),
+                        scale_to_u8((v >> 10) & 0x3FF, 1023),
+                        scale_to_u8((v >> 20) & 0x3FF, 1023),
+                        scale_to_u8((v >> 30) & 0x3, 3),
+                    ]
+                }
+            };
+            if premul && color_type != ColorType::Rgb888x {
+                let a = px[3];
+                px[0] = unpremul_u8(px[0], a);
+                px[1] = unpremul_u8(px[1], a);
+                px[2] = unpremul_u8(px[2], a);
+            }
+            *dst = px;
+        }
+    }
+    true
+}
+
+/// Run a third-party decoder call, turning a panic inside it into a
+/// [`CodecError::DecodingError`].
+///
+/// Some of the optional decoders' dependencies assert on malformed input
+/// (`avif-parse` in builds with debug assertions) or index out of bounds
+/// (`rawloader`); a hostile file must come back as an error, not unwind
+/// through the caller.
+///
+/// This relies on unwinding: in a build with `panic = "abort"` a panic in
+/// one of those dependencies still aborts the process. Applications that
+/// decode untrusted AVIF or camera RAW data should not be built that way.
+#[cfg(any(feature = "avif", feature = "raw"))]
+fn catch_decoder_panic<T>(format: &str, call: impl FnOnce() -> CodecResult<T>) -> CodecResult<T> {
+    // The closures only borrow the encoded bytes (or the decoded samples)
+    // immutably and their partial results are dropped on unwind, so no
+    // broken invariant can be observed afterwards.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        Err(CodecError::DecodingError(format!(
+            "{format} decoder panicked on malformed data"
+        )))
     })
 }
 
@@ -2062,12 +2201,15 @@ impl ImageDecoder for AvifDecoder {
             dim_from_u32(coded_height),
         )?;
 
-        let decoder = Decoder::from_avif(&data)
-            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
-
-        let avif_image = decoder
-            .to_image()
-            .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
+        // The container parser asserts on malformed boxes in builds with
+        // debug assertions; keep such a panic from leaving the decoder.
+        let avif_image = catch_decoder_panic("AVIF", || {
+            let decoder = Decoder::from_avif(&data)
+                .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
+            decoder
+                .to_image()
+                .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))
+        })?;
 
         // Extract dimensions and pixels based on the image variant
         let (decoded_width, decoded_height, pixels) = match avif_image {
@@ -2309,38 +2451,35 @@ fn get_avif_header_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
 fn get_avif_coded_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
     let parse_error =
         |e: avif_parse::Error| CodecError::DecodingError(format!("AVIF parse error: {e}"));
-    let avif = avif_parse::read_avif(&mut &*data).map_err(parse_error)?;
-    let color = avif.primary_item_metadata().map_err(parse_error)?;
-    let mut width = color.max_frame_width.get();
-    let mut height = color.max_frame_height.get();
-    if let Some(alpha) = avif.alpha_item_metadata().map_err(parse_error)? {
-        width = width.max(alpha.max_frame_width.get());
-        height = height.max(alpha.max_frame_height.get());
-    }
-    Ok((width, height))
+    // `avif-parse` asserts on malformed boxes in builds with debug
+    // assertions; such a panic is reported as a parse error.
+    catch_decoder_panic("AVIF", || {
+        let avif = avif_parse::read_avif(&mut &*data).map_err(parse_error)?;
+        let color = avif.primary_item_metadata().map_err(parse_error)?;
+        let mut width = color.max_frame_width.get();
+        let mut height = color.max_frame_height.get();
+        if let Some(alpha) = avif.alpha_item_metadata().map_err(parse_error)? {
+            width = width.max(alpha.max_frame_width.get());
+            height = height.max(alpha.max_frame_height.get());
+        }
+        Ok((width, height))
+    })
 }
 
-/// Get AVIF dimensions from data.
+/// Get AVIF dimensions from the container headers, without decoding.
+///
+/// Like the other format probes this reads header fields only — the `ispe`
+/// (image spatial extents) box — so it costs nothing however large an image
+/// the file declares; it performs no AV1 decode and allocates nothing sized
+/// from the file. The value is the container's claim: [`AvifDecoder`]
+/// applies the decode budget (to both `ispe` and the AV1 sequence header)
+/// when the image is actually decoded.
 #[cfg(feature = "avif")]
 fn get_avif_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
-    use avif_decode::{Decoder, Image as AvifImage};
-    let decoder = Decoder::from_avif(data)
-        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
-    let image = decoder
-        .to_image()
-        .map_err(|e| CodecError::DecodingError(format!("AVIF decode error: {e:?}")))?;
-
-    let (w, h) = match image {
-        AvifImage::Rgb8(img) => (img.width(), img.height()),
-        AvifImage::Rgba8(img) => (img.width(), img.height()),
-        AvifImage::Rgb16(img) => (img.width(), img.height()),
-        AvifImage::Rgba16(img) => (img.width(), img.height()),
-        AvifImage::Gray8(img) => (img.width(), img.height()),
-        AvifImage::Gray16(img) => (img.width(), img.height()),
-    };
+    let (width, height) = get_avif_header_dimensions(data)?;
     Ok((
-        i32::try_from(w).unwrap_or(i32::MAX),
-        i32::try_from(h).unwrap_or(i32::MAX),
+        i32::try_from(width).unwrap_or(i32::MAX),
+        i32::try_from(height).unwrap_or(i32::MAX),
     ))
 }
 
@@ -2539,6 +2678,12 @@ pub fn demosaic_bayer_rggb(raw: &[u16], width: usize, height: usize) -> Vec<u8> 
 ///
 /// Decodes camera RAW formats from various manufacturers including
 /// Canon, Nikon, Sony, Fuji, and many others.
+///
+/// The underlying `rawloader` parser panics on many malformed files; those
+/// panics are caught here and reported as [`CodecError::DecodingError`].
+/// That requires unwinding: in a build with `panic = "abort"` a malformed
+/// RAW file aborts the process, so such builds must not decode untrusted
+/// RAW data.
 pub struct RawDecoder;
 
 impl RawDecoder {
@@ -2570,9 +2715,11 @@ impl ImageDecoder for RawDecoder {
         let (probe_width, probe_height) = probe_raw_dimensions(&data)?;
         check_decode_budget("RAW", probe_width, probe_height)?;
 
-        let mut cursor = Cursor::new(&data);
-        let raw_image = rawloader::decode(&mut cursor)
-            .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))?;
+        let raw_image = catch_decoder_panic("RAW", || {
+            let mut cursor = Cursor::new(&data);
+            rawloader::decode(&mut cursor)
+                .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))
+        })?;
 
         // The real decode re-reads the header; check what it produced too
         // before the demosaic stage allocates its buffers from it.
@@ -2591,7 +2738,7 @@ impl ImageDecoder for RawDecoder {
 
         // Convert RAW data to RGB
         // RAW images are typically in a Bayer pattern, we need to demosaic
-        let pixels = demosaic_raw(&raw_image)?;
+        let pixels = catch_decoder_panic("RAW", || demosaic_raw(&raw_image))?;
 
         let info = crate::ImageInfo::new(
             width,
@@ -2617,10 +2764,18 @@ impl ImageDecoder for RawDecoder {
 }
 
 /// Try to detect one of the four canonical Bayer patterns from the
-/// `rawloader::CFA` 2x2 layout. Returns `None` for non-Bayer CFAs such
-/// as X-Trans or monochrome.
+/// `rawloader::CFA` layout. Returns `None` for non-Bayer CFAs such as
+/// X-Trans or monochrome.
+///
+/// The whole color filter array must be a single 2x2 tile. Looking at the
+/// top-left 2x2 samples alone is not enough: Fujifilm's 6x6 X-Trans layout
+/// can start with `G B / R G`, which would otherwise be mistaken for
+/// [`BayerPattern::Gbrg`] and demosaiced with the wrong colors.
 #[cfg(feature = "raw")]
 fn detect_bayer_pattern(cfa: &rawloader::CFA) -> Option<BayerPattern> {
+    if cfa.width != 2 || cfa.height != 2 {
+        return None;
+    }
     // rawloader::CFA::color_at(row, col) returns 0=R, 1=G, 2=B.
     let tl = cfa.color_at(0, 0);
     let tr = cfa.color_at(0, 1);
@@ -2831,10 +2986,12 @@ impl RawCfaSamples<'_> {
 /// allocating or decoding the pixel data (`rawloader`'s "dummy" decode).
 #[cfg(feature = "raw")]
 fn probe_raw_dimensions(data: &[u8]) -> CodecResult<(usize, usize)> {
-    let mut cursor = std::io::Cursor::new(data);
-    let raw = rawloader::decode_dummy(&mut cursor)
-        .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))?;
-    Ok((raw.width, raw.height))
+    catch_decoder_panic("RAW", || {
+        let mut cursor = std::io::Cursor::new(data);
+        let raw = rawloader::decode_dummy(&mut cursor)
+            .map_err(|e| CodecError::DecodingError(format!("RAW decode error: {e:?}")))?;
+        Ok((raw.width, raw.height))
+    })
 }
 
 /// Get RAW dimensions from data.
@@ -3135,7 +3292,7 @@ mod tests {
         let ico = [0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10];
         assert_eq!(ImageFormat::from_magic(&ico), ImageFormat::Ico);
 
-        // Unknown (need at least 8 bytes to test)
+        // Unknown
         let unknown = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(ImageFormat::from_magic(&unknown), ImageFormat::Unknown);
     }
@@ -4552,5 +4709,217 @@ mod tests {
             .collect();
         // white, black, red(black) / black, white, blue(black)
         assert_eq!(bits, [255, 0, 0, 0, 255, 0]);
+    }
+    // ---- Final-review regressions ----------------------------------------
+
+    /// Format detection has no minimum length: a 1x1 WBMP is five bytes.
+    #[test]
+    fn test_format_detection_short_inputs() {
+        let wbmp = [0u8, 0, 1, 1, 0x80];
+        assert_eq!(ImageFormat::from_magic(&wbmp), ImageFormat::Wbmp);
+        assert_eq!(decode_image(&wbmp).unwrap().dimensions(), (1, 1));
+        assert_eq!(get_image_dimensions(&wbmp).unwrap(), (1, 1));
+        assert_eq!(ImageFormat::from_magic(b"BM"), ImageFormat::Bmp);
+        assert_eq!(ImageFormat::from_magic(b"GIF89a"), ImageFormat::Gif);
+        assert_eq!(
+            ImageFormat::from_magic(&[0xFF, 0xD8, 0xFF]),
+            ImageFormat::Jpeg
+        );
+        for short in [&[][..], &[0], &[0, 0], &[0, 0, 1], &[0x89, b'P']] {
+            assert_eq!(ImageFormat::from_magic(short), ImageFormat::Unknown);
+        }
+    }
+
+    /// TIFF-based and vendor RAW containers are detected as `Raw`, so
+    /// `decode_image` routes them to the RAW decoder.
+    #[test]
+    fn test_format_detection_raw_containers() {
+        for sig in [
+            &b"II*\0\x08\0\0\0"[..],
+            b"MM\0*\0\0\0\x08",
+            b"IIRO\x08\0\0\0",
+            b"IIU\0\x18\0\0\0",
+            b"FUJIFILMCCD-RAW 0201",
+            b"FOVb\0\0\x02\0",
+        ] {
+            assert_eq!(ImageFormat::from_magic(sig), ImageFormat::Raw, "{sig:?}");
+            // Without real sensor data the decode fails cleanly.
+            assert!(decode_image(sig).is_err());
+            assert!(get_image_dimensions(sig).is_err());
+        }
+    }
+
+    /// The packed layouts the core converter does not read (`Rgb888x`,
+    /// `Argb4444`, `Rgba1010102`) are still encodable.
+    #[cfg(feature = "png")]
+    #[test]
+    fn test_encoders_convert_packed_color_types() {
+        use skia_rs_core::{AlphaType, ColorType};
+        let decode = |image: &Image| {
+            let png = PngEncoder::new().encode_bytes(image).unwrap();
+            PngDecoder::new()
+                .decode_bytes(&png)
+                .unwrap()
+                .peek_pixels()
+                .unwrap()
+                .to_vec()
+        };
+
+        // Rgb888x: the fourth byte is padding and must come out as 255. One
+        // padding byte per row checks the stride is honoured.
+        let info = crate::ImageInfo::new(2, 2, ColorType::Rgb888x, AlphaType::Opaque);
+        let px = [
+            10, 20, 30, 7, 40, 50, 60, 9, 0xEE, 70, 80, 90, 1, 100, 110, 120, 3, 0xEE,
+        ];
+        let image = Image::from_raster_data(&info, &px, 9).unwrap();
+        assert_eq!(
+            decode(&image),
+            [
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ]
+        );
+
+        // Argb4444, unpremultiplied: rrrr gggg bbbb aaaa, little-endian.
+        let info = crate::ImageInfo::new(2, 1, ColorType::Argb4444, AlphaType::Unpremul);
+        let mut px = Vec::new();
+        px.extend_from_slice(&0xF08F_u16.to_le_bytes());
+        px.extend_from_slice(&0x3C5A_u16.to_le_bytes());
+        let image = Image::from_raster_data(&info, &px, 4).unwrap();
+        assert_eq!(decode(&image), [255, 0, 136, 255, 51, 204, 85, 170]);
+
+        // Argb4444, premultiplied: half-alpha red stored as (8, 0, 0, 8)
+        // encodes as straight (255, 0, 0, 136).
+        let info = crate::ImageInfo::new(1, 1, ColorType::Argb4444, AlphaType::Premul);
+        let image = Image::from_raster_data(&info, &0x8008_u16.to_le_bytes(), 2).unwrap();
+        assert_eq!(decode(&image), [255, 0, 0, 136]);
+
+        // Rgba1010102: R bits 0..10, G 10..20, B 20..30, A 30..32.
+        let info = crate::ImageInfo::new(1, 1, ColorType::Rgba1010102, AlphaType::Unpremul);
+        let v: u32 = 1023 | (512 << 20) | (3 << 30); // G lane (bits 10..20) is zero
+        let image = Image::from_raster_data(&info, &v.to_le_bytes(), 4).unwrap();
+        assert_eq!(decode(&image), [255, 0, 128, 255]);
+    }
+
+    /// The dimension probe reads the container header only. A file that
+    /// declares an enormous image and carries no decodable AV1 data still
+    /// reports its declared size: proof that nothing is decoded (the old
+    /// probe ran the full AV1 decode with no budget).
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_dimension_probe_does_not_decode() {
+        let mut data = b"\x00\x00\x00\x1Cftypavif\x00\x00\x00\x00avifmif1miaf".to_vec();
+        data.extend_from_slice(&20u32.to_be_bytes());
+        data.extend_from_slice(b"ispe");
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&60_000u32.to_be_bytes());
+        data.extend_from_slice(&50_000u32.to_be_bytes());
+        assert_eq!(ImageFormat::from_magic(&data), ImageFormat::Avif);
+        assert_eq!(get_image_dimensions(&data).unwrap(), (60_000, 50_000));
+        // Decoding the same file is refused by the budget.
+        let err = decode_image(&data).unwrap_err();
+        assert!(matches!(err, CodecError::InvalidData(_)), "got {err}");
+
+        // A real file probes to its real size.
+        let avif = AvifEncoder::new()
+            .with_speed(10)
+            .encode_bytes(&test_checkerboard(8, 8))
+            .unwrap();
+        assert_eq!(get_image_dimensions(&avif).unwrap(), (8, 8));
+    }
+
+    /// Mutated AVIF files must come back as errors (or images), never as a
+    /// panic: `avif-parse` asserts on malformed boxes when debug assertions
+    /// are enabled, as they are in this test build.
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_malformed_input_never_panics() {
+        let seed = AvifEncoder::new()
+            .with_speed(10)
+            .encode_bytes(&test_checkerboard(8, 8))
+            .unwrap();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(n.max(1)).unwrap()).unwrap()
+        };
+        // Silence the caught panics' default stderr reports.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut failures = 0usize;
+        for round in 0..1500 {
+            let mut data = seed.clone();
+            let at = next(data.len());
+            match round % 3 {
+                0 => data[at] = u8::try_from(next(256)).unwrap(),
+                1 => {
+                    let value = [0u32, u32::MAX, 0x7FFF_FFFF, 65_536, 8][next(5)];
+                    if at + 4 <= data.len() {
+                        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+                    }
+                }
+                _ => data.truncate(at.max(8)),
+            }
+            let outcome = std::panic::catch_unwind(|| {
+                let _ = AvifDecoder::new().decode_bytes(&data);
+                let _ = get_image_dimensions(&data);
+            });
+            if outcome.is_err() {
+                failures += 1;
+            }
+        }
+        std::panic::set_hook(hook);
+        assert_eq!(failures, 0, "AVIF decoder let a panic escape");
+    }
+
+    /// `rawloader` panics on many malformed files; the decoder reports an
+    /// error instead of relying on that crate's own handling.
+    #[cfg(feature = "raw")]
+    #[test]
+    fn test_raw_malformed_input_never_panics() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut failures = 0usize;
+        for round in 0..400usize {
+            let mut data = if round % 2 == 0 {
+                b"II*\0\x08\0\0\0".to_vec()
+            } else {
+                b"MM\0*\0\0\0\x08".to_vec()
+            };
+            for i in 0..(16 + round) {
+                data.push([0u8, 1, 2, 3, 4, 8, 0xFF, 0x11][(i * 7 + round * 3) % 8]);
+            }
+            let outcome = std::panic::catch_unwind(|| {
+                assert!(RawDecoder::new().decode_bytes(&data).is_err());
+                assert!(get_image_dimensions(&data).is_err());
+            });
+            if outcome.is_err() {
+                failures += 1;
+            }
+        }
+        std::panic::set_hook(hook);
+        assert_eq!(failures, 0);
+    }
+
+    /// Only a CFA that is one 2x2 tile is Bayer. X-Trans is 6x6 and one of
+    /// its phases starts `G B / R G`, the top-left corner of `GBRG`.
+    #[cfg(feature = "raw")]
+    #[test]
+    fn test_detect_bayer_requires_whole_2x2_tile() {
+        let bayer = |name: &str| detect_bayer_pattern(&rawloader::CFA::new(name));
+        assert_eq!(bayer("RGGB"), Some(BayerPattern::Rggb));
+        assert_eq!(bayer("BGGR"), Some(BayerPattern::Bggr));
+        assert_eq!(bayer("GRBG"), Some(BayerPattern::Grbg));
+        assert_eq!(bayer("GBRG"), Some(BayerPattern::Gbrg));
+        let xtrans = rawloader::CFA::new("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG");
+        assert_eq!((xtrans.width, xtrans.height), (6, 6));
+        assert_eq!(
+            (xtrans.color_at(0, 0), xtrans.color_at(0, 1)),
+            (1, 2),
+            "this phase starts like GBRG"
+        );
+        assert_eq!(detect_bayer_pattern(&xtrans), None);
+        assert_eq!(bayer(""), None, "monochrome");
     }
 }

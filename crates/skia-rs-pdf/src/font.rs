@@ -165,6 +165,9 @@ pub struct PdfFont {
     /// fonts without data: font data is embedded only once the text
     /// stack has admitted it as this typeface.
     typeface: Option<std::sync::Arc<skia_rs_text::Typeface>>,
+    /// Characters recorded through [`PdfFont::record_char`] for which the
+    /// embedded font program has no glyph.
+    missing_chars: std::collections::BTreeSet<char>,
 }
 
 impl PdfFont {
@@ -193,6 +196,7 @@ impl PdfFont {
             to_unicode: None,
             subset_tag: None,
             typeface: None,
+            missing_chars: std::collections::BTreeSet::new(),
         }
     }
 
@@ -268,6 +272,7 @@ impl PdfFont {
             to_unicode: None,
             subset_tag: Some(subset_tag),
             typeface,
+            missing_chars: std::collections::BTreeSet::new(),
         }
     }
 
@@ -348,6 +353,7 @@ impl PdfFont {
             to_unicode: None,
             subset_tag: Some(subset_tag),
             typeface,
+            missing_chars: std::collections::BTreeSet::new(),
         }
     }
 
@@ -371,13 +377,27 @@ impl PdfFont {
         // The lookup goes through the typeface parsed when the font was
         // created — never a fresh parse of the font per character.
         if self.font_data.is_some()
-            && let Some(gid) = self
-                .typeface
-                .as_ref()
-                .and_then(|typeface| typeface.lookup_glyph(c))
+            && let Some(typeface) = self.typeface.as_ref()
         {
-            self.use_glyph(gid);
+            if let Some(gid) = typeface.lookup_glyph(c) {
+                self.use_glyph(gid);
+            } else {
+                self.missing_chars.insert(c);
+            }
         }
+    }
+
+    /// Characters drawn through this font (see
+    /// [`record_char`](Self::record_char)) that the embedded font program
+    /// has no glyph for, in code-point order.
+    ///
+    /// A reader shows such a character with the font's `.notdef` glyph.
+    /// PDF/A forbids referencing `.notdef`, so
+    /// [`PdfDocument::validate_pdfa`](crate::PdfDocument::validate_pdfa)
+    /// reports every font for which this is non-empty. Always empty for the
+    /// standard 14 fonts, whose programs are not embedded.
+    pub fn missing_chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.missing_chars.iter().copied()
     }
 
     /// Return the `BaseFont` name as it should appear in PDF, including the
@@ -1082,7 +1102,7 @@ mod tests {
         );
         assert!(manager.try_register_truetype_cid("Flood", data).is_err());
         assert!(manager.is_empty());
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(started.elapsed() < crate::time_bound(1));
         // The unchanged tables, rewritten the same way, are admitted.
         assert!(PdfFont::try_truetype("Demo", demo_with(Vec::new())).is_ok());
     }
@@ -1147,7 +1167,7 @@ mod tests {
         let simple_reference = PdfFont::try_truetype("Demo", DEMO_TTF.to_vec()).unwrap();
         assert_eq!(simple.widths, simple_reference.widths);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
+            started.elapsed() < crate::time_bound(1),
             "{:?}",
             started.elapsed()
         );

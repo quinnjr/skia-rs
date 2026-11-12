@@ -46,3 +46,20 @@ pub fn subset_truetype_for_tests(
     font::subset::subset_truetype(data, glyphs)
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
+
+/// The wall-clock bound of a test whose only observable is time: a test
+/// that takes about `base_secs` at worst on an idle machine may take
+/// `time_bound(base_secs)`.
+///
+/// The base is multiplied by 5, and by 60 in an instrumented build
+/// (`cargo llvm-cov` sets `cfg(coverage)`) or when the environment
+/// variable `SKIA_RS_SLOW_TESTS` is set (loaded CI machines, emulators),
+/// so that these checks tell "bounded" from "hung or exponential" without
+/// failing on a slow run. Prefer asserting work counters or output sizes
+/// where there are any.
+#[cfg(test)]
+pub(crate) fn time_bound(base_secs: u64) -> std::time::Duration {
+    let slow = cfg!(coverage) || std::env::var_os("SKIA_RS_SLOW_TESTS").is_some();
+    let factor = if slow { 60 } else { 5 };
+    std::time::Duration::from_secs(base_secs.max(1).saturating_mul(factor))
+}

@@ -1,14 +1,39 @@
 //! SVG rendering to canvas.
 //!
 //! Walks the `SvgDom`, resolves paint references (gradients), applies the
-//! parsed CSS stylesheet, renders text via skia-rs-text glyph paths, and
-//! decodes `<image>` data URIs through skia-rs-codec. Clip paths are
-//! applied via `Canvas::clip_path` using the union of geometry inside
-//! the referenced `<clipPath>` element.
+//! parsed CSS stylesheet, and decodes `<image>` data URIs through
+//! skia-rs-codec. Clip paths are applied via `Canvas::clip_path` using the
+//! union of geometry inside the referenced `<clipPath>` element. Nested
+//! `<svg>` elements and `<symbol>`s with a `viewBox` establish their own
+//! viewport (position, size, viewBox mapping, clip).
+//!
+//! # Text
+//!
+//! `<text>` is drawn from glyph outlines, which need a font. This crate
+//! bundles none and never reads system fonts, so the plain entry points
+//! ([`render_svg`], [`render_svg_to_surface`], [`render_svg_string`], …)
+//! draw **no text**. Supply a typeface (and optionally a font manager for
+//! `font-family` matching) through [`SvgRenderOptions`] and one of the
+//! `*_with_options` functions to have text shaped and drawn.
+//!
+//! # Limits
 //!
 //! SVG documents are untrusted input, so the walk is bounded: recursion
-//! depth is capped, `<use>` cycles are detected, and every render has a
-//! node budget so reference fan-out cannot run (effectively) forever.
+//! depth is capped, `<use>` cycles are detected, and every render has
+//! work budgets so that neither reference fan-out nor a few expensive
+//! elements can run (effectively) forever:
+//!
+//! - a node budget ([`MAX_RENDER_NODES`]) charged per element visited, and
+//!   additionally by geometry size for everything instantiated through
+//!   `<use>` — which is what multiplies work without growing the file;
+//! - `<image>` data is decoded once per element and render, against a
+//!   budget of [`MAX_IMAGE_PIXELS`] decoded pixels;
+//! - opacity layers are sized to their content where that is cheap to
+//!   bound (else to the clip) and charged by area against
+//!   [`MAX_LAYER_PIXELS`]; a group over budget is drawn without group
+//!   compositing;
+//! - dash patterns are charged by the number of dashes they would produce
+//!   against [`MAX_RENDER_DASHES`]; a stroke over budget is drawn solid.
 
 use crate::css::apply_stylesheet;
 use crate::dom::{
@@ -16,18 +41,21 @@ use crate::dom::{
     PreserveAspectRatio, SpreadMethod, SvgDom, SvgImage, SvgNode, SvgNodeKind, SvgPaint, SvgRect,
     SvgText, TextAnchor,
 };
-use crate::parser::{GRADIENT_HREF_ATTR, ROOT_HEIGHT_PERCENT_ATTR, ROOT_WIDTH_PERCENT_ATTR};
+use crate::parser::{
+    GRADIENT_HREF_ATTR, LengthContext, LengthType, ROOT_HEIGHT_PERCENT_ATTR,
+    ROOT_WIDTH_PERCENT_ATTR, parse_preserve_aspect_ratio, parse_viewbox,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
-use skia_rs_codec::decode_image;
+use skia_rs_codec::{Image, decode_image, get_image_dimensions};
 use skia_rs_core::{Color, Color4f, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{
     LinearGradient as PaintLinearGradient, Paint, RadialGradient as PaintRadialGradient, ShaderRef,
-    StrokeCap, StrokeJoin, Style, TileMode,
+    StrokeCap, StrokeJoin, Style, TileMode, TwoPointConicalGradient,
 };
-use skia_rs_path::{DashEffect, FillType, Path, PathBuilder, PathEffectRef};
-use skia_rs_text::Font;
+use skia_rs_path::{DashEffect, FillType, Path, PathBuilder, PathEffectRef, PathElement};
+use skia_rs_text::{Font, FontMgr, FontStyle, FontWeight, Shaper, Typeface};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -39,11 +67,48 @@ use std::sync::Arc;
 /// `<use>` chains.
 const MAX_RENDER_DEPTH: usize = MAX_NESTING_DEPTH + 64;
 
-/// Maximum number of nodes visited by one render (including nodes reached
-/// repeatedly through `<use>` and nodes walked to build clip paths). Once
-/// spent, the rest of the document is skipped. Bounds the work of documents
-/// whose `<use>` references fan out exponentially.
-const MAX_RENDER_NODES: u32 = 1_000_000;
+/// Node budget of one render.
+///
+/// One unit is charged per element visited (including
+/// elements reached repeatedly through `<use>` and elements walked to build
+/// clip paths), plus — for elements instantiated through `<use>` — a charge
+/// proportional to the size of what is drawn (path points, text length,
+/// image area). Once spent, the rest of the document is skipped. Bounds the
+/// work of documents whose `<use>` references fan out exponentially, and
+/// keeps such fan-out from multiplying an expensive element.
+pub const MAX_RENDER_NODES: u32 = 1_000_000;
+
+/// Maximum number of pixels decoded from `<image>` elements in one render.
+///
+/// Each element's data is decoded once (however often `<use>` instantiates
+/// it) and stays cached until the render ends; an image that does not fit
+/// the remaining budget is not drawn.
+pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+
+/// Maximum total area, in device pixels, of the offscreen layers one render
+/// opens for group `opacity`.
+///
+/// A group whose layer does not fit the
+/// remaining budget is drawn without group compositing.
+pub const MAX_LAYER_PIXELS: u64 = 1 << 27;
+
+/// Maximum number of dashes all dashed strokes of one render may produce.
+///
+/// A stroke whose pattern does not fit the remaining budget is drawn solid.
+pub const MAX_RENDER_DASHES: u64 = 50_000;
+
+/// Node-budget units charged per character of text instantiated through
+/// `<use>` (a path is charged one unit per point; a glyph outline is a few
+/// dozen points).
+const USE_UNITS_PER_CHAR: usize = 32;
+
+/// Images instantiated through `<use>` are charged one node-budget unit per
+/// this many device pixels they cover.
+const USE_PIXELS_PER_UNIT: Scalar = 64.0;
+
+/// Largest subtree (in elements) whose bounds are computed to size an
+/// opacity layer; larger or more complex groups get a clip-sized layer.
+const MAX_LAYER_BOUNDS_NODES: usize = 256;
 
 /// Maximum number of simultaneously open opacity layers. Each layer
 /// allocates a canvas-sized buffer, so deeper nesting renders without group
@@ -113,12 +178,17 @@ struct PresentationState {
     /// `visibility` (initial: visible). Unlike `display`, a hidden element
     /// still renders descendants that set `visibility="visible"`.
     visible: bool,
+    /// Size, in user units, of the nearest enclosing viewport (the root's
+    /// viewBox, or the one a nested `<svg>` / `<symbol>` established).
+    /// Not a CSS property: it is what percentage lengths of a nested
+    /// viewport element resolve against.
+    viewport: (Scalar, Scalar),
 }
 
 impl PresentationState {
     /// The document-root initial presentation state
     /// (`SkSVGPresentationAttributes::MakeInitial`).
-    const fn initial() -> Self {
+    const fn initial(viewport: (Scalar, Scalar)) -> Self {
         Self {
             fill: SvgPaint::Color(Color::BLACK),
             stroke: SvgPaint::None,
@@ -132,6 +202,7 @@ impl PresentationState {
             dash_array: None,
             dash_offset: 0.0,
             visible: true,
+            viewport,
         }
     }
 
@@ -223,6 +294,93 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
     }
 }
 
+/// Fonts for rendering `<text>`, and room for future render settings.
+///
+/// The plain render functions use `SvgRenderOptions::default()`, which has
+/// no fonts — and without a font no text is drawn (this crate bundles no
+/// font and does not read system fonts).
+///
+/// # Examples
+///
+/// ```no_run
+/// use skia_rs_svg::{SvgRenderOptions, render_svg_string_with_options};
+/// use skia_rs_text::Typeface;
+/// use std::sync::Arc;
+///
+/// let font_bytes: Vec<u8> = std::fs::read("font.ttf").unwrap();
+/// let typeface = Arc::new(Typeface::from_data(font_bytes).unwrap());
+/// let options = SvgRenderOptions::new().with_default_typeface(typeface);
+/// let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40">
+///     <text x="5" y="30" font-size="24">Hi</text></svg>"#;
+/// let surface = render_svg_string_with_options(svg, 100, 40, &options);
+/// ```
+#[derive(Clone, Default)]
+pub struct SvgRenderOptions {
+    /// Typeface used for `<text>` whose `font-family` is absent or matches
+    /// nothing in [`font_mgr`](Self::font_mgr). `None`: such text is not
+    /// drawn.
+    pub default_typeface: Option<Arc<Typeface>>,
+    /// Font manager asked for each name of a `<text>` element's
+    /// `font-family` list (with its `font-weight`), in order, before
+    /// falling back to [`default_typeface`](Self::default_typeface).
+    pub font_mgr: Option<Arc<dyn FontMgr>>,
+}
+
+impl std::fmt::Debug for SvgRenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SvgRenderOptions")
+            .field(
+                "default_typeface",
+                &self.default_typeface.as_ref().map(|t| t.family_name()),
+            )
+            .field("font_mgr", &self.font_mgr.as_ref().map(|_| "FontMgr"))
+            .finish()
+    }
+}
+
+impl SvgRenderOptions {
+    /// Options with no fonts (text is not drawn).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the typeface used when no `font-family` matches.
+    #[must_use]
+    pub fn with_default_typeface(mut self, typeface: Arc<Typeface>) -> Self {
+        self.default_typeface = Some(typeface);
+        self
+    }
+
+    /// Set the font manager used to match `font-family` names.
+    #[must_use]
+    pub fn with_font_mgr(mut self, font_mgr: Arc<dyn FontMgr>) -> Self {
+        self.font_mgr = Some(font_mgr);
+        self
+    }
+
+    /// The typeface for a `<text>` element, or `None` if no font is
+    /// available for it.
+    fn typeface_for(&self, text: &SvgText) -> Option<Arc<Typeface>> {
+        if let (Some(mgr), Some(families)) = (&self.font_mgr, &text.font_family) {
+            let style = FontStyle {
+                weight: FontWeight(text.font_weight),
+                ..FontStyle::NORMAL
+            };
+            for family in families.split(',') {
+                let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
+                if family.is_empty() {
+                    continue;
+                }
+                if let Some(typeface) = mgr.match_family_style(family, style) {
+                    return Some(typeface);
+                }
+            }
+        }
+        self.default_typeface.clone()
+    }
+}
+
 /// Resolved context passed through the render walk.
 ///
 /// Built once at the top of `render_svg` so that every paint build has O(1)
@@ -231,27 +389,47 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
 struct RenderContext<'a> {
     /// id -> `SvgNode` for all nodes in the DOM that carry an id.
     defs: HashMap<String, &'a SvgNode>,
+    /// Fonts and settings of this render.
+    options: &'a SvgRenderOptions,
     /// Remaining node budget (see [`MAX_RENDER_NODES`]).
     budget: Cell<u32>,
+    /// Remaining decoded-image pixels (see [`MAX_IMAGE_PIXELS`]).
+    image_pixels: Cell<u64>,
+    /// Remaining layer area (see [`MAX_LAYER_PIXELS`]).
+    layer_pixels: Cell<u64>,
+    /// Remaining dashes (see [`MAX_RENDER_DASHES`]).
+    dashes: Cell<u64>,
     /// Nodes currently being rendered (the render call chain), used to
     /// reject `<use>` references that would re-enter one of them.
     active: RefCell<Vec<*const SvgNode>>,
     /// Number of currently open opacity layers.
     layers: Cell<u32>,
+    /// Number of `<use>` elements currently being instantiated: non-zero
+    /// while rendering content that a reference can repeat.
+    use_nesting: Cell<u32>,
     /// Built clip paths, keyed by their `<clipPath>` node.
     clip_paths: RefCell<HashMap<*const SvgNode, Rc<Path>>>,
+    /// Decoded `<image>` data, keyed by the element; `None` for data that
+    /// did not decode or did not fit the pixel budget.
+    images: RefCell<HashMap<*const SvgNode, Option<Image>>>,
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(dom: &'a SvgDom) -> Self {
+    fn new(dom: &'a SvgDom, options: &'a SvgRenderOptions) -> Self {
         let mut defs = HashMap::new();
         collect_defs(&dom.root, &mut defs, 0);
         Self {
             defs,
+            options,
             budget: Cell::new(MAX_RENDER_NODES),
+            image_pixels: Cell::new(MAX_IMAGE_PIXELS),
+            layer_pixels: Cell::new(MAX_LAYER_PIXELS),
+            dashes: Cell::new(MAX_RENDER_DASHES),
             active: RefCell::new(Vec::new()),
             layers: Cell::new(0),
+            use_nesting: Cell::new(0),
             clip_paths: RefCell::new(HashMap::new()),
+            images: RefCell::new(HashMap::new()),
         }
     }
 
@@ -270,6 +448,35 @@ impl<'a> RenderContext<'a> {
         true
     }
 
+    /// Charge `cost` units for drawing an element (one per path point, see
+    /// also [`USE_UNITS_PER_CHAR`], [`USE_PIXELS_PER_UNIT`]) to the node budget
+    /// — but only inside a `<use>`
+    /// instantiation, where the same element can be drawn any number of
+    /// times; drawn directly, an element's cost is bounded by the size of
+    /// the document. `false` if the budget does not cover it (the budget is
+    /// then spent, ending the render).
+    fn spend_instanced(&self, cost: u32) -> bool {
+        if self.use_nesting.get() == 0 {
+            return true;
+        }
+        let left = self.budget.get();
+        if cost > left {
+            self.budget.set(0);
+            return false;
+        }
+        self.budget.set(left - cost);
+        true
+    }
+
+    /// Take `amount` from a `u64` budget; `false` (leaving it untouched) if
+    /// it does not fit.
+    fn take(budget: &Cell<u64>, amount: u64) -> bool {
+        budget.get().checked_sub(amount).is_some_and(|left| {
+            budget.set(left);
+            true
+        })
+    }
+
     /// Whether `node` is currently being rendered further up the call chain.
     fn is_active(&self, node: &SvgNode) -> bool {
         self.active.borrow().iter().any(|p| std::ptr::eq(*p, node))
@@ -284,6 +491,29 @@ impl<'a> RenderContext<'a> {
         let path = Rc::new(build_clip_path(clip_node, self));
         self.clip_paths.borrow_mut().insert(key, Rc::clone(&path));
         path
+    }
+
+    /// The decoded picture of an `<image>` element, decoded on first use
+    /// and then shared by every instantiation of the element. The header
+    /// is probed first so that the decoded size is charged to the pixel
+    /// budget *before* any pixel is decoded.
+    fn image_for(&self, node: &SvgNode, img: &SvgImage) -> Option<Image> {
+        let key = std::ptr::from_ref(node);
+        if let Some(cached) = self.images.borrow().get(&key) {
+            return cached.clone();
+        }
+        let decoded = decode_image_href(&img.href).and_then(|data| {
+            let (width, height) = get_image_dimensions(&data).ok()?;
+            let pixels = u64::try_from(width)
+                .ok()?
+                .checked_mul(u64::try_from(height).ok()?)?;
+            if !Self::take(&self.image_pixels, pixels) {
+                return None;
+            }
+            decode_image(&data).ok()
+        });
+        self.images.borrow_mut().insert(key, decoded.clone());
+        decoded
     }
 }
 
@@ -302,9 +532,21 @@ fn collect_defs<'a>(node: &'a SvgNode, defs: &mut HashMap<String, &'a SvgNode>, 
 }
 
 /// Render an SVG DOM to a surface.
+///
+/// Draws no `<text>`: see [`render_svg_to_surface_with_options`].
 pub fn render_svg_to_surface(dom: &SvgDom, surface: &mut Surface) {
+    render_svg_to_surface_with_options(dom, surface, &SvgRenderOptions::default());
+}
+
+/// Render an SVG DOM to a surface with the given [`SvgRenderOptions`]
+/// (fonts for `<text>`).
+pub fn render_svg_to_surface_with_options(
+    dom: &SvgDom,
+    surface: &mut Surface,
+    options: &SvgRenderOptions,
+) {
     let mut canvas = surface.canvas();
-    render_svg(dom, &mut canvas);
+    render_svg_with_options(dom, &mut canvas, options);
 }
 
 /// Clone `dom` and apply its stylesheet and inline styles onto the clone so
@@ -333,7 +575,21 @@ fn styled_working_copy(dom: &SvgDom) -> SvgDom {
 /// The `viewBox` (or, without one, the intrinsic `width`×`height`) is mapped
 /// onto the whole canvas. A percentage root `width`/`height` without a
 /// `viewBox` has no intrinsic size, so that axis maps 1:1 onto the canvas.
+///
+/// Draws no `<text>`, because no font is available to it: use
+/// [`render_svg_with_options`] to supply one.
 pub fn render_svg(dom: &SvgDom, canvas: &mut Canvas<'_>) {
+    render_svg_with_options(dom, canvas, &SvgRenderOptions::default());
+}
+
+/// [`render_svg`] with the given [`SvgRenderOptions`].
+///
+/// With a typeface in `options`, `<text>` elements are shaped and drawn as
+/// glyph outlines, honouring `x`/`y`, `font-size`, `text-anchor`, fill and
+/// stroke, and the element's white-space handling (collapsed unless
+/// `xml:space="preserve"`). `<tspan>` positioning, `textPath` and bidi
+/// reordering are not implemented: the element's text is drawn as one run.
+pub fn render_svg_with_options(dom: &SvgDom, canvas: &mut Canvas<'_>, options: &SvgRenderOptions) {
     let working = styled_working_copy(dom);
 
     // Map the viewBox into the device viewport honouring preserveAspectRatio
@@ -363,7 +619,7 @@ pub fn render_svg(dom: &SvgDom, canvas: &mut Canvas<'_>) {
         Rect::from_xywh(0.0, 0.0, width, height)
     });
 
-    render_dom_into_viewport(&working, canvas, viewport, view_box, None);
+    render_dom_into_viewport(&working, canvas, viewport, view_box, None, options);
 }
 
 /// Shared render prologue for [`render_svg`] and [`render_svg_in_container`]:
@@ -382,6 +638,7 @@ fn render_dom_into_viewport(
     viewport: Rect,
     view_box: Rect,
     only_id: Option<&str>,
+    options: &SvgRenderOptions,
 ) {
     let usable = |r: &Rect| {
         r.left.is_finite()
@@ -395,10 +652,23 @@ fn render_dom_into_viewport(
         return;
     }
 
-    let ctx = RenderContext::new(working);
+    let ctx = RenderContext::new(working, options);
+    walk_dom(working, canvas, viewport, view_box, only_id, &ctx);
+}
+
+/// The render walk proper, under the budgets of `ctx`. `view_box` and
+/// `viewport` are finite and have a positive area.
+fn walk_dom(
+    working: &SvgDom,
+    canvas: &mut Canvas<'_>,
+    viewport: Rect,
+    view_box: Rect,
+    only_id: Option<&str>,
+    ctx: &RenderContext<'_>,
+) {
     let content_matrix =
         compute_viewbox_matrix(&view_box, &viewport, working.preserve_aspect_ratio);
-    let initial = PresentationState::initial();
+    let initial = PresentationState::initial((view_box.width(), view_box.height()));
 
     canvas.save();
     canvas.concat(&content_matrix);
@@ -412,20 +682,95 @@ fn render_dom_into_viewport(
         if let Some((target, ancestors)) = path.split_last() {
             let mut state = initial;
             let mut displayed = true;
-            for ancestor in ancestors {
+            for (level, ancestor) in ancestors.iter().enumerate() {
                 displayed &= ancestor.visible;
                 state = state.resolve(ancestor);
                 canvas.concat(&ancestor.transform);
+                // A nested `<svg>` ancestor still establishes its viewport.
+                if level > 0 && matches!(ancestor.kind, SvgNodeKind::Svg) {
+                    match enter_viewport(ancestor, None, canvas, state.viewport, true) {
+                        Some(size) => state.viewport = size,
+                        None => displayed = false,
+                    }
+                }
             }
             if displayed {
-                render_node(target, canvas, &ctx, &state, ancestors.len(), true);
+                render_node(target, canvas, ctx, &state, ancestors.len(), None);
             }
         }
     } else {
-        render_node(&working.root, canvas, &ctx, &initial, 0, false);
+        render_node(&working.root, canvas, ctx, &initial, 0, None);
     }
 
     canvas.restore();
+}
+
+/// Establish the viewport of a nested `<svg>` element or an instantiated
+/// `<symbol>` on `canvas` (whose transform is the element's user space):
+/// clip to the viewport rectangle unless `overflow` is `visible`/`auto`,
+/// then map the `viewBox` into it honouring `preserveAspectRatio` — or,
+/// without a `viewBox`, just move the origin to the viewport's corner.
+///
+/// `x`, `y`, `width` and `height` are the element's own attributes
+/// (percentages resolve against `parent`, the enclosing viewport's size;
+/// `width`/`height` default to 100%). `user` is the `<use>` element
+/// instantiating a `<symbol>`: its `width`/`height` take precedence and,
+/// with `position == false`, `x`/`y` are not applied (a `<use>` positions
+/// its content through its own transform).
+///
+/// Returns the size of the new viewport in the element's content
+/// coordinates, or `None` if the element is not rendered at all (a zero or
+/// negative size, or a degenerate `viewBox`).
+fn enter_viewport(
+    node: &SvgNode,
+    user: Option<&SvgNode>,
+    canvas: &mut Canvas<'_>,
+    parent: (Scalar, Scalar),
+    position: bool,
+) -> Option<(Scalar, Scalar)> {
+    let own = |key: &str| node.attributes.get(key).map(String::as_str);
+    let sized = |key: &str| {
+        user.and_then(|u| u.attributes.get(key))
+            .map(String::as_str)
+            .or_else(|| own(key))
+            .filter(|v| v.trim() != "auto")
+    };
+    let lengths = LengthContext::new(parent.0, parent.1);
+    let length = |value: Option<&str>, default: Scalar, axis: LengthType| {
+        value.map_or(default, |v| lengths.resolve(v, axis))
+    };
+    let (x, y) = if position {
+        (
+            length(own("x"), 0.0, LengthType::Horizontal),
+            length(own("y"), 0.0, LengthType::Vertical),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let width = length(sized("width"), parent.0, LengthType::Horizontal);
+    let height = length(sized("height"), parent.1, LengthType::Vertical);
+    if !(is_positive(width) && is_positive(height) && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let viewport = Rect::from_xywh(x, y, width, height);
+
+    // `overflow` defaults to hidden on elements that establish a viewport.
+    let clips = !own("overflow").is_some_and(|v| matches!(v.trim(), "visible" | "auto"));
+    if clips {
+        canvas.clip_rect(&viewport, ClipOp::Intersect, true);
+    }
+
+    let Some(spec) = own("viewBox") else {
+        canvas.translate(x, y);
+        return Some((width, height));
+    };
+    // An unparseable or empty viewBox disables rendering.
+    let view_box = parse_viewbox(spec).filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)?;
+    let par = own("preserveAspectRatio")
+        .map(parse_preserve_aspect_ratio)
+        .unwrap_or_default();
+    canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
+    Some((view_box.width(), view_box.height()))
 }
 
 /// The chain of nodes from `root` down to `target` (inclusive), or `None`
@@ -604,15 +949,15 @@ fn shape_path(node: &SvgNode) -> Option<Path> {
 /// Render a single SVG node under the inherited presentation `parent`.
 ///
 /// `depth` is the recursion depth of the walk (element nesting plus `<use>`
-/// indirection). `via_use` is true when `node` is the direct target of a
-/// `<use>` (which is what makes a `<symbol>` render).
+/// indirection). `via` is the `<use>` element `node` is the direct target
+/// of, if any (which is what makes a `<symbol>` render, and what sizes it).
 fn render_node(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     parent: &PresentationState,
     depth: usize,
-    via_use: bool,
+    via: Option<&SvgNode>,
 ) {
     // `visible == false` is `display: none`: the whole subtree is skipped.
     if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() {
@@ -621,7 +966,7 @@ fn render_node(
 
     ctx.active.borrow_mut().push(std::ptr::from_ref(node));
     canvas.save();
-    render_node_inner(node, canvas, ctx, parent, depth, via_use);
+    render_node_inner(node, canvas, ctx, parent, depth, via);
     canvas.restore();
     ctx.active.borrow_mut().pop();
 }
@@ -634,10 +979,10 @@ fn render_node_inner(
     ctx: &RenderContext<'_>,
     parent: &PresentationState,
     depth: usize,
-    via_use: bool,
+    via: Option<&SvgNode>,
 ) {
     // Resolve this element's presentation state against the inherited one.
-    let state = parent.resolve(node);
+    let mut state = parent.resolve(node);
 
     canvas.concat(&node.transform);
 
@@ -657,6 +1002,27 @@ fn render_node_inner(
         canvas.clip_path(&path, ClipOp::Intersect, true);
     }
 
+    // A nested `<svg>` (anything but the document root, which the caller
+    // has mapped already) and an instantiated `<symbol>` with a `viewBox`
+    // establish a new viewport for their content.
+    let new_viewport = match &node.kind {
+        SvgNodeKind::Svg if depth > 0 => {
+            Some(enter_viewport(node, None, canvas, state.viewport, true))
+        }
+        SvgNodeKind::Unknown(tag)
+            if tag == "symbol" && via.is_some() && node.attributes.contains_key("viewBox") =>
+        {
+            Some(enter_viewport(node, via, canvas, state.viewport, false))
+        }
+        _ => None,
+    };
+    match new_viewport {
+        Some(Some(size)) => state.viewport = size,
+        // A viewport with no area: nothing in it is rendered.
+        Some(None) => return,
+        None => {}
+    }
+
     // Group/element opacity (SkSVGRenderContext::applyOpacity). We can fold
     // opacity into paint alpha only when it affects a single atomic draw:
     // a leaf shape with exactly one of fill/stroke. Otherwise we composite
@@ -672,17 +1038,8 @@ fn render_node_inner(
     let layer_open = opacity < 1.0
         && !can_defer
         && !matches!(node.kind, SvgNodeKind::Image(_))
-        && ctx.layers.get() < MAX_LAYER_DEPTH;
-    if layer_open {
-        ctx.layers.set(ctx.layers.get() + 1);
-        let mut layer_paint = Paint::new();
-        layer_paint.set_alpha(opacity);
-        canvas.save_layer(&SaveLayerRec {
-            bounds: None,
-            paint: Some(&layer_paint),
-            flags: SaveLayerFlags::default(),
-        });
-    }
+        && ctx.layers.get() < MAX_LAYER_DEPTH
+        && open_opacity_layer(node, canvas, ctx, &state, opacity);
 
     match &node.kind {
         SvgNodeKind::Use(href) => {
@@ -690,13 +1047,15 @@ fn render_node_inner(
                 // A reference to a node that is already being rendered is a
                 // cycle; skip it.
                 if !ctx.is_active(referenced) {
-                    render_node(referenced, canvas, ctx, &state, depth + 1, true);
+                    ctx.use_nesting.set(ctx.use_nesting.get() + 1);
+                    render_node(referenced, canvas, ctx, &state, depth + 1, Some(node));
+                    ctx.use_nesting.set(ctx.use_nesting.get() - 1);
                 }
             }
         }
         SvgNodeKind::Group | SvgNodeKind::Svg => {
             for child in &node.children {
-                render_node(child, canvas, ctx, &state, depth + 1, false);
+                render_node(child, canvas, ctx, &state, depth + 1, None);
             }
         }
         SvgNodeKind::Defs
@@ -711,12 +1070,12 @@ fn render_node_inner(
             // are never rendered directly. A <symbol> only renders when
             // instantiated by <use>.
             let render_children = match tag.as_str() {
-                "symbol" => via_use,
+                "symbol" => via.is_some(),
                 other => !NON_RENDERED_ELEMENTS.contains(&other),
             };
             if render_children {
                 for child in &node.children {
-                    render_node(child, canvas, ctx, &state, depth + 1, false);
+                    render_node(child, canvas, ctx, &state, depth + 1, None);
                 }
             }
         }
@@ -730,6 +1089,178 @@ fn render_node_inner(
     if layer_open {
         canvas.restore();
         ctx.layers.set(ctx.layers.get() - 1);
+    }
+}
+
+/// Open the offscreen layer that composites `node` with group `opacity`.
+///
+/// The layer is sized to the element's content where that can be bounded
+/// cheaply ([`layer_content_bounds`]) and to the current clip otherwise,
+/// and its area in device pixels is charged to [`MAX_LAYER_PIXELS`].
+/// Returns `false` — opening nothing, so the element is drawn without group
+/// compositing — when the remaining budget does not cover it.
+fn open_opacity_layer(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    state: &PresentationState,
+    opacity: Scalar,
+) -> bool {
+    let clip = canvas.clip_bounds();
+    let content = layer_content_bounds(node, state);
+    let device = match content {
+        LayerBounds::Rect(bounds) => canvas.total_matrix().map_rect(&bounds).intersect(&clip),
+        // Content with no extent at all: an empty layer.
+        LayerBounds::Empty => None,
+        LayerBounds::Unknown => Some(clip),
+    };
+    let area = device.map_or(0, |r| {
+        let r = r.round_out();
+        u64::try_from(r.width().max(0)).unwrap_or(0) * u64::try_from(r.height().max(0)).unwrap_or(0)
+    });
+    if !RenderContext::take(&ctx.layer_pixels, area) {
+        return false;
+    }
+
+    ctx.layers.set(ctx.layers.get() + 1);
+    let mut layer_paint = Paint::new();
+    layer_paint.set_alpha(opacity);
+    let hint = match content {
+        LayerBounds::Rect(bounds) => Some(bounds),
+        LayerBounds::Empty => Some(Rect::EMPTY),
+        LayerBounds::Unknown => None,
+    };
+    canvas.save_layer(&SaveLayerRec {
+        bounds: hint.as_ref(),
+        paint: Some(&layer_paint),
+        flags: SaveLayerFlags::default(),
+    });
+    true
+}
+
+/// What [`layer_content_bounds`] knows about the extent of an element.
+#[derive(Clone, Copy)]
+enum LayerBounds {
+    /// Everything the element draws lies inside this rectangle.
+    Rect(Rect),
+    /// The element draws nothing.
+    Empty,
+    /// No cheap, reliable bound: the layer is sized to the clip.
+    Unknown,
+}
+
+/// Conservative bounds of everything `node` draws, in the coordinate system
+/// its content is drawn in (after the element's own transform and viewport
+/// mapping), for sizing its opacity layer.
+///
+/// [`LayerBounds::Unknown`] when the bounds cannot be computed cheaply and
+/// reliably: the subtree holds a `<use>`, text, a nested viewport, an image
+/// with an automatic size, non-finite geometry, or more than
+/// [`MAX_LAYER_BOUNDS_NODES`] elements.
+///
+/// Every shape is outset by 2.5× the stroke width in effect for it (half
+/// the width times the default miter limit of 4, plus slack), whether or
+/// not it is actually stroked.
+fn layer_content_bounds(node: &SvgNode, state: &PresentationState) -> LayerBounds {
+    fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Rect::new(
+                a.left.min(b.left),
+                a.top.min(b.top),
+                a.right.max(b.right),
+                a.bottom.max(b.bottom),
+            )),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// `Err` if the subtree's bounds are not known.
+    fn walk(
+        node: &SvgNode,
+        inherited_stroke: Scalar,
+        top: bool,
+        count: &mut usize,
+    ) -> Result<Option<Rect>, ()> {
+        *count += 1;
+        if *count > MAX_LAYER_BOUNDS_NODES {
+            return Err(());
+        }
+        if !node.visible {
+            return Ok(None);
+        }
+        let stroke = node.stroke_width.unwrap_or(inherited_stroke);
+        if !stroke.is_finite() {
+            return Err(());
+        }
+        let children = |count: &mut usize| {
+            let mut all = None;
+            for child in &node.children {
+                all = union(all, walk(child, stroke, false, count)?);
+            }
+            Ok(all)
+        };
+        let local = match &node.kind {
+            SvgNodeKind::Group => children(count)?,
+            // The top element's viewport has been entered by the caller; a
+            // nested one further down would need its mapping.
+            SvgNodeKind::Svg if top => children(count)?,
+            SvgNodeKind::Unknown(tag) if tag != "symbol" => {
+                if NON_RENDERED_ELEMENTS.contains(&tag.as_str()) {
+                    None
+                } else {
+                    children(count)?
+                }
+            }
+            SvgNodeKind::Defs
+            | SvgNodeKind::ClipPath(_)
+            | SvgNodeKind::LinearGradient(_)
+            | SvgNodeKind::RadialGradient(_) => None,
+            SvgNodeKind::Image(img) => {
+                if !(is_positive(img.width) && is_positive(img.height)) {
+                    return Err(());
+                }
+                Some(Rect::from_xywh(img.x, img.y, img.width, img.height))
+            }
+            SvgNodeKind::Rect(_)
+            | SvgNodeKind::Circle(_)
+            | SvgNodeKind::Ellipse(_)
+            | SvgNodeKind::Line(_)
+            | SvgNodeKind::Polyline(_)
+            | SvgNodeKind::Polygon(_)
+            | SvgNodeKind::Path(_) => shape_path(node).map(|path| {
+                let b = path.bounds();
+                let outset = stroke.abs() * 2.5;
+                Rect::new(
+                    b.left - outset,
+                    b.top - outset,
+                    b.right + outset,
+                    b.bottom + outset,
+                )
+            }),
+            SvgNodeKind::Svg
+            | SvgNodeKind::Use(_)
+            | SvgNodeKind::Text(_)
+            | SvgNodeKind::Unknown(_) => return Err(()),
+        };
+        let bounds = if top {
+            local
+        } else {
+            local.map(|r| node.transform.map_rect(&r))
+        };
+        let finite = |r: &Rect| {
+            r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
+        };
+        if bounds.as_ref().is_some_and(|r| !finite(r)) {
+            return Err(());
+        }
+        Ok(bounds)
+    }
+
+    let mut count = 0;
+    match walk(node, state.stroke_width, true, &mut count) {
+        Ok(Some(bounds)) => LayerBounds::Rect(bounds),
+        Ok(None) => LayerBounds::Empty,
+        Err(()) => LayerBounds::Unknown,
     }
 }
 
@@ -749,7 +1280,19 @@ fn draw_leaf(
     opacity: Scalar,
 ) {
     if let SvgNodeKind::Image(img) = &node.kind {
-        render_image(img, canvas, opacity);
+        render_image(node, img, canvas, ctx, opacity);
+        return;
+    }
+
+    // Inside a `<use>` instantiation the same geometry can be drawn any
+    // number of times, so it is charged by size.
+    let pieces = match &node.kind {
+        SvgNodeKind::Path(path) => path.point_count(),
+        SvgNodeKind::Polyline(points) | SvgNodeKind::Polygon(points) => points.len(),
+        SvgNodeKind::Text(text) => text.content.len().saturating_mul(USE_UNITS_PER_CHAR),
+        _ => 0,
+    };
+    if !ctx.spend_instanced(u32::try_from(pieces).unwrap_or(u32::MAX)) {
         return;
     }
 
@@ -795,7 +1338,7 @@ fn draw_leaf(
             paint.set_stroke_width(state.stroke_width);
             paint.set_stroke_cap(state.stroke_cap);
             paint.set_stroke_join(state.stroke_join);
-            if let Some(effect) = build_dash_effect(state, bounds) {
+            if let Some(effect) = build_dash_effect(node, state, bounds, ctx) {
                 paint.set_path_effect(Some(effect));
             }
             paint
@@ -929,16 +1472,29 @@ fn draw_leaf(
             }
         }
         SvgNodeKind::Text(text) => {
-            render_text(text, canvas, fill_paint.as_ref(), stroke_paint.as_ref());
+            render_text(
+                text,
+                canvas,
+                ctx,
+                fill_paint.as_ref(),
+                stroke_paint.as_ref(),
+            );
         }
         _ => {}
     }
 }
 
 /// Build a dash [`PathEffectRef`] from the resolved presentation state, or
-/// `None` when dashing is disabled or the pattern is degenerate relative to
-/// the shape (`bounds`): see [`MAX_DASHES_PER_EXTENT`].
-fn build_dash_effect(state: &PresentationState, bounds: Rect) -> Option<PathEffectRef> {
+/// `None` — the stroke is then drawn solid — when dashing is disabled, the
+/// pattern is degenerate relative to the shape (`bounds`, see
+/// [`MAX_DASHES_PER_EXTENT`]), or the dashes it would produce do not fit
+/// the render's remaining dash budget ([`MAX_RENDER_DASHES`]).
+fn build_dash_effect(
+    node: &SvgNode,
+    state: &PresentationState,
+    bounds: Rect,
+    ctx: &RenderContext<'_>,
+) -> Option<PathEffectRef> {
     let intervals = state.dash_array.as_ref()?;
     let period: Scalar = intervals.iter().sum();
     let extent = bounds.width().abs().max(bounds.height().abs());
@@ -949,8 +1505,76 @@ fn build_dash_effect(state: &PresentationState, bounds: Rect) -> Option<PathEffe
     {
         return None;
     }
+
+    // Charge the dashes this stroke will produce: its outline length over
+    // the pattern period, times the dashes per period (half the entries
+    // are gaps; an odd-length list repeats itself, which doubles both the
+    // period and the dashes in it). The extent alone does not bound that —
+    // a path can run back and forth across it.
+    let length = match &node.kind {
+        // Glyph outlines are not known here; a few box perimeters each.
+        SvgNodeKind::Text(text) => {
+            (bounds.width().abs() + bounds.height().abs())
+                * 8.0
+                * count_to_scalar(text.content.len())
+        }
+        _ => shape_path(node).map_or(0.0, |path| outline_length(&path)),
+    };
+    let dashes = (length / period * count_to_scalar(intervals.len()) / 2.0).ceil();
+    if !dashes.is_finite() {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite and non-negative; a float-to-int cast saturates, which is what a budget charge wants"
+    )]
+    let dashes = dashes.max(0.0) as u64;
+    if !RenderContext::take(&ctx.dashes, dashes.saturating_add(1)) {
+        return None;
+    }
+
     let dash = DashEffect::new(intervals.clone(), state.dash_offset)?;
     Some(Arc::new(dash) as PathEffectRef)
+}
+
+/// A small count as a [`Scalar`] (saturating far beyond anything exact).
+fn count_to_scalar(count: usize) -> Scalar {
+    Scalar::from(u16::try_from(count).unwrap_or(u16::MAX))
+}
+
+/// Length of a path's control polygon: an upper bound on the length of the
+/// outline itself (a curve is never longer than its control polygon).
+fn outline_length(path: &Path) -> Scalar {
+    let dist = |from: Point, to: Point| (to.x - from.x).hypot(to.y - from.y);
+    let mut length: Scalar = 0.0;
+    let mut current = Point::new(0.0, 0.0);
+    let mut start = current;
+    for element in path {
+        match element {
+            PathElement::Move(p) => {
+                current = p;
+                start = p;
+            }
+            PathElement::Line(p) => {
+                length += dist(current, p);
+                current = p;
+            }
+            PathElement::Quad(c, p) | PathElement::Conic(c, p, _) => {
+                length += dist(current, c) + dist(c, p);
+                current = p;
+            }
+            PathElement::Cubic(c1, c2, p) => {
+                length += dist(current, c1) + dist(c1, c2) + dist(c2, p);
+                current = p;
+            }
+            PathElement::Close => {
+                length += dist(current, start);
+                current = start;
+            }
+        }
+    }
+    length
 }
 
 /// Extract the id from an `url(#id)` reference; returns None if `s` is
@@ -1025,57 +1649,92 @@ fn add_node_geometry(
     }
 }
 
-/// Render a `<text>` element by converting each glyph to a path and
-/// filling/stroking it. Uses skia-rs-text for glyph-to-path conversion.
+/// Render a `<text>` element: shape its content with the font the render
+/// options provide for it and fill/stroke the glyph outlines.
+///
+/// Draws nothing when no typeface is available (see [`SvgRenderOptions`]).
+/// The content is shaped as a single run (kerning, ligatures and the
+/// script's shaping rules apply); if the shaper declines it, each character
+/// is placed by its own advance.
 fn render_text(
     text: &SvgText,
     canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
     fill_paint: Option<&Paint>,
     stroke_paint: Option<&Paint>,
 ) {
     if text.content.is_empty() {
         return;
     }
+    let Some(typeface) = ctx.options.typeface_for(text) else {
+        return;
+    };
+    let font = Font::new(typeface, text.font_size.max(1.0));
 
-    let font = Font::from_size(text.font_size.max(1.0));
-    let width = font.measure_text(&text.content);
+    // (font, glyph, x, y) relative to the start of the line, y down.
+    let mut glyphs: Vec<(Font, u16, Scalar, Scalar)> = Vec::new();
+    let mut pen_x: Scalar = 0.0;
+    let mut pen_y: Scalar = 0.0;
+    if let Some(runs) = Shaper::new().shape_auto(&text.content, &font) {
+        for run in runs {
+            for glyph in &run.glyphs {
+                glyphs.push((
+                    run.font.clone(),
+                    glyph.glyph_id.0,
+                    pen_x + glyph.x_offset,
+                    pen_y + glyph.y_offset,
+                ));
+                pen_x += glyph.x_advance;
+                pen_y += glyph.y_advance;
+            }
+        }
+    } else {
+        for ch in text.content.chars() {
+            let glyph = font.char_to_glyph(ch);
+            glyphs.push((font.clone(), glyph, pen_x, 0.0));
+            pen_x += font.glyph_advance(glyph);
+        }
+    }
+    if !pen_x.is_finite() {
+        return;
+    }
 
     let anchor_offset = match text.text_anchor {
         TextAnchor::Start => 0.0,
-        TextAnchor::Middle => -width / 2.0,
-        TextAnchor::End => -width,
+        TextAnchor::Middle => -pen_x / 2.0,
+        TextAnchor::End => -pen_x,
     };
+    let origin_x = text.x + anchor_offset;
 
-    let mut x_offset = text.x + anchor_offset;
-    let y_baseline = text.y;
-
-    for ch in text.content.chars() {
-        let glyph = font.char_to_glyph(ch);
-        let advance = font.glyph_advance(glyph);
-
-        if let Some(glyph_path) = font.glyph_path(glyph) {
-            let translated = glyph_path.transformed(&Matrix::translate(x_offset, y_baseline));
+    for (glyph_font, glyph, x, y) in glyphs {
+        if let Some(glyph_path) = glyph_font.glyph_path(glyph) {
+            let placed = glyph_path.transformed(&Matrix::translate(origin_x + x, text.y + y));
             if let Some(paint) = fill_paint {
-                canvas.draw_path(&translated, paint);
+                canvas.draw_path(&placed, paint);
             }
             if let Some(paint) = stroke_paint {
-                canvas.draw_path(&translated, paint);
+                canvas.draw_path(&placed, paint);
             }
         }
-
-        x_offset += advance;
     }
 }
 
 /// Render an `<image>` element. Supports `data:` URIs; falls back silently
 /// for other schemes since network fetching is out of scope for this
 /// crate.
-fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar) {
-    let Some(data) = decode_image_href(&img.href) else {
-        return;
-    };
-
-    let Ok(image) = decode_image(&data) else {
+///
+/// The picture is fitted into the element's rectangle according to its
+/// `preserveAspectRatio` (default `xMidYMid meet`): scaled uniformly and
+/// aligned, clipped to the rectangle for `slice`, or stretched for `none`.
+/// A missing (or non-positive) `width`/`height` takes the picture's own.
+fn render_image(
+    node: &SvgNode,
+    img: &SvgImage,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    opacity: Scalar,
+) {
+    let Some(image) = ctx.image_for(node, img) else {
         return;
     };
 
@@ -1083,25 +1742,59 @@ fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar) {
         clippy::cast_precision_loss,
         reason = "decoded image dimensions are pixel counts far below 2^24; exact in f32"
     )]
+    let (natural_w, natural_h) = (image.width() as Scalar, image.height() as Scalar);
     let target_w = if img.width > 0.0 {
         img.width
     } else {
-        image.width() as Scalar
+        natural_w
     };
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "decoded image dimensions are pixel counts far below 2^24; exact in f32"
-    )]
     let target_h = if img.height > 0.0 {
         img.height
     } else {
-        image.height() as Scalar
+        natural_h
     };
-    let dst = Rect::from_xywh(img.x, img.y, target_w, target_h);
+    let viewport = Rect::from_xywh(img.x, img.y, target_w, target_h);
+    if !(is_positive(target_w) && is_positive(target_h) && img.x.is_finite() && img.y.is_finite()) {
+        return;
+    }
+
+    // Drawing is charged by covered device area when a `<use>` can repeat it.
+    if ctx.use_nesting.get() > 0 {
+        let covered = canvas
+            .total_matrix()
+            .map_rect(&viewport)
+            .intersect(&canvas.clip_bounds())
+            .map_or(0.0, |r| r.width() * r.height());
+        let units = (covered / USE_PIXELS_PER_UNIT).clamp(0.0, 4_000_000_000.0);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to a non-negative range below u32::MAX just above"
+        )]
+        if !units.is_finite() || !ctx.spend_instanced(units as u32) {
+            return;
+        }
+    }
+
+    let par = node
+        .attributes
+        .get("preserveAspectRatio")
+        .map(|v| parse_preserve_aspect_ratio(v))
+        .unwrap_or_default();
+    let natural = Rect::from_xywh(0.0, 0.0, natural_w, natural_h);
+    let dst = compute_viewbox_matrix(&natural, &viewport, par).map_rect(&natural);
 
     let mut paint = Paint::new();
     paint.set_alpha(opacity);
+    let slices = par.align.is_some() && par.meet_or_slice == MeetOrSlice::Slice;
+    if slices {
+        canvas.save();
+        canvas.clip_rect(&viewport, ClipOp::Intersect, true);
+    }
     canvas.draw_image_rect(&image, None, &dst, Some(&paint));
+    if slices {
+        canvas.restore();
+    }
 }
 
 /// Decode a `data:` URI into raw bytes. Returns None for non-data-URI
@@ -1168,21 +1861,37 @@ fn build_paint(
             if fallback.is_none() && server.is_some_and(|r| gradient_needs_bbox(r, node_bounds)) {
                 return None;
             }
-            let shader = server.and_then(|r| build_gradient_shader(r, node_bounds, ctx));
-            if let Some(shader) = shader {
-                paint.set_shader(Some(shader));
-            } else {
-                // Unresolvable reference: use the grammar's fallback color if
-                // present, else Skia's fallback (black).
-                let fb = fallback.unwrap_or(Color::BLACK);
-                paint.set_color32(fb);
-                base_alpha = Scalar::from(fb.alpha()) / 255.0;
+            match server.and_then(|r| build_gradient_shader(r, node_bounds, ctx)) {
+                Some(GradientPaint::Shader(shader)) => {
+                    paint.set_shader(Some(shader));
+                }
+                Some(GradientPaint::Solid(color)) => {
+                    // A degenerate gradient paints one stop's color.
+                    base_alpha = color.a.clamp(0.0, 1.0);
+                    paint.set_color(Color4f::new(color.r, color.g, color.b, 1.0));
+                }
+                None => {
+                    // Unresolvable reference: use the grammar's fallback
+                    // color if present, else Skia's fallback (black).
+                    let fb = fallback.unwrap_or(Color::BLACK);
+                    paint.set_color32(fb);
+                    base_alpha = Scalar::from(fb.alpha()) / 255.0;
+                }
             }
         }
     }
 
     paint.set_alpha((base_alpha * opacity_prop * deferred).clamp(0.0, 1.0));
     Some(paint)
+}
+
+/// What a gradient paint server resolves to for one element.
+enum GradientPaint {
+    /// A gradient shader.
+    Shader(ShaderRef),
+    /// A single color: the gradient is degenerate (see
+    /// [`build_gradient_shader`]).
+    Solid(Color4f),
 }
 
 /// Convert an SVG gradient node into a skia-rs-paint shader.
@@ -1192,66 +1901,106 @@ fn build_paint(
 /// `bbox × gradientTransform`), which yields the correct elliptical mapping
 /// for non-square bounds. For `userSpaceOnUse` the coordinates are already in
 /// user space and only `gradientTransform` applies.
+///
+/// Degenerate gradients paint a single color, as SVG 1.1 §13.2 specifies:
+/// a linear gradient whose two points coincide and a radial gradient with
+/// `r = 0` paint the *last* stop's color; a gradient with one stop paints
+/// that stop's color. A negative radius is an error and paints nothing
+/// (the paint's fallback applies).
+///
+/// A radial gradient's focal point (`fx`, `fy`) is honoured: the gradient is
+/// the cone from a zero-radius circle at the focal point to the circle
+/// (`cx`, `cy`, `r`). A focal point outside that circle is moved onto it
+/// (just inside, so the cone stays well defined), as SVG 1.1 requires.
+#[allow(
+    clippy::similar_names,
+    reason = "fx/fy mirror the SVG `fx`/`fy` attribute names"
+)]
 fn build_gradient_shader(
     node: &SvgNode,
     object_bounds: Rect,
     ctx: &RenderContext<'_>,
-) -> Option<ShaderRef> {
+) -> Option<GradientPaint> {
     if gradient_needs_bbox(node, object_bounds) {
         return None;
     }
     let stops = gradient_stops(node, ctx);
+    let (colors, positions) = stops_to_colors(stops);
+    let last = *colors.last()?;
+    if colors.len() == 1 {
+        return Some(GradientPaint::Solid(last));
+    }
     match &node.kind {
         SvgNodeKind::LinearGradient(grad) => {
-            let (colors, positions) = stops_to_colors(stops);
-            if colors.is_empty() {
-                return None;
+            #[allow(
+                clippy::float_cmp,
+                reason = "exactly coincident end points are the degenerate case the spec names"
+            )]
+            if grad.x1 == grad.x2 && grad.y1 == grad.y2 {
+                return Some(GradientPaint::Solid(last));
             }
-            let (start, end, local) = match grad.units {
-                GradientUnits::ObjectBoundingBox => (
-                    Point::new(grad.x1, grad.y1),
-                    Point::new(grad.x2, grad.y2),
-                    obb_matrix(object_bounds).concat(&grad.transform),
-                ),
-                GradientUnits::UserSpaceOnUse => (
-                    Point::new(grad.x1, grad.y1),
-                    Point::new(grad.x2, grad.y2),
-                    grad.transform,
-                ),
+            let (start, end) = (Point::new(grad.x1, grad.y1), Point::new(grad.x2, grad.y2));
+            let local = match grad.units {
+                GradientUnits::ObjectBoundingBox => {
+                    obb_matrix(object_bounds).concat(&grad.transform)
+                }
+                GradientUnits::UserSpaceOnUse => grad.transform,
             };
             let tile_mode = spread_to_tile_mode(grad.spread);
             let mut gradient = PaintLinearGradient::new(start, end, colors, positions, tile_mode);
             if local != Matrix::IDENTITY {
                 gradient = gradient.with_local_matrix(local);
             }
-            Some(Arc::new(gradient) as ShaderRef)
+            Some(GradientPaint::Shader(Arc::new(gradient) as ShaderRef))
         }
         SvgNodeKind::RadialGradient(grad) => {
-            let (colors, positions) = stops_to_colors(stops);
-            if colors.is_empty() {
+            if grad.r == 0.0 {
+                return Some(GradientPaint::Solid(last));
+            }
+            if !is_positive(grad.r) {
                 return None;
             }
-            let (center, radius, local) = match grad.units {
-                GradientUnits::ObjectBoundingBox => (
-                    // Unit-square coords; the OBB matrix turns the unit circle
-                    // into the (possibly elliptical) object-space region. A
-                    // percentage radius resolves against the unit diagonal,
-                    // which is 1, so the stored fraction is used directly.
-                    Point::new(grad.cx, grad.cy),
-                    grad.r,
-                    obb_matrix(object_bounds).concat(&grad.transform),
-                ),
-                GradientUnits::UserSpaceOnUse => {
-                    (Point::new(grad.cx, grad.cy), grad.r, grad.transform)
+            // For objectBoundingBox units these are unit-square coordinates:
+            // the OBB matrix turns the unit circle into the (possibly
+            // elliptical) object-space region, and a percentage radius
+            // resolves against the unit diagonal, which is 1, so the stored
+            // fraction is used directly.
+            let center = Point::new(grad.cx, grad.cy);
+            let local = match grad.units {
+                GradientUnits::ObjectBoundingBox => {
+                    obb_matrix(object_bounds).concat(&grad.transform)
                 }
+                GradientUnits::UserSpaceOnUse => grad.transform,
             };
             let tile_mode = spread_to_tile_mode(grad.spread);
-            let mut gradient =
-                PaintRadialGradient::new(center, radius, colors, positions, tile_mode);
-            if local != Matrix::IDENTITY {
-                gradient = gradient.with_local_matrix(local);
-            }
-            Some(Arc::new(gradient) as ShaderRef)
+
+            let (dx, dy) = (grad.fx - grad.cx, grad.fy - grad.cy);
+            let distance = dx.hypot(dy);
+            let shader = if distance.is_finite() && distance > grad.r * 1e-4 {
+                // Keep the focal point strictly inside the circle.
+                let limit = grad.r * 0.99;
+                let scale = if distance > limit {
+                    limit / distance
+                } else {
+                    1.0
+                };
+                let focal = Point::new(dx.mul_add(scale, grad.cx), dy.mul_add(scale, grad.cy));
+                let mut gradient = TwoPointConicalGradient::new(
+                    focal, 0.0, center, grad.r, colors, positions, tile_mode,
+                );
+                if local != Matrix::IDENTITY {
+                    gradient = gradient.with_local_matrix(local);
+                }
+                Arc::new(gradient) as ShaderRef
+            } else {
+                let mut gradient =
+                    PaintRadialGradient::new(center, grad.r, colors, positions, tile_mode);
+                if local != Matrix::IDENTITY {
+                    gradient = gradient.with_local_matrix(local);
+                }
+                Arc::new(gradient) as ShaderRef
+            };
+            Some(GradientPaint::Shader(shader))
         }
         _ => None,
     }
@@ -1386,12 +2135,36 @@ fn render_in_container(
     let viewport = Rect::from_xywh(0.0, 0.0, container_w, container_h);
     let view_box = working.view_box.unwrap_or(viewport);
 
-    render_dom_into_viewport(&working, canvas, viewport, view_box, only_id);
+    render_dom_into_viewport(
+        &working,
+        canvas,
+        viewport,
+        view_box,
+        only_id,
+        &SvgRenderOptions::default(),
+    );
 }
 
 /// Render an SVG string to a new surface.
+///
+/// Draws no `<text>`: see [`render_svg_string_with_options`].
 #[must_use]
 pub fn render_svg_string(svg: &str, width: i32, height: i32) -> Option<Surface> {
+    render_svg_string_with_options(svg, width, height, &SvgRenderOptions::default())
+}
+
+/// Render an SVG string to a new surface (cleared to white) with the given
+/// [`SvgRenderOptions`] — in particular the fonts `<text>` is drawn with.
+///
+/// Returns `None` if the string does not parse or the surface cannot be
+/// created.
+#[must_use]
+pub fn render_svg_string_with_options(
+    svg: &str,
+    width: i32,
+    height: i32,
+    options: &SvgRenderOptions,
+) -> Option<Surface> {
     let dom = crate::parse_svg(svg).ok()?;
     let mut surface = Surface::new_raster_n32_premul(width, height)?;
 
@@ -1400,7 +2173,7 @@ pub fn render_svg_string(svg: &str, width: i32, height: i32) -> Option<Surface> 
         canvas.clear(Color::WHITE);
     }
 
-    render_svg_to_surface(&dom, &mut surface);
+    render_svg_to_surface_with_options(&dom, &mut surface, options);
     Some(surface)
 }
 
@@ -2058,7 +2831,8 @@ mod tests {
         );
         let dom = crate::parse_svg(&svg).unwrap();
         let working = styled_working_copy(&dom);
-        let ctx = RenderContext::new(&working);
+        let options = SvgRenderOptions::default();
+        let ctx = RenderContext::new(&working, &options);
         let mut surface = Surface::new_raster_n32_premul(20, 20).unwrap();
         {
             let mut canvas = surface.canvas();
@@ -2068,9 +2842,9 @@ mod tests {
                 &working.root,
                 &mut canvas,
                 &ctx,
-                &PresentationState::initial(),
+                &PresentationState::initial((20.0, 20.0)),
                 0,
-                false,
+                None,
             );
             assert_eq!(canvas.save_count(), before, "saves and layers balanced");
         }
@@ -2502,5 +3276,800 @@ mod tests {
         </svg>"##;
         let surface = render_svg_string(svg, 20, 20).unwrap();
         assert!(is_red(pixel_at(&surface, 10, 10).unwrap()));
+    }
+    // ---- Final-review regressions ----------------------------------------
+
+    const DEMO_TTF: &[u8] = include_bytes!("../../skia-rs-text/tests/fixtures/demo.ttf");
+
+    /// A `data:` URI holding a PNG of `width` x `height` whose pixel at
+    /// `(x, y)` is `color(x, y)` (RGB, opaque).
+    fn png_uri(width: i32, height: i32, color: impl Fn(i32, i32) -> [u8; 3]) -> String {
+        use skia_rs_codec::ImageEncoder;
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let [r, g, b] = color(x, y);
+                pixels.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let info = skia_rs_codec::ImageInfo::new(
+            width,
+            height,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Opaque,
+        );
+        let image =
+            Image::from_raster_data_owned(info, pixels, usize::try_from(width).unwrap() * 4)
+                .unwrap();
+        let png = skia_rs_codec::PngEncoder::new()
+            .encode_bytes(&image)
+            .unwrap();
+        format!("data:image/png;base64,{}", STANDARD.encode(png))
+    }
+
+    fn doc(body: &str) -> String {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">{body}</svg>"
+        )
+    }
+
+    fn is_blue(c: Color) -> bool {
+        c.blue() > 200 && c.red() < 60 && c.green() < 60
+    }
+
+    /// Pixels of `surface` that are not (near) white: count and bounding
+    /// box `(min_x, min_y, max_x, max_y)`.
+    fn ink(surface: &Surface) -> (usize, (i32, i32, i32, i32)) {
+        let mut count = 0;
+        let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for y in 0..surface.height() {
+            for x in 0..surface.width() {
+                if !is_white(pixel_at(surface, x, y).unwrap()) {
+                    count += 1;
+                    bounds = (
+                        bounds.0.min(x),
+                        bounds.1.min(y),
+                        bounds.2.max(x),
+                        bounds.3.max(y),
+                    );
+                }
+            }
+        }
+        (count, bounds)
+    }
+
+    /// Walk `svg` on a white `width` x `height` surface, giving `prepare`
+    /// the render context before the walk and `inspect` after it.
+    fn walk_with_context(
+        svg: &str,
+        width: i32,
+        height: i32,
+        prepare: impl FnOnce(&RenderContext<'_>),
+        inspect: impl FnOnce(&RenderContext<'_>, &Canvas<'_>),
+    ) -> Surface {
+        let dom = crate::parse_svg(svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let options = SvgRenderOptions::default();
+        let ctx = RenderContext::new(&working, &options);
+        prepare(&ctx);
+        let mut surface = Surface::new_raster_n32_premul(width, height).unwrap();
+        {
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::WHITE);
+            let before = canvas.save_count();
+            let viewport = Rect::from_xywh(0.0, 0.0, scalar_from(width), scalar_from(height));
+            let view_box = working.get_view_box();
+            walk_dom(&working, &mut canvas, viewport, view_box, None, &ctx);
+            assert_eq!(canvas.save_count(), before, "saves and layers balanced");
+            inspect(&ctx, &canvas);
+        }
+        surface
+    }
+
+    fn scalar_from(v: i32) -> Scalar {
+        skia_rs_core::cast::scalar_from_i32(v)
+    }
+
+    /// `fan_out`^`levels` instantiations of the element with id `l0`.
+    fn use_tree(levels: usize, fan_out: usize) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for level in 1..=levels {
+            write!(out, "<g id=\"l{level}\">").unwrap();
+            for _ in 0..fan_out {
+                write!(out, "<use href=\"#l{}\"/>", level - 1).unwrap();
+            }
+            out.push_str("</g>");
+        }
+        out
+    }
+
+    #[test]
+    fn test_image_preserve_aspect_ratio() {
+        // 4x2 picture, left half red, right half blue, in a 100x100 box.
+        let wide = png_uri(4, 2, |x, _| if x < 2 { [255, 0, 0] } else { [0, 0, 255] });
+        let draw = |attrs: &str| {
+            let svg = doc(&format!(
+                "<image width=\"100\" height=\"100\" {attrs} href=\"{wide}\"/>"
+            ));
+            render_svg_string(&svg, 100, 100).unwrap()
+        };
+        let at = |s: &Surface, x, y| pixel_at(s, x, y).unwrap();
+
+        // Default `xMidYMid meet`: scaled x25 to 100x50, centred vertically.
+        for attrs in [
+            "",
+            "preserveAspectRatio=\"xMidYMid\"",
+            "preserveAspectRatio=\"xMinYMid meet\"",
+        ] {
+            let s = draw(attrs);
+            assert!(is_white(at(&s, 50, 10)), "{attrs}: above the picture");
+            assert!(is_white(at(&s, 50, 90)), "{attrs}: below the picture");
+            assert!(is_red(at(&s, 25, 50)), "{attrs}");
+            assert!(is_blue(at(&s, 75, 50)), "{attrs}");
+            assert!(is_red(at(&s, 25, 30)) && is_blue(at(&s, 75, 70)), "{attrs}");
+        }
+        let s = draw("preserveAspectRatio=\"xMidYMin\"");
+        assert!(is_red(at(&s, 25, 5)) && is_white(at(&s, 25, 60)));
+        let s = draw("preserveAspectRatio=\"xMidYMax meet\"");
+        assert!(is_blue(at(&s, 75, 95)) && is_white(at(&s, 75, 40)));
+
+        // `none`: stretched to the whole box.
+        let s = draw("preserveAspectRatio=\"none\"");
+        assert!(is_red(at(&s, 25, 5)) && is_blue(at(&s, 75, 95)));
+
+        // `slice`: scaled x50 to 200x100 and cropped to the box.
+        let s = draw("preserveAspectRatio=\"xMidYMid slice\"");
+        assert!(is_red(at(&s, 25, 5)) && is_blue(at(&s, 75, 95)));
+        let s = draw("preserveAspectRatio=\"xMinYMid slice\"");
+        assert!(
+            is_red(at(&s, 25, 50)) && is_red(at(&s, 75, 50)),
+            "left half only"
+        );
+        let s = draw("preserveAspectRatio=\"xMaxYMin slice\"");
+        assert!(
+            is_blue(at(&s, 25, 50)) && is_blue(at(&s, 75, 50)),
+            "right half only"
+        );
+
+        // `slice` never paints outside the element's rectangle.
+        let svg = doc(&format!(
+            "<image x=\"25\" y=\"25\" width=\"50\" height=\"50\" \
+             preserveAspectRatio=\"xMidYMid slice\" href=\"{wide}\"/>"
+        ));
+        let s = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_white(at(&s, 10, 50)) && is_white(at(&s, 90, 50)));
+        assert!(is_red(at(&s, 30, 50)) && is_blue(at(&s, 70, 50)));
+
+        // A tall picture aligns horizontally.
+        let tall = png_uri(2, 4, |_, _| [255, 0, 0]);
+        let draw_tall = |align: &str| {
+            let svg = doc(&format!(
+                "<image width=\"100\" height=\"100\" preserveAspectRatio=\"{align}\" href=\"{tall}\"/>"
+            ));
+            render_svg_string(&svg, 100, 100).unwrap()
+        };
+        let s = draw_tall("xMinYMid");
+        assert!(is_red(at(&s, 25, 50)) && is_white(at(&s, 75, 50)));
+        let s = draw_tall("xMaxYMid");
+        assert!(is_white(at(&s, 25, 50)) && is_red(at(&s, 75, 50)));
+        let s = draw_tall("xMidYMid");
+        assert!(is_white(at(&s, 10, 50)) && is_red(at(&s, 50, 50)) && is_white(at(&s, 90, 50)));
+
+        // Without width/height the picture is drawn at its own size.
+        let svg = doc(&format!("<image x=\"10\" y=\"10\" href=\"{wide}\"/>"));
+        let s = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(at(&s, 10, 10)) && is_blue(at(&s, 13, 11)) && is_white(at(&s, 16, 10)));
+    }
+
+    #[test]
+    fn test_nested_svg_establishes_viewport() {
+        let at = |body: &str, x, y| {
+            pixel_at(&render_svg_string(&doc(body), 100, 100).unwrap(), x, y).unwrap()
+        };
+        // Position, size and viewBox scaling.
+        let nested = "<svg x=\"50\" y=\"50\" width=\"50\" height=\"50\" viewBox=\"0 0 10 10\">\
+                      <rect width=\"10\" height=\"10\" fill=\"red\"/></svg>";
+        assert!(is_white(at(nested, 5, 5)));
+        assert!(is_white(at(nested, 45, 45)));
+        assert!(is_red(at(nested, 55, 55)) && is_red(at(nested, 95, 95)));
+
+        // Overflow is hidden by default, visible on request.
+        let clipped = "<svg x=\"10\" y=\"10\" width=\"20\" height=\"20\">\
+                       <rect width=\"100\" height=\"100\" fill=\"red\"/></svg>";
+        assert!(is_red(at(clipped, 15, 15)) && is_white(at(clipped, 40, 40)));
+        assert!(
+            is_white(at(clipped, 5, 5)),
+            "content starts at the viewport origin"
+        );
+        let visible = clipped.replace("<svg ", "<svg overflow=\"visible\" ");
+        assert!(is_red(at(&visible, 40, 40)) && is_white(at(&visible, 5, 5)));
+
+        // Percentages resolve against the enclosing viewport; the default
+        // size is 100% x 100%.
+        let percent = "<svg x=\"50%\" width=\"50%\"><rect width=\"100%\" height=\"100%\" fill=\"red\"/></svg>";
+        assert!(is_white(at(percent, 25, 50)) && is_red(at(percent, 75, 5)));
+        assert!(is_red(at(percent, 95, 95)));
+
+        // preserveAspectRatio of the nested element.
+        let fit = "<svg width=\"50\" height=\"50\" viewBox=\"0 0 10 20\">\
+                   <rect width=\"10\" height=\"20\" fill=\"red\"/></svg>";
+        assert!(is_white(at(fit, 5, 25)) && is_red(at(fit, 25, 25)) && is_white(at(fit, 45, 25)));
+        let stretched = fit.replace("<svg ", "<svg preserveAspectRatio=\"none\" ");
+        assert!(is_red(at(&stretched, 5, 25)) && is_red(at(&stretched, 45, 45)));
+        assert!(is_white(at(&stretched, 55, 25)));
+
+        // Nesting composes; an element with no area renders nothing.
+        let twice = "<svg x=\"20\" y=\"20\" width=\"60\" height=\"60\" viewBox=\"0 0 6 6\">\
+                     <svg x=\"3\" y=\"3\" width=\"3\" height=\"3\" viewBox=\"0 0 1 1\">\
+                     <rect width=\"1\" height=\"1\" fill=\"red\"/></svg></svg>";
+        assert!(is_white(at(twice, 40, 40)) && is_red(at(twice, 60, 60)));
+        assert!(is_white(at(twice, 85, 85)));
+        let empty = "<svg width=\"0\" height=\"50\"><rect width=\"100\" height=\"100\" fill=\"red\"/></svg>";
+        assert!(is_white(at(empty, 10, 10)));
+        let bad_box =
+            "<svg viewBox=\"0 0 0 10\"><rect width=\"100\" height=\"100\" fill=\"red\"/></svg>";
+        assert!(is_white(at(bad_box, 10, 10)));
+
+        // The root element is unaffected by the nested-viewport path.
+        let root = "<rect width=\"100\" height=\"100\" fill=\"red\"/>";
+        assert!(is_red(at(root, 99, 99)));
+    }
+
+    #[test]
+    fn test_symbol_view_box_establishes_viewport() {
+        let symbol = "<symbol id=\"s\" viewBox=\"0 0 10 10\">\
+                      <rect width=\"10\" height=\"10\" fill=\"red\"/>\
+                      <rect x=\"10\" width=\"10\" height=\"10\" fill=\"blue\"/></symbol>";
+        let at = |uses: &str, x, y| {
+            let svg = doc(&format!("{symbol}{uses}"));
+            pixel_at(&render_svg_string(&svg, 100, 100).unwrap(), x, y).unwrap()
+        };
+        // Sized by the <use>: the 10x10 viewBox fills 40x40 at (20, 20) and
+        // what lies outside it (the blue rect) is clipped.
+        let sized = "<use href=\"#s\" x=\"20\" y=\"20\" width=\"40\" height=\"40\"/>";
+        assert!(is_red(at(sized, 25, 25)) && is_red(at(sized, 55, 55)));
+        assert!(is_white(at(sized, 65, 40)) && is_white(at(sized, 10, 10)));
+        // Without a size the symbol's viewport is 100% of the enclosing one.
+        let auto_sized = "<use href=\"#s\" x=\"20\" y=\"20\"/>";
+        assert!(is_red(at(auto_sized, 95, 95)) && is_white(at(auto_sized, 10, 10)));
+        // The symbol's own width/height apply when the <use> gives none.
+        let own = symbol.replace("<symbol ", "<symbol width=\"20\" height=\"20\" ");
+        let svg = doc(&format!("{own}<use href=\"#s\"/>"));
+        let s = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&s, 15, 15).unwrap()) && is_white(pixel_at(&s, 25, 15).unwrap()));
+        // A non-uniform box is fitted (meet), not stretched.
+        let wide = "<use href=\"#s\" width=\"100\" height=\"50\"/>";
+        assert!(is_white(at(wide, 10, 25)) && is_red(at(wide, 50, 25)));
+        // The clip is the viewport rectangle, not the viewBox: the blue
+        // rect beside the box shows in the letterbox margin.
+        assert!(is_blue(at(wide, 90, 25)));
+    }
+
+    #[test]
+    fn test_text_needs_a_font_and_renders_with_one() {
+        let options = SvgRenderOptions::new()
+            .with_default_typeface(Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()));
+        let draw = |text: &str, options: &SvgRenderOptions| {
+            render_svg_string_with_options(&doc(text), 100, 100, options).unwrap()
+        };
+        let a = "<text x=\"10\" y=\"80\" font-size=\"60\" fill=\"red\">A</text>";
+
+        // No font: nothing is drawn (documented), with every entry point.
+        assert_eq!(ink(&draw(a, &SvgRenderOptions::default())).0, 0);
+        assert_eq!(ink(&render_svg_string(&doc(a), 100, 100).unwrap()).0, 0);
+
+        // With a font the glyph is filled in the requested color, above
+        // the baseline and to the right of x.
+        let surface = draw(a, &options);
+        let (count, (min_x, min_y, max_x, max_y)) = ink(&surface);
+        assert!(count > 100, "glyph has ink: {count} pixels");
+        assert!(min_x >= 9 && max_y <= 81, "x/y honoured: {min_x}, {max_y}");
+        assert!(
+            min_y >= 20,
+            "one em of 60 above the baseline at most: {min_y}"
+        );
+        let mut reds = 0;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                if is_red(pixel_at(&surface, x, y).unwrap()) {
+                    reds += 1;
+                }
+            }
+        }
+        assert!(reds > 50, "filled red: {reds}");
+        let (width, height) = (max_x - min_x, max_y - min_y);
+
+        // font-size scales the glyph.
+        let half = draw(
+            "<text x=\"10\" y=\"80\" font-size=\"30\" fill=\"red\">A</text>",
+            &options,
+        );
+        let (_, (hx0, hy0, hx1, hy1)) = ink(&half);
+        assert!(
+            (hx1 - hx0 - width / 2).abs() <= 2,
+            "{} vs {width}",
+            hx1 - hx0
+        );
+        assert!(
+            (hy1 - hy0 - height / 2).abs() <= 2,
+            "{} vs {height}",
+            hy1 - hy0
+        );
+
+        // text-anchor moves the run by its advance.
+        let anchored = |anchor: &str| {
+            let svg = format!(
+                "<text x=\"50\" y=\"80\" font-size=\"30\" text-anchor=\"{anchor}\">AA</text>"
+            );
+            ink(&draw(&svg, &options)).1
+        };
+        let (start, middle, end) = (anchored("start"), anchored("middle"), anchored("end"));
+        assert!(start.0 >= 49, "start: ink begins at x: {start:?}");
+        assert!(end.2 <= 51, "end: ink stops at x: {end:?}");
+        let advance = start.0 - end.0;
+        assert!(advance > 20, "two glyphs wide: {advance}");
+        assert!(
+            (start.0 - middle.0 - advance / 2).abs() <= 1,
+            "{start:?} {middle:?}"
+        );
+        // Two glyphs are wider than one.
+        let one = ink(&draw(
+            "<text x=\"50\" y=\"80\" font-size=\"30\">A</text>",
+            &options,
+        ))
+        .1;
+        assert!(start.2 - start.0 > (one.2 - one.0) * 3 / 2);
+
+        // Default white-space handling: collapsed and trimmed.
+        let collapsed = draw(
+            "<text x=\"5\" y=\"80\" font-size=\"20\">\n    A \t  A\n  </text>",
+            &options,
+        );
+        let plain = draw(
+            "<text x=\"5\" y=\"80\" font-size=\"20\">A A</text>",
+            &options,
+        );
+        assert!(ink(&plain).0 > 0);
+        assert_eq!(collapsed.pixels(), plain.pixels());
+
+        // Stroke-only text draws an outline: ink, but a hollow glyph.
+        let outlined = draw(
+            "<text x=\"10\" y=\"80\" font-size=\"60\" fill=\"none\" stroke=\"blue\">A</text>",
+            &options,
+        );
+        let (outline_count, _) = ink(&outlined);
+        assert!(outline_count > 50);
+
+        // CSS font-size applies as well.
+        let styled = draw(
+            "<style>text{font-size:30px;fill:red}</style><text x=\"10\" y=\"80\">A</text>",
+            &options,
+        );
+        assert_eq!(ink(&styled).1, ink(&half).1);
+    }
+
+    #[test]
+    fn test_text_font_family_is_matched_through_the_font_manager() {
+        /// Knows one family, "Demo".
+        struct OneFamily(Arc<Typeface>);
+        impl FontMgr for OneFamily {
+            fn count_families(&self) -> usize {
+                1
+            }
+            fn family_name(&self, index: usize) -> Option<String> {
+                (index == 0).then(|| "Demo".to_string())
+            }
+            fn create_style_set(&self, _: &str) -> Option<Box<dyn skia_rs_text::FontStyleSet>> {
+                None
+            }
+            fn match_family_style(&self, family: &str, _: FontStyle) -> Option<Arc<Typeface>> {
+                (family == "Demo").then(|| Arc::clone(&self.0))
+            }
+            fn match_family_style_character(
+                &self,
+                _: &str,
+                _: FontStyle,
+                _: &[&str],
+                _: char,
+            ) -> Option<Arc<Typeface>> {
+                None
+            }
+            fn make_from_data(&self, _: &[u8], _: i32) -> Option<Arc<Typeface>> {
+                None
+            }
+            fn make_from_file(&self, _: &str, _: i32) -> Option<Arc<Typeface>> {
+                None
+            }
+        }
+        let typeface = Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap());
+        let options = SvgRenderOptions::new().with_font_mgr(Arc::new(OneFamily(typeface)));
+        let inked = |family: &str| {
+            let svg = doc(&format!(
+                "<text x=\"10\" y=\"80\" font-size=\"60\" font-family=\"{family}\">A</text>"
+            ));
+            ink(&render_svg_string_with_options(&svg, 100, 100, &options).unwrap()).0
+        };
+        assert!(inked("Demo") > 100);
+        assert!(
+            inked("Missing, 'Demo', serif") > 100,
+            "list is tried in order"
+        );
+        assert_eq!(inked("Missing"), 0, "no match and no default typeface");
+        assert!(format!("{options:?}").contains("FontMgr"));
+    }
+
+    /// An `<image>` is decoded once per render however often `<use>`
+    /// instantiates it (it used to be decoded on every visit), against a
+    /// budget of decoded pixels charged before decoding.
+    #[test]
+    fn test_image_is_decoded_once_and_budgeted() {
+        let uri = png_uri(64, 64, |_, _| [255, 0, 0]);
+        let svg = doc(&format!(
+            "<defs><image id=\"l0\" width=\"10\" height=\"10\" href=\"{uri}\"/>{}</defs>\
+             <use href=\"#l3\"/>",
+            use_tree(3, 10)
+        ));
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                assert_eq!(ctx.images.borrow().len(), 1);
+                assert_eq!(
+                    MAX_IMAGE_PIXELS - ctx.image_pixels.get(),
+                    64 * 64,
+                    "1000 instantiations, one decode"
+                );
+                assert!(ctx.budget.get() > 0, "small draws fit the node budget");
+            },
+        );
+        assert!(is_red(pixel_at(&surface, 5, 5).unwrap()));
+
+        // A picture larger than the remaining budget is not decoded.
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |ctx| ctx.image_pixels.set(64 * 64 - 1),
+            |ctx, _| {
+                assert_eq!(ctx.image_pixels.get(), 64 * 64 - 1, "nothing charged");
+                assert_eq!(
+                    ctx.images.borrow().values().filter(|i| i.is_some()).count(),
+                    0
+                );
+            },
+        );
+        assert!(is_white(pixel_at(&surface, 5, 5).unwrap()));
+
+        // Instantiated draws are charged by the area they cover, so a
+        // fan-out of canvas-filling images stops at the node budget.
+        let svg = doc(&format!(
+            "<defs><image id=\"l0\" width=\"100\" height=\"100\" href=\"{uri}\"/>{}</defs>\
+             <use href=\"#l3\"/>",
+            use_tree(3, 10)
+        ));
+        walk_with_context(
+            &svg,
+            2000,
+            2000,
+            |ctx| ctx.budget.set(100_000),
+            |ctx, _| assert_eq!(ctx.budget.get(), 0, "stopped at the budget"),
+        );
+    }
+
+    /// Opacity layers are sized to their content and charged by area.
+    #[test]
+    fn test_opacity_layers_are_content_sized_and_budgeted() {
+        let group = "<g id=\"l0\" opacity=\"0.5\"><rect width=\"1\" height=\"1\" fill=\"red\"/>\
+                     <rect width=\"1\" height=\"1\" fill=\"red\"/></g>";
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"500\" height=\"500\">\
+             <defs>{group}{}</defs><use href=\"#l3\"/></svg>",
+            use_tree(3, 10)
+        );
+        let surface = walk_with_context(
+            &svg,
+            500,
+            500,
+            |_| {},
+            |ctx, _| {
+                let spent = MAX_LAYER_PIXELS - ctx.layer_pixels.get();
+                // 1000 layers of a 1x1 rect (plus stroke slack): tiny, where
+                // a canvas-sized layer each would be 250M pixels.
+                assert!(spent > 0 && spent <= 1000 * 64, "{spent} layer pixels");
+                assert_eq!(ctx.layers.get(), 0);
+            },
+        );
+        // Group compositing still happened: the two overlapping rects
+        // blend once (pink), not twice.
+        let c = pixel_at(&surface, 0, 0).unwrap();
+        assert!(c.red() > 240 && c.green() < 10, "drawn 1000 times: {c:?}");
+
+        // A single translucent group over white: 50% red exactly once.
+        let single = doc(
+            "<g opacity=\"0.5\"><rect x=\"10\" y=\"10\" width=\"30\" height=\"30\" fill=\"red\" \
+             stroke=\"red\" stroke-width=\"10\"/>\
+             <rect x=\"20\" y=\"20\" width=\"30\" height=\"30\" fill=\"red\"/></g>",
+        );
+        let check = |surface: &Surface| {
+            for (x, y) in [(6, 6), (25, 25), (45, 45), (44, 12)] {
+                let c = pixel_at(surface, x, y).unwrap();
+                assert!(
+                    c.red() > 240 && (120..=135).contains(&c.green()),
+                    "({x},{y}) composited once, stroke included: {c:?}"
+                );
+            }
+            assert!(is_white(pixel_at(surface, 70, 70).unwrap()));
+        };
+        check(&walk_with_context(
+            &single,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                let spent = MAX_LAYER_PIXELS - ctx.layer_pixels.get();
+                assert!(
+                    (40 * 40..100 * 100).contains(&spent),
+                    "content-sized: {spent}"
+                );
+            },
+        ));
+
+        // Content that cannot be bounded cheaply (a <use>) gets a layer the
+        // size of the clip — here the whole canvas — and is charged for it.
+        let unbounded = doc(
+            "<defs><rect id=\"r\" width=\"30\" height=\"30\" fill=\"red\"/></defs>\
+             <g opacity=\"0.5\"><use href=\"#r\"/><use href=\"#r\" x=\"10\"/></g>",
+        );
+        let surface = walk_with_context(
+            &unbounded,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert_eq!(MAX_LAYER_PIXELS - ctx.layer_pixels.get(), 100 * 100),
+        );
+        let c = pixel_at(&surface, 20, 20).unwrap();
+        assert!(
+            (120..=135).contains(&c.green()),
+            "overlap blended once: {c:?}"
+        );
+
+        // Over budget: no layer is opened and the group is drawn without
+        // group compositing (the overlap is hit twice), saves balanced.
+        let surface = walk_with_context(
+            &unbounded,
+            100,
+            100,
+            |ctx| ctx.layer_pixels.set(100 * 100 - 1),
+            |ctx, _| assert_eq!(ctx.layer_pixels.get(), 100 * 100 - 1),
+        );
+        assert!(is_red(pixel_at(&surface, 20, 20).unwrap()));
+    }
+
+    /// Dashes are charged by the number the stroke would produce; a stroke
+    /// that does not fit is drawn solid.
+    #[test]
+    fn test_dashes_are_budgeted_by_outline_length() {
+        // 100 units of line, dash 10 / gap 10: five dashes, five periods.
+        let dashed = doc(
+            "<line x1=\"0\" y1=\"50\" x2=\"100\" y2=\"50\" stroke=\"red\" stroke-width=\"10\" \
+             stroke-dasharray=\"10\"/>",
+        );
+        let surface = walk_with_context(
+            &dashed,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert_eq!(MAX_RENDER_DASHES - ctx.dashes.get(), 6, "5 dashes + 1"),
+        );
+        assert!(is_red(pixel_at(&surface, 5, 50).unwrap()));
+        assert!(is_white(pixel_at(&surface, 15, 50).unwrap()));
+
+        // A path that runs back and forth across a small extent: its
+        // bounding box is 100 wide, its outline 900 000 long, and at a
+        // period of 2.2 that is ~409 000 dashes. Not applied; drawn solid.
+        let mut d = String::from("M0 50");
+        for i in 0..9 {
+            d.push_str(if i % 2 == 0 { "H100000" } else { "H0" });
+        }
+        let zigzag = doc(&format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"red\" stroke-width=\"10\" \
+             stroke-linecap=\"round\" stroke-dasharray=\"1.1\"/>"
+        ));
+        let surface = walk_with_context(
+            &zigzag,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert_eq!(ctx.dashes.get(), MAX_RENDER_DASHES, "nothing charged"),
+        );
+        for x in [3, 4, 5, 6, 7, 50, 51, 52] {
+            assert!(is_red(pixel_at(&surface, x, 50).unwrap()), "solid at x={x}");
+        }
+
+        // The budget is per render, across elements.
+        let many = doc(&dashed_lines(10));
+        walk_with_context(
+            &many,
+            100,
+            100,
+            |ctx| ctx.dashes.set(20),
+            |ctx, _| assert_eq!(ctx.dashes.get(), 2, "three lines dashed, the rest solid"),
+        );
+    }
+
+    fn dashed_lines(count: usize) -> String {
+        "<line x1=\"0\" y1=\"50\" x2=\"100\" y2=\"50\" stroke=\"red\" stroke-dasharray=\"10\"/>"
+            .repeat(count)
+    }
+
+    /// Geometry instantiated through `<use>` is charged by its size, so a
+    /// reference fan-out cannot multiply a large path past the node budget.
+    #[test]
+    fn test_use_fan_out_charges_geometry() {
+        let mut d = String::from("M0 0");
+        for i in 0..399 {
+            use std::fmt::Write;
+            write!(d, "L{} {}", i % 90, (i * 7) % 90).unwrap();
+        }
+        let svg = doc(&format!(
+            "<defs><path id=\"l0\" d=\"{d}\" fill=\"red\"/>{}</defs><use href=\"#l2\"/>",
+            use_tree(2, 5)
+        ));
+        let direct = doc(&format!("<path d=\"{d}\" fill=\"red\"/>"));
+        // Drawn directly, a path costs its node visit only.
+        walk_with_context(
+            &direct,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!(MAX_RENDER_NODES - ctx.budget.get() <= 4),
+        );
+        // 25 instantiations of 400 points: 10 000 units, plus the visits.
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                let spent = MAX_RENDER_NODES - ctx.budget.get();
+                assert!((10_000..10_100).contains(&spent), "{spent}");
+            },
+        );
+        // With less budget than that the render stops when it is gone,
+        // after drawing what it covered.
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |ctx| ctx.budget.set(4_100),
+            |ctx, _| assert_eq!(ctx.budget.get(), 0),
+        );
+        assert!(ink(&surface).0 > 0);
+    }
+
+    #[test]
+    fn test_degenerate_gradients_paint_the_last_stop() {
+        let stops =
+            "<stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#00f\"/>";
+        let at = |gradient: &str, x, y| {
+            let svg = doc(&format!(
+                "<defs>{gradient}</defs><rect width=\"100\" height=\"100\" fill=\"url(#g) lime\"/>"
+            ));
+            pixel_at(&render_svg_string(&svg, 100, 100).unwrap(), x, y).unwrap()
+        };
+        let zero_vector =
+            format!("<linearGradient id=\"g\" x1=\"0.5\" x2=\"0.5\">{stops}</linearGradient>");
+        assert!(is_blue(at(&zero_vector, 5, 50)) && is_blue(at(&zero_vector, 95, 50)));
+        let zero_radius = format!("<radialGradient id=\"g\" r=\"0\">{stops}</radialGradient>");
+        assert!(is_blue(at(&zero_radius, 50, 50)) && is_blue(at(&zero_radius, 5, 5)));
+        // The last stop's opacity is kept.
+        let translucent = "<linearGradient id=\"g\" x1=\"1\" x2=\"1\"><stop offset=\"0\" stop-color=\"#f00\"/>\
+                           <stop offset=\"1\" stop-color=\"#00f\" stop-opacity=\"0.5\"/></linearGradient>";
+        let c = at(translucent, 50, 50);
+        assert!(c.blue() > 240 && (120..=135).contains(&c.red()), "{c:?}");
+        // A negative radius is an error: the fallback color paints.
+        let negative = format!("<radialGradient id=\"g\" r=\"-1\">{stops}</radialGradient>");
+        let c = at(&negative, 50, 50);
+        assert!(c.green() > 200 && c.red() < 60 && c.blue() < 60, "{c:?}");
+        // An ordinary gradient is unaffected.
+        let ordinary = format!("<linearGradient id=\"g\">{stops}</linearGradient>");
+        assert!(is_red(at(&ordinary, 2, 50)) && is_blue(at(&ordinary, 97, 50)));
+    }
+
+    #[test]
+    fn test_radial_gradient_focal_point() {
+        let at = |attrs: &str, x, y| {
+            let svg = doc(&format!(
+                "<defs><radialGradient id=\"g\" {attrs}><stop offset=\"0\" stop-color=\"#fff\"/>\
+                 <stop offset=\"1\" stop-color=\"#000\"/></radialGradient></defs>\
+                 <rect width=\"100\" height=\"100\" fill=\"url(#g)\"/>"
+            ));
+            i32::from(
+                pixel_at(&render_svg_string(&svg, 100, 100).unwrap(), x, y)
+                    .unwrap()
+                    .red(),
+            )
+        };
+        // Centred: brightest in the middle, symmetric.
+        assert!(at("", 50, 50) > 240);
+        assert!((at("", 25, 50) - at("", 75, 50)).abs() <= 6);
+        // Focal point at 25%: the highlight moves there and the gradient is
+        // stretched towards the far side, compressed on the near side.
+        let focal = "fx=\"0.25\" fy=\"0.5\"";
+        assert!(at(focal, 25, 50) > 240, "highlight at the focal point");
+        assert!(
+            at(focal, 50, 50) < 200,
+            "the centre is no longer the highlight"
+        );
+        assert!(
+            at(focal, 12, 50) < at(focal, 38, 50),
+            "near side falls off faster"
+        );
+        assert!(
+            at(focal, 98, 50) < 30 && at(focal, 2, 50) < 30,
+            "the circle is unchanged"
+        );
+        // userSpaceOnUse too.
+        let user =
+            "gradientUnits=\"userSpaceOnUse\" cx=\"50\" cy=\"50\" r=\"50\" fx=\"25\" fy=\"50\"";
+        assert!(at(user, 25, 50) > 240 && at(user, 50, 50) < 200);
+        // A focal point outside the circle is brought onto it, not ignored
+        // and not left to produce garbage.
+        let outside = "fx=\"-3\" fy=\"0.5\"";
+        assert!(at(outside, 3, 50) > at(outside, 50, 50));
+        assert!(at(outside, 50, 50) > at(outside, 97, 50));
+    }
+
+    /// A document built in code renders, and renders the same after an
+    /// export/parse round trip.
+    #[test]
+    fn test_programmatic_dom_renders_and_round_trips() {
+        use crate::dom::{SvgCircle, SvgRect as DomRect};
+        let mut dom = SvgDom::new();
+        dom.width = 100.0;
+        dom.height = 100.0;
+        let mut rect = SvgNode::new(SvgNodeKind::Rect(DomRect {
+            x: 10.0,
+            y: 10.0,
+            width: 50.0,
+            height: 40.0,
+            rx: 5.0,
+            ry: 5.0,
+        }));
+        rect.fill = Some(SvgPaint::Color(Color::from_rgb(255, 0, 0)));
+        let mut circle = SvgNode::new(SvgNodeKind::Circle(SvgCircle {
+            cx: 0.0,
+            cy: 0.0,
+            r: 400.0,
+        }));
+        circle.fill = Some(SvgPaint::Color(Color::from_rgb(0, 0, 255)));
+        circle.transform = Matrix::translate(70.0, 60.0).concat(&Matrix::scale(0.05, 0.05));
+        let mut group = SvgNode {
+            opacity: 0.5,
+            ..Default::default()
+        };
+        group.add_child(rect);
+        group.add_child(circle);
+        dom.root.add_child(group);
+
+        let render = |dom: &SvgDom| {
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            surface.canvas().clear(Color::WHITE);
+            render_svg_to_surface(dom, &mut surface);
+            surface
+        };
+        let first = render(&dom);
+        let c = pixel_at(&first, 20, 20).unwrap();
+        assert!(c.red() > 240 && (120..=135).contains(&c.green()), "{c:?}");
+        let c = pixel_at(&first, 80, 70).unwrap();
+        assert!(c.blue() > 240 && (120..=135).contains(&c.red()), "{c:?}");
+
+        let exported = crate::export_svg(&dom);
+        assert!(!exported.contains("display=\"none\""), "{exported}");
+        let second = render(&crate::parse_svg(&exported).unwrap());
+        assert_eq!(first.pixels(), second.pixels(), "{exported}");
     }
 }

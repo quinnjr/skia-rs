@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn composite_chain_is_expanded_once_with_a_depth_cap() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         // Glyph g is a composite of glyph g + 1: a 60 000-link chain from
         // .notdef. The fixed-point loop used to rescan the whole keep-set
         // once per link (8 s for 20 000 links in an optimised build).
@@ -955,7 +955,7 @@ mod tests {
         let mut keep: BTreeSet<u16> = std::iter::once(0u16).collect();
         expand_composites(&glyf, &offsets, &mut keep, links + 1);
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < crate::time_bound(5),
             "{:?}",
             start.elapsed()
         );

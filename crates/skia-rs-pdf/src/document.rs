@@ -199,7 +199,51 @@ impl PdfDocument {
         let mut validator = PdfAValidator::new(state.level);
         let mut errors = validator.validate(&model).err().unwrap_or_default();
 
+        // Text drawn with characters the embedded font has no glyph for is
+        // rendered with `.notdef`; PDF/A forbids referencing that glyph
+        // (ISO 19005-2 6.2.11.8), so such a document is not conforming.
+        for (i, font) in self.fonts.fonts().iter().enumerate() {
+            let missing: Vec<char> = font.missing_chars().collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let listed: Vec<String> = missing
+                .iter()
+                .take(8)
+                .map(|c| format!("U+{:04X}", u32::from(*c)))
+                .collect();
+            let more = if missing.len() > listed.len() {
+                format!(" and {} more", missing.len() - listed.len())
+            } else {
+                String::new()
+            };
+            errors.push(PdfAError {
+                code: PdfAErrorCode::FontMissingGlyph,
+                message: format!(
+                    "Font '{}' has no glyph for {}{more} used in drawn text; \
+                     PDF/A forbids text shown with .notdef",
+                    font.base_font,
+                    listed.join(", ")
+                ),
+                location: Some(format!("Font: {i}")),
+            });
+        }
         for (i, image) in self.images.images().iter().enumerate() {
+            // A DCTDecode stream must really be a JPEG: PDF/A requires every
+            // stream to decode with its declared filter.
+            if image.filter == crate::image::PdfImageFilter::DCTDecode
+                && !image.is_zero_sized()
+                && !crate::image::is_baseline_readable_jpeg(&image.data)
+            {
+                errors.push(PdfAError {
+                    code: PdfAErrorCode::DisallowedImageCompression,
+                    message: format!(
+                        "Image {i} is declared /DCTDecode but its data is not a JPEG \
+                         (no SOI marker or no frame header)"
+                    ),
+                    location: Some(format!("Image: {i}")),
+                });
+            }
             if image.interpolate && !image.is_zero_sized() {
                 errors.push(PdfAError {
                     code: PdfAErrorCode::DisallowedImageCompression,

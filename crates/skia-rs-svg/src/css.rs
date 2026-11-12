@@ -20,13 +20,23 @@ use std::sync::Arc;
 /// document. Real stylesheets have at most a few thousand rules.
 pub const MAX_STYLESHEET_RULES: usize = 10_000;
 
-/// Maximum number of selector evaluations in one [`apply_stylesheet`] call.
+/// Maximum selector-matching work in one [`apply_stylesheet`] call.
+///
+/// Counted in elementary steps: one step is one compound selector (`g`, `.a`,
+/// `rect#b.c`) tested against one element. A simple rule costs one step per
+/// candidate element; a complex selector (`g g rect`, `a > b`) costs one
+/// step for its subject and, only if that matches, one per ancestor it has
+/// to inspect.
 ///
 /// Rules are indexed by the tag, class or id their subject must
 /// have, so only documents built to defeat the index (for example thousands
-/// of universal rules over a huge tree) get near this; once it is spent the
-/// remaining elements receive their inline `style` only.
+/// of universal rules over a huge tree, or long descendant selectors over
+/// deep nesting) get near this; once it is spent the remaining elements
+/// receive their inline `style` only.
 pub const MAX_SELECTOR_EVALUATIONS: u64 = 20_000_000;
+
+/// Maximum nesting of `@media` blocks [`Stylesheet::parse`] descends into.
+const MAX_MEDIA_NESTING: usize = 8;
 
 /// A CSS stylesheet containing multiple rules.
 #[derive(Debug, Clone, Default)]
@@ -44,18 +54,35 @@ impl Stylesheet {
 
     /// Parse a CSS stylesheet from a string.
     ///
-    /// Comments are stripped before parsing, at-rules (`@import`, `@media`,
-    /// …) are skipped, and all selectors of a comma-separated selector list
-    /// share a single copy of the rule's declarations. Selectors with more
-    /// than [`MAX_SELECTOR_COMPOUNDS`] compound parts are dropped, as are
-    /// all rules after the first [`MAX_STYLESHEET_RULES`].
+    /// Comments are stripped before parsing, and all selectors of a
+    /// comma-separated selector list share a single copy of the rule's
+    /// declarations. Selectors with more than [`MAX_SELECTOR_COMPOUNDS`]
+    /// compound parts are dropped, as are all rules after the first
+    /// [`MAX_STYLESHEET_RULES`].
+    ///
+    /// The rules inside an `@media` block are included when its media query
+    /// list has a query that is empty, `all` or `screen` (optionally
+    /// prefixed with `only`), or `not` another media type — rendering is to
+    /// a screen-like raster. A block for any other medium (`print`,
+    /// `speech`, …) and any query with a media-feature expression
+    /// (`(min-width: …)`, which cannot be evaluated here) is skipped
+    /// entirely. Every other at-rule (`@import`, `@font-face`,
+    /// `@keyframes`, `@supports`, …) is skipped, block included, so its
+    /// contents never become style rules.
     #[must_use]
     pub fn parse(css: &str) -> Self {
         let mut stylesheet = Self::new();
         let css = strip_css_comments(css);
+        stylesheet.parse_into(&css, 0);
+        stylesheet
+    }
+
+    /// Append the rules of `css` (comments already stripped). `depth` is
+    /// the `@media` nesting level.
+    fn parse_into(&mut self, css: &str, depth: usize) {
         let mut rest = css.trim();
 
-        while !rest.is_empty() && stylesheet.rules.len() < MAX_STYLESHEET_RULES {
+        while !rest.is_empty() && self.rules.len() < MAX_STYLESHEET_RULES {
             let brace = rest.find('{');
 
             // Statement at-rules (`@import url(x);`) end at the first `;`
@@ -76,14 +103,14 @@ impl Stylesheet {
             let body_start = open + 1;
 
             // Find the matching close brace (blocks may nest in at-rules).
-            let mut depth: usize = 1;
+            let mut nesting: usize = 1;
             let mut end = None;
             for (i, c) in rest[body_start..].char_indices() {
                 if c == '{' {
-                    depth += 1;
+                    nesting += 1;
                 } else if c == '}' {
-                    depth -= 1;
-                    if depth == 0 {
+                    nesting -= 1;
+                    if nesting == 0 {
                         end = Some(body_start + i);
                         break;
                     }
@@ -94,7 +121,18 @@ impl Stylesheet {
             });
             rest = next.trim_start();
 
-            if selector.is_empty() || selector.starts_with('@') {
+            if selector.is_empty() {
+                continue;
+            }
+            if selector.starts_with('@') {
+                // Only an applicable `@media` block contributes rules; the
+                // block of any other at-rule is dropped whole.
+                if depth < MAX_MEDIA_NESTING
+                    && let Some(query) = media_query_of(selector)
+                    && media_query_applies(query)
+                {
+                    self.parse_into(body, depth + 1);
+                }
                 continue;
             }
 
@@ -106,25 +144,62 @@ impl Stylesheet {
                 if sel.is_empty() {
                     continue;
                 }
-                if stylesheet.rules.len() >= MAX_STYLESHEET_RULES {
+                if self.rules.len() >= MAX_STYLESHEET_RULES {
                     break;
                 }
                 if let Some(selector) = CssSelector::parse_checked(sel) {
-                    stylesheet.rules.push(CssRule {
+                    self.rules.push(CssRule {
                         selector,
                         declarations: declarations.clone(),
                     });
                 }
             }
         }
-
-        stylesheet
     }
 
     /// Add a rule to the stylesheet.
     pub fn add_rule(&mut self, rule: CssRule) {
         self.rules.push(rule);
     }
+}
+
+/// The media query list of an `@media` prelude (`@media screen, print` →
+/// `screen, print`), or `None` if `prelude` is another at-rule.
+fn media_query_of(prelude: &str) -> Option<&str> {
+    let (name, query) = prelude
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .map_or((prelude, ""), |at| prelude.split_at(at));
+    name.eq_ignore_ascii_case("@media").then_some(query)
+}
+
+/// Whether a media query list selects the medium SVG is rendered for (a
+/// screen-like raster). See [`Stylesheet::parse`] for the rules.
+fn media_query_applies(list: &str) -> bool {
+    list.split(',').any(|query| {
+        let query = query.trim();
+        if query.is_empty() {
+            return list.trim().is_empty();
+        }
+        // Media features cannot be evaluated, so a query that has any is
+        // never taken (whether or not it is negated).
+        if query.contains('(') {
+            return false;
+        }
+        let mut words = query.split_whitespace().peekable();
+        let mut negated = false;
+        if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("only")) {
+            words.next();
+        } else if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("not")) {
+            negated = true;
+            words.next();
+        }
+        let (Some(media_type), None) = (words.next(), words.next()) else {
+            return false;
+        };
+        let screen_like =
+            media_type.eq_ignore_ascii_case("all") || media_type.eq_ignore_ascii_case("screen");
+        screen_like != negated
+    })
 }
 
 /// A CSS rule with selector and declarations.
@@ -248,51 +323,159 @@ impl CssSelector {
     #[must_use]
     pub fn matches(&self, node: &SvgNode, ancestors: &[&SvgNode]) -> bool {
         match self {
-            Self::Universal => true,
-            Self::Element(tag) => node_tag_name(node) == tag,
-            Self::Class(class) => node.classes.contains(class),
-            Self::Id(id) => node.id.as_deref() == Some(id.as_str()),
-            Self::And(selectors) => selectors.iter().all(|s| s.matches(node, ancestors)),
             Self::Descendant(..) | Self::Child(..) => {
+                let mut parts = Vec::new();
+                flatten_selector(self, false, &mut parts);
                 let mut chain: Vec<&SvgNode> = Vec::with_capacity(ancestors.len() + 1);
                 chain.extend_from_slice(ancestors);
                 chain.push(node);
-                self.match_chain(&chain).last().copied().unwrap_or(false)
+                let mut steps = u64::MAX;
+                match_parts(&parts, &chain, &mut MatchScratch::default(), &mut steps)
+                    .unwrap_or(false)
             }
+            _ => compound_matches(self, node, ancestors),
         }
+    }
+}
+
+/// One compound of a complex selector, with the combinator that links it
+/// to the compound on its left (`child` for `>`, else descendant).
+#[derive(Clone, Copy)]
+struct SelectorPart<'a> {
+    /// `true` if this compound must be a direct child of the previous one.
+    child: bool,
+    /// The compound selector (anything but a combinator).
+    compound: &'a CssSelector,
+}
+
+/// Flatten a combinator tree into its compounds, left to right. `child` is
+/// the combinator that links the selector's first compound to whatever
+/// precedes it.
+fn flatten_selector<'a>(selector: &'a CssSelector, child: bool, out: &mut Vec<SelectorPart<'a>>) {
+    match selector {
+        CssSelector::Descendant(left, right) => {
+            flatten_selector(left, child, out);
+            flatten_selector(right, false, out);
+        }
+        CssSelector::Child(left, right) => {
+            flatten_selector(left, child, out);
+            flatten_selector(right, true, out);
+        }
+        compound => out.push(SelectorPart { child, compound }),
+    }
+}
+
+/// Whether a compound selector matches `node`. (A combinator nested inside
+/// an `And` — only constructible by hand — is evaluated as a selector of
+/// its own.)
+fn compound_matches(selector: &CssSelector, node: &SvgNode, ancestors: &[&SvgNode]) -> bool {
+    match selector {
+        CssSelector::Universal => true,
+        CssSelector::Element(tag) => node_tag_name(node) == tag,
+        CssSelector::Class(class) => node.classes.contains(class),
+        CssSelector::Id(id) => node.id.as_deref() == Some(id.as_str()),
+        CssSelector::And(selectors) => selectors
+            .iter()
+            .all(|s| compound_matches(s, node, ancestors)),
+        CssSelector::Descendant(..) | CssSelector::Child(..) => selector.matches(node, ancestors),
+    }
+}
+
+/// Reusable working storage of [`match_parts`], so that evaluating a
+/// selector allocates nothing once the buffers have grown to the depth of
+/// the tree.
+#[derive(Default)]
+struct MatchScratch {
+    /// Chain positions the compound being placed may occupy.
+    current: Vec<bool>,
+    /// The same for the compound to its left, being computed.
+    next: Vec<bool>,
+}
+
+/// Match a flattened complex selector against `chain` (root first; the last
+/// element is the subject node).
+///
+/// Works right to left: the subject compound is tested first — the common
+/// rejection, one step — and each further compound is placed on the
+/// ancestors its combinator allows, stopping as soon as no placement is
+/// left. A compound that only needs *some* ancestor (the leftmost one, or
+/// one that is itself linked to its left by a descendant combinator) takes
+/// the nearest match and stops; only a compound that must be the direct
+/// parent of the next one keeps every candidate position. The work is at
+/// most one step per compound per chain element, with no backtracking.
+///
+/// Every compound-against-element test takes one step from `steps`;
+/// `None` means the budget ran out before the answer was known.
+fn match_parts(
+    parts: &[SelectorPart<'_>],
+    chain: &[&SvgNode],
+    scratch: &mut MatchScratch,
+    steps: &mut u64,
+) -> Option<bool> {
+    let mut step = || -> Option<()> {
+        *steps = steps.checked_sub(1)?;
+        Some(())
+    };
+    let (Some((subject, left)), Some(last)) = (parts.split_last(), chain.len().checked_sub(1))
+    else {
+        return Some(false);
+    };
+    step()?;
+    if !compound_matches(subject.compound, chain[last], &chain[..last]) {
+        return Some(false);
+    }
+    if left.is_empty() {
+        return Some(true);
     }
 
-    /// For every element of `chain` (root first), whether this selector
-    /// matches it with the preceding elements as its ancestors. Evaluating
-    /// the whole chain at once keeps combinator matching linear in the chain
-    /// length instead of backtracking.
-    fn match_chain(&self, chain: &[&SvgNode]) -> Vec<bool> {
-        match self {
-            Self::Descendant(ancestor_sel, subject_sel) => {
-                let left = ancestor_sel.match_chain(chain);
-                let right = subject_sel.match_chain(chain);
-                let mut seen = false;
-                left.into_iter()
-                    .zip(right)
-                    .map(|(l, r)| {
-                        let matched = seen && r;
-                        seen |= l;
-                        matched
-                    })
-                    .collect()
+    let MatchScratch { current, next } = scratch;
+    current.clear();
+    current.resize(chain.len(), false);
+    current[last] = true;
+    // Highest position set in `current`.
+    let mut highest = last;
+
+    for i in (0..left.len()).rev() {
+        // `parts[i + 1]` sits somewhere in `current`; place `parts[i]`.
+        let child = parts[i + 1].child;
+        let nearest_is_enough = i == 0 || !parts[i].child;
+        next.clear();
+        next.resize(chain.len(), false);
+        let mut found: Option<usize> = None;
+        if child {
+            for at in (1..=highest).rev() {
+                if !current[at] {
+                    continue;
+                }
+                step()?;
+                if compound_matches(parts[i].compound, chain[at - 1], &chain[..at - 1]) {
+                    next[at - 1] = true;
+                    found = found.or(Some(at - 1));
+                    if nearest_is_enough {
+                        break;
+                    }
+                }
             }
-            Self::Child(parent_sel, subject_sel) => {
-                let left = parent_sel.match_chain(chain);
-                let right = subject_sel.match_chain(chain);
-                (0..chain.len())
-                    .map(|j| j > 0 && left[j - 1] && right[j])
-                    .collect()
+        } else {
+            // Any ancestor of the highest placement will do.
+            for at in (0..highest).rev() {
+                step()?;
+                if compound_matches(parts[i].compound, chain[at], &chain[..at]) {
+                    next[at] = true;
+                    found = found.or(Some(at));
+                    if nearest_is_enough {
+                        break;
+                    }
+                }
             }
-            _ => (0..chain.len())
-                .map(|j| self.matches(chain[j], &chain[..j]))
-                .collect(),
         }
+        let Some(top) = found else {
+            return Some(false);
+        };
+        highest = top;
+        std::mem::swap(current, next);
     }
+    Some(true)
 }
 
 /// Maximum number of compound selectors (parts separated by combinators) in
@@ -542,8 +725,12 @@ struct RuleIndex<'a> {
     by_class: HashMap<&'a str, Vec<usize>>,
     by_tag: HashMap<&'a str, Vec<usize>>,
     any: Vec<usize>,
-    /// Remaining selector evaluations (see [`MAX_SELECTOR_EVALUATIONS`]).
+    /// Every rule's selector flattened into compounds, parallel to `rules`.
+    parts: Vec<Vec<SelectorPart<'a>>>,
+    /// Remaining matching steps (see [`MAX_SELECTOR_EVALUATIONS`]).
     budget: Cell<u64>,
+    /// Working storage shared by every complex-selector evaluation.
+    scratch: std::cell::RefCell<MatchScratch>,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -555,10 +742,15 @@ impl<'a> RuleIndex<'a> {
             by_class: HashMap::new(),
             by_tag: HashMap::new(),
             any: Vec::new(),
+            parts: Vec::with_capacity(stylesheet.rules.len()),
             budget: Cell::new(MAX_SELECTOR_EVALUATIONS),
+            scratch: std::cell::RefCell::new(MatchScratch::default()),
         };
         for (i, rule) in stylesheet.rules.iter().enumerate() {
             index.specificity.push(rule.selector.specificity());
+            let mut parts = Vec::new();
+            flatten_selector(&rule.selector, false, &mut parts);
+            index.parts.push(parts);
             match subject_key(&rule.selector) {
                 SubjectKey::Id(id) => index.by_id.entry(id).or_default().push(i),
                 SubjectKey::Class(class) => index.by_class.entry(class).or_default().push(i),
@@ -592,16 +784,36 @@ impl<'a> RuleIndex<'a> {
         }
 
         let mut matched: Vec<usize> = Vec::new();
+        // The ancestor chain plus the node, built at most once per node and
+        // only if a complex selector's subject is tested against it.
+        let mut chain: Vec<&SvgNode> = Vec::new();
+        let mut steps = self.budget.get();
         for &i in candidates.into_iter().flatten() {
-            let left = self.budget.get();
-            if left == 0 {
-                break;
-            }
-            self.budget.set(left - 1);
-            if self.rules[i].selector.matches(node, ancestors) {
-                matched.push(i);
+            let parts = &self.parts[i];
+            let verdict = if let [only] = parts.as_slice() {
+                steps.checked_sub(1).map(|left| {
+                    steps = left;
+                    compound_matches(only.compound, node, ancestors)
+                })
+            } else {
+                if chain.is_empty() {
+                    chain.reserve_exact(ancestors.len() + 1);
+                    chain.extend_from_slice(ancestors);
+                    chain.push(node);
+                }
+                match_parts(parts, &chain, &mut self.scratch.borrow_mut(), &mut steps)
+            };
+            match verdict {
+                Some(true) => matched.push(i),
+                Some(false) => {}
+                // Out of budget: this and every later rule goes unapplied.
+                None => {
+                    steps = 0;
+                    break;
+                }
             }
         }
+        self.budget.set(steps);
         matched.sort_unstable_by_key(|&i| (self.specificity[i], i));
         matched
     }
@@ -1202,8 +1414,8 @@ mod tests {
 
     #[test]
     fn test_hostile_stylesheets_are_processed_in_bounded_time() {
-        use std::time::{Duration, Instant};
-        let limit = Duration::from_secs(20);
+        use std::time::Instant;
+        let limit = crate::time_bound(20);
 
         // 200k block at-rules with no `;` anywhere: the statement-at-rule
         // scan used to walk the whole remainder for each one.
@@ -1254,7 +1466,7 @@ mod tests {
     #[test]
     fn test_selector_evaluation_budget_bounds_universal_rules() {
         use crate::dom::SvgNodeKind;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         // Universal rules defeat the index: 10k rules x 50k elements would
         // be 5 * 10^8 evaluations without the budget.
         let css = format!("{}*{{fill:red}}", "*{}".repeat(MAX_STYLESHEET_RULES - 1));
@@ -1267,7 +1479,7 @@ mod tests {
         let start = Instant::now();
         apply_stylesheet(&mut dom, &sheet);
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < crate::time_bound(30),
             "{:?}",
             start.elapsed()
         );
@@ -1308,5 +1520,216 @@ mod tests {
             (rect.opacity - 0.5).abs() < 0.001,
             "`defs rect` must not match"
         );
+    }
+    fn tree(svg: &str) -> SvgDom {
+        crate::parser::parse_svg(svg).unwrap()
+    }
+
+    /// Combinator matching, including the cases a greedy nearest-ancestor
+    /// choice gets wrong and a right-nested (hand-built) selector.
+    #[test]
+    fn test_combinator_matching_semantics() {
+        let dom = tree(
+            "<svg xmlns='http://www.w3.org/2000/svg'>\
+             <a><b id='outer'><x><b id='inner'><c id='target'/></b></x></b></a>\
+             <b><c id='orphan'/></b></svg>",
+        );
+        let root = &dom.root;
+        let a = &root.children[0];
+        let outer = &a.children[0];
+        let x = &outer.children[0];
+        let inner = &x.children[0];
+        let target = &inner.children[0];
+        let chain = [root, a, outer, x, inner];
+        let orphan_b = &root.children[1];
+        let orphan = &orphan_b.children[0];
+        let orphan_chain = [root, orphan_b];
+
+        let check = |selector: &str, expected: bool, orphan_expected: bool| {
+            let parsed = CssSelector::parse(selector);
+            assert_eq!(parsed.matches(target, &chain), expected, "{selector}");
+            assert_eq!(
+                parsed.matches(orphan, &orphan_chain),
+                orphan_expected,
+                "{selector} (orphan)"
+            );
+        };
+        check("c", true, true);
+        check("b c", true, true);
+        check("b > c", true, true);
+        check("a c", true, false);
+        check("a > c", false, false);
+        // The nearest `b` (inner) is not a child of `a`; the outer one is.
+        check("a > b c", true, false);
+        check("a > b > c", false, false);
+        check("a > b x > b > c", true, false);
+        check("a b b c", true, false);
+        check("a b b b c", false, false);
+        check("x b > c", true, false);
+        check("svg > a b#inner > c", true, false);
+        check("svg > b > c", false, true);
+        check("* * * * * c", true, false);
+        check("* * * * * * c", false, false);
+        check("c c", false, false);
+
+        // `a (b c)` built by hand nests on the right; it means `a b c`.
+        let nested = CssSelector::Descendant(
+            Box::new(CssSelector::Element("a".into())),
+            Box::new(CssSelector::Child(
+                Box::new(CssSelector::Element("b".into())),
+                Box::new(CssSelector::Element("c".into())),
+            )),
+        );
+        assert!(nested.matches(target, &chain));
+        assert!(!nested.matches(orphan, &orphan_chain));
+    }
+
+    /// The budget is counted in elementary steps, so long descendant
+    /// selectors over a deep tree stop at it instead of doing
+    /// `rules x elements x depth x compounds` work. (This document took
+    /// minutes before; each of its 4M evaluations was charged as one.)
+    #[test]
+    fn test_selector_budget_counts_elementary_steps() {
+        let (rules, leaves, nesting) = (2000, 2000, 250);
+        let selector = format!("{}rect", "g ".repeat(31));
+        let css = format!("{selector}{{fill:red}}").repeat(rules);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{css}</style>{}{}{}</svg>",
+            "<g>".repeat(nesting),
+            "<rect/>".repeat(leaves),
+            "</g>".repeat(nesting)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        assert_eq!(sheet.rules.len(), rules);
+
+        // One evaluation: the subject, then 31 nearest-ancestor placements.
+        let index = RuleIndex::new(&sheet);
+        let mut chain: Vec<&SvgNode> = Vec::new();
+        let mut node = &dom.root;
+        while let Some(child) = node.children.last() {
+            chain.push(node);
+            node = child;
+        }
+        let before = index.budget.get();
+        assert_eq!(index.matching(node, &chain).len(), rules);
+        let per_rule = (before - index.budget.get()) / u64::try_from(rules).unwrap();
+        assert_eq!(
+            per_rule, 32,
+            "one step per compound when every step matches"
+        );
+
+        // The whole cascade: 4M evaluations of 32 steps do not fit in 20M
+        // steps. It stops there — the first rects are styled, the rest not.
+        let index = RuleIndex::new(&sheet);
+        apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+        assert_eq!(index.budget.get(), 0, "budget exhausted, work stopped");
+        let mut node = &dom.root;
+        while node.children.len() == 1 || node.children.iter().any(|c| !c.children.is_empty()) {
+            node = node.children.last().unwrap();
+        }
+        let styled = node.children.iter().filter(|c| c.fill.is_some()).count();
+        let affordable = usize::try_from(MAX_SELECTOR_EVALUATIONS).unwrap() / (rules * 32);
+        assert!(
+            styled >= affordable - 1 && styled <= affordable + 1,
+            "{styled} rects styled, budget covers about {affordable}"
+        );
+        assert!(node.children[0].fill.is_some());
+        assert!(node.children[leaves - 1].fill.is_none());
+    }
+
+    /// A rejected subject costs a single step however long the selector.
+    #[test]
+    fn test_complex_selector_rejects_subject_in_one_step() {
+        let sheet = Stylesheet::parse(&format!("{}rect.missing{{fill:red}}", "g ".repeat(31)));
+        let dom = tree(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'>{}<rect/>{}</svg>",
+            "<g>".repeat(200),
+            "</g>".repeat(200)
+        ));
+        let index = RuleIndex::new(&sheet);
+        let mut chain: Vec<&SvgNode> = Vec::new();
+        let mut node = &dom.root;
+        while let Some(child) = node.children.last() {
+            chain.push(node);
+            node = child;
+        }
+        // Indexed under the class, so a rect without it is not even a
+        // candidate ...
+        assert_eq!(index.matching(node, &chain).len(), 0);
+        assert_eq!(index.budget.get(), MAX_SELECTOR_EVALUATIONS);
+        // ... and evaluated directly it stops at the subject.
+        let mut steps = 1000;
+        let verdict = match_parts(
+            &index.parts[0],
+            &{
+                let mut c = chain.clone();
+                c.push(node);
+                c
+            },
+            &mut MatchScratch::default(),
+            &mut steps,
+        );
+        assert_eq!((verdict, steps), (Some(false), 999));
+    }
+
+    /// `@media` blocks: `all` / `screen` (and an empty query) apply, `print`
+    /// and feature queries do not, and no at-rule's body leaks into rules.
+    #[test]
+    fn test_media_blocks() {
+        let selectors = |css: &str| -> Vec<String> {
+            Stylesheet::parse(css)
+                .rules
+                .iter()
+                .map(|r| match &r.selector {
+                    CssSelector::Element(tag) => tag.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            selectors(
+                "a{fill:red}\
+                 @media screen{b{fill:red} @media all{c{fill:red}} @media print{x{fill:red}}}\
+                 @media print{x{fill:red}}\
+                 @media all{d{fill:red}}\
+                 @media{e{fill:red}}\
+                 @media only screen{f{fill:red}}\
+                 @media print, screen{g{fill:red}}\
+                 @media not print{h{fill:red}}\
+                 @media not screen{x{fill:red}}\
+                 @media NOT ALL{x{fill:red}}\
+                 @media (min-width: 100px){x{fill:red}}\
+                 @media screen and (min-width: 100px){x{fill:red}}\
+                 @media not print and (color){x{fill:red}}\
+                 @media speech, tv{x{fill:red}}\
+                 @MEDIA SCREEN{i{fill:red}}\
+                 @font-face{font-family:x}\
+                 @keyframes k{from{fill:red}to{fill:blue}}\
+                 @supports (display:grid){x{fill:red}}\
+                 @mediaquery{x{fill:red}}\
+                 z{fill:red}"
+            ),
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "z"]
+        );
+        // Nesting deeper than the limit is dropped, not recursed into.
+        let deep = format!(
+            "{}q{{fill:red}}{}",
+            "@media all{".repeat(MAX_MEDIA_NESTING + 5),
+            "}".repeat(MAX_MEDIA_NESTING + 5)
+        );
+        assert_eq!(selectors(&deep), Vec::<String>::new());
+        let shallow = format!(
+            "{}q{{fill:red}}{}",
+            "@media all{".repeat(MAX_MEDIA_NESTING),
+            "}".repeat(MAX_MEDIA_NESTING)
+        );
+        assert_eq!(selectors(&shallow), ["q"]);
+        // The rule cap holds inside blocks too.
+        let many = format!(
+            "@media screen{{{}}}",
+            "a{fill:red}".repeat(MAX_STYLESHEET_RULES + 9)
+        );
+        assert_eq!(Stylesheet::parse(&many).rules.len(), MAX_STYLESHEET_RULES);
     }
 }

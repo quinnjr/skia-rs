@@ -7,7 +7,7 @@ use crate::syntax::{all_finite, push_op};
 use crate::transparency::{ExtGraphicsState, PdfBlendMode, TransparencyManager};
 use skia_rs_core::cast::round_to_i32;
 use skia_rs_core::{Color, Matrix, Point, Rect, Scalar};
-use skia_rs_paint::{Paint, Style};
+use skia_rs_paint::{Paint, StrokeCap, StrokeJoin, Style};
 use skia_rs_path::{Path, PathElement};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -71,6 +71,12 @@ struct GraphicsState {
     color: Color,
     /// Line width.
     line_width: Scalar,
+    /// Line cap style in effect (`J` operand: 0 butt, 1 round, 2 square).
+    line_cap: u8,
+    /// Line join style in effect (`j` operand: 0 miter, 1 round, 2 bevel).
+    line_join: u8,
+    /// Miter limit in effect (`M` operand).
+    miter_limit: Scalar,
     /// Canvas-level alpha set via [`PdfCanvas::set_alpha`]; multiplied with
     /// each paint's own alpha.
     user_alpha: Scalar,
@@ -89,6 +95,9 @@ impl Default for GraphicsState {
             matrix: Matrix::IDENTITY,
             color: Color::BLACK,
             line_width: 1.0,
+            line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
             user_alpha: 1.0,
             user_blend: PdfBlendMode::Normal,
             applied_alpha: alpha_key(1.0),
@@ -197,16 +206,16 @@ impl<'a> PdfCanvas<'a> {
 
     /// Select a font for subsequent [`draw_text`](Self::draw_text) calls.
     ///
-    /// `index` must be a valid index into the document's font manager.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is out of range for the document's font manager.
+    /// `index` must be a valid index into the document's font manager. An
+    /// index that names no registered font is ignored: the current font is
+    /// left unchanged and nothing is recorded for the page, so a bad index
+    /// can neither panic nor produce a `Tf` for a missing resource. (Use
+    /// [`draw_text_with_font`](Self::draw_text_with_font) to get an error
+    /// for an unknown index.)
     pub fn set_font(&mut self, index: usize) {
-        assert!(
-            self.fonts.get(index).is_some(),
-            "font index {index} out of range"
-        );
+        if self.fonts.get(index).is_none() {
+            return;
+        }
         self.used_fonts.insert(index);
         self.current_font = Some(index);
     }
@@ -363,7 +372,7 @@ impl<'a> PdfCanvas<'a> {
         }
         let color = paint.color32();
         self.set_stroke_color(color);
-        self.set_line_width(paint.stroke_width());
+        self.set_stroke_geometry(paint);
         self.sync_transparency(paint);
         self.op(&[p0.x, p0.y], "m");
         self.op(&[p1.x, p1.y], "l");
@@ -672,20 +681,14 @@ impl<'a> PdfCanvas<'a> {
     /// corner is `(x, y)` and whose size is `w` x `h` user-space units
     /// (1 unit == 1/72 inch), with the raster's top row at the top.
     ///
-    /// A zero-sized image (see [`crate::PdfImage::is_zero_sized`]) or a
-    /// non-finite destination rectangle draws nothing.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `image_idx` is out of range for the document's image
-    /// manager.
+    /// A zero-sized image (see [`crate::PdfImage::is_zero_sized`]), a
+    /// non-finite destination rectangle, or an `image_idx` that names no
+    /// image registered with the document's image manager draws nothing.
     pub fn draw_image(&mut self, image_idx: usize, x: Scalar, y: Scalar, w: Scalar, h: Scalar) {
-        let zero_sized = self
-            .images
-            .get(image_idx)
-            .unwrap_or_else(|| panic!("image index {image_idx} out of range"))
-            .is_zero_sized();
-        if zero_sized || !all_finite(&[x, y, w, h]) {
+        let Some(image) = self.images.get(image_idx) else {
+            return;
+        };
+        if image.is_zero_sized() || !all_finite(&[x, y, w, h]) {
             return;
         }
         self.used_images.insert(image_idx);
@@ -798,12 +801,12 @@ impl<'a> PdfCanvas<'a> {
             Style::Fill => self.set_fill_color(color),
             Style::Stroke => {
                 self.set_stroke_color(color);
-                self.set_line_width(paint.stroke_width());
+                self.set_stroke_geometry(paint);
             }
             Style::StrokeAndFill => {
                 self.set_fill_color(color);
                 self.set_stroke_color(color);
-                self.set_line_width(paint.stroke_width());
+                self.set_stroke_geometry(paint);
             }
         }
 
@@ -814,6 +817,48 @@ impl<'a> PdfCanvas<'a> {
     ///
     /// The alpha is read from the paint's colour (`rg`/`RG` carry no alpha,
     /// so it has to travel through `/ca` `/CA`).
+    /// Emit the stroke geometry of `paint`: line width (`w`), line cap
+    /// (`J`), line join (`j`) and miter limit (`M`).
+    ///
+    /// Cap, join and miter limit are only written when they differ from
+    /// what is already in effect in the current graphics state (which
+    /// starts at the PDF defaults: butt caps, miter joins, limit 10), so
+    /// repeated strokes with the same paint do not repeat the operators.
+    /// A miter limit PDF cannot express (non-finite or below 1) is left
+    /// unchanged.
+    fn set_stroke_geometry(&mut self, paint: &Paint) {
+        self.set_line_width(paint.stroke_width());
+
+        let cap = match paint.stroke_cap() {
+            StrokeCap::Butt => 0u8,
+            StrokeCap::Round => 1,
+            StrokeCap::Square => 2,
+        };
+        if cap != self.state().line_cap {
+            self.state_mut().line_cap = cap;
+            self.write_op(&format!("{cap} J\n"));
+        }
+
+        let join = match paint.stroke_join() {
+            StrokeJoin::Miter => 0u8,
+            StrokeJoin::Round => 1,
+            StrokeJoin::Bevel => 2,
+        };
+        if join != self.state().line_join {
+            self.state_mut().line_join = join;
+            self.write_op(&format!("{join} j\n"));
+        }
+
+        let miter = paint.stroke_miter();
+        if miter.is_finite()
+            && miter >= 1.0
+            && miter.to_bits() != self.state().miter_limit.to_bits()
+        {
+            self.state_mut().miter_limit = miter;
+            self.op(&[miter], "M");
+        }
+    }
+
     fn sync_transparency(&mut self, paint: &Paint) {
         let alpha = Scalar::from(paint.color32().alpha()) / 255.0;
         let blend = PdfBlendMode::from_skia_blend_mode(paint.blend_mode());

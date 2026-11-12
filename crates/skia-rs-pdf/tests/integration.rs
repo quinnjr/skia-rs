@@ -10,11 +10,11 @@
 //!   `FontFile2` stream, a matching `FontDescriptor`, and populated Widths.
 
 use skia_rs_core::cast::floor_to_i32;
-use skia_rs_core::{Color, Rect};
+use skia_rs_core::{Color, Point, Rect};
 use skia_rs_paint::Paint;
 use skia_rs_pdf::{
-    ExtGraphicsState, PageContent, PdfALevel, PdfDocument, PdfError, SoftMask, StandardFont,
-    TransparencyGroup,
+    ExtGraphicsState, PageContent, PdfAErrorCode, PdfALevel, PdfDocument, PdfError, PdfImage,
+    SoftMask, StandardFont, TransparencyGroup,
 };
 
 const DEMO_TTF: &[u8] = include_bytes!("fixtures/demo.ttf");
@@ -70,7 +70,9 @@ fn end_to_end_pdf_with_text_image_transparency_pdfa() {
         let mut paint = Paint::new();
         paint.set_color32(Color::from_rgb(0, 0, 0));
         canvas
-            .draw_text("Hello, PDF!", 72.0, 100.0, 14.0, &paint)
+            // Every character must have a glyph in the embedded font (the
+            // fixture only has `A`): PDF/A forbids text shown with .notdef.
+            .draw_text("AAA", 72.0, 100.0, 14.0, &paint)
             .expect("draw_text should succeed");
 
         // Translucent rect — should register an ExtGState.
@@ -1539,4 +1541,161 @@ fn codes_without_a_glyph_get_the_notdef_width() {
     assert!(s.contains("/Widths [1000 1000 1000 1000 ]"), "{s}");
     // Out of range: covered by /MissingWidth (absent, i.e. 0, before).
     assert!(s.contains("/MissingWidth 1000\n"), "{s}");
+}
+
+/// PDF/A forbids text shown with `.notdef`: a character the embedded font
+/// has no glyph for must fail validation, naming the character. Outside
+/// PDF/A the same document is written as before.
+#[test]
+fn pdfa_rejects_text_without_a_glyph_in_the_embedded_font() {
+    let build = |pdfa: bool, text: &str| {
+        let mut doc = PdfDocument::new();
+        if pdfa {
+            doc.set_pdfa_conformance(PdfALevel::A2b);
+        }
+        let font = doc.fonts_mut().register_truetype("Demo", DEMO_TTF.to_vec());
+        add_page(&mut doc, |c| {
+            c.draw_text_with_font(text, 10.0, 20.0, 12.0, font, &Paint::new())
+                .unwrap();
+        });
+        doc
+    };
+
+    // The fixture has a glyph for `A` only.
+    let mut ok = build(true, "AAA");
+    assert_eq!(ok.fonts_mut().get(0).unwrap().missing_chars().count(), 0);
+    assert_pdf_structure(&ok.to_bytes().expect("all glyphs present"));
+
+    let mut bad = build(true, "A\u{178}B");
+    let missing: Vec<char> = bad.fonts_mut().get(0).unwrap().missing_chars().collect();
+    assert_eq!(missing, ['B', '\u{178}']);
+    let errors = bad.validate_pdfa().unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code == PdfAErrorCode::FontMissingGlyph
+                && e.message.contains("U+0042")
+                && e.message.contains("U+0178")),
+        "{errors:?}"
+    );
+    assert!(matches!(bad.to_bytes(), Err(PdfError::Validation(_))));
+
+    // Not PDF/A: unchanged, the text is written with .notdef widths.
+    let mut plain = build(false, "A\u{178}B");
+    assert_pdf_structure(&plain.to_bytes().expect("non-PDF/A is unaffected"));
+}
+
+/// A `/DCTDecode` image whose bytes are not a JPEG is refused under PDF/A,
+/// and by the fallible constructor everywhere.
+#[test]
+fn pdfa_rejects_dct_image_that_is_not_a_jpeg() {
+    assert!(PdfImage::try_from_jpeg(b"not a jpeg".to_vec()).is_err());
+    // SOI but no frame header.
+    assert!(PdfImage::try_from_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9]).is_err());
+    // A frame header without SOI.
+    let mut sof = vec![0xFF, 0xC0, 0, 11, 8, 0, 4, 0, 4, 1, 1, 0x11, 0];
+    assert!(PdfImage::try_from_jpeg(sof.clone()).is_err());
+    let mut jpeg = vec![0xFF, 0xD8];
+    jpeg.append(&mut sof);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let image = PdfImage::try_from_jpeg(jpeg.clone()).expect("SOI + SOF");
+    assert_eq!((image.width, image.height), (4, 4));
+
+    let build = |data: Vec<u8>| {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(PdfALevel::A2b);
+        let idx = doc.images_mut().add_jpeg(4, 4, data);
+        doc.images_mut().get_mut(idx).unwrap().interpolate = false;
+        add_page(&mut doc, |c| c.draw_image(idx, 0.0, 0.0, 10.0, 10.0));
+        doc
+    };
+    assert!(build(jpeg).to_bytes().is_ok());
+    let errors = build(b"not a jpeg".to_vec()).validate_pdfa().unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code == PdfAErrorCode::DisallowedImageCompression
+                && e.message.contains("not a JPEG")),
+        "{errors:?}"
+    );
+}
+
+/// Out-of-range resource indices are ignored instead of panicking, and
+/// leave nothing behind in the page.
+#[test]
+fn out_of_range_font_and_image_indices_are_ignored() {
+    let mut doc = PdfDocument::new();
+    let mut canvas = doc.begin_page(100.0, 100.0);
+    canvas.set_font(7);
+    canvas.draw_image(9, 0.0, 0.0, 10.0, 10.0);
+    // No font was selected by the bad index.
+    assert!(
+        canvas
+            .draw_text("x", 0.0, 0.0, 10.0, &Paint::new())
+            .is_err()
+    );
+    let helvetica = canvas.use_standard_font(StandardFont::Helvetica);
+    canvas.set_font(usize::MAX);
+    // The valid selection survives a later bad one.
+    canvas
+        .draw_text("x", 0.0, 0.0, 10.0, &Paint::new())
+        .unwrap();
+    let page = canvas.finish();
+    assert_eq!(page.used_fonts, vec![helvetica]);
+    assert_eq!(page.used_images, Vec::<usize>::new());
+    let content = String::from_utf8_lossy(&page.content).to_string();
+    assert!(!content.contains("Do"), "{content}");
+    doc.end_page(page);
+    assert_pdf_structure(&doc.to_bytes().unwrap());
+}
+
+/// Stroke cap, join and miter limit reach the content stream (`J`, `j`,
+/// `M`), once per change, and never for fills.
+#[test]
+fn stroke_cap_join_and_miter_are_emitted() {
+    use skia_rs_paint::{StrokeCap, StrokeJoin, Style};
+    let mut doc = PdfDocument::new();
+    let mut canvas = doc.begin_page(100.0, 100.0);
+    let rect = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+
+    canvas.draw_rect(&rect, &Paint::new());
+    let mut stroke = Paint::new();
+    stroke.set_style(Style::Stroke);
+    stroke.set_stroke_width(3.0);
+    stroke.set_stroke_cap(StrokeCap::Round);
+    stroke.set_stroke_join(StrokeJoin::Bevel);
+    stroke.set_stroke_miter(7.5);
+    canvas.draw_rect(&rect, &stroke);
+    canvas.draw_rect(&rect, &stroke);
+    canvas.save();
+    stroke.set_stroke_cap(StrokeCap::Square);
+    stroke.set_stroke_join(StrokeJoin::Round);
+    canvas.draw_line(Point::new(0.0, 0.0), Point::new(5.0, 5.0), &stroke);
+    canvas.restore();
+    // `Q` restored round caps / bevel joins, so they are not re-emitted,
+    stroke.set_stroke_cap(StrokeCap::Round);
+    stroke.set_stroke_join(StrokeJoin::Bevel);
+    canvas.draw_rect(&rect, &stroke);
+    // and the PDF defaults are written when a paint goes back to them.
+    stroke.set_stroke_cap(StrokeCap::Butt);
+    stroke.set_stroke_join(StrokeJoin::Miter);
+    stroke.set_stroke_miter(f32::NAN);
+    canvas.draw_rect(&rect, &stroke);
+
+    let page = canvas.finish();
+    let content = String::from_utf8_lossy(&page.content).to_string();
+    let ops: Vec<&str> = content
+        .lines()
+        .filter(|l| l.ends_with(" J") || l.ends_with(" j") || l.ends_with(" M"))
+        .collect();
+    assert_eq!(
+        ops,
+        ["1 J", "2 j", "7.5 M", "2 J", "1 j", "0 J", "0 j"],
+        "{content}"
+    );
+    // The fill came first and carries no stroke state.
+    let first_fill = content.find("f\n").unwrap();
+    assert!(!content[..first_fill].contains(" J"));
+    doc.end_page(page);
+    assert_pdf_structure(&doc.to_bytes().unwrap());
 }

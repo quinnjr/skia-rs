@@ -293,11 +293,24 @@ fn contains_markup_start(value: &[u8]) -> bool {
 /// this cannot miss one whatever surrounds it; at worst it refuses a
 /// document that merely quotes such a declaration in a comment.
 fn declares_markup_entity(xml: &str) -> bool {
+    scan_entity_declarations(xml).0
+}
+
+/// [`declares_markup_entity`], also returning the number of bytes examined
+/// after the `<!ENTITY` keywords (name, whitespace and value scans).
+///
+/// The scan is linear in the document: a name ends at the first byte that
+/// cannot be part of an XML name (whitespace, a quote, `<` or `>`), so the
+/// next keyword — which starts with `<` — bounds it, and a value that runs
+/// into another declaration contains a `<` and settles the answer at once.
+fn scan_entity_declarations(xml: &str) -> (bool, usize) {
     const KEYWORD: &[u8] = b"<!ENTITY";
     let b = xml.as_bytes();
+    let mut examined = 0usize;
     let mut from = 0;
     while let Some(at) = find_bytes(b, from, KEYWORD) {
-        let mut i = at + KEYWORD.len();
+        let after_keyword = at + KEYWORD.len();
+        let mut i = after_keyword;
         from = i;
         let skip_spaces = |i: &mut usize| {
             while b.get(*i).copied().is_some_and(is_xml_space) {
@@ -309,24 +322,33 @@ fn declares_markup_entity(xml: &str) -> bool {
             i += 1;
             skip_spaces(&mut i);
         }
-        // The entity name: everything up to the next whitespace.
-        while b.get(i).is_some_and(|c| !is_xml_space(*c)) {
+        // The entity name: everything up to the next byte that cannot be
+        // part of a name. (Scanning to the next whitespace instead made a
+        // run of keywords with no whitespace quadratic.)
+        while b
+            .get(i)
+            .is_some_and(|c| !is_xml_space(*c) && !matches!(c, b'"' | b'\'' | b'<' | b'>'))
+        {
             i += 1;
         }
         skip_spaces(&mut i);
+        examined += i - after_keyword;
         let Some(&quote) = b.get(i).filter(|c| matches!(c, b'"' | b'\'')) else {
             continue;
         };
         let start = i + 1;
-        let end = b[start..]
+        // The value ends at the matching quote. A `<` before that quote is
+        // markup, so the scan never needs to go past the first of the two.
+        let stop = b[start..]
             .iter()
-            .position(|c| *c == quote)
+            .position(|c| *c == quote || *c == b'<')
             .map_or(b.len(), |p| start + p);
-        if contains_markup_start(&b[start..end]) {
-            return true;
+        examined += stop - start;
+        if b.get(stop) == Some(&b'<') || contains_markup_start(&b[start..stop]) {
+            return (true, examined);
         }
     }
-    false
+    (false, examined)
 }
 
 /// Verdict of [`scan_nesting`].
@@ -647,6 +669,18 @@ fn scan_nesting(xml: &str, limit: usize) -> NestingScan {
 /// Attribute (in `SvgNode::attributes`) under which a gradient node keeps
 /// the `href` of the gradient it inherits its stops from.
 pub(crate) const GRADIENT_HREF_ATTR: &str = "href";
+
+/// Attributes a nested `<svg>` or a `<symbol>` keeps verbatim in
+/// `SvgNode::attributes` for the renderer (and the exporter).
+pub(crate) const VIEWPORT_ATTRS: &[&str] = &[
+    "x",
+    "y",
+    "width",
+    "height",
+    "viewBox",
+    "preserveAspectRatio",
+    "overflow",
+];
 
 /// Internal root-node attribute holding a percentage root `width` verbatim.
 pub(crate) const ROOT_WIDTH_PERCENT_ATTR: &str = "__width";
@@ -988,6 +1022,39 @@ fn build_node(
             .insert(GRADIENT_HREF_ATTR.to_string(), href.clone());
     }
 
+    // Elements that establish (or size) a viewport keep the raw attributes
+    // the renderer resolves at draw time, when the enclosing viewport is
+    // known: a nested `<svg>` and a `<symbol>` their position, size and
+    // viewBox; a `<use>` the size it gives an instantiated `<symbol>`; an
+    // `<image>` how its picture is fitted into its rectangle.
+    let viewport_keys: &[&str] = match tag {
+        "svg" | "symbol" => VIEWPORT_ATTRS,
+        "use" => &["width", "height"],
+        "image" => &["preserveAspectRatio"],
+        _ => &[],
+    };
+    for key in viewport_keys {
+        if let Some(v) = attrs.get(*key) {
+            node.attributes.insert((*key).to_string(), v.clone());
+        }
+    }
+
+    // Percentage lengths of the children of a nested `<svg>` / `<symbol>`
+    // resolve against the viewport that element establishes: its viewBox
+    // when it has one, else its own width/height (default 100%).
+    let child_lctx = if matches!(tag, "svg" | "symbol") {
+        attrs
+            .get("viewBox")
+            .and_then(|vb| parse_viewbox(vb))
+            .filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)
+            .map_or_else(
+                || LengthContext::new(hlen("width", "100%"), vlen("height", "100%")),
+                |vb| LengthContext::new(vb.width(), vb.height()),
+            )
+    } else {
+        lctx
+    };
+
     // `<use x y>` applies an additional translate after the element's own
     // transform, before rendering the referenced content (SkSVGUse).
     if let SvgNodeKind::Use(_) = node.kind {
@@ -1000,7 +1067,7 @@ fn build_node(
 
     // Recurse into children.
     for child in xml_node.children() {
-        if let Some(child_node) = build_node(child, stylesheet, lctx, depth + 1)? {
+        if let Some(child_node) = build_node(child, stylesheet, child_lctx, depth + 1)? {
             node.add_child(child_node);
         }
     }
@@ -1268,6 +1335,11 @@ pub(crate) struct LengthContext {
 }
 
 impl LengthContext {
+    /// A context for a viewport of `vw` x `vh` user units.
+    pub(crate) const fn new(vw: Scalar, vh: Scalar) -> Self {
+        Self { vw, vh }
+    }
+
     fn size_for_type(self, t: LengthType) -> Scalar {
         match t {
             LengthType::Horizontal => self.vw,
@@ -1298,7 +1370,7 @@ impl LengthContext {
 /// Parse a `preserveAspectRatio` value (SVG 1.1 §7.8). Grammar:
 /// `[defer] <align> [<meetOrSlice>]`. Unknown/malformed input falls back to
 /// the initial `xMidYMid meet`.
-fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
+pub(crate) fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
     let mut tokens = s.split_whitespace().peekable();
     // Optional `defer` keyword (only meaningful on <image>, ignored here).
     if tokens.peek() == Some(&"defer") {
@@ -1383,7 +1455,7 @@ fn parse_number_list(s: &str) -> Vec<Scalar> {
 
 /// Parse a viewBox attribute. Returns `None` unless it is exactly four
 /// finite numbers.
-fn parse_viewbox(s: &str) -> Option<Rect> {
+pub(crate) fn parse_viewbox(s: &str) -> Option<Rect> {
     let parts = parse_number_list(s);
     if parts.len() == 4 && parts.iter().all(|v| v.is_finite()) {
         Some(Rect::from_xywh(parts[0], parts[1], parts[2], parts[3]))
@@ -2333,5 +2405,97 @@ mod tests {
             "<g>".repeat(20_000)
         );
         assert!(matches!(parse_svg(&svg), Err(SvgError::Unsupported(_))));
+    }
+    /// A run of `<!ENTITY` keywords with no whitespace used to make the
+    /// entity pre-scan quadratic (each keyword scanned to the end of the
+    /// document for the end of its "name"). The scan now examines a number
+    /// of bytes linear in the document, whatever it contains.
+    #[test]
+    fn test_entity_prescan_is_linear() {
+        let occurrences = 160_000;
+        for filler in ["", "x", "x y", " a \"b\" ", " % n 'v'>"] {
+            let body = format!("<!ENTITY{filler}").repeat(occurrences);
+            let doc = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{body}--></svg>");
+            let (found, examined) = scan_entity_declarations(&doc);
+            assert!(!found, "{filler:?}");
+            assert!(
+                examined <= doc.len(),
+                "{filler:?}: examined {examined} bytes of {}",
+                doc.len()
+            );
+        }
+        // The flood is inside a comment, so the document is still valid.
+        let doc = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--><rect/></svg>",
+            "<!ENTITY".repeat(occurrences)
+        );
+        assert_eq!(parse_svg(&doc).unwrap().root.children.len(), 1);
+    }
+
+    /// The linear scan still finds every markup-bearing entity value.
+    #[test]
+    fn test_entity_prescan_still_detects_markup() {
+        for (doc, expected) in [
+            ("<!DOCTYPE svg [<!ENTITY a \"<g>\">]><svg/>", true),
+            ("<!DOCTYPE svg [<!ENTITY a '&#60;g>'>]><svg/>", true),
+            ("<!DOCTYPE svg [<!ENTITY a \"&#x3C;g\">]><svg/>", true),
+            ("<!DOCTYPE svg [<!ENTITY % a \"x<y\">]><svg/>", true),
+            (
+                "<!DOCTYPE svg [<!ENTITY\ta\n'x' ><!ENTITY b \"<\">]><svg/>",
+                true,
+            ),
+            // Unterminated value running into markup.
+            ("<!DOCTYPE svg [<!ENTITY a \"x]><svg/>", true),
+            (
+                "<!DOCTYPE svg [<!ENTITY a \"plain &amp; simple\">]><svg/>",
+                false,
+            ),
+            (
+                "<!DOCTYPE svg [<!ENTITY a 'it\"s'><!ENTITY b \"x\">]><svg/>",
+                false,
+            ),
+            ("<!DOCTYPE svg [<!ENTITY a SYSTEM \"x\">]><svg/>", false),
+        ] {
+            assert_eq!(declares_markup_entity(doc), expected, "{doc}");
+        }
+    }
+
+    /// Nested viewport elements keep the raw attributes the renderer needs,
+    /// and percentages inside them resolve against their own viewport.
+    #[test]
+    fn test_nested_viewport_attributes_and_lengths() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+            <svg x="10%" y="5" width="50%" height="40" viewBox="0 0 20 10" overflow="visible">
+                <rect width="50%" height="50%"/>
+            </svg>
+            <svg width="80" height="60"><rect width="50%" height="50%"/></svg>
+            <symbol id="s" viewBox="0 0 8 4"><rect width="25%" height="100%"/></symbol>
+            <use href="#s" width="30" height="20"/>
+            <image width="1" height="1" preserveAspectRatio="none" href="x"/>
+        </svg>"##;
+        let dom = parse_svg(svg).unwrap();
+        let kids = &dom.root.children;
+        let attr = |n: &SvgNode, k: &str| n.attributes.get(k).cloned();
+        assert_eq!(attr(&kids[0], "x").as_deref(), Some("10%"));
+        assert_eq!(attr(&kids[0], "width").as_deref(), Some("50%"));
+        assert_eq!(attr(&kids[0], "viewBox").as_deref(), Some("0 0 20 10"));
+        assert_eq!(attr(&kids[0], "overflow").as_deref(), Some("visible"));
+        assert_eq!(attr(&kids[3], "width").as_deref(), Some("30"));
+        assert_eq!(
+            attr(&kids[4], "preserveAspectRatio").as_deref(),
+            Some("none")
+        );
+        let rect_size = |n: &SvgNode| match &n.children[0].kind {
+            SvgNodeKind::Rect(r) => (r.width, r.height),
+            other => panic!("expected rect, got {other:?}"),
+        };
+        // viewBox 20x10 -> 50% is 10 x 5.
+        assert_eq!(rect_size(&kids[0]), (10.0, 5.0));
+        // No viewBox: the element's own 80x60.
+        assert_eq!(rect_size(&kids[1]), (40.0, 30.0));
+        // Symbol viewBox 8x4.
+        assert_eq!(rect_size(&kids[2]), (2.0, 4.0));
+        // A rect elsewhere keeps no such attributes.
+        assert_eq!(attr(&kids[0].children[0], "width"), None);
     }
 }

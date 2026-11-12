@@ -14,7 +14,7 @@ use std::collections::HashMap;
 pub const MAX_NESTING_DEPTH: usize = 256;
 
 /// SVG document.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SvgDom {
     /// Root element.
     pub root: SvgNode,
@@ -34,8 +34,30 @@ pub struct SvgDom {
     pub stylesheet: Stylesheet,
 }
 
+impl Default for SvgDom {
+    /// An empty document: a visible, fully opaque root `<svg>` element with
+    /// no children, a zero intrinsic size, no `viewBox`, the default
+    /// `preserveAspectRatio` and an empty stylesheet.
+    fn default() -> Self {
+        Self {
+            root: SvgNode::new(SvgNodeKind::Svg),
+            width: 0.0,
+            height: 0.0,
+            view_box: None,
+            preserve_aspect_ratio: PreserveAspectRatio::default(),
+            stylesheet: Stylesheet::default(),
+        }
+    }
+}
+
 impl SvgDom {
     /// Create a new empty SVG DOM.
+    ///
+    /// The root is a visible, opaque `<svg>` element, so children added to
+    /// [`root`](Self::root) render. The intrinsic size starts at zero: set
+    /// [`width`](Self::width) and [`height`](Self::height) (or a
+    /// [`view_box`](Self::view_box)) before rendering, since a document
+    /// with no area draws nothing.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -163,7 +185,7 @@ pub enum SvgNodeKind {
 /// `render::PresentationState`. `opacity` is *not* inherited (it composites
 /// the element/group as a unit) so it stays a plain `Scalar` defaulting to
 /// `1.0`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SvgNode {
     /// Node kind.
     pub kind: SvgNodeKind,
@@ -195,6 +217,15 @@ pub struct SvgNode {
     pub children: Vec<Self>,
     /// Custom attributes.
     pub attributes: HashMap<String, String>,
+}
+
+impl Default for SvgNode {
+    /// A visible, fully opaque `<g>` with nothing specified — the same as
+    /// [`SvgNode::new`] with [`SvgNodeKind::Group`]. (A field-wise default
+    /// would be an invisible node of opacity zero.)
+    fn default() -> Self {
+        Self::new(SvgNodeKind::default())
+    }
 }
 
 impl SvgNode {
@@ -569,5 +600,24 @@ mod tests {
         assert!((b.height() - 20.0).abs() < 0.001, "one em tall, got {b:?}");
         assert!(b.top < 50.0 && b.bottom > 50.0, "straddles the baseline");
         assert!(b.width() >= 0.0);
+    }
+    /// `Default` used to be derived, which made every default node — and
+    /// the root of `SvgDom::new()` — invisible with opacity 0.
+    #[test]
+    fn test_defaults_are_visible_and_opaque() {
+        let node = SvgNode::default();
+        assert!(node.visible);
+        assert!((node.opacity - 1.0).abs() < f32::EPSILON);
+        assert!(matches!(node.kind, SvgNodeKind::Group));
+        assert!(node.transform.is_identity());
+
+        for dom in [SvgDom::new(), SvgDom::default()] {
+            assert!(dom.root.visible);
+            assert!((dom.root.opacity - 1.0).abs() < f32::EPSILON);
+            assert!(matches!(dom.root.kind, SvgNodeKind::Svg));
+            assert_eq!(dom.root.children.len(), 0);
+            assert_eq!(dom.view_box, None);
+            assert_eq!(dom.preserve_aspect_ratio, PreserveAspectRatio::default());
+        }
     }
 }

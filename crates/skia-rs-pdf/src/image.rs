@@ -315,6 +315,23 @@ impl PdfImage {
         }
     }
 
+    /// Fallible variant of [`from_jpeg`](Self::from_jpeg): the data must be
+    /// a JPEG stream, i.e. start with the SOI marker and carry a frame
+    /// header (SOF) declaring non-zero dimensions before its first scan.
+    /// The dimensions and colour space are taken from that header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfError::Unsupported`] if `jpeg_data` is not a JPEG.
+    pub fn try_from_jpeg(jpeg_data: Vec<u8>) -> Result<Self, PdfError> {
+        if !is_baseline_readable_jpeg(&jpeg_data) {
+            return Err(PdfError::Unsupported(
+                "data is not a JPEG (no SOI marker or no frame header)".to_string(),
+            ));
+        }
+        Ok(Self::from_jpeg(0, 0, jpeg_data))
+    }
+
     /// Whether the image has a zero width or height.
     ///
     /// Such an image has no valid PDF representation (`/Width 0` is not a
@@ -399,6 +416,14 @@ fn compress_flate(data: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()
+}
+
+/// True if `data` starts with the JPEG SOI marker (`FF D8`) and has a frame
+/// header (SOF) with non-zero dimensions before its first scan — the minimum
+/// for a reader to accept it as a `/DCTDecode` stream.
+pub(crate) fn is_baseline_readable_jpeg(data: &[u8]) -> bool {
+    data.starts_with(&[0xFF, 0xD8])
+        && matches!(scan_jpeg(data).dimensions, Some((w, h)) if w > 0 && h > 0)
 }
 
 /// What the JPEG header says about the image.

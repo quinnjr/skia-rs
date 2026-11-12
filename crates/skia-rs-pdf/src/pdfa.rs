@@ -182,6 +182,9 @@ pub enum PdfAErrorCode {
     InvalidFontSubset,
     /// Font missing glyph widths
     FontMissingWidths,
+    /// Text references a character the embedded font has no glyph for
+    /// (it would be shown with `.notdef`, which PDF/A forbids)
+    FontMissingGlyph,
 
     // Color errors
     /// Device-dependent color without output intent

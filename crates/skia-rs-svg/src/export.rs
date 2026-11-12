@@ -20,7 +20,17 @@ pub struct SvgExportOptions {
     pub xml_declaration: bool,
     /// Pretty print with indentation.
     pub pretty_print: bool,
-    /// Precision for floating point numbers.
+    /// Precision of the numbers written (coordinates, lengths, transform
+    /// components, opacities).
+    ///
+    /// A value of magnitude 1 or more is rounded to at most this many
+    /// decimal places. A smaller value keeps this many *significant* digits
+    /// instead (at least one), so a tiny scale factor or coordinate is
+    /// never rounded away: with a precision of 3, `12.34567` is written
+    /// `12.346` and `0.000412345` is written `0.000412`. Trailing zeros are
+    /// dropped. Every finite value therefore survives a round trip to
+    /// within a relative error of `10^(1 - precision)` (for a precision of
+    /// at least 1).
     pub precision: usize,
     /// Include default attributes.
     pub include_defaults: bool,
@@ -163,6 +173,9 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             };
             output.push_str(&indent);
             write!(output, "<{tag}").unwrap();
+            if matches!(node.kind, SvgNodeKind::Svg) {
+                export_kept_attrs(output, node, VIEWPORT_EXPORT_ATTRS);
+            }
             export_common_attrs(output, node, options);
 
             if node.children.is_empty() {
@@ -349,6 +362,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             .unwrap();
 
             write!(output, " href=\"{}\"", escape_xml(&image.href)).unwrap();
+            export_kept_attrs(output, node, &["preserveAspectRatio"]);
 
             export_common_attrs(output, node, options);
             output.push_str("/>");
@@ -358,6 +372,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             output.push_str(&indent);
             output.push_str("<use");
             write!(output, " href=\"{}\"", escape_xml(href)).unwrap();
+            export_kept_attrs(output, node, &["width", "height"]);
             export_common_attrs(output, node, options);
             output.push_str("/>");
             output.push_str(newline);
@@ -430,7 +445,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             )
             .unwrap();
 
-            if (grad.fx - grad.cx).abs() > 0.001 || (grad.fy - grad.cy).abs() > 0.001 {
+            if differs(grad.fx, grad.cx) || differs(grad.fy, grad.cy) {
                 write!(
                     output,
                     " fx=\"{}\" fy=\"{}\"",
@@ -481,6 +496,9 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             }
             output.push_str(&indent);
             write!(output, "<{tag}").unwrap();
+            if tag == "symbol" {
+                export_kept_attrs(output, node, VIEWPORT_EXPORT_ATTRS);
+            }
             export_common_attrs(output, node, options);
 
             // `<style>` nodes carry their CSS source in the
@@ -598,7 +616,7 @@ fn export_presentation_attrs(output: &mut String, node: &SvgNode, options: &SvgE
     }
 
     // Opacity (not inherited, so the initial value can be omitted).
-    if (node.opacity - 1.0).abs() > 0.001 {
+    if differs(node.opacity, 1.0) {
         write!(
             output,
             " opacity=\"{}\"",
@@ -715,16 +733,15 @@ fn export_gradient_transform_attr(
 fn export_transform_attr(output: &mut String, matrix: &Matrix, options: &SvgExportOptions) {
     let v = &matrix.values;
 
-    // Check for special cases
-    let is_translate = (v[0] - 1.0).abs() < 0.001
-        && v[1].abs() < 0.001
-        && v[3].abs() < 0.001
-        && (v[4] - 1.0).abs() < 0.001;
+    // Special cases, recognised only when exact: a near-identity component
+    // (a scale of 1.0004, a skew of 0.0005) is real and must be written.
+    let is_translate =
+        !differs(v[0], 1.0) && !differs(v[1], 0.0) && !differs(v[3], 0.0) && !differs(v[4], 1.0);
 
     let is_scale =
-        v[1].abs() < 0.001 && v[3].abs() < 0.001 && v[2].abs() < 0.001 && v[5].abs() < 0.001;
+        !differs(v[1], 0.0) && !differs(v[3], 0.0) && !differs(v[2], 0.0) && !differs(v[5], 0.0);
 
-    if is_translate && (v[2].abs() > 0.001 || v[5].abs() > 0.001) {
+    if is_translate && (differs(v[2], 0.0) || differs(v[5], 0.0)) {
         write!(
             output,
             " transform=\"translate({}, {})\"",
@@ -732,20 +749,20 @@ fn export_transform_attr(output: &mut String, matrix: &Matrix, options: &SvgExpo
             format_scalar(v[5], options.precision)
         )
         .unwrap();
-    } else if is_scale && ((v[0] - 1.0).abs() > 0.001 || (v[4] - 1.0).abs() > 0.001) {
-        if (v[0] - v[4]).abs() < 0.001 {
-            write!(
-                output,
-                " transform=\"scale({})\"",
-                format_scalar(v[0], options.precision)
-            )
-            .unwrap();
-        } else {
+    } else if is_scale && (differs(v[0], 1.0) || differs(v[4], 1.0)) {
+        if differs(v[0], v[4]) {
             write!(
                 output,
                 " transform=\"scale({}, {})\"",
                 format_scalar(v[0], options.precision),
                 format_scalar(v[4], options.precision)
+            )
+            .unwrap();
+        } else {
+            write!(
+                output,
+                " transform=\"scale({})\"",
+                format_scalar(v[0], options.precision)
             )
             .unwrap();
         }
@@ -977,7 +994,7 @@ fn export_gradient_stop(
     )
     .unwrap();
 
-    if (stop.opacity - 1.0).abs() > 0.001 {
+    if differs(stop.opacity, 1.0) {
         write!(
             output,
             " stop-opacity=\"{}\"",
@@ -1021,12 +1038,33 @@ fn format_color(color: Color) -> String {
     }
 }
 
+/// `true` unless `a` and `b` are exactly equal.
+fn differs(a: Scalar, b: Scalar) -> bool {
+    (a - b) != 0.0
+}
+
+/// Format a number as described on [`SvgExportOptions::precision`].
 fn format_scalar(value: Scalar, precision: usize) -> String {
+    /// More decimal places than the smallest positive `f32` (about
+    /// `1.4e-45`) needs for its leading digits.
+    const MAX_DECIMALS: usize = 60;
+
     // NaN/infinity are not SVG numbers.
     if !value.is_finite() {
         return "0".to_string();
     }
-    let formatted = format!("{value:.precision$}");
+    let magnitude = value.abs();
+    let decimals = if magnitude >= 1.0 || magnitude == 0.0 {
+        precision
+    } else {
+        // Zeros between the decimal point and the first significant digit
+        // (0.5 -> 0, 0.05 -> 1, 0.0004 -> 3), then the significant digits.
+        let exponent = skia_rs_core::cast::ceil_to_i32(-magnitude.log10());
+        let leading_zeros = usize::try_from(exponent.max(1) - 1).unwrap_or(0);
+        leading_zeros + precision.max(1)
+    }
+    .min(MAX_DECIMALS);
+    let formatted = format!("{value:.decimals$}");
     // Remove trailing zeros of the fraction (never of the integer part) and
     // the decimal point if unnecessary.
     let trimmed = if formatted.contains('.') {
@@ -1039,6 +1077,29 @@ fn format_scalar(value: Scalar, precision: usize) -> String {
         other => other.to_string(),
     }
 }
+
+/// Write the raw attributes the parser keeps on a viewport-establishing
+/// (or viewport-sizing) element — see `parser::VIEWPORT_ATTRS` — which the
+/// generic attribute pass leaves out because the same names are structural
+/// attributes of other elements.
+fn export_kept_attrs(output: &mut String, node: &SvgNode, keys: &[&str]) {
+    for key in keys {
+        if let Some(value) = node.attributes.get(*key) {
+            write!(output, " {key}=\"{}\"", escape_xml(value)).unwrap();
+        }
+    }
+}
+
+/// The position, size and viewBox attributes of a nested `<svg>` or a
+/// `<symbol>` (`overflow` goes through the generic attribute pass).
+const VIEWPORT_EXPORT_ATTRS: &[&str] = &[
+    "x",
+    "y",
+    "width",
+    "height",
+    "viewBox",
+    "preserveAspectRatio",
+];
 
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -1463,7 +1524,20 @@ mod tests {
         assert_eq!(format_scalar(10.0, 0), "10");
         assert_eq!(format_scalar(0.0, 0), "0");
         assert_eq!(format_scalar(100.0, 3), "100");
-        assert_eq!(format_scalar(-0.0001, 3), "0");
+        // A value below 1 keeps `precision` significant digits (at least
+        // one) instead of being rounded away.
+        assert_eq!(format_scalar(-0.0001, 3), "-0.0001");
+        assert_eq!(format_scalar(0.000_412_345, 3), "0.000412");
+        assert_eq!(format_scalar(0.0004, 0), "0.0004");
+        assert_eq!(format_scalar(0.5, 3), "0.5");
+        assert_eq!(format_scalar(0.999_96, 3), "1");
+        assert_eq!(format_scalar(12.345_67, 3), "12.346");
+        assert_eq!(format_scalar(-0.0, 3), "0");
+        let tiny = format_scalar(Scalar::MIN_POSITIVE, 3);
+        assert!(
+            tiny.starts_with("0.0000000000") && tiny.ends_with("118"),
+            "{tiny}"
+        );
         assert_eq!(format_scalar(-2.50, 2), "-2.5");
         // NaN / infinity are not SVG numbers.
         assert_eq!(format_scalar(Scalar::NAN, 3), "0");
@@ -1539,5 +1613,128 @@ mod tests {
                 .map(String::as_str),
             Some("#a")
         );
+    }
+    /// Small transforms and coordinates survive export: they used to be
+    /// rounded to `scale(0)` / `M0 0L0 0` by a fixed three decimals.
+    #[test]
+    fn test_small_numbers_survive_round_trip() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+                   <g transform='scale(0.0004)'><rect width='25000' height='25000'/></g>\
+                   <g transform='matrix(1 0.0005 0 1.0004 0 0)'/>\
+                   <path d='M0.0004 0.0004 L0.0006 0.0002'/></svg>";
+        let dom = crate::parse_svg(svg).unwrap();
+        for options in [SvgExportOptions::default(), SvgExportOptions::minified()] {
+            let exported = export_svg_with_options(&dom, &options);
+            assert!(exported.contains("scale(0.0004)"), "{exported}");
+            assert!(
+                exported.contains("matrix(1, 0.0005, 0, 1.0004, 0, 0)")
+                    || exported.contains("matrix(1, 0.0005, 0, 1, 0, 0)"),
+                "{exported}"
+            );
+            assert!(
+                exported.contains("M0.0004 0.0004L0.0006 0.0002"),
+                "{exported}"
+            );
+            let back = crate::parse_svg(&exported).unwrap();
+            let scale = back.root.children[0].transform.values[0];
+            assert!((scale - 0.0004).abs() < 1e-7, "{scale}");
+        }
+    }
+
+    /// The attributes that make a nested `<svg>`, a `<symbol>`, a sized
+    /// `<use>` and an `<image>` render the way they do are exported.
+    #[test]
+    fn test_viewport_attributes_round_trip() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+                   <symbol id='s' viewBox='0 0 10 10' preserveAspectRatio='none'><rect width='10' height='10'/></symbol>\
+                   <svg x='50%' y='5' width='40' height='30' viewBox='0 0 4 3' preserveAspectRatio='xMinYMax slice' overflow='visible'><rect width='4' height='3'/></svg>\
+                   <use href='#s' width='20' height='10'/>\
+                   <image width='10' height='10' preserveAspectRatio='xMaxYMin slice' href='data:,x'/></svg>";
+        let dom = crate::parse_svg(svg).unwrap();
+        let exported = export_svg_with_options(&dom, &SvgExportOptions::minified());
+        for needle in [
+            "<symbol viewBox=\"0 0 10 10\" preserveAspectRatio=\"none\" id=\"s\">",
+            "<svg x=\"50%\" y=\"5\" width=\"40\" height=\"30\" viewBox=\"0 0 4 3\" preserveAspectRatio=\"xMinYMax slice\" overflow=\"visible\">",
+            "<use href=\"#s\" width=\"20\" height=\"10\"/>",
+            "preserveAspectRatio=\"xMaxYMin slice\"/>",
+        ] {
+            assert!(exported.contains(needle), "missing {needle} in {exported}");
+        }
+        // And a second trip changes nothing.
+        let again = export_svg_with_options(
+            &crate::parse_svg(&exported).unwrap(),
+            &SvgExportOptions::minified(),
+        );
+        assert_eq!(exported, again);
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A finite scalar spanning many orders of magnitude, either sign.
+        fn scalar() -> impl Strategy<Value = Scalar> {
+            (1u32..9_999_999, -12i32..7, any::<bool>()).prop_map(
+                |(mantissa, exponent, negative)| {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "a 7-digit mantissa is exact in f32"
+                    )]
+                    let value = mantissa as Scalar * 10f32.powi(exponent - 6);
+                    if negative { -value } else { value }
+                },
+            )
+        }
+
+        fn close(a: Scalar, b: Scalar, tolerance: Scalar) -> bool {
+            (a - b).abs() <= tolerance * a.abs().max(b.abs())
+        }
+
+        proptest! {
+            /// A formatted number parses back to within `10^(1 - precision)`
+            /// relative error, whatever its magnitude.
+            #[test]
+            fn format_scalar_round_trips(value in scalar(), precision in 1usize..7) {
+                let text = format_scalar(value, precision);
+                let back: Scalar = text.parse().unwrap();
+                let tolerance = 10f32.powi(1 - i32::try_from(precision).unwrap());
+                prop_assert!(close(value, back, tolerance), "{value} -> {text} -> {back}");
+                prop_assert!(!text.contains('e') && !text.contains('E'), "{text}");
+            }
+
+            /// parse -> export -> parse preserves geometry and transforms
+            /// within the documented relative tolerance.
+            #[test]
+            fn export_round_trip_preserves_numbers(
+                x in scalar(), y in scalar(), w in scalar(), h in scalar(),
+                a in scalar(), d in scalar(), tx in scalar(), ty in scalar(),
+            ) {
+                let mut dom = SvgDom::new();
+                dom.width = 100.0;
+                dom.height = 100.0;
+                let mut node = SvgNode::new(SvgNodeKind::Rect(SvgRect {
+                    x, y, width: w.abs(), height: h.abs(), rx: 0.0, ry: 0.0,
+                }));
+                node.transform = Matrix { values: [a, 0.0, tx, 0.0, d, ty, 0.0, 0.0, 1.0] };
+                node.stroke_width = Some(w.abs());
+                dom.root.add_child(node);
+
+                let options = SvgExportOptions::default();
+                let tolerance = 10f32.powi(1 - i32::try_from(options.precision).unwrap());
+                let back = crate::parse_svg(&export_svg_with_options(&dom, &options)).unwrap();
+                let node = &back.root.children[0];
+                let SvgNodeKind::Rect(rect) = &node.kind else {
+                    return Err(TestCaseError::fail("not a rect"));
+                };
+                for (want, got) in [
+                    (x, rect.x), (y, rect.y), (w.abs(), rect.width), (h.abs(), rect.height),
+                    (a, node.transform.values[0]), (d, node.transform.values[4]),
+                    (tx, node.transform.values[2]), (ty, node.transform.values[5]),
+                    (w.abs(), node.stroke_width.unwrap()),
+                ] {
+                    prop_assert!(close(want, got, tolerance), "{want} came back as {got}");
+                }
+            }
+        }
     }
 }
