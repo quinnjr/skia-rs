@@ -915,6 +915,7 @@ impl Shaper {
 
         let scale = font.size() / skia_rs_core::cast::scalar_from_i32(face.units_per_em());
         let scale_x = scale * font.scale_x();
+        let bold = font.embolden_extra() * font.scale_x();
         let mut glyph_budget = font.work_budget_for(text);
         // Shaping with a trusted typeface is not charged to any budget.
         let mut unlimited = ShapeBudget::unlimited();
@@ -981,7 +982,12 @@ impl Shaper {
                         // rustybuzz returns unscaled font units, so the
                         // x conversion multiplies by `scale_x` and the y
                         // conversion is negated.
-                        x_advance: skia_rs_core::cast::scalar_from_i32(pos.x_advance) * scale_x,
+                        // An emboldened font advances further by its
+                        // extra stroke width wherever it advances at
+                        // all, as `Font::glyph_advance` does (Skia's
+                        // shaper takes its advances from the font).
+                        x_advance: skia_rs_core::cast::scalar_from_i32(pos.x_advance)
+                            .mul_add(scale_x, if pos.x_advance == 0 { 0.0 } else { bold }),
                         y_advance: -skia_rs_core::cast::scalar_from_i32(pos.y_advance) * scale,
                         x_offset: skia_rs_core::cast::scalar_from_i32(pos.x_offset) * scale_x,
                         y_offset: -skia_rs_core::cast::scalar_from_i32(pos.y_offset) * scale,

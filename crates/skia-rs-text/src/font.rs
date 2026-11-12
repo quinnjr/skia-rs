@@ -156,6 +156,21 @@ pub const MAX_TEXT_WORK_CEILING: u64 = 1 << 31;
 /// is what bounds the *size* of what a text-level call returns.
 pub const OUTLINE_SEGMENT_WORK: u64 = 32;
 
+/// Font sizes between which the fake-bold factor is interpolated
+/// (`kStdFakeBoldInterpKeys`).
+const FAKE_BOLD_SIZES: (Scalar, Scalar) = (9.0, 36.0);
+
+/// Fake-bold stroke width as a fraction of the font size at the two
+/// sizes of [`FAKE_BOLD_SIZES`] (`kStdFakeBoldInterpValues`).
+const FAKE_BOLD_FACTORS: (Scalar, Scalar) = (1.0 / 24.0, 1.0 / 32.0);
+
+/// Segments of the emboldened path charged, per segment of the plain
+/// outline, before the outline is stroked; what the stroke turns out to
+/// have beyond that is charged afterwards. Also how many times the usual
+/// per-glyph allowance a text-level call on an emboldened font gets
+/// ([`Font::work_budget_for`]).
+const EMBOLDEN_WORK_FACTOR: u64 = 16;
+
 /// A work budget shared by the glyphs of one text-level operation.
 ///
 /// Every per-glyph budget in this crate bounds what *one* glyph may cost;
@@ -448,21 +463,69 @@ impl Font {
         self.embolden
     }
 
-    /// Set the emboldening ("fake bold") flag.
+    /// Set emboldening ("fake bold"), as `SkFont::setEmbolden`.
     ///
-    /// The flag is stored, compared when text styles are merged, and
-    /// reported by [`Self::is_embolden`], but this crate does not apply
-    /// it: [`Self::glyph_path`], [`Self::text_path`], the glyph bounds
-    /// and the advances of an emboldened font are those of the plain
-    /// font. Skia's fake bold strokes-and-fills every outline with a
-    /// stroke of `size * k` (`k` interpolated from 1/24 at 9 px to 1/32
-    /// at 36 px), which needs a path stroker and a union the text crate
-    /// does not depend on; a renderer that wants fake bold applies that
-    /// stroke to the glyph paths itself, or loads a bold face.
+    /// An emboldened font draws every glyph outline stroked-and-filled
+    /// with a stroke of [`Self::embolden_extra`] pixels, as Skia's
+    /// `SkScalerContext` does: the outline grows by half of that on every
+    /// side. It applies, consistently, to
+    ///
+    /// - [`Self::glyph_path`], [`Self::glyph_paths`] and
+    ///   [`Self::text_path`]: the path is the union (under the non-zero
+    ///   fill rule) of the outline and its stroke, built in the font's
+    ///   unscaled, unskewed space and then mapped by `scale_x` / `skew_x`
+    ///   like any glyph path. Joins are round (Skia's are mitered), so
+    ///   the outset is exactly `extra / 2` everywhere;
+    /// - [`Self::glyph_bounds`], [`Self::glyph_bounds_batch`] and
+    ///   [`Self::get_bounds`]: the plain bounds grown by `extra / 2`
+    ///   above and below and by `(|scale_x| + |skew_x|) * extra / 2` left
+    ///   and right, which bounds the emboldened path;
+    /// - [`Self::glyph_advance`] and everything built on it
+    ///   ([`Self::measure_text`], [`Self::get_widths`],
+    ///   [`Self::glyph_positions`], text blobs): a glyph with a non-zero
+    ///   advance advances by `extra * scale_x` more, a zero-advance glyph
+    ///   (a combining mark) stays at zero — what `FreeType`'s emboldening
+    ///   does for Skia;
+    /// - shaping ([`crate::Shaper`]) and paragraph layout, whose
+    ///   advances grow the same way (Skia's shaper asks the font for its
+    ///   advances, so they include the emboldening);
+    /// - [`Self::glyph_intercepts`], which works on the emboldened path.
+    ///
+    /// Colour glyph data ([`Self::glyph_color_layers`],
+    /// [`Self::glyph_image`], [`Self::glyph_svg`]) is returned unchanged:
+    /// Skia emboldens outlines only. The stroking is charged to the
+    /// call's [`GlyphWorkBudget`] like any other outline work
+    /// ([`OUTLINE_SEGMENT_WORK`] per segment of the emboldened path,
+    /// which typically has twenty to forty times the segments of the plain
+    /// one).
+    /// Emboldening has no effect on a typeface without font data.
     #[inline]
     pub const fn set_embolden(&mut self, embolden: bool) -> &mut Self {
         self.embolden = embolden;
         self
+    }
+
+    /// The stroke width, in pixels, that emboldening adds to every glyph
+    /// outline: `size * k`, with `k` interpolated linearly from 1/24 at a
+    /// size of 9 (and below) to 1/32 at 36 (and above) — Skia's
+    /// `kStdFakeBoldInterpKeys` / `kStdFakeBoldInterpValues`. 0 when
+    /// [emboldening](Self::set_embolden) is off, the size is 0 or the
+    /// typeface has no font data.
+    #[must_use]
+    pub fn embolden_extra(&self) -> Scalar {
+        if !self.embolden || self.typeface.face().is_none() {
+            return 0.0;
+        }
+        let (small, large) = FAKE_BOLD_SIZES;
+        let (at_small, at_large) = FAKE_BOLD_FACTORS;
+        let t = ((self.size - small) / (large - small)).clamp(0.0, 1.0);
+        let factor = (at_large - at_small).mul_add(t, at_small);
+        let extra = self.size * factor;
+        if extra.is_finite() && extra > 0.0 {
+            extra
+        } else {
+            0.0
+        }
     }
 
     /// Check if forced auto-hinting is enabled.
@@ -828,7 +891,16 @@ impl Font {
             }
         }
         let (left, top, right, bottom) = bounds?;
-        Some(skia_rs_core::Rect::new(left, top, right, bottom))
+        // An emboldened outline reaches half the stroke width further in
+        // its own space, which `scale_x` and `skew_x` then map.
+        let grow_y = self.embolden_extra() / 2.0;
+        let grow_x = (self.scale_x.abs() + self.skew_x.abs()) * grow_y;
+        Some(skia_rs_core::Rect::new(
+            left - grow_x,
+            top - grow_y,
+            right + grow_x,
+            bottom + grow_y,
+        ))
     }
 
     /// Convert character to glyph ID.
@@ -880,7 +952,10 @@ impl Font {
             if upem > 0
                 && let Some(adv) = advance
             {
-                return Scalar::from(adv) * self.size / Scalar::from(upem) * self.scale_x;
+                let plain = Scalar::from(adv) * self.size / Scalar::from(upem);
+                // Fake bold widens every glyph that advances at all.
+                let extra = if adv == 0 { 0.0 } else { self.embolden_extra() };
+                return (plain + extra) * self.scale_x;
             }
         }
         self.size * 0.5 * self.scale_x
@@ -1016,11 +1091,19 @@ impl Font {
             return None;
         }
 
+        // An emboldened outline is stroked before `scale_x` and `skew_x`
+        // apply, so it is first built without them.
+        let extra = self.embolden_extra();
+        let (scale_x, skew_x) = if extra > 0.0 {
+            (1.0, 0.0)
+        } else {
+            (self.scale_x, self.skew_x)
+        };
         let mut builder = GlyphOutlineBuilder {
             builder: skia_rs_path::PathBuilder::new(),
             scale: self.size / Scalar::from(upem),
-            scale_x: self.scale_x,
-            skew_x: self.skew_x,
+            scale_x,
+            skew_x,
             ops: 0,
         };
         {
@@ -1041,7 +1124,91 @@ impl Font {
         if builder.ops > MAX_OUTLINE_OPS {
             return None;
         }
-        Some(builder.builder.build())
+        let path = builder.builder.build();
+        if extra > 0.0 {
+            return self.emboldened(path, extra, segments, budget);
+        }
+        Some(path)
+    }
+
+    /// `outline` (a glyph outline of `segments` segments in the font's
+    /// unscaled, unskewed pixel space) stroked-and-filled with a stroke
+    /// `extra` wide, then mapped by `scale_x` and `skew_x`: the union,
+    /// under the non-zero fill rule, of the outline and the pieces of
+    /// its stroke. `None` when `budget` does not cover the emboldened
+    /// path or it would exceed [`MAX_OUTLINE_OPS`] segments.
+    fn emboldened(
+        &self,
+        mut outline: skia_rs_path::Path,
+        extra: Scalar,
+        segments: u64,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<skia_rs_path::Path> {
+        let estimate = segments.saturating_mul(EMBOLDEN_WORK_FACTOR);
+        if !budget.charge(estimate.saturating_mul(OUTLINE_SEGMENT_WORK)) {
+            return None;
+        }
+        let params =
+            skia_rs_path::StrokeParams::new(extra).with_join(skia_rs_path::StrokeJoin::Round);
+        // A stroke that cannot be made (a degenerate outline) leaves the
+        // plain outline.
+        let combined = match skia_rs_path::stroke_to_fill(&outline, &params) {
+            Some(stroke) => {
+                let pieces = u64::try_from(stroke.verb_count()).unwrap_or(u64::MAX);
+                if pieces > u64::from(MAX_OUTLINE_OPS)
+                    || !budget.charge(
+                        pieces
+                            .saturating_sub(estimate)
+                            .saturating_mul(OUTLINE_SEGMENT_WORK),
+                    )
+                {
+                    return None;
+                }
+                // The pieces of the stroke all wind one way. Under the
+                // non-zero rule they only unite with the outline's
+                // interior when that winds the same way; the sign of a
+                // glyph's area is that of its outer contours.
+                if path_signed_area(&stroke) * path_signed_area(&outline) < 0.0 {
+                    outline.reverse();
+                }
+                let mut builder = skia_rs_path::PathBuilder::new();
+                builder.add_path(&outline);
+                builder.add_path(&stroke);
+                builder.build()
+            }
+            None => outline,
+        };
+        let map = |p: skia_rs_core::Point| (self.scale_x.mul_add(p.x, self.skew_x * p.y), p.y);
+        let mut builder = skia_rs_path::PathBuilder::new();
+        for element in &combined {
+            use skia_rs_path::PathElement;
+            match element {
+                PathElement::Move(p) => {
+                    let (x, y) = map(p);
+                    builder.move_to(x, y);
+                }
+                PathElement::Line(p) => {
+                    let (x, y) = map(p);
+                    builder.line_to(x, y);
+                }
+                PathElement::Quad(c, p) => {
+                    let ((x1, y1), (x, y)) = (map(c), map(p));
+                    builder.quad_to(x1, y1, x, y);
+                }
+                PathElement::Conic(control, end, weight) => {
+                    let (control, end) = (map(control), map(end));
+                    builder.conic_to(control.0, control.1, end.0, end.1, weight);
+                }
+                PathElement::Cubic(first, second, end) => {
+                    let (first, second, end) = (map(first), map(second), map(end));
+                    builder.cubic_to(first.0, first.1, second.0, second.1, end.0, end.1);
+                }
+                PathElement::Close => {
+                    builder.close();
+                }
+            }
+        }
+        Some(builder.build())
     }
 
     /// Get paths for multiple glyphs.
@@ -1070,12 +1237,20 @@ impl Font {
     }
 
     /// The budget of a call that outlines or draws `text` with this
-    /// font: [`GlyphWorkBudget::for_text`], or an unlimited one when the
-    /// typeface is [trusted](Typeface::set_trusted).
+    /// font: [`GlyphWorkBudget::for_text`] (sixteen times the per-glyph
+    /// allowance for an [emboldened](Self::set_embolden) font, whose
+    /// outlines have many times the segments), or an unlimited one when
+    /// the typeface is [trusted](Typeface::set_trusted).
     #[must_use]
     pub fn work_budget_for(&self, text: &str) -> GlyphWorkBudget {
         if self.typeface().is_some_and(Typeface::is_trusted) {
             GlyphWorkBudget::unlimited()
+        } else if self.embolden_extra() > 0.0 {
+            // An emboldened outline has many times the segments.
+            let glyphs = text.chars().count();
+            GlyphWorkBudget::for_glyphs(
+                glyphs.saturating_mul(usize::try_from(EMBOLDEN_WORK_FACTOR).unwrap_or(1)),
+            )
         } else {
             GlyphWorkBudget::for_text(text)
         }
@@ -1512,6 +1687,49 @@ impl Font {
         // flattened endpoints would re-pair unrelated values.)
         merge_intervals(intervals, 0.0)
     }
+}
+
+/// The signed area of the polygon through every point of `path`
+/// (control points included), contour by contour: its sign tells which
+/// way the path winds.
+fn path_signed_area(path: &skia_rs_path::Path) -> f64 {
+    use skia_rs_path::PathElement;
+    let mut area = 0.0f64;
+    let mut start = skia_rs_core::Point::zero();
+    let mut current = start;
+    let mut edge = |from: skia_rs_core::Point, to: skia_rs_core::Point| {
+        area += f64::from(from.x).mul_add(f64::from(to.y), -f64::from(to.x) * f64::from(from.y));
+    };
+    for element in path {
+        match element {
+            PathElement::Move(p) => {
+                edge(current, start);
+                start = p;
+                current = p;
+            }
+            PathElement::Line(p) => {
+                edge(current, p);
+                current = p;
+            }
+            PathElement::Quad(c, p) | PathElement::Conic(c, p, _) => {
+                edge(current, c);
+                edge(c, p);
+                current = p;
+            }
+            PathElement::Cubic(c1, c2, p) => {
+                edge(current, c1);
+                edge(c1, c2);
+                edge(c2, p);
+                current = p;
+            }
+            PathElement::Close => {
+                edge(current, start);
+                current = start;
+            }
+        }
+    }
+    edge(current, start);
+    area / 2.0
 }
 
 /// `rect` with every coordinate made finite: NaN becomes 0 and an
@@ -3505,14 +3723,312 @@ mod tests {
         }
     }
 
-    #[test]
-    fn set_embolden_only_stores_the_flag() {
-        // Documented on the setter: fake bold is not applied here.
-        let plain = two_bar_font(100.0);
-        let mut bold = plain.clone();
+    /// Glyph 1 is the two-bar glyph (`=`) with a zero advance, glyph 2
+    /// the triangle (`A`) advancing 500 units; 1000 units per em.
+    fn bold_test_font(size: Scalar) -> Font {
+        use crate::test_fonts::{metrics_font, triangle_outline, two_bar_glyph};
+        let data = metrics_font(
+            &[triangle_outline(), two_bar_glyph(), triangle_outline()],
+            &[500, 0, 500],
+            &[(u32::from('='), 1), (u32::from('A'), 2)],
+        );
+        Font::new(Arc::new(Typeface::from_data(data).expect("font")), size)
+    }
+
+    fn emboldened(font: &Font) -> Font {
+        let mut bold = font.clone();
         bold.set_embolden(true);
-        assert!(bold.is_embolden() && !plain.is_embolden());
-        assert_eq!(bold.glyph_advance(2), plain.glyph_advance(2));
-        assert_eq!(bold.glyph_bounds(2), plain.glyph_bounds(2));
+        bold
+    }
+
+    fn contains_rect(outer: skia_rs_core::Rect, inner: skia_rs_core::Rect, slack: Scalar) -> bool {
+        outer.left <= inner.left + slack
+            && outer.top <= inner.top + slack
+            && outer.right >= inner.right - slack
+            && outer.bottom >= inner.bottom - slack
+    }
+
+    #[test]
+    fn embolden_extra_follows_skias_fake_bold_interpolation() {
+        // size * k, k from 1/24 at 9 px (and below) to 1/32 at 36 px (and
+        // above), linear in between.
+        for (size, extra) in [
+            (4.0, 4.0 / 24.0),
+            (9.0, 0.375),
+            (22.5, 22.5 * 7.0 / 192.0),
+            (36.0, 1.125),
+            (100.0, 3.125),
+            (1000.0, 31.25),
+            (0.0, 0.0),
+        ] {
+            let bold = emboldened(&bold_test_font(size));
+            assert!(
+                (bold.embolden_extra() - extra).abs() < 1e-5,
+                "size {size}: {} != {extra}",
+                bold.embolden_extra()
+            );
+        }
+        assert_eq!(bold_test_font(20.0).embolden_extra(), 0.0, "flag off");
+        let mut dataless = Font::from_size(20.0);
+        dataless.set_embolden(true);
+        assert_eq!(dataless.embolden_extra(), 0.0, "no outlines to embolden");
+        assert_eq!(dataless.glyph_advance(65), 10.0);
+    }
+
+    #[test]
+    fn an_emboldened_outline_contains_the_plain_one_and_reaches_half_the_extra_further() {
+        // The triangle (0,0) (100,0) (0,-100) in screen space, size =
+        // upem: the stroke is 31.25 wide, so the outline grows by 15.625.
+        let plain_font = bold_test_font(1000.0);
+        let bold_font = emboldened(&plain_font);
+        let plain = plain_font.glyph_path(2).expect("plain path");
+        let bold = bold_font.glyph_path(2).expect("bold path");
+        let point = skia_rs_core::Point::new;
+
+        let (mut in_plain, mut in_bold) = (0usize, 0usize);
+        for ix in -8i16..=28 {
+            for iy in -28i16..=8 {
+                let p = point(
+                    Scalar::from(ix).mul_add(5.0, 1.0),
+                    Scalar::from(iy).mul_add(5.0, 1.0),
+                );
+                let (a, b) = (plain.contains(p), bold.contains(p));
+                assert!(
+                    !a || b,
+                    "{p:?} is in the plain outline but not the bold one"
+                );
+                in_plain += usize::from(a);
+                in_bold += usize::from(b);
+            }
+        }
+        // About 5000 / 25 = 200 samples in the triangle and, with a
+        // 15.6 px border around it, about twice as many in the bold one.
+        assert!(in_plain > 150, "{in_plain}");
+        assert!(in_bold > in_plain + 150, "{in_bold} vs {in_plain}");
+
+        // The interior is solid right up to the old edges (the stroke
+        // does not cancel against the fill) …
+        for p in [
+            point(30.0, -30.0),
+            point(2.0, -2.0),
+            point(2.0, -50.0),
+            point(48.0, -48.0),
+        ] {
+            assert!(bold.contains(p), "{p:?}");
+        }
+        // … and the border is 15.625 wide: 10 px outside an edge is in,
+        // 20 px outside is out.
+        for (inside, outside) in [
+            (point(-10.0, -50.0), point(-20.0, -50.0)),
+            (point(50.0, 10.0), point(50.0, 20.0)),
+            (point(57.0, -57.0), point(65.0, -65.0)),
+        ] {
+            assert!(!plain.contains(inside));
+            assert!(bold.contains(inside), "{inside:?}");
+            assert!(!bold.contains(outside), "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn emboldened_bounds_grow_by_half_the_extra_and_bound_the_path() {
+        let plain_font = bold_test_font(1000.0);
+        let mut bold = emboldened(&plain_font);
+        assert_eq!(
+            plain_font.glyph_bounds(2),
+            skia_rs_core::Rect::new(0.0, -100.0, 100.0, 0.0)
+        );
+        let expected = skia_rs_core::Rect::new(-15.625, -115.625, 115.625, 15.625);
+        assert_eq!(bold.glyph_bounds(2), expected);
+        assert_eq!(bold.glyph_bounds_batch(&[2]), vec![expected]);
+        assert_eq!(bold.get_bounds("A"), vec![expected]);
+        let path_bounds = bold.glyph_path(2).expect("path").bounds();
+        assert!(
+            contains_rect(expected, path_bounds, 1e-3),
+            "{path_bounds:?}"
+        );
+        // Round joins: the path reaches the bounds on every side (within
+        // the flattening of the joins).
+        assert!(contains_rect(path_bounds, expected, 0.5), "{path_bounds:?}");
+        // A glyph without an outline has no bounds to grow.
+        assert!(bold.glyph_bounds(u16::MAX).is_empty());
+
+        // With scale_x 2 and skew_x 0.5 the plain box is (-50, -100,
+        // 200, 0); it grows by 15.625 vertically and (2 + 0.5) * 15.625
+        // horizontally.
+        bold.set_scale_x(2.0).set_skew_x(0.5);
+        let expected = skia_rs_core::Rect::new(-89.0625, -115.625, 239.0625, 15.625);
+        assert_eq!(bold.glyph_bounds(2), expected);
+        let path_bounds = bold.glyph_path(2).expect("path").bounds();
+        assert!(
+            contains_rect(expected, path_bounds, 1e-3),
+            "{path_bounds:?}"
+        );
+        // The stroke was made before the scale: at mid height the
+        // left border is 2 * 15.625 wide (minus the shear of -25).
+        let path = bold.glyph_path(2).expect("path");
+        assert!(path.contains(skia_rs_core::Point::new(-25.0 - 25.0, -50.0)));
+        assert!(!path.contains(skia_rs_core::Point::new(-25.0 - 35.0, -50.0)));
+    }
+
+    #[test]
+    fn emboldened_advances_grow_by_the_extra_unless_zero() {
+        let plain = bold_test_font(1000.0);
+        let mut bold = emboldened(&plain);
+        assert_eq!(plain.glyph_advance(2), 500.0);
+        assert_eq!(bold.glyph_advance(2), 531.25);
+        assert_eq!(bold.glyph_advance(1), 0.0, "a zero advance stays zero");
+        assert_eq!(bold.glyph_advances(&[2, 1, 2]), vec![531.25, 0.0, 531.25]);
+        assert_eq!(bold.get_widths("A=A"), vec![531.25, 0.0, 531.25]);
+        assert_eq!(bold.measure_text("A=A"), 1062.5);
+        let positions = bold.glyph_positions(&[2, 2], skia_rs_core::Point::new(0.0, 0.0));
+        assert_eq!(positions[1].x, 531.25);
+        // The second glyph of a text path sits one bold advance further.
+        let text = bold.text_path("AA").bounds();
+        assert!((text.left + 15.625).abs() < 1e-3, "{text:?}");
+        assert!((text.right - (531.25 + 115.625)).abs() < 0.5, "{text:?}");
+
+        // Shaping and paragraph layout advance the same way.
+        let shaper = crate::Shaper::new();
+        let shape = |font: &Font| {
+            let runs = shaper
+                .shape(
+                    "A=A",
+                    font,
+                    crate::TextDirection::Ltr,
+                    crate::Script::LATIN,
+                    None,
+                )
+                .expect("shaped");
+            let advances: Vec<Scalar> = runs[0].glyphs.iter().map(|g| g.x_advance).collect();
+            (advances, runs[0].width)
+        };
+        assert_eq!(shape(&plain), (vec![500.0, 0.0, 500.0], 1000.0));
+        assert_eq!(shape(&bold), (vec![531.25, 0.0, 531.25], 1062.5));
+        let mut builder = crate::ParagraphBuilder::new(crate::ParagraphStyle::default());
+        builder.push_style(&crate::TextStyle {
+            font: bold.clone(),
+            ..crate::TextStyle::default()
+        });
+        builder.add_text("A=A");
+        let mut paragraph = builder.build();
+        paragraph.layout(Scalar::INFINITY);
+        assert_eq!(paragraph.line_width(0), Some(1062.5));
+
+        // The extra is scaled with the advance.
+        bold.set_scale_x(2.0);
+        assert_eq!(bold.glyph_advance(2), 1062.5);
+        assert_eq!(shape(&bold).1, 2125.0);
+    }
+
+    #[test]
+    fn emboldened_intercepts_follow_the_emboldened_outline() {
+        // Plain: the band y = -60..-40 crosses the lower bar of glyph 1
+        // from x = 0 to 60 (see the intercept test above). Bold: the
+        // vertical edge moves out by 15.625 and the diagonal by
+        // 15.625 * sqrt(2).
+        let plain = bold_test_font(1000.0);
+        let bold = emboldened(&plain);
+        let at = [skia_rs_core::Point::new(10.0, 0.0)];
+        let hit = plain.glyph_intercepts(&[1], &at, -60.0, -40.0);
+        assert!(
+            (hit[0] - 10.0).abs() < 1e-3 && (hit[1] - 70.0).abs() < 1e-3,
+            "{hit:?}"
+        );
+        let hit = bold.glyph_intercepts(&[1], &at, -60.0, -40.0);
+        assert_eq!(hit.len(), 2);
+        assert!((hit[0] - (10.0 - 15.625)).abs() < 0.5, "{hit:?}");
+        assert!(
+            (hit[1] - 15.625f32.mul_add(2.0f32.sqrt(), 70.0)).abs() < 0.5,
+            "{hit:?}"
+        );
+        // The gap between the bars (y = -200..-100) is 100 high and
+        // loses 15.625 on either side, not all of it.
+        assert_eq!(
+            bold.glyph_intercepts(&[1], &at, -160.0, -140.0),
+            Vec::<Scalar>::new()
+        );
+        assert_eq!(bold.glyph_intercepts(&[1], &at, -112.0, -108.0).len(), 2);
+        assert_eq!(
+            plain.glyph_intercepts(&[1], &at, -112.0, -108.0),
+            Vec::<Scalar>::new()
+        );
+    }
+
+    #[test]
+    fn switching_emboldening_off_restores_the_plain_font() {
+        let plain = bold_test_font(48.0);
+        let mut font = emboldened(&plain);
+        assert!(font.is_embolden());
+        assert_ne!(font.glyph_bounds(2), plain.glyph_bounds(2));
+        font.set_embolden(false);
+        assert!(!font.is_embolden());
+        assert_eq!(font.embolden_extra(), 0.0);
+        assert_eq!(font.glyph_advance(2), plain.glyph_advance(2));
+        assert_eq!(font.glyph_bounds(2), plain.glyph_bounds(2));
+        assert_eq!(font.measure_text("A=A"), plain.measure_text("A=A"));
+        let (a, b) = (
+            font.glyph_path(2).expect("path"),
+            plain.glyph_path(2).expect("path"),
+        );
+        assert_eq!(a.verb_count(), 5, "move, three lines, close");
+        assert_eq!(a.points(), b.points());
+        assert_eq!(
+            font.text_path("A=A").bounds(),
+            plain.text_path("A=A").bounds()
+        );
+    }
+
+    #[test]
+    fn emboldening_is_charged_to_the_work_budget() {
+        let plain = bold_test_font(1000.0);
+        let bold = emboldened(&plain);
+        let spent = |font: &Font| {
+            let mut budget = GlyphWorkBudget::new();
+            let path = font.glyph_path_with_budget(2, &mut budget).expect("path");
+            (MAX_TEXT_CALL_WORK - budget.remaining(), path.verb_count())
+        };
+        // Warm the typeface's outline cache so both pay the same for it.
+        let _ = spent(&plain);
+        let (plain_work, plain_verbs) = spent(&plain);
+        let (bold_work, bold_verbs) = spent(&bold);
+        assert_eq!(plain_verbs, 5);
+        assert!(bold_verbs > plain_verbs);
+        // Every segment of the emboldened path is paid for.
+        let stroke_verbs = u64::try_from(bold_verbs - plain_verbs).expect("count");
+        assert!(
+            bold_work >= plain_work + stroke_verbs * OUTLINE_SEGMENT_WORK,
+            "{bold_work} for {bold_verbs} segments (plain: {plain_work})"
+        );
+        // A budget that covers the plain outline but not its stroke
+        // yields no path rather than an unpaid one.
+        let mut small = GlyphWorkBudget::with_limit(plain_work + OUTLINE_SEGMENT_WORK);
+        assert!(
+            plain
+                .glyph_path_with_budget(2, &mut small.clone())
+                .is_some()
+        );
+        assert!(bold.glyph_path_with_budget(2, &mut small).is_none());
+        // A text-level call on an emboldened font gets a larger
+        // per-glyph allowance.
+        assert!(
+            bold.work_budget_for("AAAA").remaining() > plain.work_budget_for("AAAA").remaining()
+        );
+    }
+
+    #[test]
+    fn colour_glyph_data_is_not_emboldened() {
+        use crate::test_fonts::COMPOSITE;
+        let plain = bomb_font(1000.0);
+        let bold = emboldened(&plain);
+        assert!(bold.embolden_extra() > 0.0);
+        assert_eq!(
+            bold.glyph_color_layers(COMPOSITE, 0, 0xFF_00_00_00),
+            plain.glyph_color_layers(COMPOSITE, 0, 0xFF_00_00_00)
+        );
+        assert_eq!(
+            bold.glyph_is_color(COMPOSITE),
+            plain.glyph_is_color(COMPOSITE)
+        );
+        assert_eq!(bold.color_palette_count(), plain.color_palette_count());
     }
 }
