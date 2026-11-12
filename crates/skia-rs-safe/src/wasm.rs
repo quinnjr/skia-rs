@@ -160,6 +160,7 @@ pub struct WasmPaint {
 
 #[wasm_bindgen]
 impl WasmPaint {
+    /// Create a paint with default settings (opaque black fill).
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self {
@@ -167,22 +168,27 @@ impl WasmPaint {
         }
     }
 
+    /// Set the color from a packed ARGB value (`0xAARRGGBB`).
     pub fn set_color(&mut self, color: u32) {
         self.inner.set_color32(Color(color));
     }
 
+    /// Set the stroke width in pixels.
     pub fn set_stroke_width(&mut self, width: f32) {
         self.inner.set_stroke_width(width);
     }
 
+    /// Enable or disable anti-aliasing.
     pub fn set_anti_alias(&mut self, aa: bool) {
         self.inner.set_anti_alias(aa);
     }
 
+    /// Fill shapes drawn with this paint.
     pub fn set_style_fill(&mut self) {
         self.inner.set_style(Style::Fill);
     }
 
+    /// Stroke the outline of shapes drawn with this paint.
     pub fn set_style_stroke(&mut self) {
         self.inner.set_style(Style::Stroke);
     }
@@ -196,6 +202,7 @@ pub struct WasmPathBuilder {
 
 #[wasm_bindgen]
 impl WasmPathBuilder {
+    /// Create an empty path builder.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self {
@@ -203,30 +210,38 @@ impl WasmPathBuilder {
         }
     }
 
+    /// Start a new contour at `(x, y)`.
     pub fn move_to(&mut self, x: f32, y: f32) {
         self.inner.move_to(x, y);
     }
 
+    /// Add a line from the current point to `(x, y)`.
     pub fn line_to(&mut self, x: f32, y: f32) {
         self.inner.line_to(x, y);
     }
 
+    /// Add a quadratic bezier to `(x, y)` with control point `(cx, cy)`.
     pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
         self.inner.quad_to(cx, cy, x, y);
     }
 
+    /// Add a cubic bezier to `(x, y)` with control points `(c1x, c1y)` and
+    /// `(c2x, c2y)`.
     pub fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
         self.inner.cubic_to(c1x, c1y, c2x, c2y, x, y);
     }
 
+    /// Close the current contour.
     pub fn close(&mut self) {
         self.inner.close();
     }
 
+    /// Add an axis-aligned rectangle with its top-left corner at `(x, y)`.
     pub fn add_rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
         self.inner.add_rect(&Rect::from_xywh(x, y, width, height));
     }
 
+    /// Add a circle centred at `(cx, cy)`.
     pub fn add_circle(&mut self, cx: f32, cy: f32, radius: f32) {
         self.inner.add_circle(cx, cy, radius);
     }
@@ -253,32 +268,39 @@ pub fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     Color::from_argb(a, r, g, b).0
 }
 
+/// Create an opaque packed ARGB color from 8-bit RGB components.
 #[wasm_bindgen]
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     Color::from_rgb(r, g, b).0
 }
 
 // Re-export common colors
+/// Opaque black (`0xFF000000`).
 #[wasm_bindgen]
 pub fn color_black() -> u32 {
     0xFF000000
 }
+/// Opaque white (`0xFFFFFFFF`).
 #[wasm_bindgen]
 pub fn color_white() -> u32 {
     0xFFFFFFFF
 }
+/// Opaque red (`0xFFFF0000`).
 #[wasm_bindgen]
 pub fn color_red() -> u32 {
     0xFFFF0000
 }
+/// Opaque green (`0xFF00FF00`).
 #[wasm_bindgen]
 pub fn color_green() -> u32 {
     0xFF00FF00
 }
+/// Opaque blue (`0xFF0000FF`).
 #[wasm_bindgen]
 pub fn color_blue() -> u32 {
     0xFF0000FF
 }
+/// Fully transparent black (`0x00000000`).
 #[wasm_bindgen]
 pub fn color_transparent() -> u32 {
     0x00000000

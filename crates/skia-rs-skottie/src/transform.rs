@@ -281,10 +281,39 @@ impl Transform {
     /// Compute the transformation matrix at a specific frame.
     #[must_use]
     pub fn matrix_at(&self, frame: Scalar) -> Matrix {
+        self.matrix_with_extra_rotation(frame, 0.0)
+    }
+
+    /// Direction of travel (radians, `atan2(dy, dx)`) of the position at
+    /// `frame`, used to auto-orient a layer along its motion path
+    /// (`"ao": 1`).
+    ///
+    /// Like lottie-web, the direction is taken from the position a
+    /// hundredth of a frame ahead (or, when the position does not move
+    /// forwards, e.g. on the last keyframe, a hundredth of a frame behind).
+    /// A position that is not moving has no direction: the result is `0`.
+    #[must_use]
+    pub fn motion_angle_at(&self, frame: Scalar) -> Scalar {
+        const STEP: Scalar = 0.01;
+        let direction = |from: [Scalar; 2], to: [Scalar; 2]| -> Option<Scalar> {
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            let moving = dx.is_finite() && dy.is_finite() && dx.hypot(dy) > 1e-6;
+            moving.then(|| dy.atan2(dx))
+        };
+        let here = self.position_at(frame);
+        direction(here, self.position_at(frame + STEP))
+            .or_else(|| direction(self.position_at(frame - STEP), here))
+            .unwrap_or(0.0)
+    }
+
+    /// Like [`matrix_at`](Self::matrix_at), with `extra_rotation` (radians)
+    /// added to the rotation.
+    #[must_use]
+    pub fn matrix_with_extra_rotation(&self, frame: Scalar, extra_rotation: Scalar) -> Matrix {
         let position = self.position_at(frame);
         let anchor = self.anchor_at(frame);
         let scale = self.scale_at(frame);
-        let rotation = self.rotation_at(frame);
+        let rotation = self.rotation_at(frame) + extra_rotation;
 
         // Build matrix: translate(position) * rotate * scale * translate(-anchor)
         let mut matrix = Matrix::IDENTITY;

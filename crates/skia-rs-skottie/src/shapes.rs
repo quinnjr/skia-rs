@@ -379,8 +379,11 @@ pub struct PathShape {
     pub name: String,
     /// Path data.
     pub path: AnimatedProperty,
-    /// Direction.
+    /// Direction (1 = as authored, 3 = reversed).
     pub direction: i32,
+    /// Legacy (Bodymovin 4.x) `"closed": true` flag on the shape item,
+    /// which closes the path even when its value carries no `"c"` flag.
+    pub closed: bool,
 }
 
 impl PathShape {
@@ -398,16 +401,26 @@ impl PathShape {
                 .as_ref()
                 .and_then(super::model::DirectionOrDash::as_direction)
                 .unwrap_or(1),
+            closed: model.closed,
         }
     }
 
     /// Build a path at a specific frame.
+    ///
+    /// `"d": 3` reverses the direction the outline is traversed in (which
+    /// is what trim paths and dashes are measured along).
     #[must_use]
     pub fn to_path(&self, frame: Scalar) -> Option<Path> {
         let value = self.path.value_at(frame);
 
         match value {
-            KeyframeValue::Path(path_data) => Some(path_data_to_path(&path_data)),
+            KeyframeValue::Path(mut path_data) => {
+                path_data.closed |= self.closed;
+                if self.direction == 3 {
+                    path_data = path_data.reversed();
+                }
+                Some(path_data_to_path(&path_data))
+            }
             _ => None,
         }
     }
@@ -531,8 +544,16 @@ impl PolystarShape {
                 .as_ref()
                 .map(AnimatedProperty::from_lottie)
                 .unwrap_or_default(),
-            outer_roundness: AnimatedProperty::default(),
-            inner_roundness: AnimatedProperty::default(),
+            outer_roundness: model
+                .outer_roundness
+                .as_ref()
+                .map(AnimatedProperty::from_lottie)
+                .unwrap_or_default(),
+            inner_roundness: model
+                .inner_roundness
+                .as_ref()
+                .map(AnimatedProperty::from_lottie)
+                .unwrap_or_default(),
             star_type: model.star_type.unwrap_or(1),
             rotation: model
                 .roundness
@@ -574,33 +595,69 @@ impl PolystarShape {
         }
         let n = n.min(MAX_POLYSTAR_POINTS);
 
-        let mut builder = PathBuilder::new();
         let rot_rad = (rotation - 90.0).to_radians();
 
         let is_star = self.star_type == 1;
         let step_count = if is_star { n * 2 } else { n };
-        let angle_step = std::f32::consts::TAU / skia_rs_core::cast::scalar_from_i32(step_count);
+        let steps = skia_rs_core::cast::scalar_from_i32(step_count);
+        // "d": 3 walks the outline counter-clockwise.
+        let dir: Scalar = if self.direction == 3 { -1.0 } else { 1.0 };
+        let angle_step = std::f32::consts::TAU / steps * dir;
 
+        // Roundness (percent) turns each vertex into a smooth point whose
+        // tangents run along the circle through it, as lottie-web's
+        // `StarShapeProperty` does: the tangent length is the roundness
+        // fraction of the arc between neighbouring vertices (half of it for
+        // a star, a quarter for a polygon).
+        let roundness = |property: &AnimatedProperty| -> Scalar {
+            let percent = property.value_at(frame).as_scalar().unwrap_or(0.0);
+            if percent.is_finite() {
+                percent / 100.0
+            } else {
+                0.0
+            }
+        };
+        let outer_round = roundness(&self.outer_roundness);
+        let inner_round = if is_star {
+            roundness(&self.inner_roundness)
+        } else {
+            0.0
+        };
+        let arc_divisor = if is_star { 2.0 } else { 4.0 };
+        let tangent_length = |radius: Scalar, round: Scalar| -> Scalar {
+            std::f32::consts::TAU * radius / (steps * arc_divisor) * round * dir
+        };
+
+        let count = usize::try_from(step_count).unwrap_or(0);
+        let mut data = PathData {
+            vertices: Vec::with_capacity(count),
+            in_tangents: Vec::with_capacity(count),
+            out_tangents: Vec::with_capacity(count),
+            closed: true,
+        };
         for i in 0..step_count {
             let angle = angle_step.mul_add(skia_rs_core::cast::scalar_from_i32(i), rot_rad);
-            let radius = if is_star && i % 2 == 1 {
-                inner_r
+            let inner = is_star && i % 2 == 1;
+            let (radius, round) = if inner {
+                (inner_r, inner_round)
             } else {
-                outer_r
+                (outer_r, outer_round)
             };
-
-            let x = angle.cos().mul_add(radius, pos[0]);
-            let y = angle.sin().mul_add(radius, pos[1]);
-
-            if i == 0 {
-                builder.move_to(x, y);
+            let (sin, cos) = angle.sin_cos();
+            data.vertices
+                .push([cos.mul_add(radius, pos[0]), sin.mul_add(radius, pos[1])]);
+            // Unit tangent of the circle at this vertex, pointing against
+            // the direction of travel.
+            let length = if round == 0.0 || radius == 0.0 {
+                0.0
             } else {
-                builder.line_to(x, y);
-            }
+                tangent_length(radius, round) * radius.signum()
+            };
+            data.in_tangents.push([sin * length, -cos * length]);
+            data.out_tangents.push([-sin * length, cos * length]);
         }
 
-        builder.close();
-        Some(builder.build())
+        Some(path_data_to_path(&data))
     }
 }
 
@@ -751,65 +808,8 @@ impl StrokeShape {
             line_cap,
             line_join,
             miter_limit: model.miter_limit.unwrap_or(4.0),
-            dashes: Self::parse_dashes(model),
-            dash_offset: Self::parse_dash_offset(model),
-        }
-    }
-
-    /// Parse the dash intervals from the "d" array (excluding the offset
-    /// element), matching upstream `DashAdapter` (`FillStroke.cpp`): an
-    /// arbitrary number of on/off intervals and a single offset entry (see
-    /// [`Self::split_dashes`]).
-    fn parse_dashes(model: &ShapeModel) -> Vec<AnimatedProperty> {
-        Self::split_dashes(model)
-            .0
-            .iter()
-            .map(|e| AnimatedProperty::from_lottie(&e.value))
-            .collect()
-    }
-
-    /// Parse the dash offset element.
-    fn parse_dash_offset(model: &ShapeModel) -> AnimatedProperty {
-        Self::split_dashes(model)
-            .1
-            .map_or_else(AnimatedProperty::default, |e| {
-                AnimatedProperty::from_lottie(&e.value)
-            })
-    }
-
-    /// Split a stroke's dash array into its on/off interval elements and
-    /// its offset element.
-    ///
-    /// When the elements are tagged (`"n"` is `"d"`, `"g"` or `"o"` for
-    /// dash, gap and offset, as every exporter writes them), the tags
-    /// decide: the offset is the element tagged `"o"` and all others are
-    /// intervals. The pattern then stays correct if a malformed element
-    /// was skipped while loading — a lost offset must not turn the last
-    /// gap into the offset. Without any tag the layout is positional, as
-    /// in upstream `DashAdapter`: the last element is the offset, and a
-    /// single element is no pattern at all.
-    fn split_dashes(
-        model: &ShapeModel,
-    ) -> (
-        Vec<&crate::model::DashElementModel>,
-        Option<&crate::model::DashElementModel>,
-    ) {
-        let Some(elems) = model.direction.as_ref().and_then(|d| d.as_dashes()) else {
-            return (Vec::new(), None);
-        };
-        if elems
-            .iter()
-            .any(|e| matches!(e.kind.as_str(), "d" | "g" | "o"))
-        {
-            let intervals = elems.iter().filter(|e| e.kind != "o").collect();
-            let offset = elems.iter().rfind(|e| e.kind == "o");
-            return (intervals, offset);
-        }
-        match elems.split_last() {
-            Some((last, intervals)) if !intervals.is_empty() => {
-                (intervals.iter().collect(), Some(last))
-            }
-            _ => (Vec::new(), None),
+            dashes: parse_dashes(model),
+            dash_offset: parse_dash_offset(model),
         }
     }
 
@@ -834,21 +834,83 @@ impl StrokeShape {
     /// Get the resolved dash intervals (on/off pairs) at a frame, if dashed.
     #[must_use]
     pub fn dash_intervals_at(&self, frame: Scalar) -> Option<Vec<Scalar>> {
-        if self.dashes.is_empty() {
-            return None;
-        }
-        Some(
-            self.dashes
-                .iter()
-                .map(|d| d.value_at(frame).as_scalar().unwrap_or(0.0))
-                .collect(),
-        )
+        dash_intervals_at(&self.dashes, frame)
     }
 
     /// Get the dash phase/offset at a frame.
     #[must_use]
     pub fn dash_offset_at(&self, frame: Scalar) -> Scalar {
         self.dash_offset.value_at(frame).as_scalar().unwrap_or(0.0)
+    }
+}
+
+/// Resolve a dash pattern's intervals at a frame; `None` when undashed.
+fn dash_intervals_at(dashes: &[AnimatedProperty], frame: Scalar) -> Option<Vec<Scalar>> {
+    if dashes.is_empty() {
+        return None;
+    }
+    Some(
+        dashes
+            .iter()
+            .map(|d| d.value_at(frame).as_scalar().unwrap_or(0.0))
+            .collect(),
+    )
+}
+
+/// Parse the dash intervals from a stroke's (`st`/`gs`) "d" array
+/// (excluding the offset element), matching upstream `DashAdapter`
+/// (`FillStroke.cpp`): an arbitrary number of on/off intervals and a single
+/// offset entry (see [`split_dashes`]).
+fn parse_dashes(model: &ShapeModel) -> Vec<AnimatedProperty> {
+    split_dashes(model)
+        .0
+        .iter()
+        .map(|e| AnimatedProperty::from_lottie(&e.value))
+        .collect()
+}
+
+/// Parse the dash offset element of a stroke's "d" array.
+fn parse_dash_offset(model: &ShapeModel) -> AnimatedProperty {
+    split_dashes(model)
+        .1
+        .map_or_else(AnimatedProperty::default, |e| {
+            AnimatedProperty::from_lottie(&e.value)
+        })
+}
+
+/// Split a stroke's dash array into its on/off interval elements and its
+/// offset element.
+///
+/// When the elements are tagged (`"n"` is `"d"`, `"g"` or `"o"` for dash,
+/// gap and offset, as every exporter writes them), the tags decide: the
+/// offset is the element tagged `"o"` and all others are intervals. The
+/// pattern then stays correct if a malformed element was skipped while
+/// loading — a lost offset must not turn the last gap into the offset.
+/// Without any tag the layout is positional, as in upstream `DashAdapter`:
+/// the last element is the offset, and a single element is no pattern at
+/// all.
+fn split_dashes(
+    model: &ShapeModel,
+) -> (
+    Vec<&crate::model::DashElementModel>,
+    Option<&crate::model::DashElementModel>,
+) {
+    let Some(elems) = model.direction.as_ref().and_then(|d| d.as_dashes()) else {
+        return (Vec::new(), None);
+    };
+    if elems
+        .iter()
+        .any(|e| matches!(e.kind.as_str(), "d" | "g" | "o"))
+    {
+        let intervals = elems.iter().filter(|e| e.kind != "o").collect();
+        let offset = elems.iter().rfind(|e| e.kind == "o");
+        return (intervals, offset);
+    }
+    match elems.split_last() {
+        Some((last, intervals)) if !intervals.is_empty() => {
+            (intervals.iter().collect(), Some(last))
+        }
+        _ => (Vec::new(), None),
     }
 }
 
@@ -965,6 +1027,12 @@ pub struct GradientStrokeShape {
     pub highlight_length: AnimatedProperty,
     /// Radial gradient highlight angle (degrees).
     pub highlight_angle: AnimatedProperty,
+    /// Miter limit.
+    pub miter_limit: Scalar,
+    /// Dash pattern.
+    pub dashes: Vec<AnimatedProperty>,
+    /// Dash offset.
+    pub dash_offset: AnimatedProperty,
 }
 
 impl GradientStrokeShape {
@@ -1004,6 +1072,9 @@ impl GradientStrokeShape {
                 .as_ref()
                 .map(AnimatedProperty::from_lottie)
                 .unwrap_or_default(),
+            miter_limit: model.miter_limit.unwrap_or(4.0),
+            dashes: parse_dashes(model),
+            dash_offset: parse_dash_offset(model),
         }
     }
 
@@ -1011,6 +1082,24 @@ impl GradientStrokeShape {
     #[must_use]
     pub fn stops_at(&self, frame: Scalar) -> Vec<(Scalar, Color4f)> {
         resolve_gradient_stops(&self.colors, self.color_count, frame)
+    }
+
+    /// Get the stroke width at a specific frame.
+    #[must_use]
+    pub fn width_at(&self, frame: Scalar) -> Scalar {
+        self.width.value_at(frame).as_scalar().unwrap_or(1.0)
+    }
+
+    /// Get the resolved dash intervals (on/off pairs) at a frame, if dashed.
+    #[must_use]
+    pub fn dash_intervals_at(&self, frame: Scalar) -> Option<Vec<Scalar>> {
+        dash_intervals_at(&self.dashes, frame)
+    }
+
+    /// Get the dash phase/offset at a frame.
+    #[must_use]
+    pub fn dash_offset_at(&self, frame: Scalar) -> Scalar {
+        self.dash_offset.value_at(frame).as_scalar().unwrap_or(0.0)
     }
 }
 
@@ -1643,5 +1732,166 @@ mod tests {
             .any(|e| matches!(e, skia_rs_path::PathElement::Quad(..)));
         assert!(has_cubic);
         assert!(!has_quad);
+    }
+
+    fn shape_from_json(json: &str) -> Shape {
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        Shape::from_lottie(&model).unwrap()
+    }
+
+    /// Bodymovin 4.x writes the closed flag on the shape item.
+    #[test]
+    fn test_legacy_closed_flag_closes_the_path() {
+        let open = r#"{"ty":"sh","ks":{"a":0,"k":{"v":[[0,0],[10,0],[10,10]],
+            "i":[[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0]]}}}"#;
+        let Shape::Path(shape) = shape_from_json(open) else {
+            panic!("not a path");
+        };
+        assert!(!shape.to_path(0.0).unwrap().is_closed());
+
+        let closed = open.replacen(r#""ty":"sh","#, r#""ty":"sh","closed":true,"#, 1);
+        let Shape::Path(shape) = shape_from_json(&closed) else {
+            panic!("not a path");
+        };
+        assert!(shape.closed);
+        assert!(shape.to_path(0.0).unwrap().is_closed());
+
+        // The modern in-value flag keeps working, and `closed: false` does
+        // not open a path that is closed by its value.
+        let modern =
+            r#"{"ty":"sh","closed":false,"ks":{"a":0,"k":{"v":[[0,0],[10,0],[10,10]],"c":true}}}"#;
+        let Shape::Path(shape) = shape_from_json(modern) else {
+            panic!("not a path");
+        };
+        assert!(shape.to_path(0.0).unwrap().is_closed());
+    }
+
+    /// `"d": 3` reverses the direction a path is traversed in.
+    #[test]
+    fn test_path_direction_reverses_the_outline() {
+        let json = |d: i32| {
+            format!(
+                r#"{{"ty":"sh","d":{d},"ks":{{"a":0,"k":{{"v":[[0,0],[10,0],[10,10]],
+                "i":[[0,0],[-2,0],[0,-3]],"o":[[4,0],[0,5],[0,0]],"c":false}}}}}}"#
+            )
+        };
+        let Shape::Path(forward) = shape_from_json(&json(1)) else {
+            panic!("not a path");
+        };
+        let Shape::Path(backward) = shape_from_json(&json(3)) else {
+            panic!("not a path");
+        };
+        let forward = forward.to_path(0.0).unwrap();
+        let backward = backward.to_path(0.0).unwrap();
+        assert_eq!(first_point(&forward), [0.0, 0.0]);
+        assert_eq!(first_point(&backward), [10.0, 10.0]);
+        // Same outline: same bounds and length, same control points in
+        // reverse order.
+        assert_eq!(forward.bounds(), backward.bounds());
+        let mut reversed: Vec<_> = backward.points().to_vec();
+        reversed.reverse();
+        assert_eq!(forward.points(), reversed.as_slice());
+    }
+
+    fn polystar(extra: &str) -> PolystarShape {
+        let json = format!(
+            r#"{{"ty":"sr","pt":{{"a":0,"k":4}},"or":{{"a":0,"k":50}},"ir":{{"a":0,"k":20}},
+                "p":{{"a":0,"k":[0,0]}},"r":{{"a":0,"k":0}}{extra}}}"#
+        );
+        let Shape::Polystar(star) = shape_from_json(&json) else {
+            panic!("not a polystar");
+        };
+        star
+    }
+
+    #[test]
+    fn test_polystar_roundness_curves_the_corners() {
+        use skia_rs_path::Verb;
+
+        // Without roundness a polygon is straight lines.
+        let sharp = polystar(r#","sy":2"#).to_path(0.0).unwrap();
+        assert!(!sharp.verbs().contains(&Verb::Cubic));
+        let starts_at_top = |path: &Path| {
+            let [x, y] = first_point(path);
+            x.abs() < 1e-3 && (y + 50.0).abs() < 1e-3
+        };
+        assert!(starts_at_top(&sharp));
+
+        // Outer roundness turns the corners into smooth points: the square
+        // (corners at distance 50) bulges towards its circumcircle.
+        let round = polystar(r#","sy":2,"os":{"a":0,"k":100}"#)
+            .to_path(0.0)
+            .unwrap();
+        assert!(round.verbs().contains(&Verb::Cubic));
+        assert!(starts_at_top(&round));
+        assert!(!sharp.contains(skia_rs_core::Point::new(30.0, -30.0)));
+        assert!(round.contains(skia_rs_core::Point::new(30.0, -30.0)));
+        assert!(!round.contains(skia_rs_core::Point::new(40.0, -40.0)));
+
+        // A polygon has no inner points: "is" changes nothing.
+        let inner_only = polystar(r#","sy":2,"is":{"a":0,"k":100}"#)
+            .to_path(0.0)
+            .unwrap();
+        assert_eq!(inner_only.points(), sharp.points());
+
+        // On a star, inner and outer roundness act on their own points.
+        let star = polystar(r#","sy":1"#).to_path(0.0).unwrap();
+        assert!(!star.verbs().contains(&Verb::Cubic));
+        let inner_round = polystar(r#","sy":1,"is":{"a":0,"k":100}"#)
+            .to_path(0.0)
+            .unwrap();
+        assert!(inner_round.verbs().contains(&Verb::Cubic));
+        assert!(inner_round.bounds() != star.bounds() || inner_round.points() != star.points());
+
+        // Eight points: a move, seven segments and a close.
+        assert_eq!(star.verb_count(), 9);
+        assert_eq!(inner_round.verb_count(), 10);
+    }
+
+    /// `"d": 3` walks a polystar counter-clockwise from the same start.
+    #[test]
+    fn test_polystar_direction() {
+        let cw = polystar(r#","sy":2"#).to_path(0.0).unwrap();
+        let ccw = polystar(r#","sy":2,"d":3"#).to_path(0.0).unwrap();
+        let (a, b) = (first_point(&cw), first_point(&ccw));
+        assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3);
+        let second = |path: &Path| path.points()[1];
+        assert!(
+            (second(&cw).x - 50.0).abs() < 1e-3,
+            "clockwise goes right first"
+        );
+        assert!(
+            (second(&ccw).x + 50.0).abs() < 1e-3,
+            "counter-clockwise goes left first"
+        );
+    }
+
+    #[test]
+    fn test_gradient_stroke_parses_dashes_and_miter_like_a_stroke() {
+        let members = r#""w":{"a":0,"k":3},"ml":6,"d":[{"n":"d","v":{"a":0,"k":5}},
+            {"n":"g","v":{"a":0,"k":2}},{"n":"o","v":{"a":0,"k":1}}]"#;
+        let Shape::GradientStroke(gradient) =
+            shape_from_json(&format!(r#"{{"ty":"gs",{members}}}"#))
+        else {
+            panic!("not a gradient stroke");
+        };
+        let Shape::Stroke(solid) = shape_from_json(&format!(r#"{{"ty":"st",{members}}}"#)) else {
+            panic!("not a stroke");
+        };
+        assert_eq!(gradient.miter_limit, 6.0);
+        assert_eq!(gradient.miter_limit, solid.miter_limit);
+        assert_eq!(gradient.width_at(0.0), solid.width_at(0.0));
+        assert_eq!(gradient.dash_intervals_at(0.0), Some(vec![5.0, 2.0]));
+        assert_eq!(
+            gradient.dash_intervals_at(0.0),
+            solid.dash_intervals_at(0.0)
+        );
+        assert_eq!(gradient.dash_offset_at(0.0), 1.0);
+
+        let Shape::GradientStroke(plain) = shape_from_json(r#"{"ty":"gs"}"#) else {
+            panic!("not a gradient stroke");
+        };
+        assert_eq!(plain.miter_limit, 4.0);
+        assert_eq!(plain.dash_intervals_at(0.0), None);
     }
 }

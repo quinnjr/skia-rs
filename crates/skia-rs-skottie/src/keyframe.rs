@@ -42,6 +42,46 @@ impl Easing {
         }
     }
 
+    /// Create one bezier easing per value component from tangent models
+    /// whose `x`/`y` are arrays (`"o":{"x":[0.2,0.8],"y":[0,0.3]}`), as
+    /// exported for multi-dimensional properties such as scale.
+    ///
+    /// Returns an empty list when the tangents carry a single component or
+    /// all components are identical, in which case
+    /// [`from_tangents`](Self::from_tangents) describes the keyframe fully.
+    #[must_use]
+    pub fn per_component_from_tangents(
+        out_tangent: &TangentModel,
+        in_tangent: &TangentModel,
+    ) -> Vec<Self> {
+        let count = [
+            out_tangent.x.len(),
+            out_tangent.y.len(),
+            in_tangent.x.len(),
+            in_tangent.y.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1)
+        // A value has at most four components (colors).
+        .min(4);
+        if count < 2 {
+            return Vec::new();
+        }
+        let easings: Vec<Self> = (0..count)
+            .map(|i| Self::Bezier {
+                out_x: out_tangent.x.component(i),
+                out_y: out_tangent.y.component(i),
+                in_x: in_tangent.x.component(i),
+                in_y: in_tangent.y.component(i),
+            })
+            .collect();
+        if easings.iter().all(|e| *e == easings[0]) {
+            return Vec::new();
+        }
+        easings
+    }
+
     /// Evaluate the easing function at time t (0..1).
     #[must_use]
     pub fn evaluate(&self, t: Scalar) -> Scalar {
@@ -169,6 +209,12 @@ pub struct Keyframe {
     /// Spatial in-tangent (`ti`) of the segment that starts at this
     /// keyframe, relative to the *next* keyframe's value.
     pub spatial_in: Option<[Scalar; 2]>,
+    /// Per-component easings to the next keyframe, for multi-dimensional
+    /// values whose components ease differently (`"o":{"x":[..],"y":[..]}`
+    /// with several entries). Empty when every component uses `easing`.
+    /// Component `i` uses entry `i` (the last entry for any further
+    /// component). A spatial (motion path) segment always uses `easing`.
+    pub easing_per_component: Vec<Easing>,
 }
 
 impl Keyframe {
@@ -181,6 +227,7 @@ impl Keyframe {
             easing: Easing::Linear,
             spatial_out: None,
             spatial_in: None,
+            easing_per_component: Vec::new(),
         }
     }
 
@@ -324,6 +371,26 @@ impl PathData {
         }
     }
 
+    /// The same outline traversed in the opposite direction (Lottie's
+    /// `"d": 3` on a path item). The vertex order is reversed and each
+    /// vertex's in/out tangents swap roles.
+    #[must_use]
+    pub fn reversed(&self) -> Self {
+        let tangent = |list: &[[Scalar; 2]], index: usize| -> [Scalar; 2] {
+            list.get(index).copied().unwrap_or([0.0, 0.0])
+        };
+        let indices = (0..self.vertices.len()).rev();
+        Self {
+            vertices: indices.clone().map(|i| self.vertices[i]).collect(),
+            in_tangents: indices
+                .clone()
+                .map(|i| tangent(&self.out_tangents, i))
+                .collect(),
+            out_tangents: indices.map(|i| tangent(&self.in_tangents, i)).collect(),
+            closed: self.closed,
+        }
+    }
+
     /// Interpolate between two paths.
     #[must_use]
     pub fn lerp(&self, other: &Self, t: Scalar) -> Self {
@@ -454,6 +521,22 @@ impl AnimatedProperty {
         let linear_t = (frame - prev.time) / duration;
         let eased_t = prev.easing.evaluate(linear_t);
 
+        // Components that ease independently (never combined with a
+        // spatial motion path, which is walked by arc length).
+        let spatial = prev.spatial_out.is_some_and(|t| t != [0.0, 0.0])
+            || prev.spatial_in.is_some_and(|t| t != [0.0, 0.0]);
+        if !prev.easing_per_component.is_empty()
+            && !spatial
+            && let Some(value) = lerp_per_component(
+                &prev.value,
+                &next.value,
+                linear_t,
+                &prev.easing_per_component,
+            )
+        {
+            return value;
+        }
+
         match (&prev.value, &next.value) {
             (KeyframeValue::Vec2(v0), KeyframeValue::Vec2(v1)) => {
                 if let Some(pos) =
@@ -514,9 +597,11 @@ impl AnimatedProperty {
                     };
                     prev_end = kf.end.as_ref();
 
+                    let mut easing_per_component = Vec::new();
                     let easing = if kf.hold == Some(1) {
                         Easing::Hold
                     } else if let (Some(out_t), Some(in_t)) = (&kf.out_tangent, &kf.in_tangent) {
+                        easing_per_component = Easing::per_component_from_tangents(out_t, in_t);
                         Easing::from_tangents(out_t, in_t)
                     } else {
                         Easing::Linear
@@ -539,6 +624,7 @@ impl AnimatedProperty {
                         easing,
                         spatial_out,
                         spatial_in,
+                        easing_per_component,
                     });
                 }
 
@@ -559,6 +645,40 @@ impl AnimatedProperty {
 impl Default for AnimatedProperty {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Interpolate two same-shaped vector values with one easing per component
+/// (`easings[i]`, or the last entry for further components). `None` for
+/// value kinds that have no independent components.
+fn lerp_per_component(
+    from: &KeyframeValue,
+    to: &KeyframeValue,
+    linear_t: Scalar,
+    easings: &[Easing],
+) -> Option<KeyframeValue> {
+    let last = easings.last()?;
+    let mix = |index: usize, a: Scalar, b: Scalar| -> Scalar {
+        let t = easings.get(index).unwrap_or(last).evaluate(linear_t);
+        (b - a).mul_add(t, a)
+    };
+    match (from, to) {
+        (KeyframeValue::Vec2(a), KeyframeValue::Vec2(b)) => Some(KeyframeValue::Vec2([
+            mix(0, a[0], b[0]),
+            mix(1, a[1], b[1]),
+        ])),
+        (KeyframeValue::Vec3(a), KeyframeValue::Vec3(b)) => Some(KeyframeValue::Vec3([
+            mix(0, a[0], b[0]),
+            mix(1, a[1], b[1]),
+            mix(2, a[2], b[2]),
+        ])),
+        (KeyframeValue::Color(a), KeyframeValue::Color(b)) => Some(KeyframeValue::Color([
+            mix(0, a[0], b[0]),
+            mix(1, a[1], b[1]),
+            mix(2, a[2], b[2]),
+            mix(3, a[3], b[3]),
+        ])),
+        _ => None,
     }
 }
 
@@ -1091,5 +1211,92 @@ mod tests {
 
         let result = a.lerp(&b, 0.5);
         assert_eq!(result.vertices[0], [50.0, 50.0]);
+    }
+
+    /// Components of a multi-dimensional value ease independently when the
+    /// keyframe's tangents carry one entry per component.
+    #[test]
+    fn test_per_component_easing() {
+        let json = r#"{"a":1,"k":[
+            {"t":0,"s":[0,0,100],
+             "o":{"x":[0.167,0.9,0.167],"y":[0.167,0,0.167]},
+             "i":{"x":[0.833,1,0.833],"y":[0.833,0.1,0.833]}},
+            {"t":10,"s":[100,100,100]}]}"#;
+        let value: AnimatedValue = serde_json::from_str(json).unwrap();
+        let prop = AnimatedProperty::from_lottie(&value);
+        assert_eq!(prop.keyframes[0].easing_per_component.len(), 3);
+
+        let mid = prop.value_at(5.0).as_vec3().unwrap();
+        let linear = Easing::Bezier {
+            out_x: 0.167,
+            out_y: 0.167,
+            in_x: 0.833,
+            in_y: 0.833,
+        };
+        let late = Easing::Bezier {
+            out_x: 0.9,
+            out_y: 0.0,
+            in_x: 1.0,
+            in_y: 0.1,
+        };
+        let (want_x, want_y) = (100.0 * linear.evaluate(0.5), 100.0 * late.evaluate(0.5));
+        assert!((mid[0] - want_x).abs() < 1e-3);
+        assert!((mid[1] - want_y).abs() < 1e-3);
+        assert!((mid[0] - 50.0).abs() < 1.0, "x is linear: {}", mid[0]);
+        assert!(mid[1] < 10.0, "y starts late: {}", mid[1]);
+        assert_eq!(mid[2], 100.0);
+        // Endpoints are exact for every component.
+        assert_eq!(prop.value_at(0.0).as_vec3().unwrap(), [0.0, 0.0, 100.0]);
+        assert_eq!(
+            prop.value_at(10.0).as_vec3().unwrap(),
+            [100.0, 100.0, 100.0]
+        );
+
+        // Identical (or single) components need no per-component list.
+        let same = r#"{"a":1,"k":[
+            {"t":0,"s":[0,0],"o":{"x":[0.3,0.3],"y":[0,0]},"i":{"x":[0.7,0.7],"y":[1,1]}},
+            {"t":10,"s":[100,100]}]}"#;
+        let value: AnimatedValue = serde_json::from_str(same).unwrap();
+        let prop = AnimatedProperty::from_lottie(&value);
+        assert_eq!(prop.keyframes[0].easing_per_component, Vec::new());
+        let mid = prop.value_at(3.0).as_vec2().unwrap();
+        assert_eq!(mid[0], mid[1]);
+
+        // A spatial motion path is walked by arc length with the first
+        // component's easing; the extra components do not bend it.
+        let spatial = r#"{"a":1,"k":[
+            {"t":0,"s":[0,0],"to":[0,50],"ti":[0,50],
+             "o":{"x":[0.167,0.9],"y":[0.167,0]},"i":{"x":[0.833,1],"y":[0.833,0.1]}},
+            {"t":10,"s":[100,0]}]}"#;
+        let value: AnimatedValue = serde_json::from_str(spatial).unwrap();
+        let prop = AnimatedProperty::from_lottie(&value);
+        let mid = prop.value_at(5.0).as_vec2().unwrap();
+        assert!((mid[0] - 50.0).abs() < 1.0, "midpoint of the arc: {mid:?}");
+        assert!(mid[1] > 20.0, "on the curved path: {mid:?}");
+    }
+
+    #[test]
+    fn test_path_data_reversed() {
+        let data = PathData {
+            vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            in_tangents: vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+            out_tangents: vec![[4.0, 4.0], [5.0, 5.0]],
+            closed: true,
+        };
+        let reversed = data.reversed();
+        assert_eq!(
+            reversed.vertices,
+            vec![[10.0, 10.0], [10.0, 0.0], [0.0, 0.0]]
+        );
+        assert_eq!(
+            reversed.in_tangents,
+            vec![[0.0, 0.0], [5.0, 5.0], [4.0, 4.0]]
+        );
+        assert_eq!(
+            reversed.out_tangents,
+            vec![[3.0, 3.0], [2.0, 2.0], [1.0, 1.0]]
+        );
+        assert!(reversed.closed);
+        assert_eq!(reversed.reversed().vertices, data.vertices);
     }
 }

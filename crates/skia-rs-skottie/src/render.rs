@@ -6,10 +6,12 @@
 use crate::animation::{Asset, PrecompAsset};
 use crate::layers::{Layer, LayerContent};
 use crate::mask;
-use crate::shapes::{Shape, StrokeShape, TrimPathShape, opacity_factor};
+use crate::shapes::{Shape, TrimPathShape, opacity_factor};
 use crate::transform::Transform;
 use skia_rs_core::{Color4f, Matrix, Point, Rect, Scalar};
-use skia_rs_paint::{LinearGradient, Paint, Style, TileMode, TwoPointConicalGradient};
+use skia_rs_paint::{
+    BlendMode, LinearGradient, Paint, StrokeJoin, Style, TileMode, TwoPointConicalGradient,
+};
 use skia_rs_path::{Path, PathMeasure};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,6 +42,13 @@ pub struct RenderContext<'a> {
     /// Remaining precomp instantiations allowed in the current frame (see
     /// [`MAX_PRECOMP_INSTANCES_PER_FRAME`]).
     precomp_budget: u32,
+    /// Remaining path verbs shape layers may paint in the current frame
+    /// (see [`MAX_SHAPE_VERBS_PER_FRAME`]).
+    shape_verb_budget: usize,
+    /// Remaining offscreen layers that group opacity, blend modes and
+    /// partially opaque masks may open in the current frame (see
+    /// [`MAX_COMPOSITE_LAYERS_PER_FRAME`]).
+    composite_layer_budget: u32,
     /// Whether an [`crate::Animation`] frame is in progress (the budget is
     /// then scoped to the whole frame rather than to one top-level layer).
     in_frame: bool,
@@ -252,6 +261,23 @@ const MAX_PRECOMP_DEPTH: u32 = 64;
 /// few kilobytes of JSON). Past the budget, further precomps are skipped.
 const MAX_PRECOMP_INSTANCES_PER_FRAME: u32 = 10_000;
 
+/// Maximum number of path verbs the paints of shape layers may cover per
+/// frame. Every fill/stroke paints *all* geometry that precedes it in its
+/// list, so a list of `n` shapes each followed by a paint describes
+/// `n^2 / 2` painted shapes: a few hundred kilobytes of JSON would otherwise
+/// ask for tens of millions of path segments per frame. Past the budget,
+/// further shape paints of the frame are skipped. Ordinary animations stay
+/// far below it (a paint over 1,000 fifty-verb paths costs 50,000).
+const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
+
+/// Maximum number of offscreen layers opened per frame for group/layer
+/// opacity, layer blend modes and partially opaque (or expanded) masks.
+/// Each one is a full-surface buffer, so the count must not grow without
+/// bound with the document. Past the budget, opacity falls back to scaling
+/// each paint's alpha, blend modes are set on each paint, and masks fall
+/// back to their fully opaque clip.
+const MAX_COMPOSITE_LAYERS_PER_FRAME: u32 = 2_000;
+
 /// Maximum number of dash intervals a single stroke may be split into,
 /// matching Skia's `kMaxDashCount`. Past it the stroke is drawn undashed.
 const MAX_DASH_COUNT: Scalar = 1_000_000.0;
@@ -289,6 +315,19 @@ pub trait Canvas {
         let _ = paint;
         self.save();
     }
+    /// Whether [`Canvas::save_layer`] really renders into an offscreen
+    /// layer that is composited with the layer paint on restore.
+    ///
+    /// The default is `false`, matching the default `save_layer` (a plain
+    /// save). The renderer then keeps to what such a canvas can express:
+    /// layer and group opacity scale each paint's alpha (overlapping draws
+    /// of one layer show through each other), a layer blend mode is set on
+    /// each paint, and mask opacity/expansion are ignored. A canvas that
+    /// overrides `save_layer` conformantly should return `true` to get
+    /// composited group opacity, layer blend modes and mask coverage.
+    fn supports_layers(&self) -> bool {
+        false
+    }
 }
 
 impl<'a> RenderContext<'a> {
@@ -305,6 +344,8 @@ impl<'a> RenderContext<'a> {
             precomp_depth: 0,
             precomp_stack: Vec::new(),
             precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
+            shape_verb_budget: MAX_SHAPE_VERBS_PER_FRAME,
+            composite_layer_budget: MAX_COMPOSITE_LAYERS_PER_FRAME,
             in_frame: false,
             compositions: HashMap::new(),
             generation: 0,
@@ -317,6 +358,8 @@ impl<'a> RenderContext<'a> {
     pub(crate) fn begin_frame(&mut self) {
         self.in_frame = true;
         self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+        self.shape_verb_budget = MAX_SHAPE_VERBS_PER_FRAME;
+        self.composite_layer_budget = MAX_COMPOSITE_LAYERS_PER_FRAME;
         self.forget_compositions();
     }
 
@@ -474,6 +517,8 @@ impl<'a> RenderContext<'a> {
         // on it and recompute its matrices.
         if !self.in_frame && self.precomp_depth == 0 {
             self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
+            self.shape_verb_budget = MAX_SHAPE_VERBS_PER_FRAME;
+            self.composite_layer_budget = MAX_COMPOSITE_LAYERS_PER_FRAME;
             let key = (siblings.as_ptr().addr(), siblings.len(), frame.to_bits());
             if self.direct_key != Some(key)
                 || self.compositions.len() > MAX_PRECOMP_INSTANCES_PER_FRAME as usize
@@ -513,19 +558,49 @@ impl<'a> RenderContext<'a> {
             }
         }
 
-        self.render_layer_content(layer, frame, assets, siblings);
+        self.render_layer_content(layer, frame, assets, siblings, true);
+    }
+
+    /// Take one offscreen layer out of the per-frame budget. `false` when
+    /// the canvas has no real layers or the budget is spent, in which case
+    /// the caller must use its layer-free fallback.
+    fn take_composite_layer(&mut self) -> bool {
+        self.take_composite_layers(1)
+    }
+
+    /// Like [`take_composite_layer`](Self::take_composite_layer) for
+    /// `count` layers at once (all or nothing).
+    fn take_composite_layers(&mut self, count: u32) -> bool {
+        if !self.canvas.supports_layers() || self.composite_layer_budget < count {
+            return false;
+        }
+        self.composite_layer_budget -= count;
+        true
     }
 
     /// Render a layer's own transform/opacity/masks/content, with no matte
     /// handling. Used both for normal layers and (directly, bypassing the
     /// `matte_source_hidden` gate) for matte source/consumer content inside
     /// [`RenderContext::render_matte_composite`].
+    ///
+    /// Opacity and blend mode apply to the layer's *composited* content
+    /// (upstream `sksg::OpacityEffect` / `sksg::BlendModeEffect`): when the
+    /// content is more than one draw, or a precomp, it is rendered into an
+    /// offscreen layer that is then composited with the opacity and blend
+    /// mode, so overlapping draws of one layer do not show through each
+    /// other. A single draw takes both directly on its paint, which is
+    /// equivalent and needs no layer.
+    ///
+    /// `apply_blend` is false when the caller composites the layer itself
+    /// (track mattes), in which case the layer's blend mode is not applied
+    /// here.
     fn render_layer_content(
         &mut self,
         layer: &Layer,
         frame: Scalar,
         assets: &HashMap<String, Asset>,
         siblings: &[Layer],
+        apply_blend: bool,
     ) {
         let opacity = layer.opacity_at(frame);
 
@@ -537,79 +612,221 @@ impl<'a> RenderContext<'a> {
         self.concat(&matrix);
         self.multiply_opacity(opacity);
 
-        // Apply masks: Add unions, Subtract subtracts, Intersect
-        // intersects (see `mask::build_clip`).
-        if layer.has_masks() {
-            // The clip is applied in the layer's local space (the layer
-            // matrix is already concatenated), so the composition bounds
-            // that inverted masks are resolved against must be mapped into
-            // that space too.
-            let local_bounds = matrix
-                .invert()
-                .map(|inverse| inverse.map_rect(&self.bounds))
-                .filter(|r| {
-                    r.left.is_finite()
-                        && r.top.is_finite()
-                        && r.right.is_finite()
-                        && r.bottom.is_finite()
-                })
-                .unwrap_or(self.bounds);
-            if let Some(clip) = mask::build_clip(&layer.masks, frame, local_bounds) {
-                self.clip_path(&clip);
-            }
-        }
+        let coverage = self.apply_layer_masks(layer, frame, &matrix);
 
-        // Render content
-        match &layer.content {
+        // Resolve the content into what will be drawn.
+        let content = match &layer.content {
             LayerContent::Shape(content) => {
-                self.render_shapes(&content.shapes, frame);
+                let (draws, groups) = self.resolve_shapes(&content.shapes, frame);
+                if draws.is_empty() {
+                    LayerDraws::Nothing
+                } else {
+                    LayerDraws::Shapes { draws, groups }
+                }
             }
             LayerContent::Solid(content) => {
-                let rect = Rect::from_xywh(0.0, 0.0, content.width, content.height);
                 let mut paint = Paint::new();
                 paint.set_color32(content.color);
                 paint.set_style(Style::Fill);
-
-                let color = paint.color();
-                let adjusted_color =
-                    Color4f::new(color.r, color.g, color.b, color.a * self.current_opacity);
-                paint.set_color(adjusted_color);
-
-                self.draw_rect(&rect, &paint);
-            }
-            LayerContent::Precomp(content) => {
-                if let Some(Asset::Precomp(precomp)) = assets.get(&content.ref_id) {
-                    let content_frame = layer.precomp_content_frame(frame, self.frame_rate);
-
-                    // A precomp layer clips its content to its own size
-                    // (the layer's `w`/`h`, falling back to the asset's),
-                    // as upstream `PrecompLayer.cpp` does.
-                    let usable = |v: &Scalar| *v > 0.0 && v.is_finite();
-                    let width = layer.width.filter(usable).unwrap_or(precomp.width);
-                    let height = layer.height.filter(usable).unwrap_or(precomp.height);
-                    let outer_bounds = self.bounds;
-                    if usable(&width) && usable(&height) {
-                        let clip = Rect::from_xywh(0.0, 0.0, width, height);
-                        self.clip_rect(&clip);
-                        // Inverted masks inside the precomp resolve against
-                        // the precomp's own bounds.
-                        self.bounds = clip;
-                    }
-
-                    self.render_precomp(precomp, content_frame, assets);
-                    self.bounds = outer_bounds;
+                LayerDraws::Solid {
+                    rect: Rect::from_xywh(0.0, 0.0, content.width, content.height),
+                    paint,
                 }
             }
-            LayerContent::Image(_content) => {
-                // Image rendering would require image loading support
+            LayerContent::Precomp(content) => match assets.get(&content.ref_id) {
+                Some(Asset::Precomp(precomp)) => LayerDraws::Precomp {
+                    precomp,
+                    frame: layer.precomp_content_frame(frame, self.frame_rate),
+                },
+                _ => LayerDraws::Nothing,
+            },
+            // Image rendering would require image loading support, and text
+            // rendering font support.
+            LayerContent::Image(_) | LayerContent::Text(_) | LayerContent::None => {
+                LayerDraws::Nothing
             }
-            LayerContent::Text(_content) => {
-                // Text rendering would require font support
+        };
+
+        let outer_bounds = self.bounds;
+        if let LayerDraws::Precomp { precomp, .. } = &content {
+            // A precomp layer clips its content to its own size (the
+            // layer's `w`/`h`, falling back to the asset's), as upstream
+            // `PrecompLayer.cpp` does.
+            let usable = |v: &Scalar| *v > 0.0 && v.is_finite();
+            let width = layer.width.filter(usable).unwrap_or(precomp.width);
+            let height = layer.height.filter(usable).unwrap_or(precomp.height);
+            if usable(&width) && usable(&height) {
+                let clip = Rect::from_xywh(0.0, 0.0, width, height);
+                self.clip_rect(&clip);
+                // Inverted masks inside the precomp resolve against the
+                // precomp's own bounds.
+                self.bounds = clip;
             }
-            LayerContent::None => {}
         }
 
+        let alpha = self.current_opacity;
+        let blend = if apply_blend {
+            layer.blend_mode
+        } else {
+            BlendMode::SrcOver
+        };
+        let plain = alpha >= 1.0 && blend == BlendMode::SrcOver;
+
+        if !matches!(content, LayerDraws::Nothing) {
+            if !coverage.is_empty() {
+                // Layers for this were budgeted above.
+                self.save_layer(Some(&composite_paint(alpha, blend)));
+                self.save_layer(None);
+                self.render_mask_coverage(&coverage);
+                self.restore_layer();
+                let mut masked = Paint::new();
+                masked.set_blend_mode(BlendMode::SrcIn);
+                self.save_layer(Some(&masked));
+                self.draw_layer_content(&content, 1.0, BlendMode::SrcOver, assets);
+                self.restore_layer();
+                self.restore_layer();
+            } else if !plain && !content.is_single_draw() && self.take_composite_layer() {
+                self.save_layer(Some(&composite_paint(alpha, blend)));
+                self.draw_layer_content(&content, 1.0, BlendMode::SrcOver, assets);
+                self.restore_layer();
+            } else {
+                self.draw_layer_content(&content, alpha, blend, assets);
+            }
+        }
+
+        self.bounds = outer_bounds;
         self.restore();
+    }
+
+    /// Apply a layer's masks, in the layer's local space (`matrix`, the
+    /// layer's world matrix, is already concatenated).
+    ///
+    /// Fully opaque masks become a clip path, applied here: Add unions,
+    /// Subtract subtracts, Intersect intersects (see `mask::build_clip`).
+    /// Masks with partial opacity or an expansion are returned as coverage
+    /// steps instead, for the caller to composite the content through (see
+    /// [`render_mask_coverage`](Self::render_mask_coverage)); the offscreen
+    /// layers that takes are already charged to the frame's budget. When
+    /// the budget (or the canvas) does not allow it, the opaque clip is
+    /// applied and no steps are returned.
+    fn apply_layer_masks(
+        &mut self,
+        layer: &Layer,
+        frame: Scalar,
+        matrix: &Matrix,
+    ) -> Vec<mask::CoverageStep> {
+        if !layer.has_masks() {
+            return Vec::new();
+        }
+        // The composition bounds that inverted masks are resolved against
+        // must be mapped into the layer's space too.
+        let local_bounds = matrix
+            .invert()
+            .map(|inverse| inverse.map_rect(&self.bounds))
+            .filter(|r| {
+                r.left.is_finite()
+                    && r.top.is_finite()
+                    && r.right.is_finite()
+                    && r.bottom.is_finite()
+            })
+            .unwrap_or(self.bounds);
+        if mask::needs_coverage(&layer.masks, frame) {
+            let steps = mask::coverage_steps(&layer.masks, frame, local_bounds);
+            // One layer per mask, plus the coverage layer, the content
+            // layer and the layer that isolates both.
+            let needed = u32::try_from(steps.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(3);
+            if !steps.is_empty() && self.take_composite_layers(needed) {
+                return steps;
+            }
+        }
+        if let Some(clip) = mask::build_clip(&layer.masks, frame, local_bounds) {
+            self.clip_path(&clip);
+        }
+        Vec::new()
+    }
+
+    /// Draw resolved layer content with `alpha` and `blend` taken on each
+    /// paint (for a precomp, `alpha` becomes the opacity its layers inherit
+    /// and `blend` is not applied). Callers that need the content
+    /// composited as a whole wrap this in a layer and pass `1.0` /
+    /// `SrcOver`.
+    fn draw_layer_content(
+        &mut self,
+        content: &LayerDraws<'_>,
+        alpha: Scalar,
+        blend: BlendMode,
+        assets: &HashMap<String, Asset>,
+    ) {
+        match content {
+            LayerDraws::Nothing => {}
+            LayerDraws::Shapes { draws, groups } => {
+                self.paint_shape_draws(draws, groups, alpha, blend);
+            }
+            LayerDraws::Solid { rect, paint } => {
+                let mut paint = paint.clone();
+                scale_paint_alpha(&mut paint, alpha);
+                paint.set_blend_mode(blend);
+                self.draw_rect(rect, &paint);
+            }
+            LayerDraws::Precomp { precomp, frame } => {
+                let inherited = self.current_opacity;
+                self.current_opacity = alpha;
+                self.render_precomp(precomp, *frame, assets);
+                self.current_opacity = inherited;
+            }
+        }
+    }
+
+    /// Draw the coverage of a layer's masks (white, alpha = coverage) into
+    /// the current (transparent) layer.
+    ///
+    /// Each mask is rendered into a layer of its own — its outline, grown
+    /// or shrunk by its expansion and complemented when inverted — and
+    /// that layer is composited onto the coverage accumulated so far with
+    /// the mask's opacity and the blend mode of its boolean mode (upstream
+    /// `AttachMask`, `Layer.cpp`): Add is source-over, Subtract is
+    /// destination-out, Intersect is destination-in and Difference is xor.
+    fn render_mask_coverage(&mut self, steps: &[mask::CoverageStep]) {
+        for step in steps {
+            self.save_layer(Some(&composite_paint(step.opacity, step.blend)));
+
+            let mut fill = Paint::new();
+            fill.set_color(Color4f::new(1.0, 1.0, 1.0, 1.0));
+            if step.expansion > 0.0 {
+                fill.set_style(Style::StrokeAndFill);
+                fill.set_stroke_width(step.expansion * 2.0);
+                fill.set_stroke_join(StrokeJoin::Round);
+            } else {
+                fill.set_style(Style::Fill);
+            }
+            self.draw_path(&step.path, &fill);
+
+            if step.expansion < 0.0 {
+                // Shrink: erase a band of the expansion's width inside the
+                // outline.
+                let mut erase = Paint::new();
+                erase.set_color(Color4f::new(1.0, 1.0, 1.0, 1.0));
+                erase.set_style(Style::Stroke);
+                erase.set_stroke_width(step.expansion * -2.0);
+                erase.set_stroke_join(StrokeJoin::Round);
+                erase.set_blend_mode(BlendMode::DstOut);
+                self.draw_path(&step.path, &erase);
+            }
+
+            if step.inverted {
+                // Complement within the composition: paint wherever the
+                // mask's own coverage is absent, and remove it where present.
+                let mut complement = Paint::new();
+                complement.set_color(Color4f::new(1.0, 1.0, 1.0, 1.0));
+                complement.set_style(Style::Fill);
+                complement.set_blend_mode(BlendMode::Xor);
+                self.draw_rect(&step.bounds, &complement);
+            }
+
+            self.restore_layer();
+        }
     }
 
     /// Composite `layer` through a track matte sourced from `source`,
@@ -640,7 +857,13 @@ impl<'a> RenderContext<'a> {
         let inverted = matches!(mode, MatteMode::AlphaInverted | MatteMode::LumaInverted);
         let luma = matches!(mode, MatteMode::Luma | MatteMode::LumaInverted);
 
-        self.save_layer(None); // outer: accumulates mask coverage, then masked content.
+        // Outer layer: accumulates mask coverage, then the masked content.
+        // The consumer's blend mode applies to the matted result as a whole.
+        if layer.blend_mode == BlendMode::SrcOver {
+            self.save_layer(None);
+        } else {
+            self.save_layer(Some(&composite_paint(1.0, layer.blend_mode)));
+        }
 
         if luma {
             let mut mask_paint = Paint::new();
@@ -653,7 +876,7 @@ impl<'a> RenderContext<'a> {
         // coverage. The SrcIn/SrcOut composite below then masks the
         // consumer out entirely (or shows it fully, when inverted).
         if source.is_visible_at(frame) {
-            self.render_layer_content(source, frame, assets, siblings);
+            self.render_layer_content(source, frame, assets, siblings, false);
         }
         self.restore_layer(); // composite mask coverage into the outer layer.
 
@@ -664,34 +887,95 @@ impl<'a> RenderContext<'a> {
             skia_rs_paint::BlendMode::SrcIn
         });
         self.save_layer(Some(&content_paint));
-        self.render_layer_content(layer, frame, assets, siblings);
+        self.render_layer_content(layer, frame, assets, siblings, false);
         self.restore_layer(); // composite masked content into the outer layer.
 
         self.restore_layer(); // composite the outer layer onto the real backdrop.
     }
 
-    /// Render a shape layer's items.
+    /// Resolve a shape layer's items into paint operations.
     ///
-    /// The item tree is first resolved into a flat list of paint
-    /// operations (see [`collect_shape_draws`]) in Lottie's top-to-bottom
-    /// list order, then painted bottom-up so that the first item in the
-    /// JSON ends up on top.
-    fn render_shapes(&mut self, shapes: &[Shape], frame: Scalar) {
-        let mut draws = Vec::new();
+    /// The item tree is resolved into a flat list of paint operations (see
+    /// [`collect_shape_draws`]) in Lottie's top-to-bottom list order, at
+    /// full layer opacity, together with the groups whose opacity must be
+    /// applied to their composited draws.
+    fn resolve_shapes(
+        &mut self,
+        shapes: &[Shape],
+        frame: Scalar,
+    ) -> (Vec<ShapeDraw>, Vec<OpacityGroup>) {
+        let mut output = ShapeOutput {
+            draws: Vec::new(),
+            groups: Vec::new(),
+            verb_budget: self.shape_verb_budget,
+            layer_budget: if self.canvas.supports_layers() {
+                self.composite_layer_budget
+            } else {
+                0
+            },
+        };
         let scope = ShapeScope {
             frame,
             matrix: Matrix::IDENTITY,
-            opacity: self.current_opacity,
             pending_trims: &[],
         };
         // The geometry returned for the (non-existent) parent is unused.
-        let _ = collect_shape_draws(shapes, None, &scope, &mut draws);
+        let _ = collect_shape_draws(shapes, None, &scope, &mut output);
+        self.shape_verb_budget = output.verb_budget;
+        if self.canvas.supports_layers() {
+            self.composite_layer_budget = output.layer_budget;
+        }
+        (output.draws, output.groups)
+    }
 
-        for draw in draws.iter().rev() {
+    /// Paint resolved shape draws bottom-up (so that the first item in the
+    /// JSON ends up on top), opening an offscreen layer around the draws of
+    /// each [`OpacityGroup`]. `alpha` and `blend` are taken on every paint.
+    fn paint_shape_draws(
+        &mut self,
+        draws: &[ShapeDraw],
+        groups: &[OpacityGroup],
+        alpha: Scalar,
+        blend: BlendMode,
+    ) {
+        // Groups are recorded innermost first; index them by the draw that
+        // is painted first (`end - 1`) and last (`start`) inside them.
+        let mut opens: Vec<Vec<Scalar>> = Vec::new();
+        let mut closes: Vec<u32> = Vec::new();
+        if !groups.is_empty() {
+            opens = vec![Vec::new(); draws.len()];
+            closes = vec![0; draws.len()];
+            for group in groups {
+                if group.start < group.end && group.end <= draws.len() {
+                    opens[group.end - 1].push(group.alpha);
+                    closes[group.start] += 1;
+                }
+            }
+        }
+
+        for (index, draw) in draws.iter().enumerate().rev() {
+            if let Some(opening) = opens.get(index) {
+                // Outermost first.
+                for group_alpha in opening.iter().rev() {
+                    self.save_layer(Some(&composite_paint(*group_alpha, BlendMode::SrcOver)));
+                }
+            }
+
             self.save();
             self.concat(&draw.matrix);
-            self.draw_path(&draw.path, &draw.paint);
+            if alpha >= 1.0 && blend == BlendMode::SrcOver {
+                self.draw_path(&draw.path, &draw.paint);
+            } else {
+                let mut paint = draw.paint.clone();
+                scale_paint_alpha(&mut paint, alpha);
+                paint.set_blend_mode(blend);
+                self.draw_path(&draw.path, &paint);
+            }
             self.restore();
+
+            for _ in 0..closes.get(index).copied().unwrap_or(0) {
+                self.restore_layer();
+            }
         }
     }
 
@@ -745,14 +1029,94 @@ struct ShapeDraw {
     paint: Paint,
 }
 
+/// The draws `start..end` of a shape layer's draw list belong to one group
+/// (or to the layer's own top-level transform items) whose opacity `alpha`
+/// applies to them as a whole: they are painted into an offscreen layer
+/// that is composited at `alpha`.
+struct OpacityGroup {
+    /// Index of the group's first draw (the topmost one).
+    start: usize,
+    /// One past the index of the group's last draw.
+    end: usize,
+    /// Group opacity, `0.0..1.0`.
+    alpha: Scalar,
+}
+
+/// What a layer draws once its content has been resolved.
+enum LayerDraws<'p> {
+    /// Nothing (null/image/text layers, empty shape layers, missing assets).
+    Nothing,
+    /// A shape layer's paint operations.
+    Shapes {
+        /// Paint operations, top to bottom.
+        draws: Vec<ShapeDraw>,
+        /// Groups composited at their own opacity.
+        groups: Vec<OpacityGroup>,
+    },
+    /// A solid layer's rectangle.
+    Solid {
+        /// The solid's rectangle in layer space.
+        rect: Rect,
+        /// The solid's paint, at full opacity.
+        paint: Paint,
+    },
+    /// A precomposition instance.
+    Precomp {
+        /// The referenced composition.
+        precomp: &'p PrecompAsset,
+        /// The (time-remapped) frame of its content.
+        frame: Scalar,
+    },
+}
+
+impl LayerDraws<'_> {
+    /// Whether the content is exactly one draw, so that opacity and blend
+    /// mode can be taken on its paint instead of on an offscreen layer.
+    const fn is_single_draw(&self) -> bool {
+        match self {
+            Self::Shapes { draws, .. } => draws.len() == 1,
+            Self::Solid { .. } => true,
+            Self::Nothing | Self::Precomp { .. } => false,
+        }
+    }
+}
+
+/// Where [`collect_shape_draws`] puts its results, and the budgets it
+/// draws on.
+struct ShapeOutput {
+    /// Paint operations, top to bottom.
+    draws: Vec<ShapeDraw>,
+    /// Groups composited at their own opacity, innermost first.
+    groups: Vec<OpacityGroup>,
+    /// Remaining path verbs that may be painted (see
+    /// [`MAX_SHAPE_VERBS_PER_FRAME`]).
+    verb_budget: usize,
+    /// Remaining offscreen layers for group opacity; `0` on a canvas
+    /// without real layers (see [`MAX_COMPOSITE_LAYERS_PER_FRAME`]).
+    layer_budget: u32,
+}
+
+/// The paint an offscreen layer is composited with: opacity `alpha` and
+/// `blend`.
+fn composite_paint(alpha: Scalar, blend: BlendMode) -> Paint {
+    let mut paint = Paint::new();
+    paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
+    paint.set_blend_mode(blend);
+    paint
+}
+
+/// Multiply a paint's alpha by `factor`.
+fn scale_paint_alpha(paint: &mut Paint, factor: Scalar) {
+    let color = paint.color();
+    paint.set_color(Color4f::new(color.r, color.g, color.b, color.a * factor));
+}
+
 /// State a shape group inherits from its ancestors.
 struct ShapeScope<'a> {
     /// Frame being rendered.
     frame: Scalar,
     /// Accumulated transform of the enclosing groups.
     matrix: Matrix,
-    /// Accumulated opacity of the layer and the enclosing groups.
-    opacity: Scalar,
     /// Trim-path modifiers of enclosing groups that sit *below* this group
     /// in their own list (nearest group first). They apply to everything
     /// this group paints.
@@ -774,11 +1138,14 @@ struct ShapeScope<'a> {
 ///   paints anywhere in its list, and to everything painted inside child
 ///   groups that precede it;
 /// - a group's `tr` transform and opacity apply to everything in the group.
+///   The opacity applies to the group's composited draws: when the group
+///   paints more than once (and a layer is available) its draws are
+///   recorded as an [`OpacityGroup`]; otherwise it scales the paints' alpha.
 fn collect_shape_draws<'s>(
     shapes: &'s [Shape],
     group_transform: Option<&Transform>,
     scope: &ShapeScope<'s>,
-    draws: &mut Vec<ShapeDraw>,
+    output: &mut ShapeOutput,
 ) -> Vec<Path> {
     let frame = scope.frame;
 
@@ -793,7 +1160,7 @@ fn collect_shape_draws<'s>(
         }
     }
     let matrix = scope.matrix.concat(&local);
-    let opacity = scope.opacity * local_opacity;
+    let first_draw = output.draws.len();
 
     let own_trims: Vec<&TrimPathShape> = shapes
         .iter()
@@ -817,14 +1184,13 @@ fn collect_shape_draws<'s>(
                 let child_scope = ShapeScope {
                     frame,
                     matrix,
-                    opacity,
                     pending_trims: &pending,
                 };
                 geometry.extend(collect_shape_draws(
                     &group.shapes,
                     group.transform.as_ref(),
                     &child_scope,
-                    draws,
+                    output,
                 ));
             }
             Shape::TrimPath(trim) => {
@@ -835,16 +1201,34 @@ fn collect_shape_draws<'s>(
             | Shape::Stroke(_)
             | Shape::GradientFill(_)
             | Shape::GradientStroke(_) => {
-                let mut painted = geometry.clone();
-                for trim in own_trims[reached_trims..].iter().chain(scope.pending_trims) {
-                    painted = apply_trim(painted, trim, frame);
+                // Every paint covers all the geometry before it, so the
+                // total is quadratic in the list length: charge it to the
+                // frame's budget before doing any of the work.
+                let cost: usize = geometry.iter().map(Path::verb_count).sum();
+                if cost > output.verb_budget {
+                    output.verb_budget = 0;
+                    continue;
                 }
-                let merged = merge_paths(&painted);
+                output.verb_budget -= cost;
+
+                let mut later_trims = own_trims[reached_trims..]
+                    .iter()
+                    .chain(scope.pending_trims)
+                    .peekable();
+                let merged = if later_trims.peek().is_none() {
+                    merge_paths(&geometry)
+                } else {
+                    let mut painted = geometry.clone();
+                    for trim in later_trims {
+                        painted = apply_trim(painted, trim, frame);
+                    }
+                    merge_paths(&painted)
+                };
                 if merged.is_empty() {
                     continue;
                 }
-                if let Some((path, paint)) = resolve_shape_paint(shape, merged, frame, opacity) {
-                    draws.push(ShapeDraw {
+                if let Some((path, paint)) = resolve_shape_paint(shape, merged, frame, 1.0) {
+                    output.draws.push(ShapeDraw {
                         matrix,
                         path,
                         paint,
@@ -855,10 +1239,37 @@ fn collect_shape_draws<'s>(
         }
     }
 
+    apply_group_opacity(output, first_draw, local_opacity);
+
     geometry
         .into_iter()
         .map(|path| path.transformed(&local))
         .collect()
+}
+
+/// Apply a group's opacity to what it painted: the draws from `first_draw`
+/// on (its own paints and those of its child groups).
+///
+/// Several draws are composited as a whole through an [`OpacityGroup`]
+/// while the layer budget lasts; a single draw (or a canvas without
+/// layers) takes the opacity on its paint.
+fn apply_group_opacity(output: &mut ShapeOutput, first_draw: usize, opacity: Scalar) {
+    if opacity >= 1.0 {
+        return;
+    }
+    let painted = output.draws.len() - first_draw;
+    if painted > 1 && output.layer_budget > 0 {
+        output.layer_budget -= 1;
+        output.groups.push(OpacityGroup {
+            start: first_draw,
+            end: output.draws.len(),
+            alpha: opacity,
+        });
+    } else {
+        for draw in &mut output.draws[first_draw..] {
+            scale_paint_alpha(&mut draw.paint, opacity);
+        }
+    }
 }
 
 /// Merge geometry into a single path (upstream `sksg::Merge` in `kMerge`
@@ -920,18 +1331,32 @@ fn resolve_shape_paint(
         Shape::Stroke(stroke) => {
             let color = stroke.color_at(frame);
             paint.set_color(Color4f::new(color.r, color.g, color.b, color.a * opacity));
-            paint.set_style(Style::Stroke);
-            paint.set_stroke_width(stroke.width_at(frame));
-            paint.set_stroke_cap(stroke.line_cap);
-            paint.set_stroke_join(stroke.line_join);
-            paint.set_stroke_miter(stroke.miter_limit);
-            geometry = apply_dash(&geometry, stroke, frame);
+            geometry = resolve_stroke(
+                &mut paint,
+                &geometry,
+                &StrokeParams {
+                    width: stroke.width_at(frame),
+                    cap: stroke.line_cap,
+                    join: stroke.line_join,
+                    miter_limit: stroke.miter_limit,
+                    dash_intervals: stroke.dash_intervals_at(frame),
+                    dash_offset: stroke.dash_offset_at(frame),
+                },
+            )?;
         }
         Shape::GradientStroke(gs) => {
-            paint.set_style(Style::Stroke);
-            paint.set_stroke_width(gs.width.value_at(frame).as_scalar().unwrap_or(1.0));
-            paint.set_stroke_cap(gs.line_cap);
-            paint.set_stroke_join(gs.line_join);
+            geometry = resolve_stroke(
+                &mut paint,
+                &geometry,
+                &StrokeParams {
+                    width: gs.width_at(frame),
+                    cap: gs.line_cap,
+                    join: gs.line_join,
+                    miter_limit: gs.miter_limit,
+                    dash_intervals: gs.dash_intervals_at(frame),
+                    dash_offset: gs.dash_offset_at(frame),
+                },
+            )?;
             let alpha = opacity_factor(&gs.opacity, frame) * opacity;
             paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
             if let Some(shader) = build_gradient_shader(
@@ -958,6 +1383,46 @@ fn resolve_shape_paint(
     }
 
     Some((geometry, paint))
+}
+
+/// Resolved stroke geometry parameters shared by solid (`st`) and gradient
+/// (`gs`) strokes.
+struct StrokeParams {
+    /// Stroke width.
+    width: Scalar,
+    /// Line cap.
+    cap: skia_rs_paint::StrokeCap,
+    /// Line join.
+    join: StrokeJoin,
+    /// Miter limit.
+    miter_limit: Scalar,
+    /// Dash on/off intervals, if dashed.
+    dash_intervals: Option<Vec<Scalar>>,
+    /// Dash phase.
+    dash_offset: Scalar,
+}
+
+/// Configure `paint` as a stroke and return the (dashed) geometry to
+/// stroke, or `None` when the stroke draws nothing.
+///
+/// A stroke whose width is zero, negative or NaN draws nothing, as in
+/// upstream `sksg::Draw::onRender` (which skips stroke paints of width
+/// `<= 0`) and After Effects; handed to the rasterizer, a zero width would
+/// mean a hairline.
+fn resolve_stroke(paint: &mut Paint, geometry: &Path, params: &StrokeParams) -> Option<Path> {
+    if params.width.is_nan() || params.width <= 0.0 {
+        return None;
+    }
+    paint.set_style(Style::Stroke);
+    paint.set_stroke_width(params.width);
+    paint.set_stroke_cap(params.cap);
+    paint.set_stroke_join(params.join);
+    paint.set_stroke_miter(params.miter_limit);
+    Some(apply_dash(
+        geometry,
+        params.dash_intervals.as_deref(),
+        params.dash_offset,
+    ))
 }
 
 /// Resolve a layer's track matte source, matching upstream
@@ -1119,23 +1584,22 @@ fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
 /// non-negative, or that would split the path into more than
 /// [`MAX_DASH_COUNT`] pieces (e.g. a dash animating up from zero), leaves
 /// the stroke undashed instead of generating unbounded geometry.
-fn apply_dash(path: &Path, stroke: &StrokeShape, frame: Scalar) -> Path {
-    let Some(intervals) = stroke.dash_intervals_at(frame) else {
+fn apply_dash(path: &Path, intervals: Option<&[Scalar]>, phase: Scalar) -> Path {
+    let Some(intervals) = intervals else {
         return path.clone();
     };
-    let Some(period) = dash_period(path, &intervals) else {
+    let Some(period) = dash_period(path, intervals) else {
         return path.clone();
     };
     // The pattern repeats every `period`, so the phase can be reduced into
     // one period; a non-finite phase reads as no offset.
-    let phase = stroke.dash_offset_at(frame);
     let phase = if phase.is_finite() {
         phase.rem_euclid(period)
     } else {
         0.0
     };
 
-    skia_rs_path::DashEffect::new(intervals, phase).map_or_else(
+    skia_rs_path::DashEffect::new(intervals.to_vec(), phase).map_or_else(
         || path.clone(),
         |dash| {
             use skia_rs_path::PathEffect;
@@ -1287,6 +1751,10 @@ impl Canvas for SkiaCanvas<'_, '_> {
 
     fn set_transform(&mut self, matrix: &Matrix) {
         self.inner.set_matrix(matrix);
+    }
+
+    fn supports_layers(&self) -> bool {
+        true
     }
 
     fn save_layer(&mut self, paint: Option<&Paint>) {
@@ -2661,5 +3129,613 @@ mod tests {
         let corner = matrix.map_point(Point::new(100.0, 100.0));
         assert_eq!([origin.x, origin.y], [0.0, 100.0]);
         assert_eq!([corner.x, corner.y], [200.0, 300.0]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Compositing regressions: zero-width strokes, group/layer opacity,
+    // layer blend modes, mask coverage, gradient strokes, work budgets.
+    // ---------------------------------------------------------------------
+
+    /// Premultiplied RGBA bytes of pixel (`x`, `y`).
+    fn rgba(buffer: &PixelBuffer, x: usize, y: usize) -> [u8; 4] {
+        let offset = y * buffer.stride + x * 4;
+        [
+            buffer.pixels[offset],
+            buffer.pixels[offset + 1],
+            buffer.pixels[offset + 2],
+            buffer.pixels[offset + 3],
+        ]
+    }
+
+    #[track_caller]
+    fn assert_rgba(buffer: &PixelBuffer, x: usize, y: usize, want: [u8; 4], what: &str) {
+        let got = rgba(buffer, x, y);
+        let close = got
+            .iter()
+            .zip(want.iter())
+            .all(|(a, b)| a.abs_diff(*b) <= 6);
+        assert!(
+            close,
+            "{what}: pixel ({x}, {y}) is {got:?}, expected {want:?}"
+        );
+    }
+
+    const CLEAR_PX: [u8; 4] = [0, 0, 0, 0];
+    const RED_PX: [u8; 4] = [255, 0, 0, 255];
+    const GREEN_PX: [u8; 4] = [0, 255, 0, 255];
+    const BLUE_PX: [u8; 4] = [0, 0, 255, 255];
+    const HALF_RED_PX: [u8; 4] = [128, 0, 0, 128];
+    const GREEN: &str = r#"{"ty":"fl","c":{"a":0,"k":[0,1,0,1]},"o":{"a":0,"k":100}}"#;
+    /// 100x100 ellipse centred at (100, 100).
+    const ELLIPSE_100: &str = r#"{"ty":"el","s":{"a":0,"k":[100,100]},"p":{"a":0,"k":[100,100]}}"#;
+    /// Open horizontal line from (20,100) to (180,100).
+    const LINE_160: &str = r#"{"ty":"sh","ks":{"a":0,"k":{
+        "i":[[0,0],[0,0]],"o":[[0,0],[0,0]],"v":[[20,100],[180,100]],"c":false}}}"#;
+    const DASH_20_20: &str = r#""d":[{"n":"d","v":{"a":0,"k":20}},{"n":"g","v":{"a":0,"k":20}},
+        {"n":"o","v":{"a":0,"k":0}}]"#;
+
+    /// A 200x200, 60-frame composition.
+    fn comp200(layers: &[&str], assets: &str) -> String {
+        format!(
+            r#"{{"fr":30,"ip":0,"op":60,"w":200,"h":200,"assets":[{assets}],"layers":[{}]}}"#,
+            layers.join(",")
+        )
+    }
+
+    /// A shape layer; `fields` are extra layer members (each ending in a
+    /// comma), `ks` is the body of its transform object.
+    fn shape_layer_with(fields: &str, ks: &str, shapes: &[&str]) -> String {
+        format!(
+            r#"{{"ty":4,{fields}"ks":{{{ks}}},"shapes":[{}],"ip":0,"op":60}}"#,
+            shapes.join(",")
+        )
+    }
+
+    fn render200(layers: &[&str], assets: &str) -> PixelBuffer {
+        rasterize(&comp200(layers, assets), 0.0, 200, 200)
+    }
+
+    fn blue_stroke(width: Scalar) -> String {
+        format!(
+            r#"{{"ty":"st","c":{{"a":0,"k":[0,0,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":{width}}}}}"#
+        )
+    }
+
+    /// Blue-to-blue gradient stroke of `width` with extra members.
+    fn blue_gradient_stroke(width: Scalar, extra: &str) -> String {
+        format!(
+            r#"{{"ty":"gs","t":1,"o":{{"a":0,"k":100}},"w":{{"a":0,"k":{width}}},
+                "g":{{"p":2,"k":{{"a":0,"k":[0,0,0,1,1,0,0,1]}}}},
+                "s":{{"a":0,"k":[0,0]}},"e":{{"a":0,"k":[200,0]}}{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn test_zero_width_stroke_draws_nothing() {
+        for stroke in [blue_stroke(0.0), blue_gradient_stroke(0.0, "")] {
+            let layer = shape_layer_with("", "", &[ELLIPSE_100, &stroke]);
+            let buffer = render200(&[&layer], "");
+            for (x, y) in [(150, 100), (100, 50), (100, 150), (50, 100)] {
+                assert_rgba(&buffer, x, y, CLEAR_PX, "zero-width stroke outline");
+            }
+            assert!(buffer.pixels.iter().all(|b| *b == 0), "nothing is drawn");
+        }
+
+        // A width animating up from zero draws nothing at zero and a stroke
+        // once it is positive; a negative width draws nothing either.
+        let animated = r#"{"ty":"st","c":{"a":0,"k":[0,0,1,1]},"w":{"a":1,"k":[
+            {"t":0,"s":[0]},{"t":10,"s":[10]}]}}"#;
+        let json = comp200(&[&shape_layer_with("", "", &[ELLIPSE_100, animated])], "");
+        assert!(RecordingCanvas::render(&json, 0.0).draws.is_empty());
+        let later = RecordingCanvas::render(&json, 10.0);
+        assert_eq!(later.draws.len(), 1);
+        assert_eq!(later.draws[0].paint.stroke_width(), 10.0);
+        let negative = comp200(
+            &[&shape_layer_with(
+                "",
+                "",
+                &[ELLIPSE_100, &blue_stroke(-3.0)],
+            )],
+            "",
+        );
+        assert!(RecordingCanvas::render(&negative, 0.0).draws.is_empty());
+    }
+
+    #[test]
+    fn test_layer_opacity_composites_overlapping_draws() {
+        // Two overlapping red rects (x 70..110 and 90..130) at 50% layer
+        // opacity: the overlap must not be more opaque than the rest.
+        let left = group(&[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]);
+        let right = group(&[&rc(110.0, 100.0, 40.0, 40.0, ""), RED]);
+        let layer = shape_layer_with("", r#""o":{"a":0,"k":50}"#, &[&left, &right]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 80, 100, HALF_RED_PX, "left rect only");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "overlap of both rects");
+        assert_rgba(&buffer, 120, 100, HALF_RED_PX, "right rect only");
+        assert_rgba(&buffer, 140, 100, CLEAR_PX, "outside");
+
+        // Stroke over a fill of the same colour: no darker band where the
+        // stroke overlaps the fill.
+        let both = group(&[ELLIPSE_100, &blue_stroke(20.0), BLUE]);
+        let layer = shape_layer_with("", r#""o":{"a":0,"k":50}"#, &[&both]);
+        let buffer = render200(&[&layer], "");
+        for x in [100, 145, 155] {
+            assert_rgba(&buffer, x, 100, [0, 0, 128, 128], "stroke+fill at 50%");
+        }
+    }
+
+    #[test]
+    fn test_group_opacity_composites_overlapping_draws() {
+        let left = group(&[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]);
+        let right = group(&[&rc(110.0, 100.0, 40.0, 40.0, ""), RED]);
+        let outer = group(&[&left, &right, r#"{"ty":"tr","o":{"a":0,"k":50}}"#]);
+        let buffer = render200(&[&shape_layer_with("", "", &[&outer])], "");
+        assert_rgba(&buffer, 80, 100, HALF_RED_PX, "left rect only");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "overlap inside the group");
+
+        // Group opacity and layer opacity multiply: 50% of 50%.
+        let layer = shape_layer_with("", r#""o":{"a":0,"k":50}"#, &[&outer]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, [64, 0, 0, 64], "group in a 50% layer");
+
+        // A second, opaque group in the same layer is not affected.
+        let opaque = group(&[&rc(100.0, 160.0, 40.0, 20.0, ""), BLUE]);
+        let buffer = render200(&[&shape_layer_with("", "", &[&outer, &opaque])], "");
+        assert_rgba(&buffer, 100, 160, BLUE_PX, "sibling group");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "translucent group");
+    }
+
+    #[test]
+    fn test_precomp_opacity_composites_its_layers() {
+        let left = shape_layer_with("", "", &[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]);
+        let right = shape_layer_with("", "", &[&rc(110.0, 100.0, 40.0, 40.0, ""), RED]);
+        let asset = format!(r#"{{"id":"c","w":200,"h":200,"layers":[{left},{right}]}}"#);
+        let precomp =
+            r#"{"ty":0,"refId":"c","ks":{"o":{"a":0,"k":50}},"w":200,"h":200,"ip":0,"op":60}"#;
+        let buffer = render200(&[precomp], &asset);
+        assert_rgba(&buffer, 80, 100, HALF_RED_PX, "one precomp layer");
+        assert_rgba(
+            &buffer,
+            100,
+            100,
+            HALF_RED_PX,
+            "overlap of two precomp layers",
+        );
+    }
+
+    /// A single draw takes opacity on its paint (no layer), and a canvas
+    /// without real layers keeps the per-paint behaviour throughout.
+    #[test]
+    fn test_opacity_shortcuts_without_layers() {
+        let single = shape_layer_with(
+            "",
+            r#""o":{"a":0,"k":50}"#,
+            &[&rc(100.0, 100.0, 40.0, 40.0, ""), RED],
+        );
+        let canvas = RecordingCanvas::render(&comp200(&[&single], ""), 0.0);
+        assert_eq!(canvas.draws.len(), 1);
+        assert!((canvas.draws[0].paint.color().a - 0.5).abs() < 1e-6);
+
+        let left = group(&[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]);
+        let right = group(&[
+            &rc(110.0, 100.0, 40.0, 40.0, ""),
+            RED,
+            r#"{"ty":"tr","o":{"a":0,"k":50}}"#,
+        ]);
+        let layer = shape_layer_with(r#""bm":1,"#, r#""o":{"a":0,"k":50}"#, &[&left, &right]);
+        let canvas = RecordingCanvas::render(&comp200(&[&layer], ""), 0.0);
+        assert_eq!(canvas.draws.len(), 2);
+        // Painted bottom-up: the right (translucent) group first.
+        assert!((canvas.draws[0].paint.color().a - 0.25).abs() < 1e-6);
+        assert!((canvas.draws[1].paint.color().a - 0.5).abs() < 1e-6);
+        for draw in &canvas.draws {
+            assert_eq!(draw.paint.blend_mode(), BlendMode::Multiply);
+        }
+    }
+
+    #[test]
+    fn test_layer_blend_modes_are_applied() {
+        let backdrop = shape_layer_with("", "", &[&rc(100.0, 100.0, 160.0, 160.0, ""), GREEN]);
+
+        // Multiply, single draw: red x green = black.
+        let top = shape_layer_with(r#""bm":1,"#, "", &[&rc(100.0, 100.0, 40.0, 40.0, ""), RED]);
+        let buffer = render200(&[&top, &backdrop], "");
+        assert_rgba(&buffer, 100, 100, [0, 0, 0, 255], "multiply");
+        assert_rgba(&buffer, 60, 100, GREEN_PX, "backdrop");
+
+        // Multiply, several draws (through a layer).
+        let two = shape_layer_with(
+            r#""bm":1,"#,
+            "",
+            &[
+                &group(&[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]),
+                &group(&[&rc(110.0, 100.0, 40.0, 40.0, ""), RED]),
+            ],
+        );
+        let buffer = render200(&[&two, &backdrop], "");
+        for x in [80, 100, 120] {
+            assert_rgba(&buffer, x, 100, [0, 0, 0, 255], "multiply through a layer");
+        }
+        assert_rgba(&buffer, 40, 100, GREEN_PX, "backdrop");
+
+        // Screen (2): red + green = yellow. Add (16) likewise.
+        for bm in [2, 16] {
+            let top = shape_layer_with(
+                &format!(r#""bm":{bm},"#),
+                "",
+                &[&rc(100.0, 100.0, 40.0, 40.0, ""), RED],
+            );
+            let buffer = render200(&[&top, &backdrop], "");
+            assert_rgba(&buffer, 100, 100, [255, 255, 0, 255], "screen/add");
+        }
+
+        // Difference (10) on a precomp layer: red vs green = yellow.
+        let inner = shape_layer_with("", "", &[&rc(100.0, 100.0, 40.0, 40.0, ""), RED]);
+        let asset = format!(r#"{{"id":"c","w":200,"h":200,"layers":[{inner}]}}"#);
+        let precomp = r#"{"ty":0,"bm":10,"refId":"c","ks":{},"w":200,"h":200,"ip":0,"op":60}"#;
+        let buffer = render200(&[precomp, &backdrop], &asset);
+        assert_rgba(
+            &buffer,
+            100,
+            100,
+            [255, 255, 0, 255],
+            "difference on a precomp",
+        );
+        assert_rgba(&buffer, 60, 100, GREEN_PX, "backdrop");
+
+        // A matted layer blends its matted result with the backdrop.
+        let source = shape_layer_with(r#""td":1,"#, "", &[ELLIPSE_100, RED]);
+        let consumer = shape_layer_with(
+            r#""tt":1,"bm":1,"#,
+            "",
+            &[&rc(100.0, 100.0, 160.0, 160.0, ""), RED],
+        );
+        let buffer = render200(&[&source, &consumer, &backdrop], "");
+        assert_rgba(
+            &buffer,
+            100,
+            100,
+            [0, 0, 0, 255],
+            "multiplied inside the matte",
+        );
+        assert_rgba(&buffer, 30, 30, GREEN_PX, "outside the matte");
+
+        // Every Lottie blend mode maps to a paint blend mode.
+        let expected = [
+            BlendMode::SrcOver,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::ColorDodge,
+            BlendMode::ColorBurn,
+            BlendMode::HardLight,
+            BlendMode::SoftLight,
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+            BlendMode::Plus,
+        ];
+        for (bm, mode) in expected.iter().enumerate() {
+            let layer = shape_layer_with(
+                &format!(r#""bm":{bm},"#),
+                "",
+                &[&rc(100.0, 100.0, 40.0, 40.0, ""), RED],
+            );
+            let anim = Animation::from_json(&comp200(&[&layer], "")).unwrap();
+            assert_eq!(anim.layers()[0].blend_mode, *mode, "bm {bm}");
+        }
+    }
+
+    /// A square mask (60..140) with the given mode, flags and opacity.
+    fn square_mask(mode: &str, extra: &str, lo: Scalar, hi: Scalar, opacity: Scalar) -> String {
+        format!(
+            r#"{{"mode":"{mode}",{extra}"pt":{{"a":0,"k":{{"v":[[{lo},{lo}],[{hi},{lo}],[{hi},{hi}],[{lo},{hi}]],
+                "i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"c":true}}}},
+                "o":{{"a":0,"k":{opacity}}}}}"#
+        )
+    }
+
+    fn masked_red_layer(masks: &[&str]) -> String {
+        shape_layer_with(
+            &format!(r#""masksProperties":[{}],"#, masks.join(",")),
+            "",
+            &[&rc(100.0, 100.0, 180.0, 180.0, ""), RED],
+        )
+    }
+
+    #[test]
+    fn test_mask_opacity_is_coverage() {
+        // Add at 50%: half coverage inside, none outside.
+        let layer = masked_red_layer(&[&square_mask("a", "", 60.0, 140.0, 50.0)]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "inside a 50% mask");
+        assert_rgba(&buffer, 30, 100, CLEAR_PX, "outside the mask");
+
+        // Inverted at 50%: half coverage outside, none inside.
+        let layer = masked_red_layer(&[&square_mask("a", r#""inv":true,"#, 60.0, 140.0, 50.0)]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, CLEAR_PX, "inside an inverted 50% mask");
+        assert_rgba(
+            &buffer,
+            30,
+            100,
+            HALF_RED_PX,
+            "outside an inverted 50% mask",
+        );
+
+        // Opaque Add (20..180) then Subtract (60..140) at 50%.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 100.0),
+            &square_mask("s", "", 60.0, 140.0, 50.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "half subtracted");
+        assert_rgba(&buffer, 40, 100, RED_PX, "not subtracted");
+        assert_rgba(&buffer, 14, 100, CLEAR_PX, "outside the first mask");
+
+        // Opaque Add (20..180) then Intersect (60..140) at 50%.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 100.0),
+            &square_mask("i", "", 60.0, 140.0, 50.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "intersection at 50%");
+        assert_rgba(&buffer, 40, 100, CLEAR_PX, "outside the intersection");
+
+        // Add (20..100) at 50% then Add (60..140) at 50%: 75% in the overlap.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 100.0, 50.0),
+            &square_mask("a", "", 60.0, 140.0, 50.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 40, 40, HALF_RED_PX, "first mask only");
+        assert_rgba(&buffer, 80, 80, [191, 0, 0, 191], "both masks");
+        assert_rgba(&buffer, 120, 120, HALF_RED_PX, "second mask only");
+
+        // Difference of two opaque-ish masks keeps the non-overlap.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 100.0, 100.0),
+            &square_mask("f", "", 60.0, 140.0, 99.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 40, 40, RED_PX, "first only");
+        assert_rgba(&buffer, 120, 120, [252, 0, 0, 252], "second only");
+        assert!(rgba(&buffer, 80, 80)[3] < 8, "overlap is excluded");
+
+        // The mask applies to the layer's composited content at the layer's
+        // opacity: 50% mask on a 50% layer.
+        let layer = shape_layer_with(
+            &format!(
+                r#""masksProperties":[{}],"#,
+                square_mask("a", "", 60.0, 140.0, 50.0)
+            ),
+            r#""o":{"a":0,"k":50}"#,
+            &[
+                &group(&[&rc(90.0, 100.0, 40.0, 40.0, ""), RED]),
+                &group(&[&rc(110.0, 100.0, 40.0, 40.0, ""), RED]),
+            ],
+        );
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, [64, 0, 0, 64], "50% mask in a 50% layer");
+    }
+
+    #[test]
+    fn test_mask_expansion_grows_and_shrinks_coverage() {
+        let grown = masked_red_layer(&[&square_mask(
+            "a",
+            r#""x":{"a":0,"k":10},"#,
+            60.0,
+            140.0,
+            100.0,
+        )]);
+        let buffer = render200(&[&grown], "");
+        assert_rgba(&buffer, 100, 100, RED_PX, "inside");
+        assert_rgba(&buffer, 54, 100, RED_PX, "inside the 10px expansion");
+        assert_rgba(&buffer, 145, 100, RED_PX, "inside the 10px expansion");
+        assert_rgba(&buffer, 44, 100, CLEAR_PX, "beyond the expansion");
+
+        let shrunk = masked_red_layer(&[&square_mask(
+            "a",
+            r#""x":{"a":0,"k":-10},"#,
+            60.0,
+            140.0,
+            100.0,
+        )]);
+        let buffer = render200(&[&shrunk], "");
+        assert_rgba(&buffer, 100, 100, RED_PX, "inside");
+        assert_rgba(&buffer, 64, 100, CLEAR_PX, "in the 10px contraction");
+        assert_rgba(&buffer, 135, 100, CLEAR_PX, "in the 10px contraction");
+        assert_rgba(&buffer, 75, 100, RED_PX, "inside the contraction");
+    }
+
+    /// Fully opaque masks without expansion keep the clip-path fast path.
+    #[test]
+    fn test_opaque_masks_stay_a_clip_path() {
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 100.0),
+            &square_mask("s", "", 60.0, 140.0, 100.0),
+        ]);
+        let json = comp200(&[&layer], "");
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        assert_eq!(canvas.clip_paths.len(), 1);
+        let buffer = rasterize(&json, 0.0, 200, 200);
+        assert_rgba(&buffer, 100, 100, CLEAR_PX, "subtracted");
+        assert_rgba(&buffer, 40, 100, RED_PX, "kept");
+
+        // A canvas without layers falls back to the opaque clip for a
+        // partially opaque mask.
+        let layer = masked_red_layer(&[&square_mask("a", "", 60.0, 140.0, 50.0)]);
+        let canvas = RecordingCanvas::render(&comp200(&[&layer], ""), 0.0);
+        assert_eq!(canvas.clip_paths.len(), 1);
+    }
+
+    #[test]
+    fn test_gradient_stroke_honours_dashes_and_stroke_settings() {
+        // Dash 20 / gap 20 along the line from x = 20.
+        let stroke = blue_gradient_stroke(10.0, &format!(",{DASH_20_20}"));
+        let buffer = render200(&[&shape_layer_with("", "", &[LINE_160, &stroke])], "");
+        assert_rgba(&buffer, 30, 100, BLUE_PX, "first dash");
+        assert_rgba(&buffer, 50, 100, CLEAR_PX, "first gap");
+        assert_rgba(&buffer, 70, 100, BLUE_PX, "second dash");
+        assert_rgba(&buffer, 90, 100, CLEAR_PX, "second gap");
+
+        // A dash offset of 20 swaps dashes and gaps, as on a solid stroke.
+        let offset = blue_gradient_stroke(
+            10.0,
+            r#","d":[{"n":"d","v":{"a":0,"k":20}},{"n":"g","v":{"a":0,"k":20}},
+                {"n":"o","v":{"a":0,"k":20}}]"#,
+        );
+        let buffer = render200(&[&shape_layer_with("", "", &[LINE_160, &offset])], "");
+        assert_rgba(&buffer, 30, 100, CLEAR_PX, "offset gap");
+        assert_rgba(&buffer, 50, 100, BLUE_PX, "offset dash");
+
+        // Cap, join and miter limit reach the paint exactly like on "st".
+        let gradient = blue_gradient_stroke(6.0, r#","lc":2,"lj":3,"ml":7.5"#);
+        let solid =
+            r#"{"ty":"st","c":{"a":0,"k":[0,0,1,1]},"w":{"a":0,"k":6},"lc":2,"lj":3,"ml":7.5}"#;
+        let paints: Vec<Paint> = [gradient.as_str(), solid]
+            .iter()
+            .map(|stroke| {
+                let json = comp200(&[&shape_layer_with("", "", &[LINE_160, stroke])], "");
+                RecordingCanvas::render(&json, 0.0).draws[0].paint.clone()
+            })
+            .collect();
+        for paint in &paints {
+            assert_eq!(paint.style(), Style::Stroke);
+            assert_eq!(paint.stroke_width(), 6.0);
+            assert_eq!(paint.stroke_miter(), 7.5);
+            assert_eq!(paint.stroke_cap(), skia_rs_paint::StrokeCap::Round);
+            assert_eq!(paint.stroke_join(), StrokeJoin::Bevel);
+        }
+        assert!(paints[0].shader().is_some());
+    }
+
+    /// `n` shapes each followed by a paint describe `n^2 / 2` painted
+    /// shapes; the per-frame budget bounds what is actually painted.
+    #[test]
+    fn test_shape_paint_work_is_bounded_per_frame() {
+        let pairs: Vec<String> = (0..4000)
+            .map(|i| {
+                format!(
+                    r#"{{"ty":"el","s":{{"a":0,"k":[9,9]}},"p":{{"a":0,"k":[{},{}]}}}},{RED}"#,
+                    i % 120,
+                    (i / 120) % 120
+                )
+            })
+            .collect();
+        let items: Vec<&str> = pairs.iter().map(String::as_str).collect();
+        let json = comp200(&[&shape_layer_with("", "", &items)], "");
+        let canvas = RecordingCanvas::render(&json, 0.0);
+        let painted: usize = canvas.draws.iter().map(|d| d.path.verb_count()).sum();
+        assert!(
+            painted <= MAX_SHAPE_VERBS_PER_FRAME,
+            "painted {painted} verbs"
+        );
+        // The paints at the top of the list (the cheapest) are all there.
+        assert!(canvas.draws.len() > 1000, "{} draws", canvas.draws.len());
+
+        // An ordinary document is far below the budget and fully painted.
+        let few: Vec<&str> = items[..20].to_vec();
+        let json = comp200(&[&shape_layer_with("", "", &few)], "");
+        assert_eq!(RecordingCanvas::render(&json, 0.0).draws.len(), 20);
+    }
+
+    /// The budget for offscreen opacity layers falls back to per-paint
+    /// alpha instead of opening an unbounded number of layers.
+    #[test]
+    fn test_group_opacity_layers_are_bounded_per_frame() {
+        struct CountingCanvas {
+            layers: u32,
+        }
+        impl Canvas for CountingCanvas {
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn concat(&mut self, _: &Matrix) {}
+            fn draw_path(&mut self, _: &Path, _: &Paint) {}
+            fn draw_rect(&mut self, _: &Rect, _: &Paint) {}
+            fn clip_path(&mut self, _: &Path) {}
+            fn clip_rect(&mut self, _: &Rect) {}
+            fn get_transform(&self) -> Matrix {
+                Matrix::IDENTITY
+            }
+            fn set_transform(&mut self, _: &Matrix) {}
+            fn save_layer(&mut self, _: Option<&Paint>) {
+                self.layers += 1;
+            }
+            fn supports_layers(&self) -> bool {
+                true
+            }
+        }
+
+        let translucent = group(&[
+            &rc(10.0, 10.0, 5.0, 5.0, ""),
+            RED,
+            BLUE,
+            r#"{"ty":"tr","o":{"a":0,"k":50}}"#,
+        ]);
+        let groups: Vec<&str> = std::iter::repeat_n(translucent.as_str(), 3000).collect();
+        let anim =
+            Animation::from_json(&comp200(&[&shape_layer_with("", "", &groups)], "")).unwrap();
+        let mut canvas = CountingCanvas { layers: 0 };
+        let mut ctx = RenderContext::new(&mut canvas);
+        anim.render_frame(&mut ctx, 0.0);
+        assert_eq!(canvas.layers, MAX_COMPOSITE_LAYERS_PER_FRAME);
+
+        // The budget is per frame.
+        let mut canvas = CountingCanvas { layers: 0 };
+        let mut ctx = RenderContext::new(&mut canvas);
+        anim.render_frame(&mut ctx, 0.0);
+        anim.render_frame(&mut ctx, 1.0);
+        assert_eq!(canvas.layers, 2 * MAX_COMPOSITE_LAYERS_PER_FRAME);
+    }
+
+    #[test]
+    fn test_auto_orient_rotates_along_the_motion_path() {
+        // Moving straight down: the layer's +x axis turns to point down, so
+        // a rect extending 30px along +x extends downwards instead.
+        let ks = r#""p":{"a":1,"k":[{"t":0,"s":[100,40,0]},{"t":60,"s":[100,160,0]}]}"#;
+        let bar = [rc(15.0, 0.0, 30.0, 6.0, ""), RED.to_string()];
+        let items: Vec<&str> = bar.iter().map(String::as_str).collect();
+        let oriented = comp200(&[&shape_layer_with(r#""ao":1,"#, ks, &items)], "");
+        let buffer = rasterize(&oriented, 30.0, 200, 200);
+        assert_rgba(&buffer, 100, 120, RED_PX, "bar points down");
+        assert_rgba(&buffer, 120, 100, CLEAR_PX, "bar no longer points right");
+
+        let plain = comp200(&[&shape_layer_with("", ks, &items)], "");
+        let buffer = rasterize(&plain, 30.0, 200, 200);
+        assert_rgba(&buffer, 120, 100, RED_PX, "without ao the bar points right");
+
+        // A layer that does not move is not rotated.
+        let still = comp200(
+            &[&shape_layer_with(
+                r#""ao":1,"#,
+                r#""p":{"a":0,"k":[100,100,0]}"#,
+                &items,
+            )],
+            "",
+        );
+        let buffer = rasterize(&still, 30.0, 200, 200);
+        assert_rgba(&buffer, 120, 100, RED_PX, "static position: no rotation");
+    }
+
+    #[test]
+    fn test_duplicate_json_keys_resolve_to_the_last() {
+        let json = r##"{"fr":30,"ip":0,"op":60,"w":10,"w":200,"h":200,"layers":[
+            {"ty":1,"sr":1,"sr":2,"sc":"#00ff00","sc":"#ff0000","sw":200,"sh":200,
+             "ks":{},"ip":0,"op":60}]}"##;
+        let anim = Animation::from_json(json).unwrap();
+        assert_eq!(anim.width(), 200.0);
+        assert_eq!(anim.layers()[0].time_stretch, 2.0);
+        assert_eq!(
+            Animation::from_bytes(json.as_bytes()).unwrap().width(),
+            200.0
+        );
+        let buffer = rasterize(json, 0.0, 200, 200);
+        assert_rgba(&buffer, 100, 100, RED_PX, "last solid colour wins");
     }
 }

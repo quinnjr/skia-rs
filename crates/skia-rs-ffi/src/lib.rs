@@ -3270,14 +3270,17 @@ pub unsafe extern "C" fn sk_colorfilter_new_saturation(amount: f32) -> *mut sk_c
 }
 
 /// Create a color-matrix filter from 20 floats (row-major 4x5).
+///
+/// `values` must point to 20 readable floats. Returns null if `values` is
+/// null or not aligned for `float`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_colorfilter_new_matrix(values: *const f32) -> *mut sk_colorfilter_t {
     catch_panic(|| {
-        if values.is_null() {
+        let Some(values) = checked_slice(values, 20) else {
             return ptr::null_mut();
-        }
+        };
         let mut m = [0.0f32; 20];
-        ptr::copy_nonoverlapping(values, m.as_mut_ptr(), 20);
+        m.copy_from_slice(values);
         let cf: ColorFilterRef = Arc::new(ColorMatrixFilter::new(m));
         RefCounted::new(cf)
     })
@@ -3401,14 +3404,17 @@ pub unsafe extern "C" fn sk_matrix44_new() -> sk_matrix44_t {
 }
 
 /// Construct a [`sk_matrix44_t`] from 16 column-major floats.
+///
+/// `values` must point to 16 readable floats. Returns the identity matrix
+/// if `values` is null or not aligned for `float`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_matrix44_from_array(values: *const f32) -> sk_matrix44_t {
     catch_panic(|| {
-        if values.is_null() {
+        let Some(values) = checked_slice(values, 16) else {
             return sk_matrix44_t::default();
-        }
+        };
         let mut out = [0.0f32; 16];
-        ptr::copy_nonoverlapping(values, out.as_mut_ptr(), 16);
+        out.copy_from_slice(values);
         sk_matrix44_t { values: out }
     })
 }
@@ -6810,6 +6816,36 @@ mod tests {
             // fail the tag check and return 0, not a bogus count.
             let junk: [u32; 4] = [0xDEAD_BEEF, 1, 2, 3];
             assert_eq!(sk_refcnt_get_count(junk.as_ptr().cast::<sk_refcnt_t>()), 0);
+        }
+    }
+
+    /// The fixed-length float-array parameters go through `checked_slice`
+    /// like every other array parameter: null and misaligned pointers are
+    /// rejected instead of being read.
+    #[test]
+    fn test_fixed_float_arrays_reject_null_and_misaligned_pointers() {
+        unsafe {
+            // 21 floats of storage; one byte in is misaligned for `f32`.
+            let mut storage = [0.0f32; 21];
+            storage[0] = 1.0;
+            storage[6] = 1.0;
+            storage[12] = 1.0;
+            storage[18] = 1.0;
+            let aligned = storage.as_ptr();
+            let misaligned = aligned.byte_add(1);
+
+            assert!(sk_colorfilter_new_matrix(ptr::null()).is_null());
+            assert!(sk_colorfilter_new_matrix(misaligned).is_null());
+            let filter = sk_colorfilter_new_matrix(aligned);
+            assert!(!filter.is_null());
+            sk_colorfilter_unref(filter);
+
+            let identity = sk_matrix44_t::default().values;
+            assert_eq!(sk_matrix44_from_array(ptr::null()).values, identity);
+            assert_eq!(sk_matrix44_from_array(misaligned).values, identity);
+            let values: [f32; 16] = std::array::from_fn(|i| f32::from(u8::try_from(i).unwrap()));
+            assert_eq!(sk_matrix44_from_array(values.as_ptr()).values, values);
+            assert!(!sk_last_call_panicked());
         }
     }
 }

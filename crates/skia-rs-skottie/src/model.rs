@@ -430,6 +430,36 @@ impl TangentValue {
             Self::Array(arr) => arr.first().copied().unwrap_or(0.0),
         }
     }
+
+    /// Number of components: 1 for a single value, the array length
+    /// otherwise.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Array(arr) => arr.len(),
+        }
+    }
+
+    /// Whether this is an empty array.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The value for component `index`: a single value applies to every
+    /// component, and an array repeats its last entry (0 when empty).
+    #[must_use]
+    pub fn component(&self, index: usize) -> Scalar {
+        match self {
+            Self::Single(v) => *v,
+            Self::Array(arr) => arr
+                .get(index)
+                .or_else(|| arr.last())
+                .copied()
+                .unwrap_or(0.0),
+        }
+    }
 }
 
 /// Shape model.
@@ -538,6 +568,16 @@ pub struct ShapeModel {
     /// Gradient highlight length (radial gradients, "h").
     #[serde(rename = "h", default)]
     pub gradient_highlight_length: Option<AnimatedValue>,
+    /// Legacy (Bodymovin 4.x) "closed" flag of a path (`sh`) item, written
+    /// on the shape item itself instead of as `"c"` inside the path value.
+    #[serde(rename = "closed", default, deserialize_with = "deserialize_flag")]
+    pub closed: bool,
+    /// Inner roundness of a star (`sr`), in percent ("is").
+    #[serde(rename = "is", default)]
+    pub inner_roundness: Option<AnimatedValue>,
+    /// Outer roundness of a polystar (`sr`), in percent ("os").
+    #[serde(rename = "os", default)]
+    pub outer_roundness: Option<AnimatedValue>,
 }
 
 /// Either a shape direction (`rc`/`el`/`sh`/`sr`) or a stroke dash array

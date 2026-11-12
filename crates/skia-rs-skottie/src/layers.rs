@@ -378,6 +378,9 @@ impl Layer {
             13 => BlendMode::Saturation,
             14 => BlendMode::Color,
             15 => BlendMode::Luminosity,
+            // "Add". 17 ("hard mix") has no Skia equivalent and, like any
+            // unknown value, composites normally.
+            16 => BlendMode::Plus,
             _ => BlendMode::SrcOver,
         };
 
@@ -448,8 +451,16 @@ impl Layer {
 
     /// Get the transform matrix at a specific frame.
     #[must_use]
+    ///
+    /// An auto-oriented layer (`"ao": 1`) is additionally rotated to face
+    /// along its position's motion path.
     pub fn matrix_at(&self, frame: Scalar) -> skia_rs_core::Matrix {
-        self.transform.matrix_at(frame)
+        if self.auto_orient {
+            self.transform
+                .matrix_with_extra_rotation(frame, self.transform.motion_angle_at(frame))
+        } else {
+            self.transform.matrix_at(frame)
+        }
     }
 
     /// Check if this layer has masks.

@@ -1046,6 +1046,9 @@ sk_colorfilter_t *sk_colorfilter_new_identity(void);
 sk_colorfilter_t *sk_colorfilter_new_saturation(float amount);
 
 // Create a color-matrix filter from 20 floats (row-major 4x5).
+//
+// `values` must point to 20 readable floats. Returns null if `values` is
+// null or not aligned for `float`.
 sk_colorfilter_t *sk_colorfilter_new_matrix(const float *values);
 
 // Increment mask filter refcount.
@@ -1077,6 +1080,9 @@ sk_imagefilter_t *sk_imagefilter_new_blur(float sigma_x,
 struct sk_matrix44_t sk_matrix44_new(void);
 
 // Construct a [`sk_matrix44_t`] from 16 column-major floats.
+//
+// `values` must point to 16 readable floats. Returns the identity matrix
+// if `values` is null or not aligned for `float`.
 struct sk_matrix44_t sk_matrix44_from_array(const float *values);
 
 // Map a 2D point through a 4x4 matrix (projects through W).

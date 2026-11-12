@@ -82,7 +82,12 @@ impl Animation {
     ///
     /// Returns an error if `json` is not valid Lottie/Bodymovin JSON.
     pub fn from_json(json: &str) -> Result<Self> {
-        let model: LottieModel = serde_json::from_str(json)?;
+        // Parsed through a generic JSON value first: a duplicated object key
+        // then resolves to its last occurrence (as in other Lottie players
+        // and in JavaScript) instead of failing the whole document with a
+        // "duplicate field" error.
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let model: LottieModel = serde_json::from_value(value)?;
         Ok(Self::from_model(model))
     }
 
@@ -92,7 +97,9 @@ impl Animation {
     ///
     /// Returns an error if `bytes` is not valid Lottie/Bodymovin JSON.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let model: LottieModel = serde_json::from_slice(bytes)?;
+        // See `from_json` for why this goes through a generic value.
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let model: LottieModel = serde_json::from_value(value)?;
         Ok(Self::from_model(model))
     }
 

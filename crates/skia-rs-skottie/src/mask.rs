@@ -237,6 +237,101 @@ impl MaskGroup {
     }
 }
 
+/// Maximum number of (active) masks combined per layer.
+///
+/// Further masks are ignored. Combining masks costs a path boolean
+/// operation (or an offscreen layer) each, on an accumulated outline that
+/// keeps growing, so the count must not grow without bound with the
+/// document. Real layers carry a handful of masks.
+pub const MAX_MASKS_PER_LAYER: usize = 32;
+
+/// The masks of a layer that take part in rendering at `frame`: active,
+/// with geometry, and within [`MAX_MASKS_PER_LAYER`].
+fn effective_masks(masks: &[Mask], frame: Scalar) -> impl Iterator<Item = (&Mask, Path)> {
+    masks
+        .iter()
+        .filter(move |m| m.is_active(frame))
+        .take(MAX_MASKS_PER_LAYER)
+        .filter_map(move |m| m.path_at(frame).map(|path| (m, path)))
+}
+
+/// The expansion of a mask at `frame`; a non-finite value reads as none.
+fn finite_expansion(mask: &Mask, frame: Scalar) -> Scalar {
+    let expansion = mask.expansion_at(frame);
+    if expansion.is_finite() {
+        expansion
+    } else {
+        0.0
+    }
+}
+
+/// Whether a layer's masks cannot be expressed as a clip path at `frame`
+/// because one of them is partially opaque or has an expansion, and so
+/// must be rendered as coverage (see [`coverage_steps`]).
+pub(crate) fn needs_coverage(masks: &[Mask], frame: Scalar) -> bool {
+    effective_masks(masks, frame)
+        .any(|(mask, _)| mask.opacity_at(frame) < 1.0 || finite_expansion(mask, frame) != 0.0)
+}
+
+/// One mask of a layer, resolved for coverage rendering: its outline is
+/// drawn (grown or shrunk by `expansion`, complemented within `bounds` when
+/// `inverted`) and composited onto the coverage accumulated by the previous
+/// steps at `opacity` with `blend`.
+#[derive(Debug, Clone)]
+pub(crate) struct CoverageStep {
+    /// Mask outline in layer space.
+    pub path: Path,
+    /// Whether the mask covers everything *but* its outline.
+    pub inverted: bool,
+    /// Region an inverted mask is complemented within.
+    pub bounds: Rect,
+    /// Outward (positive) or inward (negative) offset of the outline.
+    pub expansion: Scalar,
+    /// Mask opacity, `0.0..=1.0`.
+    pub opacity: Scalar,
+    /// Blend mode that combines this mask with the previous ones.
+    pub blend: skia_rs_paint::BlendMode,
+}
+
+/// Resolve a layer's masks into coverage steps, in order.
+///
+/// The combination rules are those of [`build_clip`] (upstream
+/// `AttachMask`, `Layer.cpp`), expressed as blend modes so that each mask's
+/// opacity scales its contribution: the first mask draws as source (with
+/// its inversion flipped when its mode is Subtract), Add is source-over,
+/// Subtract destination-out, Intersect destination-in and Difference xor.
+pub(crate) fn coverage_steps(masks: &[Mask], frame: Scalar, bounds: Rect) -> Vec<CoverageStep> {
+    use skia_rs_paint::BlendMode;
+
+    let mut steps: Vec<CoverageStep> = Vec::new();
+    for (mask, path) in effective_masks(masks, frame) {
+        let (inverted, blend) = if steps.is_empty() {
+            (
+                mask.inverted != (mask.mode == MaskMode::Subtract),
+                BlendMode::SrcOver,
+            )
+        } else {
+            let blend = match mask.mode {
+                MaskMode::Add => BlendMode::SrcOver,
+                MaskMode::Subtract => BlendMode::DstOut,
+                MaskMode::Intersect => BlendMode::DstIn,
+                MaskMode::Difference => BlendMode::Xor,
+                MaskMode::None | MaskMode::Lighten | MaskMode::Darken => continue,
+            };
+            (mask.inverted, blend)
+        };
+        steps.push(CoverageStep {
+            path,
+            inverted,
+            bounds,
+            expansion: finite_expansion(mask, frame),
+            opacity: mask.opacity_at(frame),
+            blend,
+        });
+    }
+    steps
+}
+
 /// Build the combined clip path for a set of masks at a frame.
 ///
 /// Matches upstream `AttachMask` (`Layer.cpp`): Add unions, Subtract
@@ -244,15 +339,15 @@ impl MaskGroup {
 /// inverts an individual mask's geometry (relative to `bounds`); the
 /// *first* mask in the stack always draws in "source" mode, with its
 /// effective inversion flipped when its own mode is Subtract.
+///
+/// The clip treats every active mask as fully opaque and ignores mask
+/// expansion; the renderer uses it when no mask needs more than that. At
+/// most [`MAX_MASKS_PER_LAYER`] active masks are combined.
 #[must_use]
 pub fn build_clip(masks: &[Mask], frame: Scalar, bounds: Rect) -> Option<Path> {
     let mut result: Option<Path> = None;
 
-    for mask in masks.iter().filter(|m| m.is_active(frame)) {
-        let Some(path) = mask.path_at(frame) else {
-            continue;
-        };
-
+    for (mask, path) in effective_masks(masks, frame) {
         // "First" means the mask that seeds the accumulated clip, i.e. the
         // first active mask that actually has geometry — not merely the
         // first active entry.
@@ -415,5 +510,63 @@ mod tests {
         assert!(clip.contains(skia_rs_core::Point::new(20.0, 20.0)));
         assert!(clip.contains(skia_rs_core::Point::new(80.0, 80.0)));
         assert!(!clip.contains(skia_rs_core::Point::new(50.0, 50.0)));
+    }
+
+    /// Combining masks is bounded per layer: masks past the cap are ignored.
+    #[test]
+    fn test_mask_count_is_bounded_per_layer() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 10_000.0, 100.0);
+        // Disjoint 10x10 squares, 20 apart.
+        let masks: Vec<Mask> = (0..MAX_MASKS_PER_LAYER + 20)
+            .map(|i| {
+                let x = Scalar::from(u16::try_from(i).unwrap()) * 20.0;
+                rect_mask(MaskMode::Add, x, 0.0, 10.0, 10.0, false)
+            })
+            .collect();
+        let clip = build_clip(&masks, 0.0, bounds).unwrap();
+        let last = Scalar::from(u16::try_from(MAX_MASKS_PER_LAYER - 1).unwrap()) * 20.0;
+        assert_eq!(clip.bounds().right, last + 10.0);
+        assert_eq!(
+            coverage_steps(&masks, 0.0, bounds).len(),
+            MAX_MASKS_PER_LAYER
+        );
+        assert!(!needs_coverage(&masks, 0.0));
+    }
+
+    #[test]
+    fn test_coverage_steps_follow_the_clip_rules() {
+        use skia_rs_paint::BlendMode;
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        let mut half = rect_mask(MaskMode::Subtract, 0.0, 0.0, 50.0, 50.0, false);
+        half.opacity = AnimatedProperty::static_value(KeyframeValue::Scalar(50.0));
+        let mut grown = rect_mask(MaskMode::Intersect, 0.0, 0.0, 50.0, 50.0, true);
+        grown.expansion = AnimatedProperty::static_value(KeyframeValue::Scalar(4.0));
+        let masks = vec![
+            half.clone(),
+            rect_mask(MaskMode::Add, 0.0, 0.0, 10.0, 10.0, false),
+            half,
+            grown.clone(),
+            rect_mask(MaskMode::Difference, 0.0, 0.0, 10.0, 10.0, false),
+            rect_mask(MaskMode::Lighten, 0.0, 0.0, 10.0, 10.0, false),
+        ];
+        assert!(needs_coverage(&masks, 0.0));
+        assert!(needs_coverage(&[grown], 0.0));
+        let steps = coverage_steps(&masks, 0.0, bounds);
+        let summary: Vec<(BlendMode, bool, Scalar, Scalar)> = steps
+            .iter()
+            .map(|s| (s.blend, s.inverted, s.opacity, s.expansion))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                // First mask: source, Subtract flips its inversion.
+                (BlendMode::SrcOver, true, 0.5, 0.0),
+                (BlendMode::SrcOver, false, 1.0, 0.0),
+                (BlendMode::DstOut, false, 0.5, 0.0),
+                (BlendMode::DstIn, true, 1.0, 4.0),
+                (BlendMode::Xor, false, 1.0, 0.0),
+            ]
+        );
     }
 }
