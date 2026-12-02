@@ -52,6 +52,10 @@ const MAX_RESOURCE_DEPTH: u32 = 8;
 /// exponentially from a tiny document; past this budget the rest is skipped.
 const MAX_RENDERED_NODES: u32 = 1_000_000;
 
+/// The layers open at once may always cost this many times the canvas area
+/// (see `RenderContext::max_open_layer_pixels`).
+const MIN_OPEN_LAYER_CANVASES: u64 = 8;
+
 /// The pixel work of a mask's layers per pixel: the element layer, the mask
 /// layer, and compositing the mask's luminance into the element.
 const MASK_LAYER_COST: u64 = 6;
@@ -280,10 +284,12 @@ struct RenderContext<'a> {
     resource_depth: Cell<u32>,
     /// How many more nodes may be rendered (see [`MAX_RENDERED_NODES`]).
     budget: Cell<u32>,
-    /// The whole pixel work budget.
-    max_pixel_work: u64,
     /// The pixel work of the layers open now (see [`Self::open_layer`]).
     open_layer_pixels: Cell<u64>,
+    /// The most pixel work the layers open at once may cost: a quarter of the
+    /// budget, but at least eight times the canvas, so that a large canvas
+    /// still affords a mask or a few nested translucent groups.
+    max_open_layer_pixels: u64,
     /// How much more pixel work may be done (see
     /// [`SvgRenderOptions::max_pixel_work`]).
     pixel_work: Cell<u64>,
@@ -301,7 +307,8 @@ struct RenderContext<'a> {
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(dom: &'a SvgDom, options: &SvgRenderOptions<'a>) -> Self {
+    /// `canvas_pixels` is the area of the canvas being drawn into.
+    fn new(dom: &'a SvgDom, options: &SvgRenderOptions<'a>, canvas_pixels: u64) -> Self {
         let mut defs = HashMap::new();
         collect_defs(&dom.root, &mut defs);
         Self {
@@ -310,8 +317,9 @@ impl<'a> RenderContext<'a> {
             recursion: Cell::new(0),
             resource_depth: Cell::new(0),
             budget: Cell::new(MAX_RENDERED_NODES),
-            max_pixel_work: options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK),
             open_layer_pixels: Cell::new(0),
+            max_open_layer_pixels: (options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK) / 4)
+                .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(canvas_pixels)),
             pixel_work: Cell::new(options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK)),
             active_resources: RefCell::new(Vec::new()),
             deadline: options.deadline,
@@ -330,8 +338,8 @@ impl<'a> RenderContext<'a> {
     /// cannot be afforded (the caller then does without it).
     ///
     /// The layers open at once, nested inside one another, may together cost
-    /// at most a quarter of the budget: their work all runs as they close,
-    /// after the deadline may have passed. Only layers inside mask and
+    /// at most [`Self::max_open_layer_pixels`]: their work all runs as they
+    /// close, after the deadline may have passed. Only layers inside mask and
     /// pattern content are also spent from the total, since that is where
     /// content is redrawn exponentially; other layers one after another are
     /// bounded by the node budget and the deadline. Otherwise ordinary
@@ -340,7 +348,7 @@ impl<'a> RenderContext<'a> {
     /// element. Pair with [`Self::close_layer`].
     fn open_layer(&self, pixels: u64) -> bool {
         let open = self.open_layer_pixels.get();
-        if open.saturating_add(pixels) > self.max_pixel_work / 4 {
+        if open.saturating_add(pixels) > self.max_open_layer_pixels {
             return false;
         }
         if self.resource_depth.get() > 0 && !self.spend_pixels(pixels) {
@@ -479,7 +487,7 @@ fn render_dom_into_viewport(
         return;
     }
 
-    let ctx = RenderContext::new(working, options);
+    let ctx = RenderContext::new(working, options, layer_pixels(canvas));
     let content_matrix =
         compute_viewbox_matrix(&view_box, &viewport, working.preserve_aspect_ratio);
 
@@ -734,15 +742,17 @@ fn enter_node<'dom>(
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
     // The pixel work of the layers this node opens.
+    // A group the pixel work cannot afford a layer for is drawn without
+    // one, at full opacity, rather than not at all.
     let mut opened = 0;
-    if use_layer {
+    let use_layer = use_layer && {
         let pixels = layer_pixels(canvas);
-        if !ctx.open_layer(pixels) {
-            canvas.restore();
-            return None;
+        let open = ctx.open_layer(pixels);
+        if open {
+            opened += pixels;
         }
-        opened += pixels;
-    }
+        open
+    };
     let layer_open = if use_layer {
         let mut layer_paint = Paint::new();
         layer_paint.set_alpha(opacity);

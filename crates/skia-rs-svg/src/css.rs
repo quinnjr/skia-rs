@@ -414,57 +414,80 @@ const MAX_SELECTOR_PARTS: usize = 32;
 const MAX_STYLE_WORK: u64 = 1 << 24;
 
 /// Apply a stylesheet to an SVG DOM.
+///
+/// Rules are matched against the whole tree first, then applied, so that
+/// matching only ever borrows the tree immutably. Applying declarations
+/// does not change what matching reads (tag names, ids and classes).
 pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
     let mut work = MAX_STYLE_WORK;
-    apply_stylesheet_to_node(&mut dom.root, stylesheet, &[], &mut work);
+    let mut matched = Vec::new();
+    match_node(
+        &dom.root,
+        stylesheet,
+        &mut Vec::new(),
+        &mut work,
+        &mut matched,
+    );
+    let mut matched = matched.into_iter();
+    apply_matched(&mut dom.root, stylesheet, &mut matched);
 }
 
-fn apply_stylesheet_to_node(
-    node: &mut SvgNode,
+/// The rules matching each node, in document order; `None` for a node
+/// left unstyled because the matching work ran out.
+type MatchedRules = Vec<Option<Vec<usize>>>;
+
+fn match_node<'n>(
+    node: &'n SvgNode,
     stylesheet: &Stylesheet,
-    ancestors: &[&SvgNode],
+    ancestors: &mut Vec<&'n SvgNode>,
     work: &mut u64,
+    matched: &mut MatchedRules,
 ) {
     let rules = u64::try_from(stylesheet.rules.len()).unwrap_or(u64::MAX);
     let ancestors_len = u64::try_from(ancestors.len()).unwrap_or(u64::MAX);
     let cost = rules.saturating_mul(ancestors_len.saturating_add(1));
     if cost > *work {
         *work = 0;
-        return;
+        matched.push(None);
+    } else {
+        *work -= cost;
+        // Matching rules sorted by specificity, lower first, so later rules
+        // override; the sort is stable, so equal ones keep document order.
+        let mut rules: Vec<usize> = stylesheet
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.selector.matches(node, ancestors))
+            .map(|(index, _)| index)
+            .collect();
+        rules.sort_by_key(|&index| stylesheet.rules[index].selector.specificity());
+        matched.push(Some(rules));
     }
-    *work -= cost;
-
-    // Collect matching rules with their specificity
-    let mut matching_rules: Vec<(&CssRule, (u32, u32, u32))> = stylesheet
-        .rules
-        .iter()
-        .filter(|rule| rule.selector.matches(node, ancestors))
-        .map(|rule| (rule, rule.selector.specificity()))
-        .collect();
-
-    // Sort by specificity (lower first, so later rules override)
-    matching_rules.sort_by_key(|(_, spec)| *spec);
-
-    // Apply declarations in order
-    for (rule, _) in matching_rules {
-        apply_declarations_to_node(node, &rule.declarations);
+    ancestors.push(node);
+    for child in &node.children {
+        match_node(child, stylesheet, ancestors, work, matched);
     }
+    ancestors.pop();
+}
 
-    // Also parse and apply inline style attribute if present
+fn apply_matched(
+    node: &mut SvgNode,
+    stylesheet: &Stylesheet,
+    matched: &mut std::vec::IntoIter<Option<Vec<usize>>>,
+) {
+    // A node the matching work did not reach gets no stylesheet rules, but
+    // still its inline style, which overrides them.
+    if let Some(Some(rules)) = matched.next() {
+        for index in rules {
+            apply_declarations_to_node(node, &stylesheet.rules[index].declarations);
+        }
+    }
     if let Some(style) = node.attributes.get("style").cloned() {
         let inline_decls = parse_inline_style(&style);
         apply_declarations_to_node(node, &inline_decls);
     }
-
-    // Recursively apply to children
-    // We need to create a new ancestors list that includes this node
-    let node_ptr = std::ptr::from_ref::<SvgNode>(node);
-    let mut new_ancestors: Vec<&SvgNode> = ancestors.to_vec();
-    // Safety: we're not modifying ancestors while iterating
-    new_ancestors.push(unsafe { &*node_ptr });
-
     for child in &mut node.children {
-        apply_stylesheet_to_node(child, stylesheet, &new_ancestors, work);
+        apply_matched(child, stylesheet, matched);
     }
 }
 

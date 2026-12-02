@@ -768,3 +768,18 @@ fn image_formats_without_a_reliable_size_are_not_decoded() {
     );
     assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), CLEAR);
 }
+
+#[test]
+fn masks_and_translucent_groups_draw_on_a_large_canvas() {
+    let svg = format!(
+        r#"<svg {NS} width="5120" height="2880">
+            <mask id="m"><rect width="5120" height="2880" fill="white"/></mask>
+            <rect width="10" height="10" fill="red" mask="url(#m)"/>
+            <g opacity="0.5"><g opacity="0.5"><g opacity="0.5">
+                <rect x="20" width="10" height="10" fill="red"/>
+            </g></g></g></svg>"#
+    );
+    let surface = render(&svg, 5120, 2880);
+    assert_eq!(pixel(&surface, 5, 5), RED);
+    assert_ne!(pixel(&surface, 25, 5), CLEAR);
+}
