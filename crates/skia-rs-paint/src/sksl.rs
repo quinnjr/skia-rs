@@ -74,9 +74,17 @@ struct Conditional {
 /// the line breaks it contained, so tokens stay separated and line numbers
 /// are unchanged. `SkSL` has no string or character literals, so comment
 /// markers cannot occur inside one.
+///
+/// On a directive line the comment does not end the directive, as in C
+/// (`#define A 1 /* ... */ + 2` spanning lines defines `1 + 2`): the line
+/// breaks it contained are emitted after the end of that line instead.
 fn strip_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
+    // Where the current output line starts, and the line breaks owed to
+    // block comments inside a directive on it.
+    let mut line_start = 0;
+    let mut deferred = 0usize;
     while let Some(c) = chars.next() {
         if c == '/' && chars.peek() == Some(&'/') {
             while chars.peek().is_some_and(|&n| n != '\n') {
@@ -85,18 +93,31 @@ fn strip_comments(src: &str) -> String {
         } else if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
             out.push(' ');
+            let in_directive = out[line_start..].trim_start().starts_with('#');
             let mut previous = '\0';
             for n in chars.by_ref() {
                 if n == '/' && previous == '*' {
                     break;
                 }
                 if n == '\n' {
-                    out.push('\n');
+                    if in_directive {
+                        deferred += 1;
+                    } else {
+                        out.push('\n');
+                        line_start = out.len();
+                    }
                 }
                 previous = n;
             }
         } else {
             out.push(c);
+            if c == '\n' {
+                for _ in 0..deferred {
+                    out.push('\n');
+                }
+                deferred = 0;
+                line_start = out.len();
+            }
         }
     }
     out
@@ -727,7 +748,13 @@ impl<'a> Lexer<'a> {
         let text = self.source[start..end].trim_end_matches(['f', 'F']);
 
         if has_dot || has_exp {
-            return text.parse().map_or(Token::Unknown(first), Token::FloatLit);
+            // A literal too large for a `float` is an error, not infinity
+            // (no target has an infinity literal to emit for it).
+            return text
+                .parse()
+                .ok()
+                .filter(|value: &f32| value.is_finite())
+                .map_or(Token::Unknown(first), Token::FloatLit);
         }
         if text.len() > 1 && text.starts_with('0') {
             return u32::from_str_radix(&text[1..], 8).map_or(Token::Unknown(first), from_bits);
@@ -1156,6 +1183,8 @@ pub enum Stmt {
         name: String,
         /// Initial value.
         init: Option<Expr>,
+        /// Declared `const`: initialized once, never assigned.
+        is_const: bool,
     },
     /// Several variables declared by one statement
     /// (`float a = 1.0, b = 2.0;`). Every element is a [`Stmt::VarDecl`] of
@@ -1813,7 +1842,7 @@ impl<'a> Parser<'a> {
 
         // Check for variable declaration
         if self.is_type_token() || self.check(&Token::Const) {
-            let _const_qual = if self.check(&Token::Const) {
+            let is_const = if self.check(&Token::Const) {
                 self.advance();
                 true
             } else {
@@ -1845,6 +1874,7 @@ impl<'a> Parser<'a> {
                     ty: ty.clone(),
                     name,
                     init,
+                    is_const,
                 });
                 if !self.check(&Token::Comma) {
                     break;

@@ -144,6 +144,10 @@ fn serialize_gradient_common(
 // Helper Functions for Gradient Sampling
 // =============================================================================
 
+/// `kDegenerateThreshold` of `SkGradientShader.cpp`: a radial gradient
+/// whose radius is not above this is degenerate.
+const DEGENERATE_GRADIENT_THRESHOLD: Scalar = 1.0 / 32768.0;
+
 /// Apply tile mode to a t value (typically 0-1 range).
 #[inline]
 fn apply_tile_mode(t: Scalar, mode: TileMode) -> Scalar {
@@ -177,6 +181,44 @@ struct GradientStops {
     /// Pinned positions, one per color; `None` for uniformly spaced stops
     /// (no positions given, or a list whose length does not match).
     pinned: Option<Vec<Scalar>>,
+    /// Mean of the gradient over `t` in `[0, 1]`, interpolating the
+    /// straight colors (not premultiplied).
+    average: Color4f,
+    /// Mean of the gradient over `t` in `[0, 1]`, interpolating the
+    /// premultiplied colors.
+    average_premul: Color4f,
+}
+
+/// Mean over `t` in `[0, 1]` of the piecewise-linear gradient through
+/// `colors` at `pinned` positions (uniformly spaced if `None`), like
+/// `average_gradient_color` in `SkGradientShader.cpp`: each segment weighs
+/// its width, and the implicit stops at 0 and 1 extend the end colors.
+fn average_gradient_color(colors: &[Color4f], pinned: Option<&[Scalar]>) -> Color4f {
+    let (Some(&first), Some(&last)) = (colors.first(), colors.last()) else {
+        return Color4f::transparent();
+    };
+    if colors.len() == 1 {
+        return first;
+    }
+    let mut sum = [0.0f32; 4];
+    let mut add = |color: Color4f, weight: Scalar| {
+        sum[0] = color.r.mul_add(weight, sum[0]);
+        sum[1] = color.g.mul_add(weight, sum[1]);
+        sum[2] = color.b.mul_add(weight, sum[2]);
+        sum[3] = color.a.mul_add(weight, sum[3]);
+    };
+    let uniform = 1.0 / scalar_from_i32(i32::try_from(colors.len() - 1).unwrap_or(i32::MAX));
+    let pinned = pinned.filter(|p| p.len() == colors.len());
+    if let Some(pinned) = pinned {
+        add(first, pinned[0]);
+        add(last, 1.0 - pinned[pinned.len() - 1]);
+    }
+    for (i, pair) in colors.windows(2).enumerate() {
+        let width = pinned.map_or(uniform, |p| p[i + 1] - p[i]);
+        add(pair[0], width * 0.5);
+        add(pair[1], width * 0.5);
+    }
+    Color4f::new(sum[0], sum[1], sum[2], sum[3])
 }
 
 impl GradientStops {
@@ -195,8 +237,11 @@ impl GradientStops {
                     })
                     .collect()
             });
+        let premul: Vec<Color4f> = colors.iter().map(Color4f::premul).collect();
         Self {
-            premul: colors.iter().map(Color4f::premul).collect(),
+            average: average_gradient_color(colors, pinned.as_deref()),
+            average_premul: average_gradient_color(&premul, pinned.as_deref()),
+            premul,
             pinned,
         }
     }
@@ -207,13 +252,13 @@ impl GradientStops {
         let Some(&last) = colors.last() else {
             return Color4f::transparent();
         };
-        if colors.len() == 1 {
-            return last;
-        }
-
-        // Handle out-of-bounds for decal mode
+        // Handle out-of-bounds for decal mode (the other modes have
+        // brought `t` into range), whatever the number of colors.
         if !(0.0..=1.0).contains(&t) {
             return Color4f::transparent();
+        }
+        if colors.len() == 1 {
+            return last;
         }
 
         if let Some(pinned) = self.pinned.as_deref().filter(|p| p.len() == colors.len()) {
@@ -900,13 +945,28 @@ impl Shader for RadialGradient {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
-        if self.radius <= 0.0 {
-            return self
-                .colors
-                .first()
-                .copied()
-                .unwrap_or(Color4f::transparent())
-                .premul();
+        // A degenerate radius (`SkGradientShader::MakeRadial` with a radius
+        // of nearly zero, `MakeDegenerateGradient`): every point is
+        // infinitely many radii out. Clamp shows the last color, Repeat and
+        // Mirror the average color of the gradient, Decal nothing. A
+        // negative or NaN radius, for which Skia makes no shader at all, is
+        // treated the same way.
+        let degenerate = self.radius.is_nan() || self.radius <= DEGENERATE_GRADIENT_THRESHOLD;
+        if degenerate {
+            let stops = self
+                .stops
+                .get_or_init(|| GradientStops::new(&self.colors, self.positions.as_deref()));
+            let premul = self.flags.contains(GradientFlags::INTERPOLATE_PREMUL);
+            return match self.tile_mode {
+                TileMode::Decal => Color4f::transparent(),
+                TileMode::Clamp => stops
+                    .premul
+                    .last()
+                    .copied()
+                    .unwrap_or(Color4f::transparent()),
+                TileMode::Repeat | TileMode::Mirror if premul => stops.average_premul,
+                TileMode::Repeat | TileMode::Mirror => stops.average.premul(),
+            };
         }
 
         // Calculate distance from center
@@ -1322,7 +1382,12 @@ impl Shader for TwoPointConicalGradient {
             .start_radius
             .mul_add(-self.start_radius, ex.mul_add(ex, ey * ey));
 
-        let t_opt = if a.abs() < 1e-7 {
+        // The focal point lies on the end circle when d.d == dr^2. Both
+        // terms are rounded, so the test is relative to their size (an
+        // absolute epsilon misses it for ordinary coordinates, and the
+        // quadratic then divides by a tiny, meaningless `a`). The GPU
+        // backend uses the same expression.
+        let t_opt = if a.abs() <= 1e-5 * dx.mul_add(dx, dy * dy).max(dr * dr) {
             // Linear case (d.d == dr^2): B*t + C = 0
             // The single root is only valid where the interpolated radius is
             // non-negative; elsewhere the point is outside the cone.
@@ -2237,6 +2302,40 @@ impl Shader for PerlinNoiseShader {
 /// A boxed shader type.
 pub type ShaderRef = Arc<dyn Shader>;
 
+/// Whether every shader of the tree of [`LocalMatrixShader`]s and
+/// [`ComposeShader`]s rooted at `root` lets the whole be opaque.
+///
+/// Walks the wrappers with an explicit stack instead of recursion: a host
+/// can chain any number of them, and `is_opaque` must not overflow the
+/// stack on a chain that sampling handles (by its depth limit).
+fn tree_is_opaque(root: &dyn Shader) -> bool {
+    let mut pending: Vec<&dyn Shader> = vec![root];
+    while let Some(shader) = pending.pop() {
+        let any = shader.as_any();
+        if let Some(wrapper) = any.and_then(|a| a.downcast_ref::<LocalMatrixShader>()) {
+            pending.push(wrapper.inner.as_ref());
+        } else if let Some(compose) = any.and_then(|a| a.downcast_ref::<ComposeShader>()) {
+            // With both children opaque the result alpha is 1 for every
+            // mode except the ones that keep only what the other layer
+            // does not cover, which come out fully transparent.
+            if matches!(
+                compose.blend_mode,
+                crate::BlendMode::Clear
+                    | crate::BlendMode::SrcOut
+                    | crate::BlendMode::DstOut
+                    | crate::BlendMode::Xor
+            ) {
+                return false;
+            }
+            pending.push(compose.outer.as_ref());
+            pending.push(compose.inner.as_ref());
+        } else if !shader.is_opaque() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Local matrix wrapper shader.
 ///
 /// Wraps another shader with a local transformation matrix.
@@ -2274,7 +2373,7 @@ impl Shader for LocalMatrixShader {
     }
 
     fn is_opaque(&self) -> bool {
-        self.inner.is_opaque()
+        tree_is_opaque(self)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -2357,18 +2456,7 @@ impl Shader for ComposeShader {
     }
 
     fn is_opaque(&self) -> bool {
-        // With both children opaque the result alpha is 1 for every mode
-        // except the ones that keep only what the other layer does not
-        // cover, which come out fully transparent.
-        self.outer.is_opaque()
-            && self.inner.is_opaque()
-            && !matches!(
-                self.blend_mode,
-                crate::BlendMode::Clear
-                    | crate::BlendMode::SrcOut
-                    | crate::BlendMode::DstOut
-                    | crate::BlendMode::Xor
-            )
+        tree_is_opaque(self)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -5277,5 +5365,128 @@ mod tests {
 
         assert!(empty.as_any().unwrap().is::<EmptyShader>());
         assert_eq!(empty.serialize().unwrap(), [SHADER_KIND_EMPTY]);
+    }
+    #[test]
+    fn test_conical_focal_on_edge_uses_a_relative_threshold() {
+        // |c1 - c0| equals r1 - r0 up to rounding: the quadratic term `a`
+        // is noise (about 1e-5 here), far above an absolute epsilon.
+        let c0 = Point::new(8.115_165, 21.664_95);
+        let c1 = Point::new(18.209_087, 13.681_476);
+        let gradient = TwoPointConicalGradient::new(
+            c0,
+            0.0,
+            c1,
+            12.869_465,
+            vec![
+                Color4f::new(0.0, 0.0, 0.0, 1.0),
+                Color4f::new(1.0, 1.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        );
+        // On the axis, c0 + s * (c1 - c0) lies on the circle of t = s / 2.
+        for s in [0.2f32, 0.5, 1.0, 1.5, 1.9] {
+            let x = s.mul_add(c1.x - c0.x, c0.x);
+            let y = s.mul_add(c1.y - c0.y, c0.y);
+            let got = gradient.sample(x, y);
+            assert!((got.r - s / 2.0).abs() < 2e-3, "s = {s}: {got:?}");
+            assert!((got.a - 1.0).abs() < 1e-6);
+        }
+        // Behind the focal point there is no circle.
+        let behind = gradient.sample(2.0f32.mul_add(c0.x, -c1.x), 2.0f32.mul_add(c0.y, -c1.y));
+        assert_eq!(behind, Color4f::transparent());
+    }
+
+    #[test]
+    fn test_degenerate_radial_gradient_follows_skia() {
+        let colors = vec![
+            Color4f::new(1.0, 0.0, 0.0, 1.0),
+            Color4f::new(0.0, 1.0, 0.0, 1.0),
+            Color4f::new(0.0, 0.0, 1.0, 0.5),
+        ];
+        let make = |radius: Scalar, positions: Option<Vec<Scalar>>, mode: TileMode| {
+            RadialGradient::new(
+                Point::new(4.0, 4.0),
+                radius,
+                colors.clone(),
+                positions,
+                mode,
+            )
+        };
+        for radius in [0.0, 1.0 / 65536.0, -3.0, Scalar::NAN] {
+            for (x, y) in [(4.0, 4.0), (9.0, -2.0)] {
+                // Clamp: the last color (premultiplied), the centre included.
+                let clamp = make(radius, None, TileMode::Clamp).sample(x, y);
+                assert_eq!(clamp, Color4f::new(0.0, 0.0, 0.5, 0.5));
+                // Decal: nothing.
+                let decal = make(radius, None, TileMode::Decal).sample(x, y);
+                assert_eq!(decal, Color4f::transparent());
+                // Repeat and Mirror: the average color, weighted by the
+                // stop positions, then premultiplied.
+                for mode in [TileMode::Repeat, TileMode::Mirror] {
+                    let even = make(radius, None, mode).sample(x, y);
+                    let want = Color4f::new(0.25, 0.5, 0.25, 0.875).premul();
+                    assert!((even.r - want.r).abs() < 1e-6 && (even.g - want.g).abs() < 1e-6);
+                    assert!((even.b - want.b).abs() < 1e-6 && (even.a - want.a).abs() < 1e-6);
+                    // Stops at 0.5, 0.5, 0.75: red up to 0.5, green to blue
+                    // over a quarter, blue for the last quarter.
+                    let stops = Some(vec![0.5, 0.5, 0.75]);
+                    let uneven = make(radius, stops, mode).sample(x, y);
+                    let want = Color4f::new(0.5, 0.125, 0.375, 0.8125).premul();
+                    assert!((uneven.r - want.r).abs() < 1e-6 && (uneven.g - want.g).abs() < 1e-6);
+                    assert!((uneven.b - want.b).abs() < 1e-6 && (uneven.a - want.a).abs() < 1e-6);
+                }
+            }
+        }
+        // A small but real radius is an ordinary gradient.
+        let real = make(0.01, None, TileMode::Clamp);
+        assert_eq!(real.sample(4.0, 4.0), Color4f::new(1.0, 0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn test_single_color_decal_gradient_is_transparent_outside() {
+        let red = Color4f::new(1.0, 0.0, 0.0, 1.0);
+        let decal = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            vec![red],
+            None,
+            TileMode::Decal,
+        );
+        assert_eq!(decal.sample(5.0, 0.0), red);
+        assert_eq!(decal.sample(-1.0, 0.0), Color4f::transparent());
+        assert_eq!(decal.sample(11.0, 0.0), Color4f::transparent());
+        let clamp = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            vec![red],
+            None,
+            TileMode::Clamp,
+        );
+        assert_eq!(clamp.sample(-1.0, 0.0), red);
+    }
+
+    #[test]
+    fn test_is_opaque_of_a_long_wrapper_chain_does_not_recurse() {
+        let mut shader: ShaderRef = Arc::new(ColorShader::new(Color4f::new(0.0, 0.0, 0.0, 1.0)));
+        for i in 0..200_000 {
+            shader = if i % 2 == 0 {
+                Arc::new(LocalMatrixShader::new(shader, Matrix::identity()))
+            } else {
+                let solid: ShaderRef = Arc::new(ColorShader::new(Color4f::new(1.0, 1.0, 1.0, 1.0)));
+                Arc::new(ComposeShader::new(solid, shader, crate::BlendMode::SrcOver))
+            };
+        }
+        assert!(shader.is_opaque());
+        let clear: ShaderRef = Arc::new(ComposeShader::new(
+            Arc::new(EmptyShader::new()),
+            Arc::clone(&shader),
+            crate::BlendMode::SrcOver,
+        ));
+        assert!(!clear.is_opaque());
+        // Dropping an `Arc` chain this long recurses once per link; the
+        // test is about `is_opaque`, so the chain is leaked instead.
+        drop(clear);
+        std::mem::forget(shader);
     }
 }

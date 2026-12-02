@@ -17,6 +17,7 @@ pub mod paint;
 pub mod runtime_effect;
 pub mod shader;
 pub mod sksl;
+mod sksl_emit;
 pub(crate) mod sksl_interp;
 pub mod sksl_validate;
 

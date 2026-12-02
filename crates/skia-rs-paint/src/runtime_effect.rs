@@ -4,7 +4,8 @@
 //! shaders written in `SkSL` to be compiled and used at runtime.
 
 use crate::shader::{Shader, ShaderKind};
-use crate::sksl::{Expr, FnDecl, Parser, SkslProgram, SkslType, Stmt, UniformDecl};
+use crate::sksl::{Parser, SkslProgram, SkslType, UniformDecl};
+use crate::sksl_emit::{CLike, Dialect, Wgsl, wgsl_type, wgsl_value};
 use crate::sksl_interp::{Interp, SharedEnv, Value as SkslValue};
 use skia_rs_core::cast::scalar_from_i32;
 use skia_rs_core::{Color4f, Matrix, Scalar};
@@ -218,6 +219,8 @@ pub struct RuntimeEffect {
     child_index: HashMap<String, usize>,
     /// Values of the top-level constants, by name.
     globals: HashMap<String, SkslValue>,
+    /// Names of the uniforms declared as arrays.
+    array_uniforms: std::collections::HashSet<String>,
     /// Compiled GLSL ES 3.0 (cached).
     glsl_cache: OnceLock<String>,
     /// Compiled GLSL 4.5 (cached separately: the two differ in preamble).
@@ -364,6 +367,13 @@ impl RuntimeEffect {
             }
         }
 
+        let array_uniforms = program
+            .uniforms
+            .iter()
+            .filter(|u| u.array_size.is_some())
+            .map(|u| u.name.clone())
+            .collect();
+
         let child_index = children
             .iter()
             .map(|c: &Child| (c.name.clone(), c.index))
@@ -379,6 +389,7 @@ impl RuntimeEffect {
             function_index,
             child_index,
             globals,
+            array_uniforms,
             glsl_cache: OnceLock::new(),
             glsl450_cache: OnceLock::new(),
             wgsl_cache: OnceLock::new(),
@@ -420,11 +431,24 @@ impl RuntimeEffect {
 
     /// Compile to target language.
     ///
+    /// The output means what the software interpreter computes for the
+    /// same program, or the call fails: a construct the target cannot
+    /// express (see the crate's `GAPS.md`) is an error naming it, never
+    /// text that means something else.
+    ///
+    /// - GLSL: uniforms and constants are globals.
+    /// - WGSL: uniforms are fields of `uniforms: Uniforms` (group 0,
+    ///   binding 0) and are read as `uniforms.<name>`; `half` is `f32`.
+    /// - MSL: uniforms are fields of `struct Uniforms`, which every
+    ///   function takes as its first parameter (`const Uniforms& uniforms`).
+    /// - `child.eval(p)` is emitted as a call of `<child>_eval(p)`, which
+    ///   the host supplies.
+    ///
     /// # Errors
     ///
     /// Returns an error if lowering the effect to `target` fails (e.g. an
-    /// unsupported construct, or a `naga`/SPIR-V backend failure for
-    /// [`ShaderTarget::SpirV`]).
+    /// unsupported construct, an identifier the target reserves, or a
+    /// `naga`/SPIR-V backend failure for [`ShaderTarget::SpirV`]).
     pub fn compile_to(&self, target: ShaderTarget) -> Result<String, RuntimeEffectError> {
         match target {
             ShaderTarget::GlslEs300 | ShaderTarget::Glsl450 => {
@@ -435,13 +459,18 @@ impl RuntimeEffect {
                 } else {
                     &self.glsl450_cache
                 };
-                Ok(cache.get_or_init(|| self.to_glsl(es)).clone())
+                if let Some(cached) = cache.get() {
+                    return Ok(cached.clone());
+                }
+                let output = self.to_glsl(es)?;
+                let _ = cache.set(output.clone());
+                Ok(output)
             }
             ShaderTarget::Wgsl => {
                 if let Some(cached) = self.wgsl_cache.get() {
                     return Ok(cached.clone());
                 }
-                let output = self.to_wgsl();
+                let output = self.to_wgsl()?;
                 let _ = self.wgsl_cache.set(output.clone());
                 Ok(output)
             }
@@ -449,7 +478,7 @@ impl RuntimeEffect {
                 if let Some(cached) = self.msl_cache.get() {
                     return Ok(cached.clone());
                 }
-                let output = self.to_msl();
+                let output = self.to_msl()?;
                 let _ = self.msl_cache.set(output.clone());
                 Ok(output)
             }
@@ -499,7 +528,7 @@ impl RuntimeEffect {
         // lacks entry-point attributes (naga rejects modules without a
         // real vertex/fragment/compute entry point), so wrap the shader
         // body in a synthetic fragment wrapper that naga accepts.
-        let wgsl = self.to_wgsl_for_naga();
+        let wgsl = self.to_wgsl_for_naga()?;
 
         #[cfg(target_arch = "wasm32")]
         let words = wgsl_to_spirv_inline(&self.program, &wgsl)?;
@@ -510,8 +539,15 @@ impl RuntimeEffect {
         Ok(words)
     }
 
+    /// An error from one of the code generators.
+    fn emit_error(target: &str, message: &str) -> RuntimeEffectError {
+        RuntimeEffectError::CompileError(format!("{target}: {message}"))
+    }
+
     /// Convert to GLSL.
-    fn to_glsl(&self, es: bool) -> String {
+    fn to_glsl(&self, es: bool) -> Result<String, RuntimeEffectError> {
+        let err = |message: String| Self::emit_error("GLSL", &message);
+        let mut emitter = CLike::new(&self.program, Dialect::Glsl, false);
         let mut output = String::new();
 
         // Version
@@ -525,6 +561,7 @@ impl RuntimeEffect {
 
         // Uniforms
         for uniform in &self.uniforms {
+            emitter.check_ident(&uniform.name).map_err(err)?;
             let _ = writeln!(
                 output,
                 "uniform {} {}{};",
@@ -539,12 +576,13 @@ impl RuntimeEffect {
 
         // Top-level constants
         for global in &self.program.globals {
+            emitter.check_ident(&global.name).map_err(err)?;
             let _ = writeln!(
                 output,
                 "const {} {} = {};",
                 global.ty.glsl_name(),
                 global.name,
-                Self::expr_to_glsl(&global.init)
+                emitter.expr(&global.init).map_err(err)?
             );
         }
         if !self.program.globals.is_empty() {
@@ -553,11 +591,11 @@ impl RuntimeEffect {
 
         // Functions
         for func in &self.program.functions {
-            output.push_str(&Self::function_to_glsl(func));
+            output.push_str(&emitter.function(func).map_err(err)?);
             output.push('\n');
         }
 
-        output
+        Ok(output)
     }
 
     /// `[N]` if `uniform` was declared as an array, empty otherwise.
@@ -572,10 +610,7 @@ impl RuntimeEffect {
     /// Whether `uniform` was declared with an array size (a one-element
     /// array and a plain uniform both have `count == 1`).
     fn is_array_uniform(&self, uniform: &Uniform) -> bool {
-        self.program
-            .uniforms
-            .iter()
-            .any(|u| u.name == uniform.name && u.array_size.is_some())
+        self.array_uniforms.contains(&uniform.name)
     }
 
     const fn type_to_glsl(ty: UniformType) -> &'static str {
@@ -594,249 +629,35 @@ impl RuntimeEffect {
         }
     }
 
-    fn function_to_glsl(func: &FnDecl) -> String {
-        let mut output = String::new();
-
-        // Return type and name
-        output.push_str(func.return_type.glsl_name());
-        output.push(' ');
-        output.push_str(&func.name);
-        output.push('(');
-
-        // Parameters
-        for (i, param) in func.params.iter().enumerate() {
-            if i > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(param.ty.glsl_name());
-            output.push(' ');
-            output.push_str(&param.name);
-        }
-
-        output.push_str(") ");
-        output.push_str(&Self::stmt_to_glsl(&func.body, 0));
-
-        output
-    }
-
-    fn stmt_to_glsl(stmt: &Stmt, indent: usize) -> String {
-        let ind = "    ".repeat(indent);
-        match stmt {
-            Stmt::Expr(expr) => format!("{}{};\n", ind, Self::expr_to_glsl(expr)),
-            Stmt::VarDecl { ty, name, init } => init.as_ref().map_or_else(
-                || format!("{}{} {};\n", ind, ty.glsl_name(), name),
-                |init| {
-                    format!(
-                        "{}{} {} = {};\n",
-                        ind,
-                        ty.glsl_name(),
-                        name,
-                        Self::expr_to_glsl(init)
-                    )
-                },
-            ),
-            Stmt::Decls(decls) => {
-                let (ty, declarators) =
-                    Self::declarators(decls, SkslType::glsl_name, Self::expr_to_glsl);
-                format!("{ind}{ty} {declarators};\n")
-            }
-            Stmt::Block(stmts) => {
-                let mut output = format!("{ind}{{\n");
-                for s in stmts {
-                    output.push_str(&Self::stmt_to_glsl(s, indent + 1));
-                }
-                let _ = writeln!(output, "{ind}}}");
-                output
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let mut output = format!("{}if ({}) ", ind, Self::expr_to_glsl(cond));
-                output.push_str(&Self::stmt_to_glsl(then_branch, indent));
-                if let Some(else_b) = else_branch {
-                    let _ = write!(output, "{ind}else ");
-                    output.push_str(&Self::stmt_to_glsl(else_b, indent));
-                }
-                output
-            }
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => {
-                let mut output = format!("{ind}for (");
-                if let Some(init) = init {
-                    let init_str = Self::stmt_to_glsl(init, 0);
-                    output.push_str(init_str.trim());
-                } else {
-                    output.push(';');
-                }
-                output.push(' ');
-                if let Some(cond) = cond {
-                    output.push_str(&Self::expr_to_glsl(cond));
-                }
-                output.push_str("; ");
-                if let Some(update) = update {
-                    output.push_str(&Self::expr_to_glsl(update));
-                }
-                output.push_str(") ");
-                output.push_str(&Self::stmt_to_glsl(body, indent));
-                output
-            }
-            Stmt::While { cond, body } => {
-                let mut output = format!("{}while ({}) ", ind, Self::expr_to_glsl(cond));
-                output.push_str(&Self::stmt_to_glsl(body, indent));
-                output
-            }
-            Stmt::DoWhile { body, cond } => {
-                let mut output = format!("{ind}do ");
-                output.push_str(&Self::stmt_to_glsl(body, indent));
-                let _ = writeln!(output, " while ({});", Self::expr_to_glsl(cond));
-                output
-            }
-            Stmt::Return(expr) => expr.as_ref().map_or_else(
-                || format!("{ind}return;\n"),
-                |expr| format!("{}return {};\n", ind, Self::expr_to_glsl(expr)),
-            ),
-            Stmt::Break => format!("{ind}break;\n"),
-            Stmt::Continue => format!("{ind}continue;\n"),
-            Stmt::Discard => format!("{ind}discard;\n"),
-        }
-    }
-
-    /// The shared type name and the `a = x, b` declarator list of a
-    /// declaration group, for the C-like targets (`T a = x, b;`).
-    fn declarators(
-        decls: &[Stmt],
-        type_name: fn(&SkslType) -> &'static str,
-        expr: fn(&Expr) -> String,
-    ) -> (&'static str, String) {
-        let mut ty_name = "";
-        let mut parts = Vec::with_capacity(decls.len());
-        for decl in decls {
-            if let Stmt::VarDecl { ty, name, init } = decl {
-                ty_name = type_name(ty);
-                parts.push(
-                    init.as_ref()
-                        .map_or_else(|| name.clone(), |init| format!("{name} = {}", expr(init))),
-                );
-            }
-        }
-        (ty_name, parts.join(", "))
-    }
-
-    fn expr_to_glsl(expr: &Expr) -> String {
-        match expr {
-            Expr::IntLit(n) => n.to_string(),
-            Expr::FloatLit(n) => {
-                if n.fract() == 0.0 {
-                    format!("{n}.0")
-                } else {
-                    format!("{n}")
-                }
-            }
-            Expr::BoolLit(b) => b.to_string(),
-            Expr::Var(name) => name.clone(),
-            Expr::Binary { left, op, right } => {
-                format!(
-                    "({} {} {})",
-                    Self::expr_to_glsl(left),
-                    op.glsl_str(),
-                    Self::expr_to_glsl(right)
-                )
-            }
-            Expr::Unary { op, expr } => {
-                format!("({}{})", op.glsl_str(), Self::expr_to_glsl(expr))
-            }
-            Expr::Call { name, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_glsl).collect();
-                format!("{}({})", name, args_str.join(", "))
-            }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            } => {
-                // Child eval: emitted as a helper-call naming convention
-                // (`<child>_eval(...)`); GPU backends bind child shaders as
-                // functions/samplers under this name.
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_glsl).collect();
-                format!(
-                    "{}_{}({})",
-                    Self::expr_to_glsl(receiver),
-                    method,
-                    args_str.join(", ")
-                )
-            }
-            Expr::Constructor { ty, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_glsl).collect();
-                format!("{}({})", ty.glsl_name(), args_str.join(", "))
-            }
-            Expr::Field { expr, field } => {
-                format!("{}.{}", Self::expr_to_glsl(expr), field)
-            }
-            Expr::Index { expr, index } => {
-                format!(
-                    "{}[{}]",
-                    Self::expr_to_glsl(expr),
-                    Self::expr_to_glsl(index)
-                )
-            }
-            Expr::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                format!(
-                    "({} ? {} : {})",
-                    Self::expr_to_glsl(cond),
-                    Self::expr_to_glsl(then_expr),
-                    Self::expr_to_glsl(else_expr)
-                )
-            }
-            Expr::Assign { target, value } => {
-                format!(
-                    "({} = {})",
-                    Self::expr_to_glsl(target),
-                    Self::expr_to_glsl(value)
-                )
-            }
-            Expr::CompoundAssign { target, op, value } => {
-                format!(
-                    "({} {}= {})",
-                    Self::expr_to_glsl(target),
-                    op.glsl_str(),
-                    Self::expr_to_glsl(value)
-                )
-            }
-            Expr::PostIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    Self::expr_to_glsl(expr),
-                    if *inc { "++" } else { "--" }
-                )
-            }
-            Expr::PreIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    if *inc { "++" } else { "--" },
-                    Self::expr_to_glsl(expr)
-                )
-            }
-        }
-    }
-
-    /// Convert to WGSL.
-    fn to_wgsl(&self) -> String {
+    /// Convert to WGSL: a `Uniforms` struct bound at group 0, binding 0
+    /// (when the effect has uniforms), the top-level constants and the
+    /// functions. Uniforms are read as `uniforms.<name>`; `half` types are
+    /// `f32`.
+    fn to_wgsl(&self) -> Result<String, RuntimeEffectError> {
+        let err = |message: String| Self::emit_error("WGSL", &message);
+        let mut emitter = Wgsl::new(&self.program);
         let mut output = String::new();
 
         // Uniforms as struct
         if !self.uniforms.is_empty() {
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
+                Wgsl::check_module_ident(&uniform.name).map_err(err)?;
+                // WGSL lays uniform arrays out with a stride that is a
+                // multiple of 16 bytes; the tightly packed arrays of the
+                // uniform block cannot be declared.
+                if self.is_array_uniform(uniform)
+                    && matches!(
+                        uniform.ty,
+                        UniformType::Float | UniformType::Float2 | UniformType::Int
+                    )
+                {
+                    return Err(err(format!(
+                        "uniform array '{}': WGSL uniform buffers cannot hold arrays of \
+                         float, float2 or int (the element stride must be 16 bytes)",
+                        uniform.name
+                    )));
+                }
                 let _ = writeln!(
                     output,
                     "    {}: {},",
@@ -844,37 +665,51 @@ impl RuntimeEffect {
                     self.wgsl_uniform_type(uniform)
                 );
             }
-            output.push_str("};\n\n");
+            output.push_str("}\n\n");
             output.push_str("@group(0) @binding(0) var<uniform> uniforms: Uniforms;\n\n");
         }
 
-        output.push_str(&self.globals_to_wgsl());
-
-        // Functions
-        for func in &self.program.functions {
-            output.push_str(&Self::function_to_wgsl(func));
-            output.push('\n');
-        }
-
-        output
-    }
-
-    /// The top-level constants as WGSL module constants.
-    fn globals_to_wgsl(&self) -> String {
-        let mut output = String::new();
+        // Top-level constants, by value: WGSL constant expressions allow
+        // less than SkSL's, and the values are already known.
         for global in &self.program.globals {
+            Wgsl::check_module_ident(&global.name).map_err(err)?;
+            let value = if let Some(value) = self.globals.get(&global.name) {
+                wgsl_value(value).ok_or_else(|| {
+                    err(format!(
+                        "constant '{}' is not finite and has no WGSL literal",
+                        global.name
+                    ))
+                })?
+            } else {
+                let mut pre = Vec::new();
+                let value = emitter.expr(&global.init, &mut pre).map_err(err)?;
+                if !pre.is_empty() {
+                    return Err(err(format!(
+                        "constant '{}' has no constant-expression form",
+                        global.name
+                    )));
+                }
+                value
+            };
             let _ = writeln!(
                 output,
                 "const {}: {} = {};",
                 global.name,
-                global.ty.wgsl_name(),
-                Self::expr_to_wgsl(&global.init)
+                wgsl_type(&global.ty),
+                value
             );
         }
         if !self.program.globals.is_empty() {
             output.push('\n');
         }
-        output
+
+        // Functions
+        for func in &self.program.functions {
+            output.push_str(&emitter.function(func).map_err(err)?);
+            output.push('\n');
+        }
+
+        Ok(output)
     }
 
     /// WGSL type of a uniform, wrapping array uniforms in `array<T, N>`.
@@ -903,79 +738,20 @@ impl RuntimeEffect {
         }
     }
 
-    /// Convert to WGSL that naga can parse and validate.
+    /// The WGSL module handed to naga for SPIR-V: [`Self::to_wgsl`] plus a
+    /// synthetic `@fragment` entry point that calls `main`, so that naga's
+    /// validator has something to anchor the module on.
     ///
-    /// Differs from `to_wgsl` in two ways:
-    /// 1. `f16` is rewritten to `f32` so we don't need the `f16` WGSL
-    ///    extension (naga supports it but not all targets do; SPIR-V
-    ///    without Float16 capability would otherwise fail).
-    /// 2. A synthetic `@fragment` entry point is appended so naga's
-    ///    validator has something to anchor the module on. The real
-    ///    `main` function is preserved and called from the wrapper.
-    /// 3. Child-shader uniforms (`texture_2d` bindings) are skipped from
-    ///    the uniform struct — they require separate texture/sampler
-    ///    bindings that the WGSL backend does not currently emit.
-    fn to_wgsl_for_naga(&self) -> String {
-        let mut output = String::new();
-
-        // Non-child uniforms only. Child samplers need separate binding
-        // slots (texture_2d + sampler) which the current backend does
-        // not emit, so if the shader references them SPIR-V generation
-        // will fail during naga parse with a clear error.
-        let scalar_uniforms: Vec<&Uniform> = self
-            .uniforms
-            .iter()
-            .filter(|u| !self.children.iter().any(|c| c.name == u.name))
-            .collect();
-
-        if !scalar_uniforms.is_empty() {
-            output.push_str("struct Uniforms {\n");
-            for uniform in &scalar_uniforms {
-                let _ = writeln!(
-                    output,
-                    "    {}: {},",
-                    uniform.name,
-                    self.wgsl_uniform_type(uniform)
-                );
-            }
-            output.push_str("}\n\n");
-            output.push_str("@group(0) @binding(0) var<uniform> uniforms: Uniforms;\n\n");
+    /// Effects with child shaders are refused: a child needs texture and
+    /// sampler bindings that are not generated.
+    fn to_wgsl_for_naga(&self) -> Result<String, RuntimeEffectError> {
+        if !self.children.is_empty() {
+            return Err(Self::emit_error(
+                "SPIR-V",
+                "effects with child shaders cannot be compiled (no bindings are generated for children)",
+            ));
         }
-
-        // Uniform binding prelude injected at the top of every
-        // function body: `let <name> = uniforms.<name>;`. The SkSL ->
-        // WGSL backend emits uniform references as bare identifiers
-        // (e.g. `scale` rather than `uniforms.scale`), so these
-        // `let` bindings make the references resolve when naga
-        // validates the module.
-        let mut uniform_binds = String::new();
-        for u in &scalar_uniforms {
-            let _ = writeln!(uniform_binds, "    let {} = uniforms.{};", u.name, u.name);
-        }
-
-        output.push_str(&rewrite_f16_to_f32(&self.globals_to_wgsl()));
-
-        // Emit user functions with f16 rewritten to f32 and the
-        // uniform-binding prelude injected after the opening brace.
-        for func in &self.program.functions {
-            let func_wgsl = Self::function_to_wgsl(func);
-            let rewritten = rewrite_f16_to_f32(&func_wgsl);
-            if uniform_binds.is_empty() {
-                output.push_str(&rewritten);
-            } else {
-                // Insert the prelude right after the first `{\n` so
-                // every function sees the uniform values in scope.
-                if let Some(brace) = rewritten.find("{\n") {
-                    let split = brace + 2;
-                    output.push_str(&rewritten[..split]);
-                    output.push_str(&uniform_binds);
-                    output.push_str(&rewritten[split..]);
-                } else {
-                    output.push_str(&rewritten);
-                }
-            }
-            output.push('\n');
-        }
+        let mut output = self.to_wgsl()?;
 
         // Synthesize a fragment entry point. The signature is:
         //   @fragment fn _naga_main(@location(0) pos: vec2<f32>) -> @location(0) vec4<f32>
@@ -1001,338 +777,32 @@ impl RuntimeEffect {
                     _ => "0.0".to_string(),
                 })
                 .collect();
-            // `main` returns vec4<f32> for shaders (validated at
-            // parse time). Promote half4 returns to vec4<f32> via an
-            // explicit constructor if needed.
-            let returns_half = matches!(main.return_type, SkslType::Half4);
-            if returns_half {
-                let _ = writeln!(
-                    output,
-                    "    return vec4<f32>(main({}));",
-                    call_args.join(", ")
-                );
-            } else {
-                let _ = writeln!(output, "    return main({});", call_args.join(", "));
-            }
+            let _ = writeln!(output, "    return main({});", call_args.join(", "));
             output.push_str("}\n");
         }
 
-        output
+        Ok(output)
     }
 
-    fn function_to_wgsl(func: &FnDecl) -> String {
-        let mut output = String::new();
-
-        output.push_str("fn ");
-        output.push_str(&func.name);
-        output.push('(');
-
-        for (i, param) in func.params.iter().enumerate() {
-            if i > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&param.name);
-            output.push_str(": ");
-            output.push_str(param.ty.wgsl_name());
-        }
-
-        output.push_str(") -> ");
-        output.push_str(func.return_type.wgsl_name());
-        output.push_str(" {\n");
-
-        // Body (simplified)
-        if let Stmt::Block(stmts) = &func.body {
-            for stmt in stmts {
-                output.push_str(&Self::stmt_to_wgsl(stmt, 1));
-            }
-        }
-
-        output.push_str("}\n");
-        output
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one match arm per Stmt variant, mirroring stmt_to_glsl/stmt_to_msl; splitting would obscure that pairing"
-    )]
-    fn stmt_to_wgsl(stmt: &Stmt, indent: usize) -> String {
-        let ind = "    ".repeat(indent);
-        match stmt {
-            Stmt::Expr(expr) => format!("{}{};\n", ind, Self::expr_stmt_to_wgsl(expr)),
-            Stmt::VarDecl { ty, name, init } => init.as_ref().map_or_else(
-                || format!("{}var {}: {};\n", ind, name, ty.wgsl_name()),
-                |init| {
-                    format!(
-                        "{}var {}: {} = {};\n",
-                        ind,
-                        name,
-                        ty.wgsl_name(),
-                        Self::expr_to_wgsl(init)
-                    )
-                },
-            ),
-            // WGSL declares one variable per statement.
-            Stmt::Decls(decls) => decls
-                .iter()
-                .map(|decl| Self::stmt_to_wgsl(decl, indent))
-                .collect(),
-            Stmt::Block(stmts) => {
-                let mut output = format!("{ind}{{\n");
-                for s in stmts {
-                    output.push_str(&Self::stmt_to_wgsl(s, indent + 1));
-                }
-                let _ = writeln!(output, "{ind}}}");
-                output
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let mut output = format!("{}if ({}) ", ind, Self::expr_to_wgsl(cond));
-                output.push_str(&Self::stmt_to_wgsl(then_branch, indent));
-                if let Some(else_b) = else_branch {
-                    let _ = write!(output, "{ind}else ");
-                    output.push_str(&Self::stmt_to_wgsl(else_b, indent));
-                }
-                output
-            }
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => {
-                // A `for` header holds a single declaration in WGSL, so a
-                // declaration group moves into a block around the loop.
-                let hoisted = match init.as_deref() {
-                    Some(Stmt::Decls(decls)) => Some(decls),
-                    _ => None,
-                };
-                let depth = if hoisted.is_some() {
-                    indent + 1
-                } else {
-                    indent
-                };
-                let inner = "    ".repeat(depth);
-                let mut output = String::new();
-                if let Some(decls) = hoisted {
-                    let _ = writeln!(output, "{ind}{{");
-                    for decl in decls {
-                        output.push_str(&Self::stmt_to_wgsl(decl, depth));
-                    }
-                }
-                let _ = write!(output, "{inner}for (");
-                match init {
-                    Some(init) if hoisted.is_none() => {
-                        let init_str = Self::stmt_to_wgsl(init, 0);
-                        output.push_str(init_str.trim());
-                    }
-                    _ => output.push(';'),
-                }
-                output.push(' ');
-                if let Some(cond) = cond {
-                    output.push_str(&Self::expr_to_wgsl(cond));
-                }
-                output.push_str("; ");
-                if let Some(update) = update {
-                    output.push_str(&Self::expr_stmt_to_wgsl(update));
-                }
-                output.push_str(") ");
-                output.push_str(&Self::stmt_to_wgsl(body, depth));
-                if hoisted.is_some() {
-                    let _ = writeln!(output, "{ind}}}");
-                }
-                output
-            }
-            Stmt::While { cond, body } => {
-                let mut output = format!("{ind}loop {{\n");
-                let _ = writeln!(
-                    output,
-                    "{}    if (!{}) {{ break; }}",
-                    ind,
-                    Self::expr_to_wgsl(cond)
-                );
-                if let Stmt::Block(stmts) = body.as_ref() {
-                    for s in stmts {
-                        output.push_str(&Self::stmt_to_wgsl(s, indent + 1));
-                    }
-                } else {
-                    output.push_str(&Self::stmt_to_wgsl(body, indent + 1));
-                }
-                let _ = writeln!(output, "{ind}}}");
-                output
-            }
-            Stmt::DoWhile { body, cond } => {
-                let mut output = format!("{ind}loop {{\n");
-                if let Stmt::Block(stmts) = body.as_ref() {
-                    for s in stmts {
-                        output.push_str(&Self::stmt_to_wgsl(s, indent + 1));
-                    }
-                } else {
-                    output.push_str(&Self::stmt_to_wgsl(body, indent + 1));
-                }
-                let _ = writeln!(
-                    output,
-                    "{}    if (!{}) {{ break; }}",
-                    ind,
-                    Self::expr_to_wgsl(cond)
-                );
-                let _ = writeln!(output, "{ind}}}");
-                output
-            }
-            Stmt::Return(expr) => expr.as_ref().map_or_else(
-                || format!("{ind}return;\n"),
-                |expr| format!("{}return {};\n", ind, Self::expr_to_wgsl(expr)),
-            ),
-            Stmt::Break => format!("{ind}break;\n"),
-            Stmt::Continue => format!("{ind}continue;\n"),
-            Stmt::Discard => format!("{ind}discard;\n"),
-        }
-    }
-
-    /// Emit an expression in statement position. WGSL has assignment,
-    /// compound-assignment and increment *statements* but no such
-    /// expressions, so these must not be wrapped in parentheses the way
-    /// [`Self::expr_to_wgsl`] wraps them for GLSL-style nesting.
-    fn expr_stmt_to_wgsl(expr: &Expr) -> String {
-        match expr {
-            Expr::Assign { target, value } => {
-                format!(
-                    "{} = {}",
-                    Self::expr_to_wgsl(target),
-                    Self::expr_to_wgsl(value)
-                )
-            }
-            Expr::CompoundAssign { target, op, value } => {
-                format!(
-                    "{} {}= {}",
-                    Self::expr_to_wgsl(target),
-                    op.glsl_str(),
-                    Self::expr_to_wgsl(value)
-                )
-            }
-            Expr::PostIncDec { expr, inc } | Expr::PreIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    Self::expr_to_wgsl(expr),
-                    if *inc { "++" } else { "--" }
-                )
-            }
-            other => Self::expr_to_wgsl(other),
-        }
-    }
-
-    fn expr_to_wgsl(expr: &Expr) -> String {
-        match expr {
-            Expr::IntLit(n) => format!("{n}i"),
-            Expr::FloatLit(n) => {
-                if n.fract() == 0.0 {
-                    format!("{n}.0")
-                } else {
-                    format!("{n}")
-                }
-            }
-            Expr::BoolLit(b) => b.to_string(),
-            Expr::Var(name) => name.clone(),
-            Expr::Binary { left, op, right } => {
-                format!(
-                    "({} {} {})",
-                    Self::expr_to_wgsl(left),
-                    op.glsl_str(),
-                    Self::expr_to_wgsl(right)
-                )
-            }
-            Expr::Unary { op, expr } => {
-                format!("({}{})", op.glsl_str(), Self::expr_to_wgsl(expr))
-            }
-            Expr::Call { name, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_wgsl).collect();
-                format!("{}({})", name, args_str.join(", "))
-            }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            } => {
-                // Child eval helper-call naming convention (see GLSL emitter).
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_wgsl).collect();
-                format!(
-                    "{}_{}({})",
-                    Self::expr_to_wgsl(receiver),
-                    method,
-                    args_str.join(", ")
-                )
-            }
-            Expr::Constructor { ty, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_wgsl).collect();
-                format!("{}({})", ty.wgsl_name(), args_str.join(", "))
-            }
-            Expr::Field { expr, field } => {
-                format!("{}.{}", Self::expr_to_wgsl(expr), field)
-            }
-            Expr::Index { expr, index } => {
-                format!(
-                    "{}[{}]",
-                    Self::expr_to_wgsl(expr),
-                    Self::expr_to_wgsl(index)
-                )
-            }
-            Expr::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                format!(
-                    "select({}, {}, {})",
-                    Self::expr_to_wgsl(else_expr),
-                    Self::expr_to_wgsl(then_expr),
-                    Self::expr_to_wgsl(cond)
-                )
-            }
-            Expr::Assign { target, value } => {
-                format!(
-                    "({} = {})",
-                    Self::expr_to_wgsl(target),
-                    Self::expr_to_wgsl(value)
-                )
-            }
-            Expr::CompoundAssign { target, op, value } => {
-                format!(
-                    "({} {}= {})",
-                    Self::expr_to_wgsl(target),
-                    op.glsl_str(),
-                    Self::expr_to_wgsl(value)
-                )
-            }
-            Expr::PostIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    Self::expr_to_wgsl(expr),
-                    if *inc { "++" } else { "--" }
-                )
-            }
-            Expr::PreIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    if *inc { "++" } else { "--" },
-                    Self::expr_to_wgsl(expr)
-                )
-            }
-        }
-    }
-
-    /// Convert to MSL.
-    fn to_msl(&self) -> String {
+    /// Convert to MSL: a `Uniforms` struct (when the effect has uniforms)
+    /// that every function takes as its first parameter, `uniforms`, and
+    /// reads as `uniforms.<name>`.
+    fn to_msl(&self) -> Result<String, RuntimeEffectError> {
+        let err = |message: String| Self::emit_error("MSL", &message);
+        let has_uniforms = !self.uniforms.is_empty();
+        let mut emitter = CLike::new(&self.program, Dialect::Msl, has_uniforms);
         let mut output = String::new();
 
         output.push_str("#include <metal_stdlib>\n");
         output.push_str("using namespace metal;\n\n");
+        output.push_str(crate::sksl_emit::MSL_HELPERS);
+        output.push('\n');
 
         // Uniforms as struct
-        if !self.uniforms.is_empty() {
+        if has_uniforms {
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
+                emitter.check_ident(&uniform.name).map_err(err)?;
                 let _ = writeln!(
                     output,
                     "    {} {}{};",
@@ -1346,12 +816,13 @@ impl RuntimeEffect {
 
         // Top-level constants (program scope: `constant` address space)
         for global in &self.program.globals {
+            emitter.check_ident(&global.name).map_err(err)?;
             let _ = writeln!(
                 output,
                 "constant {} {} = {};",
-                Self::sksl_type_to_msl(&global.ty),
+                emitter.type_name(&global.ty),
                 global.name,
-                Self::expr_to_msl(&global.init)
+                emitter.expr(&global.init).map_err(err)?
             );
         }
         if !self.program.globals.is_empty() {
@@ -1360,11 +831,11 @@ impl RuntimeEffect {
 
         // Functions
         for func in &self.program.functions {
-            output.push_str(&Self::function_to_msl(func));
+            output.push_str(&emitter.function(func).map_err(err)?);
             output.push('\n');
         }
 
-        output
+        Ok(output)
     }
 
     const fn type_to_msl(ty: UniformType) -> &'static str {
@@ -1380,231 +851,6 @@ impl RuntimeEffect {
             UniformType::Int2 => "int2",
             UniformType::Int3 => "int3",
             UniformType::Int4 => "int4",
-        }
-    }
-
-    fn function_to_msl(func: &FnDecl) -> String {
-        let mut output = String::new();
-
-        // Use Metal types
-        let ret_type = Self::sksl_type_to_msl(&func.return_type);
-
-        output.push_str(ret_type);
-        output.push(' ');
-        output.push_str(&func.name);
-        output.push('(');
-
-        for (i, param) in func.params.iter().enumerate() {
-            if i > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(Self::sksl_type_to_msl(&param.ty));
-            output.push(' ');
-            output.push_str(&param.name);
-        }
-
-        output.push_str(") ");
-        output.push_str(&Self::stmt_to_msl(&func.body, 0));
-
-        output
-    }
-
-    const fn sksl_type_to_msl(ty: &SkslType) -> &'static str {
-        match ty {
-            SkslType::Vec3 | SkslType::Half3 => "float3",
-            SkslType::Vec2 | SkslType::Half2 => "float2",
-            SkslType::Float | SkslType::Half => "float",
-            SkslType::Int => "int",
-            SkslType::Bool => "bool",
-            SkslType::Mat2 => "float2x2",
-            SkslType::Mat3 => "float3x3",
-            SkslType::Mat4 => "float4x4",
-            SkslType::Void => "void",
-            // Vec4/Half4 and any other/future type default to float4.
-            _ => "float4",
-        }
-    }
-
-    fn stmt_to_msl(stmt: &Stmt, indent: usize) -> String {
-        let ind = "    ".repeat(indent);
-        match stmt {
-            Stmt::Expr(expr) => format!("{}{};\n", ind, Self::expr_to_msl(expr)),
-            Stmt::VarDecl { ty, name, init } => init.as_ref().map_or_else(
-                || format!("{}{} {};\n", ind, Self::sksl_type_to_msl(ty), name),
-                |init| {
-                    format!(
-                        "{}{} {} = {};\n",
-                        ind,
-                        Self::sksl_type_to_msl(ty),
-                        name,
-                        Self::expr_to_msl(init)
-                    )
-                },
-            ),
-            Stmt::Decls(decls) => {
-                let (ty, declarators) =
-                    Self::declarators(decls, Self::sksl_type_to_msl, Self::expr_to_msl);
-                format!("{ind}{ty} {declarators};\n")
-            }
-            Stmt::Block(stmts) => {
-                let mut output = format!("{ind}{{\n");
-                for s in stmts {
-                    output.push_str(&Self::stmt_to_msl(s, indent + 1));
-                }
-                let _ = writeln!(output, "{ind}}}");
-                output
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let mut output = format!("{}if ({}) ", ind, Self::expr_to_msl(cond));
-                output.push_str(&Self::stmt_to_msl(then_branch, indent));
-                if let Some(else_b) = else_branch {
-                    let _ = write!(output, "{ind}else ");
-                    output.push_str(&Self::stmt_to_msl(else_b, indent));
-                }
-                output
-            }
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => {
-                let mut output = format!("{ind}for (");
-                if let Some(init) = init {
-                    let init_str = Self::stmt_to_msl(init, 0);
-                    output.push_str(init_str.trim());
-                } else {
-                    output.push(';');
-                }
-                output.push(' ');
-                if let Some(cond) = cond {
-                    output.push_str(&Self::expr_to_msl(cond));
-                }
-                output.push_str("; ");
-                if let Some(update) = update {
-                    output.push_str(&Self::expr_to_msl(update));
-                }
-                output.push_str(") ");
-                output.push_str(&Self::stmt_to_msl(body, indent));
-                output
-            }
-            Stmt::While { cond, body } => {
-                let mut output = format!("{}while ({}) ", ind, Self::expr_to_msl(cond));
-                output.push_str(&Self::stmt_to_msl(body, indent));
-                output
-            }
-            Stmt::DoWhile { body, cond } => {
-                let mut output = format!("{ind}do ");
-                output.push_str(&Self::stmt_to_msl(body, indent));
-                let _ = writeln!(output, " while ({});", Self::expr_to_msl(cond));
-                output
-            }
-            Stmt::Return(expr) => expr.as_ref().map_or_else(
-                || format!("{ind}return;\n"),
-                |expr| format!("{}return {};\n", ind, Self::expr_to_msl(expr)),
-            ),
-            Stmt::Break => format!("{ind}break;\n"),
-            Stmt::Continue => format!("{ind}continue;\n"),
-            Stmt::Discard => format!("{ind}discard_fragment();\n"),
-        }
-    }
-
-    fn expr_to_msl(expr: &Expr) -> String {
-        match expr {
-            Expr::IntLit(n) => n.to_string(),
-            Expr::FloatLit(n) => {
-                if n.fract() == 0.0 {
-                    format!("{n}.0")
-                } else {
-                    format!("{n}")
-                }
-            }
-            Expr::BoolLit(b) => b.to_string(),
-            Expr::Var(name) => name.clone(),
-            Expr::Binary { left, op, right } => {
-                format!(
-                    "({} {} {})",
-                    Self::expr_to_msl(left),
-                    op.glsl_str(),
-                    Self::expr_to_msl(right)
-                )
-            }
-            Expr::Unary { op, expr } => {
-                format!("({}{})", op.glsl_str(), Self::expr_to_msl(expr))
-            }
-            Expr::Call { name, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_msl).collect();
-                format!("{}({})", name, args_str.join(", "))
-            }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            } => {
-                // Child eval helper-call naming convention (see GLSL emitter).
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_msl).collect();
-                format!(
-                    "{}_{}({})",
-                    Self::expr_to_msl(receiver),
-                    method,
-                    args_str.join(", ")
-                )
-            }
-            Expr::Constructor { ty, args } => {
-                let args_str: Vec<String> = args.iter().map(Self::expr_to_msl).collect();
-                format!("{}({})", Self::sksl_type_to_msl(ty), args_str.join(", "))
-            }
-            Expr::Field { expr, field } => {
-                format!("{}.{}", Self::expr_to_msl(expr), field)
-            }
-            Expr::Index { expr, index } => {
-                format!("{}[{}]", Self::expr_to_msl(expr), Self::expr_to_msl(index))
-            }
-            Expr::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                format!(
-                    "({} ? {} : {})",
-                    Self::expr_to_msl(cond),
-                    Self::expr_to_msl(then_expr),
-                    Self::expr_to_msl(else_expr)
-                )
-            }
-            Expr::Assign { target, value } => {
-                format!(
-                    "({} = {})",
-                    Self::expr_to_msl(target),
-                    Self::expr_to_msl(value)
-                )
-            }
-            Expr::CompoundAssign { target, op, value } => {
-                format!(
-                    "({} {}= {})",
-                    Self::expr_to_msl(target),
-                    op.glsl_str(),
-                    Self::expr_to_msl(value)
-                )
-            }
-            Expr::PostIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    Self::expr_to_msl(expr),
-                    if *inc { "++" } else { "--" }
-                )
-            }
-            Expr::PreIncDec { expr, inc } => {
-                format!(
-                    "{}{}",
-                    if *inc { "++" } else { "--" },
-                    Self::expr_to_msl(expr)
-                )
-            }
         }
     }
 
@@ -1938,40 +1184,6 @@ enum EffectKind {
 }
 
 /// Validate the entry point for the given effect kind.
-/// Rewrite `f16` type tokens to `f32` in a WGSL source string.
-///
-/// The WGSL backend emits `f16` for `SkSL` `half` types (the WGSL
-/// extension name is `f16`). naga + SPIR-V targets that don't enable
-/// the `Float16` capability can't lower those, so for the SPIR-V path
-/// we downgrade the precision to f32. This is a lossy transform but
-/// avoids requiring an extension that Vulkan implementations may not
-/// expose. Matches whole-token `f16` occurrences only.
-fn rewrite_f16_to_f32(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"f16") {
-            // Check that this is a standalone token (not part of a
-            // longer identifier like `f16foo`).
-            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-            let next_ok = i + 3 >= bytes.len() || !is_ident_byte(bytes[i + 3]);
-            if prev_ok && next_ok {
-                out.push_str("f32");
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-const fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
 fn validate_entry_point(program: &SkslProgram, kind: EffectKind) -> Result<(), RuntimeEffectError> {
     let main = program
         .functions
@@ -2910,7 +2122,7 @@ mod tests {
             }
         ";
         let effect = RuntimeEffect::make_for_shader(src).unwrap();
-        let wgsl = effect.to_wgsl_for_naga();
+        let wgsl = effect.to_wgsl_for_naga().unwrap();
         let module = naga::front::wgsl::parse_str(&wgsl)
             .unwrap_or_else(|e| panic!("naga rejected WGSL: {}\n---\n{wgsl}", e.message()));
         naga::valid::Validator::new(
@@ -4184,7 +3396,7 @@ mod tests {
                 let height = crate::sksl_validate::program_height(&effect.program);
                 (
                     height,
-                    wgsl_to_spirv_inline(&effect.program, &effect.to_wgsl_for_naga()),
+                    wgsl_to_spirv_inline(&effect.program, &effect.to_wgsl_for_naga().unwrap()),
                 )
             })
         };

@@ -681,7 +681,7 @@ impl<'a> Interp<'a> {
                 }
                 ControlFlow::Normal
             }
-            Stmt::VarDecl { ty, name, init } => {
+            Stmt::VarDecl { ty, name, init, .. } => {
                 // No initializer: the variable holds a zero of its type.
                 let v = init
                     .as_ref()

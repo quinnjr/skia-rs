@@ -2889,52 +2889,25 @@ fn box_blur_line(scratch: &mut BlurScratch, left: usize, right: usize, tile: Til
     }
 }
 
-/// Box-blur every row (`horizontal`) or column of an interleaved
-/// `channels`-per-pixel buffer in place.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "plain buffer geometry plus the pass parameters; a struct would only be built to be destructured here"
-)]
-fn box_blur_axis(
-    buf: &mut [u8],
-    width: usize,
-    height: usize,
-    channels: usize,
-    horizontal: bool,
-    left: usize,
-    right: usize,
-    tile: TileMode,
-) {
-    let (lines, len) = if horizontal {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let index = |line: usize, k: usize| {
-        if horizontal {
-            line * width + k
-        } else {
-            k * width + line
-        }
-    };
-    let mut scratch = BlurScratch::default();
-    for line in 0..lines {
-        for c in 0..channels {
-            scratch.line.clear();
-            scratch
-                .line
-                .extend((0..len).map(|k| buf[index(line, k) * channels + c]));
-            box_blur_line(&mut scratch, left, right, tile);
-            for (k, &v) in scratch.out.iter().enumerate() {
-                buf[index(line, k) * channels + c] = v;
-            }
-        }
-    }
-}
+/// The most samples a line is extended by, per side, to carry the blur's
+/// intermediate results past its ends: the reach of the widest window the
+/// image filters use ([`MAX_BLUR_SIGMA`]). Only an (unclamped) mask blur
+/// sigma above that is affected, in its far tails.
+const MAX_BLUR_PAD: usize = 1024;
 
-/// Three-pass box approximation of a 1D Gaussian along one axis.
+/// Three-pass box approximation of a 1D Gaussian along every row
+/// (`horizontal`) or column of an interleaved `channels`-per-pixel buffer,
+/// in place.
 ///
 /// `window` comes from [`gaussian_box_window`]; windows of 0 or 1 are a no-op.
+///
+/// The three passes run on a line extended past both ends by the reach of
+/// the later passes (transparent for `Decal`, the edge sample for `Clamp`),
+/// and the result is cropped. Cropping after every pass instead would lose
+/// what an earlier pass spread past the end before a later pass brings part
+/// of it back, which darkens `Decal` edges and distorts `Clamp` ones.
+/// `Repeat` and `Mirror` lines stay periodic from pass to pass and need no
+/// extension.
 fn gaussian_blur_axis(
     buf: &mut [u8],
     width: usize,
@@ -2947,8 +2920,55 @@ fn gaussian_blur_axis(
     if window <= 1 {
         return;
     }
-    for (left, right) in box_passes(window) {
-        box_blur_axis(buf, width, height, channels, horizontal, left, right, tile);
+    let (lines, len) = if horizontal {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    if len == 0 {
+        return;
+    }
+    let passes = box_passes(window);
+    let (pad_left, pad_right) = if matches!(tile, TileMode::Clamp | TileMode::Decal) {
+        let reach = |extent: fn(&(usize, usize)) -> usize| {
+            passes[1..]
+                .iter()
+                .map(extent)
+                .fold(0usize, usize::saturating_add)
+                .min(MAX_BLUR_PAD)
+        };
+        (reach(|pass| pass.0), reach(|pass| pass.1))
+    } else {
+        (0, 0)
+    };
+    let index = |line: usize, k: usize| {
+        if horizontal {
+            line * width + k
+        } else {
+            k * width + line
+        }
+    };
+    let mut scratch = BlurScratch::default();
+    for line in 0..lines {
+        for c in 0..channels {
+            let sample = |k: usize| buf[index(line, k) * channels + c];
+            let (first, last) = if tile == TileMode::Clamp {
+                (sample(0), sample(len - 1))
+            } else {
+                (0, 0)
+            };
+            scratch.line.clear();
+            scratch.line.resize(pad_left, first);
+            scratch.line.extend((0..len).map(sample));
+            scratch.line.resize(pad_left + len + pad_right, last);
+            for (left, right) in passes {
+                box_blur_line(&mut scratch, left, right, tile);
+                std::mem::swap(&mut scratch.line, &mut scratch.out);
+            }
+            for (k, &v) in scratch.line[pad_left..pad_left + len].iter().enumerate() {
+                buf[index(line, k) * channels + c] = v;
+            }
+        }
     }
 }
 
@@ -4833,6 +4853,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_gaussian_blur_keeps_what_the_passes_spread_past_the_edges() {
+        // Reference: the same three boxes over the line extended far enough
+        // (by its tile mode) that no pass sees an end, in exact arithmetic.
+        fn reference(line: &[u8], window: usize, tile: TileMode) -> Vec<f64> {
+            let pad = 3 * window;
+            let n = line.len();
+            let mut wide: Vec<f64> = (0..n + 2 * pad)
+                .map(|k| match (k.checked_sub(pad), tile) {
+                    (Some(i), _) if i < n => f64::from(line[i]),
+                    (None, TileMode::Clamp) => f64::from(line[0]),
+                    (Some(_), TileMode::Clamp) => f64::from(line[n - 1]),
+                    _ => 0.0,
+                })
+                .collect();
+            for (left, right) in box_passes(window) {
+                let prev = wide.clone();
+                for (i, out) in wide.iter_mut().enumerate() {
+                    let lo = i.saturating_sub(left);
+                    let hi = (i + right).min(prev.len() - 1);
+                    let taps = f64::from(u32::try_from(left + right + 1).unwrap());
+                    *out = prev[lo..=hi].iter().sum::<f64>() / taps;
+                }
+            }
+            wide[pad..pad + n].to_vec()
+        }
+
+        let opaque = vec![255u8; 32];
+        let ramp: Vec<u8> = (0..32u8).map(|i| i * 8).collect();
+        for tile in [TileMode::Decal, TileMode::Clamp] {
+            for line in [&opaque, &ramp] {
+                for window in [2, 5, 15, 16, 40] {
+                    let mut buf = line.clone();
+                    gaussian_blur_axis(&mut buf, line.len(), 1, 1, true, window, tile);
+                    let want = reference(line, window, tile);
+                    for (i, (&got, want)) in buf.iter().zip(&want).enumerate() {
+                        // Each pass rounds to 8 bits.
+                        assert!(
+                            (f64::from(got) - want).abs() <= 2.0,
+                            "{tile:?} window {window} at {i}: {got} vs {want}"
+                        );
+                    }
+                    // Columns go through the same code.
+                    let mut column = line.clone();
+                    gaussian_blur_axis(&mut column, 1, line.len(), 1, false, window, tile);
+                    assert_eq!(column, buf);
+                }
+            }
+        }
+        // An opaque image blurred with clamped edges stays opaque, and with
+        // decal edges its corner pixel keeps about a quarter of the coverage
+        // (the old per-pass cropping left 44).
+        let mut pixels = vec![255u8; 32 * 32 * 4];
+        BlurImageFilter::new(8.0, 8.0, TileMode::Clamp).apply(&mut pixels, 32, 32);
+        assert!(pixels.iter().all(|&v| v == 255));
+        BlurImageFilter::new(8.0, 8.0, TileMode::Decal).apply(&mut pixels, 32, 32);
+        assert!((60..=76).contains(&pixels[3]), "corner alpha {}", pixels[3]);
+        // A window wider than the padding bound still runs in bounded space.
+        let mut mask = vec![255u8; 8];
+        gaussian_blur_axis(&mut mask, 8, 1, 1, true, usize::MAX / 4, TileMode::Decal);
+        assert!(mask.iter().all(|&v| v == 0));
     }
 
     #[test]

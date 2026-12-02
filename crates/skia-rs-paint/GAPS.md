@@ -268,4 +268,26 @@ Every built-in shader samples (solid color, the four gradients, image, Perlin no
 ### SkSL pipeline
 Source goes through a comment-aware preprocessor (object-like `#define` with rescanning, `#ifdef` / `#ifndef` / `#else` / `#endif`), the parser, and a validator that also makes SkSL's integer-literal coercions explicit. The software interpreter evaluates everything the validator accepts, within a step budget and a depth limit per sample. Not supported, and rejected with an error: structs, function overloads, non-constant globals, function-like macros, `#if` / `#elif` expressions, the comma operator, `colorFilter` / `blender` children, and built-ins the interpreter does not implement.
 
-GLSL, WGSL and MSL emitters cover every statement and expression kind. SPIR-V is produced by lowering the WGSL through `naga`, which does not accept everything the emitter writes: `void` helper functions, `mod`, child sampling and a few GLSL-only overloads (for example `clamp` of a vector with scalar bounds) make `compile_to_spirv` return an error.
+One rule holds across the validator, the interpreter and the code generators: a program is either rejected with an error that names the construct, or it means the same thing on every target. Where the targets disagree, the validator is the strict one:
+
+- `%` is the integer remainder only; use `mod` for floats.
+- `int` values do not convert to `float` implicitly: `int < float`, `int * vec2` and the like need a `float(...)`. Integer *literals* do coerce, also through `?:` (`c.x > 1 ? 1 : 0`) and in built-in arguments (`max(0.5, 1)`); the result of an integer built-in (`clamp(5, 0, 1)`) is an `int` like any other.
+- A name cannot be declared twice in one scope. Parameters share the scope of the function body and a `for` variable that of the loop body; shadowing in a nested block (including shadowing a uniform) is fine.
+- `const` locals need an initializer and cannot be assigned, incremented or passed as `out`.
+- A float literal that overflows (`1e999`) is a parse error.
+- The order in which the operands of one operator are evaluated is unspecified when they have side effects on each other (`i++ + i`, `f(x) + (x = 1)`), as in GLSL. `&&`, `||` and `?:` do evaluate only what they must on every target.
+
+Code generation (`compile_to`, `compile_to_spirv`) covers every statement and expression kind the validator accepts, and returns `CompileError` for what a target cannot express:
+
+- Identifiers the target reserves. Locals and parameters are renamed in WGSL (`mod`, `filter`, `target`, ...); functions, constants and uniforms keep their names on every target and are refused if reserved there (WGSL keywords and the names the generated code uses, `_sk*`; GLSL keywords and `gl_*`; C++/Metal keywords and `sk_*`). GLSL and MSL also refuse a user function named like a built-in.
+- A constant whose value is not finite (WGSL only; it has no literal).
+- WGSL: uniform arrays of `float`, `float2` or `int` (a uniform buffer needs a 16-byte element stride), `reflect` / `refract` of scalars, `++` / `--` on a matrix, assignment through a computed index of a swizzle. MSL: `reflect` / `refract` of scalars.
+- SPIR-V: effects with child shaders (no texture or sampler bindings are generated). The other targets emit `child.eval(p)` as a call of `<child>_eval(p)` for the host to supply.
+
+Conventions of the generated code: WGSL reads uniforms as `uniforms.<name>` from `var<uniform> uniforms: Uniforms` at group 0, binding 0, maps `half` types to `f32` (no `f16` extension needed), passes `out` / `inout` parameters as pointers with copy-in/copy-out at the call, and turns side effects inside expressions into statements. MSL passes `const Uniforms& uniforms` as the first parameter of every function when the effect has uniforms, and declares small `sk_mod` / `sk_radians` / `sk_degrees` helpers. WGSL output is checked with `naga` in the tests; GLSL and MSL output is not compiled by any test (there is no GLSL ES or Metal compiler in the build), so those two are checked by inspection of the text only.
+
+### Blur and gradients
+- The Gaussian blur is three box passes per axis (SVG's `feGaussianBlur` construction), run on lines extended past their ends so that `Decal` and `Clamp` edges come out as a blur of the infinitely extended image would; values are rounded to 8 bits after each pass. Image-filter sigmas are clamped to 532 like Skia's. `BlurMaskFilter` does not clamp its sigma; above about 532 the extension is capped (1024 samples per side) and the far tails are approximate.
+- A radial gradient whose radius is not above 1/32768 (zero, negative, NaN) is degenerate, as in `SkGradientShader::MakeRadial`: `Clamp` shows the last color everywhere, `Repeat` and `Mirror` the average color of the gradient (stops weighted by position), `Decal` nothing. Skia makes no shader for a negative radius; here it is degenerate too.
+- The two-point conical gradient treats `|d.d - dr^2| <= 1e-5 * max(d.d, dr^2)` as the focal-on-edge (linear) case; the GPU backend uses the same test.
+- `is_opaque` of wrapper chains is iterative, and sampling stops at 192 nested levels (transparent). Dropping a host-built chain of hundreds of thousands of `Arc`-nested shaders still recurses once per link.

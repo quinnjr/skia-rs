@@ -65,7 +65,7 @@ use crate::sksl::{
 };
 use crate::sksl_interp::{MAX_CALL_DEPTH, MAX_EVAL_DEPTH};
 use skia_rs_core::cast::scalar_from_i32;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A semantic error discovered while validating an `SkSL` program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +246,12 @@ pub fn elaborate_program(program: &mut SkslProgram) -> Result<(), ValidationErro
         }
     }
     program.functions = functions;
-    checked
+    checked?;
+    // Making a coercion explicit can add a level (`float(...)` around an
+    // integer expression): the bounds everything downstream relies on must
+    // hold for the program as rewritten.
+    check_tree_heights(program)?;
+    v.check_call_graph(program)
 }
 
 /// Statement return "signal": when a statement definitely returns a
@@ -265,6 +270,8 @@ struct Validator {
     /// Stack of lexical scopes. The outermost element is the function's
     /// parameter scope; pushes happen on `{}` blocks, `if`, `for`, etc.
     scopes: Vec<HashMap<String, SkslType>>,
+    /// Names declared `const` in each scope of `scopes` (same length).
+    const_locals: Vec<HashSet<String>>,
     /// Signatures of the top-level user functions, by name.
     functions: HashMap<String, FnSig>,
     /// Uniforms (including child shader slots) indexed by name. These are
@@ -333,14 +340,75 @@ fn fold_int_literal(expr: &Expr) -> Option<i32> {
 /// Only literals coerce. An `int` variable or call result never does;
 /// that needs an explicit `float(i)`.
 fn coerce_literal(wanted: &SkslType, actual: SkslType, expr: &mut Expr) -> SkslType {
-    if is_float_scalar(wanted)
-        && is_integer(&actual)
-        && let Some(value) = fold_int_literal(expr)
-    {
-        *expr = Expr::FloatLit(scalar_from_i32(value));
+    if is_float_scalar(wanted) && is_integer(&actual) && push_float(expr) {
         return SkslType::Float;
     }
     actual
+}
+
+/// Whether `expr` (already typed `int`) is what `SkSL` calls an integer
+/// literal expression: built only from integer literals, integer
+/// operators and `?:` between such expressions. A call is never one, not
+/// even `abs(-1)`: its result is an `int` like any other.
+fn is_int_literal_typed(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(_) => true,
+        Expr::Unary { op, expr } => {
+            matches!(op, UnaryOp::Neg | UnaryOp::BitNot) && is_int_literal_typed(expr)
+        }
+        Expr::Binary { left, op, right } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+            ) && is_int_literal_typed(left)
+                && is_int_literal_typed(right)
+        }
+        Expr::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_int_literal_typed(then_expr) && is_int_literal_typed(else_expr),
+        _ => false,
+    }
+}
+
+/// Turn the integer literal expression `expr` into the `float` of the same
+/// value. Returns `false` (leaving `expr` alone) if it is not one.
+///
+/// A constant folds to a `float` literal; `c ? 1 : 0` becomes
+/// `c ? 1.0 : 0.0`; anything else (integer arithmetic around a `?:`) is
+/// evaluated as an integer and converted, `float(...)`.
+fn push_float(expr: &mut Expr) -> bool {
+    if let Some(value) = fold_int_literal(expr) {
+        *expr = Expr::FloatLit(scalar_from_i32(value));
+        return true;
+    }
+    if !is_int_literal_typed(expr) {
+        return false;
+    }
+    if let Expr::Ternary {
+        then_expr,
+        else_expr,
+        ..
+    } = expr
+    {
+        return push_float(then_expr) && push_float(else_expr);
+    }
+    let inner = std::mem::replace(expr, Expr::IntLit(0));
+    *expr = Expr::Constructor {
+        ty: SkslType::Float,
+        args: vec![inner],
+    };
+    true
 }
 
 /// `float`/`half`, a vector or a matrix: the types an integer literal next
@@ -380,6 +448,7 @@ impl Validator {
         }
         Ok(Self {
             scopes: Vec::new(),
+            const_locals: Vec::new(),
             functions,
             uniforms,
             globals: HashMap::new(),
@@ -404,7 +473,7 @@ impl Validator {
                     global.name
                 )));
             }
-            self.scopes.clear();
+            self.clear_scopes();
             self.in_global_init = true;
             let checked = self.validate_expr(&mut global.init);
             self.in_global_init = false;
@@ -503,7 +572,7 @@ impl Validator {
         }
         self.current_fn = Some(f.name.clone());
         self.current_ret = f.return_type.clone();
-        self.scopes.clear();
+        self.clear_scopes();
         self.push_scope();
         for p in &f.params {
             if !is_value_type(&p.ty) {
@@ -512,10 +581,15 @@ impl Validator {
                     p.name, f.name, p.ty
                 )));
             }
-            self.declare(&p.name, p.ty.clone());
+            self.declare(&p.name, p.ty.clone(), false)?;
         }
 
-        let returned = self.validate_stmt(&mut f.body)?;
+        // The body's outermost block shares the parameters' scope (as in
+        // GLSL): a local there cannot redeclare a parameter.
+        let returned = match &mut f.body {
+            Stmt::Block(stmts) => self.validate_stmts(stmts)?,
+            other => self.validate_stmt(other)?,
+        };
         self.pop_scope();
         self.current_fn = None;
 
@@ -544,10 +618,20 @@ impl Validator {
                 self.validate_expr(e)?;
                 Ok(None)
             }
-            Stmt::VarDecl { ty, name, init } => {
+            Stmt::VarDecl {
+                ty,
+                name,
+                init,
+                is_const,
+            } => {
                 if !is_value_type(ty) {
                     return Err(ValidationError::Unsupported(format!(
                         "variable '{name}' has unsupported type {ty}"
+                    )));
+                }
+                if *is_const && init.is_none() {
+                    return Err(ValidationError::Unsupported(format!(
+                        "const variable '{name}' needs an initializer"
                     )));
                 }
                 if let Some(init_expr) = init {
@@ -561,7 +645,7 @@ impl Validator {
                         });
                     }
                 }
-                self.declare(name, ty.clone());
+                self.declare(name, ty.clone(), *is_const)?;
                 Ok(None)
             }
             Stmt::Decls(decls) => {
@@ -680,11 +764,19 @@ impl Validator {
             self.validate_expr(u)?;
         }
         // Loop body may or may not execute — never treat as
-        // definitely-returning. Like the other loop and branch bodies it
-        // gets a scope of its own (the interpreter does the same).
-        self.push_scope();
-        let _ = self.validate_stmt(body)?;
-        self.pop_scope();
+        // definitely-returning. A braced body shares the scope of the
+        // loop header (as in GLSL, where it cannot redeclare the loop
+        // variable); a bare statement gets a scope of its own.
+        match body {
+            Stmt::Block(stmts) => {
+                let _ = self.validate_stmts(stmts)?;
+            }
+            other => {
+                self.push_scope();
+                let _ = self.validate_stmt(other)?;
+                self.pop_scope();
+            }
+        }
         self.pop_scope();
         Ok(None)
     }
@@ -1010,10 +1102,10 @@ impl Validator {
         let mut tt = self.validate_expr(then_expr)?;
         let mut et = self.validate_expr(else_expr)?;
         // `c ? 1 : x` with a float `x`: the literal arm is a float.
-        if is_float_scalar(&tt) {
-            et = coerce_literal(&tt, et, else_expr);
-        } else if is_float_scalar(&et) {
-            tt = coerce_literal(&et, tt, then_expr);
+        if is_float_valued(&tt) {
+            et = coerce_literal(&SkslType::Float, et, else_expr);
+        } else if is_float_valued(&et) {
+            tt = coerce_literal(&SkslType::Float, tt, then_expr);
         }
         if types_compatible(&tt, &et) {
             Ok(tt)
@@ -1080,7 +1172,17 @@ impl Validator {
     fn check_lvalue(&self, expr: &Expr) -> Result<(), ValidationError> {
         match expr {
             Expr::Var(name) => {
-                if self.scopes.iter().any(|s| s.contains_key(name)) {
+                let local = self.scopes.iter().rposition(|s| s.contains_key(name));
+                let is_const = |level: usize| {
+                    self.const_locals
+                        .get(level)
+                        .is_some_and(|c| c.contains(name))
+                };
+                if local.is_some_and(is_const) {
+                    Err(ValidationError::NotAssignable(format!(
+                        "const variable '{name}' is read-only"
+                    )))
+                } else if local.is_some() {
                     Ok(())
                 } else if self.uniforms.contains_key(name) {
                     Err(ValidationError::NotAssignable(format!(
@@ -1196,16 +1298,35 @@ impl Validator {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.const_locals.push(HashSet::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.const_locals.pop();
     }
 
-    fn declare(&mut self, name: &str, ty: SkslType) {
+    /// Drop every scope (between functions and constants).
+    fn clear_scopes(&mut self) {
+        self.scopes.clear();
+        self.const_locals.clear();
+    }
+
+    /// Declare `name` in the innermost scope. A second declaration of a
+    /// name in one scope is an error (as in GLSL, WGSL and MSL, none of
+    /// which could express it); an inner scope may shadow an outer one.
+    fn declare(&mut self, name: &str, ty: SkslType, is_const: bool) -> Result<(), ValidationError> {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), ty);
+            if scope.insert(name.to_string(), ty).is_some() {
+                return Err(ValidationError::Unsupported(format!(
+                    "redeclaration of '{name}' in the same scope"
+                )));
+            }
+            if is_const && let Some(consts) = self.const_locals.last_mut() {
+                consts.insert(name.to_string());
+            }
         }
+        Ok(())
     }
 
     /// Type of a name: innermost local first, then uniforms, then
@@ -1593,7 +1714,7 @@ const fn is_float_shape(ty: &SkslType) -> bool {
 }
 
 /// Number of scalar components in a value type.
-const fn component_count(ty: &SkslType) -> Option<usize> {
+pub(crate) const fn component_count(ty: &SkslType) -> Option<usize> {
     match ty {
         SkslType::Bool | SkslType::Int | SkslType::Float | SkslType::Half => Some(1),
         SkslType::Vec2 | SkslType::Half2 => Some(2),
@@ -1606,7 +1727,7 @@ const fn component_count(ty: &SkslType) -> Option<usize> {
 }
 
 /// Dimension of a square matrix type.
-const fn matrix_dim(ty: &SkslType) -> Option<usize> {
+pub(crate) const fn matrix_dim(ty: &SkslType) -> Option<usize> {
     match ty {
         SkslType::Mat2 => Some(2),
         SkslType::Mat3 => Some(3),
@@ -1618,7 +1739,11 @@ const fn matrix_dim(ty: &SkslType) -> Option<usize> {
 /// Binary op result typing. Returns None when the operator/types pair
 /// is invalid (e.g. `bool + bool`) or is one the interpreter cannot
 /// evaluate (e.g. `vec2 + vec3`).
-fn result_type_for_binop(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Option<SkslType> {
+pub(crate) fn result_type_for_binop(
+    op: BinaryOp,
+    lhs: &SkslType,
+    rhs: &SkslType,
+) -> Option<SkslType> {
     use BinaryOp::{
         Add, And, BitAnd, BitOr, BitXor, Div, Eq, Gt, GtEq, Lt, LtEq, Mod, Mul, NotEq, Or, Shl,
         Shr, Sub,
@@ -1635,7 +1760,9 @@ fn result_type_for_binop(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Option
         Lt | LtEq | Gt | GtEq => {
             // Relational operators are scalar-only; vectors need the
             // (unsupported) `lessThan` family.
-            if is_scalar_numeric(lhs) && is_scalar_numeric(rhs) {
+            // Both sides must be of one kind (`int` or `float`/`half`): no
+            // target compares an `int` with a `float` implicitly.
+            if is_scalar_numeric(lhs) && is_scalar_numeric(rhs) && types_compatible(lhs, rhs) {
                 Some(SkslType::Bool)
             } else {
                 None
@@ -1663,10 +1790,10 @@ fn arithmetic_result_type(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Optio
     if !is_numeric(lhs) || !is_numeric(rhs) {
         return None;
     }
-    let (lm, rm) = (lhs.is_matrix(), rhs.is_matrix());
-    // `%` has no matrix form.
-    if matches!(op, BinaryOp::Mod) && (lm || rm) {
-        return None;
+    // `%` is an integer operator, as in SkSL (the targets disagree on, or
+    // lack, a float `%`; use `mod`).
+    if matches!(op, BinaryOp::Mod) {
+        return (is_integer(lhs) && is_integer(rhs)).then_some(SkslType::Int);
     }
     // Same shape: scalar∘scalar, vecN∘vecN (component-wise), matN∘matN
     // (linear-algebra `*`, component-wise otherwise). `float` and `half`
@@ -1675,10 +1802,12 @@ fn arithmetic_result_type(op: BinaryOp, lhs: &SkslType, rhs: &SkslType) -> Optio
         return Some(lhs.clone());
     }
     // Scalar broadcast over a vector or matrix.
-    if is_scalar_numeric(lhs) && is_vector_or_matrix(rhs) {
+    // The scalar must be a float: vectors and matrices are, and no target
+    // multiplies an `int` into them implicitly.
+    if is_float_scalar(lhs) && is_vector_or_matrix(rhs) {
         return Some(rhs.clone());
     }
-    if is_scalar_numeric(rhs) && is_vector_or_matrix(lhs) {
+    if is_float_scalar(rhs) && is_vector_or_matrix(lhs) {
         return Some(lhs.clone());
     }
     // Linear algebra: matN * vecN and vecN * matN both yield vecN.
@@ -1733,7 +1862,7 @@ const fn is_vector_or_matrix(ty: &SkslType) -> bool {
 
 /// Accepted argument-count range `(min, max)` of a built-in, or `None` if
 /// `name` is not a built-in the interpreter implements.
-fn builtin_arity(name: &str) -> Option<(usize, usize)> {
+pub(crate) fn builtin_arity(name: &str) -> Option<(usize, usize)> {
     Some(match name {
         "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "tan" | "asin" | "acos"
         | "exp" | "exp2" | "log" | "log2" | "sqrt" | "inversesqrt" | "radians" | "degrees"
@@ -1750,7 +1879,7 @@ fn builtin_arity(name: &str) -> Option<(usize, usize)> {
 /// not a shape the interpreter evaluates correctly.
 ///
 /// In the comments, `genType` is `float`/`half` or a vector of them.
-fn builtin_result_type(name: &str, args: &[SkslType]) -> Option<SkslType> {
+pub(crate) fn builtin_result_type(name: &str, args: &[SkslType]) -> Option<SkslType> {
     let same = types_compatible;
     match (name, args) {
         // Integer overloads.
@@ -1812,7 +1941,7 @@ fn builtin_result_type(name: &str, args: &[SkslType]) -> Option<SkslType> {
 }
 
 /// Index of a swizzle component character.
-const fn swizzle_component(c: char) -> Option<usize> {
+pub(crate) const fn swizzle_component(c: char) -> Option<usize> {
     match c {
         'x' | 'r' | 's' => Some(0),
         'y' | 'g' | 't' => Some(1),
@@ -1823,7 +1952,7 @@ const fn swizzle_component(c: char) -> Option<usize> {
 }
 
 /// Swizzle result type: e.g. `vec3.xy -> vec2`, `vec4.r -> float`.
-fn swizzle_result_type(base: &SkslType, field: &str) -> Option<SkslType> {
+pub(crate) fn swizzle_result_type(base: &SkslType, field: &str) -> Option<SkslType> {
     let (components, is_half) = match base {
         SkslType::Vec2 => (2, false),
         SkslType::Vec3 => (3, false),
@@ -1856,7 +1985,7 @@ fn swizzle_result_type(base: &SkslType, field: &str) -> Option<SkslType> {
 
 /// Result type of indexing into a vector, matrix or array, or `None` if
 /// the base type is not indexable.
-fn index_result_type(base: &SkslType) -> Option<SkslType> {
+pub(crate) fn index_result_type(base: &SkslType) -> Option<SkslType> {
     Some(match base {
         SkslType::Vec2 | SkslType::Vec3 | SkslType::Vec4 => SkslType::Float,
         SkslType::Half2 | SkslType::Half3 | SkslType::Half4 => SkslType::Half,

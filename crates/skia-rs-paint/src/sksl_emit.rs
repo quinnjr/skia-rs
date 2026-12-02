@@ -1,0 +1,2382 @@
+//! Code generation from an elaborated `SkSL` program to GLSL, MSL and WGSL.
+//!
+//! The generators work on a program that [`crate::sksl_validate`] accepted
+//! and made explicit, and they follow one rule: a construct either means on
+//! the target what it means to the interpreter, or the generator returns an
+//! error naming it. Nothing is emitted that silently means something else.
+//!
+//! GLSL and MSL are close to `SkSL`, so their generator ([`CLike`]) prints
+//! the tree, fixing up what differs (parameter qualifiers, uniform access,
+//! built-in names, vector comparison). WGSL has no assignment or increment
+//! expressions, no `?:`, no implicit conversions and no `out` parameters,
+//! so its generator ([`Wgsl`]) lowers: side effects inside an expression
+//! become statements emitted before the statement that contains it.
+//!
+//! Evaluation order: the operands of one operator are lowered left to
+//! right, but a hoisted side effect (an assignment used as a value, `i++`
+//! inside a larger expression, an `out` argument) runs before the pure
+//! parts of the expression that contains it. `SkSL`, like GLSL, leaves that
+//! order unspecified.
+
+use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp};
+use crate::sksl_interp::Value;
+use crate::sksl_validate::{
+    builtin_arity, builtin_result_type, component_count, index_result_type, matrix_dim,
+    result_type_for_binop, swizzle_component, swizzle_result_type,
+};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// Result of a generator: the text, or what could not be expressed.
+pub type EmitResult<T> = Result<T, String>;
+
+/// The C-like targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// GLSL (ES 3.00 and 4.50 share everything emitted here).
+    Glsl,
+    /// Metal Shading Language.
+    Msl,
+}
+
+/// How a name resolves where it is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    /// A local variable or by-value parameter.
+    Local,
+    /// An `out`/`inout` parameter (a pointer in WGSL).
+    Pointer,
+    /// A uniform.
+    Uniform,
+    /// A top-level constant.
+    Global,
+}
+
+/// Names and types visible while one function is generated.
+struct Env<'a> {
+    functions: HashMap<&'a str, &'a FnDecl>,
+    uniforms: HashMap<&'a str, SkslType>,
+    globals: HashMap<&'a str, SkslType>,
+    scopes: Vec<HashMap<String, (SkslType, Binding)>>,
+}
+
+impl<'a> Env<'a> {
+    fn new(program: &'a SkslProgram) -> Self {
+        Self {
+            functions: program
+                .functions
+                .iter()
+                .map(|f| (f.name.as_str(), f))
+                .collect(),
+            uniforms: program
+                .uniforms
+                .iter()
+                .map(|u| {
+                    let ty = u.array_size.map_or_else(
+                        || u.ty.clone(),
+                        |n| SkslType::Array(Box::new(u.ty.clone()), n),
+                    );
+                    (u.name.as_str(), ty)
+                })
+                .collect(),
+            globals: program
+                .globals
+                .iter()
+                .map(|g| (g.name.as_str(), g.ty.clone()))
+                .collect(),
+            scopes: Vec::new(),
+        }
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare(&mut self, name: &str, ty: SkslType, binding: Binding) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), (ty, binding));
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<(SkslType, Binding)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(found) = scope.get(name) {
+                return Some(found.clone());
+            }
+        }
+        if let Some(ty) = self.uniforms.get(name) {
+            return Some((ty.clone(), Binding::Uniform));
+        }
+        self.globals
+            .get(name)
+            .map(|ty| (ty.clone(), Binding::Global))
+    }
+
+    /// Whether `name` called here is a user function (they shadow built-ins).
+    fn is_user_fn(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+    }
+
+    /// Type of an expression of a validated program.
+    fn type_of(&self, expr: &Expr) -> SkslType {
+        match expr {
+            Expr::IntLit(_) => SkslType::Int,
+            Expr::FloatLit(_) => SkslType::Float,
+            Expr::BoolLit(_) => SkslType::Bool,
+            Expr::Var(name) => self.lookup(name).map_or(SkslType::Float, |(ty, _)| ty),
+            Expr::Binary { left, op, right } => {
+                let lt = self.type_of(left);
+                let rt = self.type_of(right);
+                result_type_for_binop(*op, &lt, &rt).unwrap_or(lt)
+            }
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Not => SkslType::Bool,
+                UnaryOp::Neg | UnaryOp::BitNot => self.type_of(expr),
+            },
+            Expr::Call { name, args } => {
+                if let Some(f) = self.functions.get(name.as_str()) {
+                    return f.return_type.clone();
+                }
+                let types: Vec<SkslType> = args.iter().map(|a| self.type_of(a)).collect();
+                builtin_result_type(name, &types).unwrap_or(SkslType::Float)
+            }
+            Expr::MethodCall { .. } => SkslType::Half4,
+            Expr::Constructor { ty, .. } => ty.clone(),
+            Expr::Field { expr, field } => {
+                swizzle_result_type(&self.type_of(expr), field).unwrap_or(SkslType::Float)
+            }
+            Expr::Index { expr, .. } => {
+                index_result_type(&self.type_of(expr)).unwrap_or(SkslType::Float)
+            }
+            Expr::Ternary { then_expr, .. } => self.type_of(then_expr),
+            Expr::Assign { target, .. } | Expr::CompoundAssign { target, .. } => {
+                self.type_of(target)
+            }
+            Expr::PostIncDec { expr, .. } | Expr::PreIncDec { expr, .. } => self.type_of(expr),
+        }
+    }
+}
+
+/// A finite `float` literal, parenthesised when negative so that it can
+/// follow a unary minus.
+fn float_literal(value: f32) -> EmitResult<String> {
+    if !value.is_finite() {
+        return Err(format!(
+            "the non-finite constant {value} has no literal form"
+        ));
+    }
+    let mut text = format!("{value}");
+    if value.fract() == 0.0 && !text.contains(['e', 'E']) {
+        text.push_str(".0");
+    }
+    Ok(if value.is_sign_negative() {
+        format!("({text})")
+    } else {
+        text
+    })
+}
+
+/// An `int` literal: parenthesised when negative (`-(-1)` must not read as
+/// `--1`), and spelled without the unrepresentable `2147483648` for
+/// `i32::MIN`.
+fn int_literal(value: i32, suffix: &str) -> String {
+    if value == i32::MIN {
+        format!("(-2147483647{suffix} - 1{suffix})")
+    } else if value < 0 {
+        format!("({value}{suffix})")
+    } else {
+        format!("{value}{suffix}")
+    }
+}
+
+/// `xyzw` spelling of a swizzle (targets other than GLSL lack `stpq`, and
+/// WGSL and MSL do not mix sets).
+fn xyzw(field: &str) -> String {
+    field
+        .chars()
+        .map(|c| match swizzle_component(c) {
+            Some(0) => 'x',
+            Some(1) => 'y',
+            Some(2) => 'z',
+            _ => 'w',
+        })
+        .collect()
+}
+
+const COMPONENTS: [&str; 4] = ["x", "y", "z", "w"];
+
+/// Whether a statement writes to the variable `name` (assignment,
+/// increment or use as an `out` argument). Conservative: shadowing is
+/// ignored.
+fn stmt_writes(stmt: &Stmt, name: &str, functions: &HashMap<&str, &FnDecl>) -> bool {
+    let e = |expr: &Expr| expr_writes(expr, name, functions);
+    match stmt {
+        Stmt::Expr(expr) => e(expr),
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(e),
+        Stmt::Decls(stmts) | Stmt::Block(stmts) => {
+            stmts.iter().any(|s| stmt_writes(s, name, functions))
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            e(cond)
+                || stmt_writes(then_branch, name, functions)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|s| stmt_writes(s, name, functions))
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            init.as_ref()
+                .is_some_and(|s| stmt_writes(s, name, functions))
+                || cond.as_ref().is_some_and(e)
+                || update.as_ref().is_some_and(e)
+                || stmt_writes(body, name, functions)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            e(cond) || stmt_writes(body, name, functions)
+        }
+        Stmt::Return(expr) => expr.as_ref().is_some_and(e),
+        Stmt::Break | Stmt::Continue | Stmt::Discard => false,
+    }
+}
+
+/// The variable an lvalue expression is rooted at.
+fn root_var(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Var(name) => Some(name),
+        Expr::Field { expr, .. } | Expr::Index { expr, .. } => root_var(expr),
+        _ => None,
+    }
+}
+
+fn expr_writes(expr: &Expr, name: &str, functions: &HashMap<&str, &FnDecl>) -> bool {
+    let e = |expr: &Expr| expr_writes(expr, name, functions);
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => false,
+        Expr::Binary { left, right, .. } => e(left) || e(right),
+        Expr::Unary { expr, .. } | Expr::Field { expr, .. } => e(expr),
+        Expr::Call { name: callee, args } => {
+            let out_arg = functions.get(callee.as_str()).is_some_and(|f| {
+                f.params.iter().zip(args).any(|(p, a)| {
+                    matches!(p.qualifier, ParamQualifier::Out | ParamQualifier::InOut)
+                        && root_var(a) == Some(name)
+                })
+            });
+            out_arg || args.iter().any(e)
+        }
+        Expr::MethodCall { receiver, args, .. } => e(receiver) || args.iter().any(e),
+        Expr::Constructor { args, .. } => args.iter().any(e),
+        Expr::Index { expr, index } => e(expr) || e(index),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => e(cond) || e(then_expr) || e(else_expr),
+        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+            root_var(target) == Some(name) || e(target) || e(value)
+        }
+        Expr::PostIncDec { expr, .. } | Expr::PreIncDec { expr, .. } => {
+            root_var(expr) == Some(name) || e(expr)
+        }
+    }
+}
+
+/// Whether evaluating `expr` calls a user function (which may `discard`,
+/// so it must not be evaluated where the source would not evaluate it).
+fn calls_user_fn(expr: &Expr, functions: &HashMap<&str, &FnDecl>) -> bool {
+    let e = |expr: &Expr| calls_user_fn(expr, functions);
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => false,
+        Expr::Binary { left, right, .. } => e(left) || e(right),
+        Expr::Unary { expr, .. }
+        | Expr::Field { expr, .. }
+        | Expr::PostIncDec { expr, .. }
+        | Expr::PreIncDec { expr, .. } => e(expr),
+        Expr::Call { name, args } => functions.contains_key(name.as_str()) || args.iter().any(e),
+        Expr::MethodCall { receiver, args, .. } => e(receiver) || args.iter().any(e),
+        Expr::Constructor { args, .. } => args.iter().any(e),
+        Expr::Index { expr, index } => e(expr) || e(index),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => e(cond) || e(then_expr) || e(else_expr),
+        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+            e(target) || e(value)
+        }
+    }
+}
+
+// =============================================================================
+// GLSL and MSL
+// =============================================================================
+
+/// Words a GLSL identifier may not be (the ones an `SkSL` identifier could
+/// be: the lexer already keeps the shared keywords out).
+const GLSL_RESERVED: &[&str] = &[
+    "attribute",
+    "varying",
+    "input",
+    "output",
+    "precision",
+    "highp",
+    "mediump",
+    "lowp",
+    "flat",
+    "smooth",
+    "centroid",
+    "switch",
+    "case",
+    "default",
+    "sampler2D",
+    "texture",
+    "ivec2",
+    "ivec3",
+    "ivec4",
+    "bvec2",
+    "bvec3",
+    "bvec4",
+    "uint",
+    "double",
+    "long",
+    "short",
+    "goto",
+    "typedef",
+    "template",
+    "this",
+    "namespace",
+    "using",
+    "union",
+    "enum",
+    "class",
+    "public",
+    "static",
+    "extern",
+    "inline",
+    "volatile",
+    "sizeof",
+    "cast",
+    "unsigned",
+    "superp",
+    "filter",
+    "common",
+    "partition",
+    "active",
+    "asm",
+    "interface",
+    "noinline",
+    "external",
+    "fixed",
+    "hvec2",
+    "hvec3",
+    "hvec4",
+    "dvec2",
+    "dvec3",
+    "dvec4",
+    "fvec2",
+    "fvec3",
+    "fvec4",
+];
+
+/// Words an MSL (C++14) identifier may not be, and names the generated
+/// code uses itself.
+const MSL_RESERVED: &[&str] = &[
+    "uniforms",
+    "Uniforms",
+    "auto",
+    "class",
+    "template",
+    "typename",
+    "namespace",
+    "using",
+    "operator",
+    "new",
+    "delete",
+    "this",
+    "public",
+    "private",
+    "protected",
+    "virtual",
+    "static",
+    "extern",
+    "inline",
+    "register",
+    "volatile",
+    "unsigned",
+    "signed",
+    "char",
+    "short",
+    "long",
+    "double",
+    "goto",
+    "sizeof",
+    "typedef",
+    "union",
+    "enum",
+    "try",
+    "catch",
+    "throw",
+    "friend",
+    "constant",
+    "kernel",
+    "vertex",
+    "fragment",
+    "sampler",
+    "texture2d",
+    "float2",
+    "float3",
+    "float4",
+    "float2x2",
+    "float3x3",
+    "float4x4",
+    "int2",
+    "int3",
+    "int4",
+    "uint",
+    "switch",
+    "case",
+    "default",
+    "nullptr",
+    "constexpr",
+    "decltype",
+    "explicit",
+    "mutable",
+    "noexcept",
+    "thread_local",
+    "alignas",
+    "alignof",
+    "asm",
+    "metal",
+];
+
+/// Generator for the C-like targets.
+pub struct CLike<'a> {
+    dialect: Dialect,
+    env: Env<'a>,
+    /// MSL: every function takes the uniform struct as its first argument.
+    pass_uniforms: bool,
+}
+
+/// MSL helper functions for the built-ins Metal lacks or defines
+/// differently (`fmod` truncates; `mod` floors).
+pub const MSL_HELPERS: &str = "\
+template <typename T, typename U> inline T sk_mod(T x, U y) { return x - y * floor(x / y); }
+template <typename T> inline T sk_radians(T x) { return x * 0.017453292519943295f; }
+template <typename T> inline T sk_degrees(T x) { return x * 57.29577951308232f; }
+";
+
+impl<'a> CLike<'a> {
+    /// A generator for `program`. `pass_uniforms` (MSL only) says whether
+    /// the program has a uniform struct to thread through its functions.
+    pub fn new(program: &'a SkslProgram, dialect: Dialect, pass_uniforms: bool) -> Self {
+        Self {
+            dialect,
+            env: Env::new(program),
+            pass_uniforms: pass_uniforms && dialect == Dialect::Msl,
+        }
+    }
+
+    /// The target's name for a type.
+    pub const fn type_name(&self, ty: &SkslType) -> &'static str {
+        match self.dialect {
+            Dialect::Glsl => ty.glsl_name(),
+            Dialect::Msl => match ty {
+                SkslType::Vec3 | SkslType::Half3 => "float3",
+                SkslType::Vec2 | SkslType::Half2 => "float2",
+                SkslType::Float | SkslType::Half => "float",
+                SkslType::Int => "int",
+                SkslType::Bool => "bool",
+                SkslType::Mat2 => "float2x2",
+                SkslType::Mat3 => "float3x3",
+                SkslType::Mat4 => "float4x4",
+                SkslType::Void => "void",
+                // Vec4/Half4 and any other/future type default to float4.
+                _ => "float4",
+            },
+        }
+    }
+
+    /// Check that `name` can be declared on the target.
+    pub fn check_ident(&self, name: &str) -> EmitResult<()> {
+        let (reserved, target) = match self.dialect {
+            Dialect::Glsl => (GLSL_RESERVED, "GLSL"),
+            Dialect::Msl => (MSL_RESERVED, "MSL"),
+        };
+        let prefix_taken = match self.dialect {
+            Dialect::Glsl => name.starts_with("gl_") || name.contains("__"),
+            Dialect::Msl => name.starts_with("sk_") || name.contains("__"),
+        };
+        if prefix_taken || reserved.contains(&name) {
+            return Err(format!(
+                "the identifier '{name}' is reserved in {target}; rename it"
+            ));
+        }
+        Ok(())
+    }
+
+    /// One function definition.
+    pub fn function(&mut self, func: &FnDecl) -> EmitResult<String> {
+        self.check_ident(&func.name)?;
+        // GLSL ES forbids redefining a built-in function, and in MSL the
+        // definition would be ambiguous with the `metal` one.
+        if builtin_arity(&func.name).is_some() {
+            return Err(format!(
+                "the function '{}' has the name of a built-in; rename it",
+                func.name
+            ));
+        }
+        let mut output = String::new();
+        output.push_str(self.type_name(&func.return_type));
+        output.push(' ');
+        output.push_str(&func.name);
+        output.push('(');
+        let mut first = !self.pass_uniforms;
+        if self.pass_uniforms {
+            output.push_str("const Uniforms& uniforms");
+        }
+        self.env.scopes.clear();
+        self.env.push();
+        for param in &func.params {
+            self.check_ident(&param.name)?;
+            if !first {
+                output.push_str(", ");
+            }
+            first = false;
+            let by_ref = matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut);
+            let ty = self.type_name(&param.ty);
+            match (self.dialect, param.qualifier) {
+                (Dialect::Glsl, ParamQualifier::Out) => {
+                    let _ = write!(output, "out {ty} {}", param.name);
+                }
+                (Dialect::Glsl, ParamQualifier::InOut) => {
+                    let _ = write!(output, "inout {ty} {}", param.name);
+                }
+                (Dialect::Msl, _) if by_ref => {
+                    let _ = write!(output, "{ty}& {}", param.name);
+                }
+                _ => {
+                    let _ = write!(output, "{ty} {}", param.name);
+                }
+            }
+            self.env
+                .declare(&param.name, param.ty.clone(), Binding::Local);
+        }
+        output.push_str(") {\n");
+        // The body's outermost block shares the parameters' scope.
+        match &func.body {
+            Stmt::Block(stmts) => {
+                for stmt in stmts {
+                    self.stmt(stmt, 1, &mut output)?;
+                }
+            }
+            other => self.stmt(other, 1, &mut output)?,
+        }
+        output.push_str("}\n");
+        self.env.pop();
+        Ok(output)
+    }
+
+    /// A braced body with a scope of its own.
+    fn block(&mut self, stmt: &Stmt, indent: usize, output: &mut String) -> EmitResult<()> {
+        let ind = "    ".repeat(indent);
+        output.push_str("{\n");
+        self.env.push();
+        match stmt {
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    self.stmt(s, indent + 1, output)?;
+                }
+            }
+            other => self.stmt(other, indent + 1, output)?,
+        }
+        self.env.pop();
+        let _ = writeln!(output, "{ind}}}");
+        Ok(())
+    }
+
+    /// `T a = x, b` for one declaration or a group, declaring the names.
+    fn declaration(&mut self, decls: &[&Stmt]) -> EmitResult<String> {
+        let mut ty_name = "";
+        let mut parts = Vec::with_capacity(decls.len());
+        for decl in decls {
+            if let Stmt::VarDecl { ty, name, init, .. } = decl {
+                self.check_ident(name)?;
+                ty_name = self.type_name(ty);
+                let part = match init {
+                    Some(init) => format!("{name} = {}", self.expr(init)?),
+                    None => name.clone(),
+                };
+                parts.push(part);
+                self.env.declare(name, ty.clone(), Binding::Local);
+            }
+        }
+        // `const` is not carried over: GLSL ES wants a constant expression
+        // after it, and the validator already rejected every write.
+        Ok(format!("{ty_name} {}", parts.join(", ")))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one match arm per Stmt variant; splitting would obscure the pairing with the other generator"
+    )]
+    fn stmt(&mut self, stmt: &Stmt, indent: usize, output: &mut String) -> EmitResult<()> {
+        let ind = "    ".repeat(indent);
+        match stmt {
+            Stmt::Expr(expr) => {
+                let _ = writeln!(output, "{ind}{};", self.expr(expr)?);
+            }
+            Stmt::VarDecl { .. } => {
+                let _ = writeln!(output, "{ind}{};", self.declaration(&[stmt])?);
+            }
+            Stmt::Decls(decls) => {
+                let decls: Vec<&Stmt> = decls.iter().collect();
+                let _ = writeln!(output, "{ind}{};", self.declaration(&decls)?);
+            }
+            Stmt::Block(_) => {
+                output.push_str(&ind);
+                self.block(stmt, indent, output)?;
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let _ = write!(output, "{ind}if ({}) ", self.expr(cond)?);
+                self.block(then_branch, indent, output)?;
+                // `else if` chains stay flat (they can be long).
+                let mut rest = else_branch.as_deref();
+                while let Some(else_b) = rest {
+                    if let Stmt::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    } = else_b
+                    {
+                        let _ = write!(output, "{ind}else if ({}) ", self.expr(cond)?);
+                        self.block(then_branch, indent, output)?;
+                        rest = else_branch.as_deref();
+                    } else {
+                        let _ = write!(output, "{ind}else ");
+                        self.block(else_b, indent, output)?;
+                        rest = None;
+                    }
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                self.env.push();
+                let _ = write!(output, "{ind}for (");
+                match init.as_deref() {
+                    Some(Stmt::Decls(decls)) => {
+                        let decls: Vec<&Stmt> = decls.iter().collect();
+                        output.push_str(&self.declaration(&decls)?);
+                    }
+                    Some(decl @ Stmt::VarDecl { .. }) => {
+                        output.push_str(&self.declaration(&[decl])?);
+                    }
+                    Some(Stmt::Expr(expr)) => output.push_str(&self.expr(expr)?),
+                    Some(_) => {
+                        return Err("unsupported statement in a for-loop header".into());
+                    }
+                    None => {}
+                }
+                output.push_str("; ");
+                if let Some(cond) = cond {
+                    output.push_str(&self.expr(cond)?);
+                }
+                output.push_str("; ");
+                if let Some(update) = update {
+                    output.push_str(&self.expr(update)?);
+                }
+                output.push_str(") ");
+                self.block(body, indent, output)?;
+                self.env.pop();
+            }
+            Stmt::While { cond, body } => {
+                let _ = write!(output, "{ind}while ({}) ", self.expr(cond)?);
+                self.block(body, indent, output)?;
+            }
+            Stmt::DoWhile { body, cond } => {
+                let _ = write!(output, "{ind}do ");
+                self.block(body, indent, output)?;
+                let _ = writeln!(output, "{ind}while ({});", self.expr(cond)?);
+            }
+            Stmt::Return(expr) => match expr {
+                Some(expr) => {
+                    let _ = writeln!(output, "{ind}return {};", self.expr(expr)?);
+                }
+                None => {
+                    let _ = writeln!(output, "{ind}return;");
+                }
+            },
+            Stmt::Break => {
+                let _ = writeln!(output, "{ind}break;");
+            }
+            Stmt::Continue => {
+                let _ = writeln!(output, "{ind}continue;");
+            }
+            Stmt::Discard => {
+                let word = match self.dialect {
+                    Dialect::Glsl => "discard",
+                    Dialect::Msl => "discard_fragment()",
+                };
+                let _ = writeln!(output, "{ind}{word};");
+            }
+        }
+        Ok(())
+    }
+
+    fn args(&mut self, args: &[Expr]) -> EmitResult<Vec<String>> {
+        args.iter().map(|a| self.expr(a)).collect()
+    }
+
+    /// A built-in call, by the target's name and argument shapes.
+    fn builtin(&mut self, name: &str, args: &[Expr]) -> EmitResult<String> {
+        let types: Vec<SkslType> = args.iter().map(|a| self.env.type_of(a)).collect();
+        let result = builtin_result_type(name, &types).unwrap_or(SkslType::Float);
+        let mut texts = self.args(args)?;
+        let msl = self.dialect == Dialect::Msl;
+        // `pow` has no (vector, scalar) form on either target.
+        if name == "pow" && result.is_vector() && !types[1].is_vector() {
+            texts[1] = format!("{}({})", self.type_name(&result), texts[1]);
+        }
+        let scalar = !types.first().is_some_and(SkslType::is_vector);
+        let target_name = match (name, args.len()) {
+            ("atan2", _) | ("atan", 2) => {
+                if msl {
+                    "atan2"
+                } else {
+                    "atan"
+                }
+            }
+            ("inversesqrt", _) if msl => "rsqrt",
+            ("mod", _) if msl => "sk_mod",
+            ("radians", _) if msl => "sk_radians",
+            ("degrees", _) if msl => "sk_degrees",
+            // Metal's geometric functions take vectors only.
+            ("dot", _) if msl && scalar => return Ok(format!("({} * {})", texts[0], texts[1])),
+            ("length", _) if msl && scalar => return Ok(format!("fabs({})", texts[0])),
+            ("distance", _) if msl && scalar => {
+                return Ok(format!("fabs({} - {})", texts[0], texts[1]));
+            }
+            ("normalize", _) if msl && scalar => return Ok(format!("sign({})", texts[0])),
+            ("reflect" | "refract", _) if msl && scalar => {
+                return Err(format!("'{name}' of scalars is not available in MSL"));
+            }
+            (other, _) => other,
+        };
+        Ok(format!("{target_name}({})", texts.join(", ")))
+    }
+
+    /// An expression (also used for constant initializers).
+    pub fn expr(&mut self, expr: &Expr) -> EmitResult<String> {
+        Ok(match expr {
+            Expr::IntLit(n) => int_literal(*n, ""),
+            Expr::FloatLit(n) => float_literal(*n)?,
+            Expr::BoolLit(b) => b.to_string(),
+            Expr::Var(name) => match self.env.lookup(name) {
+                Some((_, Binding::Uniform)) if self.dialect == Dialect::Msl => {
+                    format!("uniforms.{name}")
+                }
+                _ => name.clone(),
+            },
+            Expr::Binary { left, op, right } => {
+                let l = self.expr(left)?;
+                let r = self.expr(right)?;
+                let compared = self.env.type_of(left);
+                // Comparing vectors yields a vector in MSL.
+                if self.dialect == Dialect::Msl
+                    && compared.is_vector()
+                    && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                {
+                    let fold = if matches!(op, BinaryOp::Eq) {
+                        "all"
+                    } else {
+                        "any"
+                    };
+                    format!("{fold}({l} {} {r})", op.glsl_str())
+                } else {
+                    format!("({l} {} {r})", op.glsl_str())
+                }
+            }
+            Expr::Unary { op, expr } => format!("({}{})", op.glsl_str(), self.expr(expr)?),
+            Expr::Call { name, args } => {
+                if self.env.is_user_fn(name) {
+                    let mut texts = self.args(args)?;
+                    if self.pass_uniforms {
+                        texts.insert(0, "uniforms".to_string());
+                    }
+                    format!("{name}({})", texts.join(", "))
+                } else {
+                    self.builtin(name, args)?
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                // Child eval: emitted as a helper-call naming convention
+                // (`<child>_eval(...)`); GPU backends bind child shaders as
+                // functions/samplers under this name.
+                let receiver = match receiver.as_ref() {
+                    Expr::Var(name) => name.clone(),
+                    other => self.expr(other)?,
+                };
+                format!("{receiver}_{method}({})", self.args(args)?.join(", "))
+            }
+            Expr::Constructor { ty, args } => {
+                let texts = self.args(args)?;
+                // MSL has no vector-from-wider-vector constructor.
+                if self.dialect == Dialect::Msl
+                    && let (Some(want), [arg]) = (ty.vector_size(), args.as_slice())
+                    && let Some(have) = self.env.type_of(arg).vector_size()
+                    && have > want
+                {
+                    format!("({}).{}", texts[0], &"xyzw"[..want])
+                } else {
+                    format!("{}({})", self.type_name(ty), texts.join(", "))
+                }
+            }
+            Expr::Field { expr, field } => {
+                let field = match self.dialect {
+                    Dialect::Glsl => field.clone(),
+                    Dialect::Msl => xyzw(field),
+                };
+                format!("{}.{field}", self.expr(expr)?)
+            }
+            Expr::Index { expr, index } => {
+                format!("{}[{}]", self.expr(expr)?, self.expr(index)?)
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => format!(
+                "({} ? {} : {})",
+                self.expr(cond)?,
+                self.expr(then_expr)?,
+                self.expr(else_expr)?
+            ),
+            Expr::Assign { target, value } => {
+                format!("({} = {})", self.expr(target)?, self.expr(value)?)
+            }
+            Expr::CompoundAssign { target, op, value } => format!(
+                "({} {}= {})",
+                self.expr(target)?,
+                op.glsl_str(),
+                self.expr(value)?
+            ),
+            // Parenthesised: `(++v).x` must not print as `++v.x`.
+            Expr::PostIncDec { expr, inc } => {
+                format!("({}{})", self.expr(expr)?, if *inc { "++" } else { "--" })
+            }
+            Expr::PreIncDec { expr, inc } => {
+                format!("({}{})", if *inc { "++" } else { "--" }, self.expr(expr)?)
+            }
+        })
+    }
+}
+
+// =============================================================================
+// WGSL
+// =============================================================================
+
+/// WGSL keywords and reserved words: never usable as identifiers.
+const WGSL_KEYWORDS: &[&str] = &[
+    "alias",
+    "break",
+    "case",
+    "const",
+    "const_assert",
+    "continue",
+    "continuing",
+    "default",
+    "diagnostic",
+    "discard",
+    "else",
+    "enable",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "let",
+    "loop",
+    "override",
+    "requires",
+    "return",
+    "struct",
+    "switch",
+    "true",
+    "var",
+    "while",
+    "NULL",
+    "Self",
+    "abstract",
+    "active",
+    "alignas",
+    "alignof",
+    "as",
+    "asm",
+    "asm_fragment",
+    "async",
+    "attribute",
+    "auto",
+    "await",
+    "become",
+    "binding_array",
+    "cast",
+    "catch",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "coherent",
+    "column_major",
+    "common",
+    "compile",
+    "compile_fragment",
+    "concept",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "crate",
+    "debugger",
+    "decltype",
+    "delete",
+    "demote",
+    "demote_to_helper",
+    "do",
+    "dynamic_cast",
+    "enum",
+    "explicit",
+    "export",
+    "extends",
+    "extern",
+    "external",
+    "fallthrough",
+    "filter",
+    "final",
+    "finally",
+    "friend",
+    "from",
+    "fxgroup",
+    "get",
+    "goto",
+    "groupshared",
+    "highp",
+    "impl",
+    "implements",
+    "import",
+    "inline",
+    "instanceof",
+    "interface",
+    "layout",
+    "lowp",
+    "macro",
+    "macro_rules",
+    "match",
+    "mediump",
+    "meta",
+    "mod",
+    "module",
+    "move",
+    "mut",
+    "mutable",
+    "namespace",
+    "new",
+    "nil",
+    "noexcept",
+    "noinline",
+    "nointerpolation",
+    "non_coherent",
+    "noncopyable",
+    "noperspective",
+    "null",
+    "nullptr",
+    "of",
+    "operator",
+    "package",
+    "packoffset",
+    "partition",
+    "pass",
+    "patch",
+    "pixelfragment",
+    "precise",
+    "precision",
+    "premerge",
+    "priv",
+    "protected",
+    "pub",
+    "public",
+    "readonly",
+    "ref",
+    "regardless",
+    "register",
+    "reinterpret_cast",
+    "require",
+    "resource",
+    "restrict",
+    "self",
+    "set",
+    "shared",
+    "sizeof",
+    "smooth",
+    "snorm",
+    "static",
+    "static_assert",
+    "static_cast",
+    "std",
+    "subroutine",
+    "super",
+    "target",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "trait",
+    "try",
+    "type",
+    "typedef",
+    "typeid",
+    "typename",
+    "typeof",
+    "union",
+    "unless",
+    "unorm",
+    "unsafe",
+    "unsized",
+    "use",
+    "using",
+    "varying",
+    "virtual",
+    "volatile",
+    "wgsl",
+    "where",
+    "with",
+    "writeonly",
+    "yield",
+];
+
+/// Predeclared WGSL names the generated code relies on: a declaration of
+/// one of these would capture the generator's own uses.
+const WGSL_PREDECLARED: &[&str] = &[
+    "uniforms",
+    "Uniforms",
+    "bool",
+    "f16",
+    "f32",
+    "i32",
+    "u32",
+    "vec2",
+    "vec3",
+    "vec4",
+    "mat2x2",
+    "mat3x3",
+    "mat4x4",
+    "array",
+    "ptr",
+    "select",
+    "all",
+    "any",
+    "abs",
+    "sign",
+    "floor",
+    "ceil",
+    "fract",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "exp",
+    "exp2",
+    "log",
+    "log2",
+    "sqrt",
+    "inverseSqrt",
+    "radians",
+    "degrees",
+    "normalize",
+    "length",
+    "pow",
+    "min",
+    "max",
+    "step",
+    "reflect",
+    "refract",
+    "distance",
+    "dot",
+    "cross",
+    "clamp",
+    "mix",
+    "smoothstep",
+];
+
+/// WGSL type name. `half` types are `f32`: `f16` needs an extension not
+/// every device has, and `SkSL` only asks for at least medium precision.
+pub const fn wgsl_type(ty: &SkslType) -> &'static str {
+    match ty {
+        SkslType::Bool => "bool",
+        SkslType::Int => "i32",
+        SkslType::Vec2 | SkslType::Half2 => "vec2<f32>",
+        SkslType::Vec3 | SkslType::Half3 => "vec3<f32>",
+        SkslType::Vec4 | SkslType::Half4 => "vec4<f32>",
+        SkslType::Mat2 => "mat2x2<f32>",
+        SkslType::Mat3 => "mat3x3<f32>",
+        SkslType::Mat4 => "mat4x4<f32>",
+        // Float, Half and anything that is not a value type.
+        _ => "f32",
+    }
+}
+
+/// `vecN<f32>` for a component count.
+const fn wgsl_vec(n: usize) -> &'static str {
+    match n {
+        2 => "vec2<f32>",
+        3 => "vec3<f32>",
+        _ => "vec4<f32>",
+    }
+}
+
+/// A constant's value as a WGSL expression, or `None` if it is not finite
+/// (or not a value).
+pub fn wgsl_value(value: &Value) -> Option<String> {
+    let floats = |ty: &str, values: &[f32]| -> Option<String> {
+        let parts: Option<Vec<String>> = values.iter().map(|v| float_literal(*v).ok()).collect();
+        Some(format!("{ty}({})", parts?.join(", ")))
+    };
+    match value {
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Int(i) => Some(int_literal(*i, "i")),
+        Value::Float(f) => float_literal(*f).ok(),
+        Value::Vec2(v) => floats("vec2<f32>", v),
+        Value::Vec3(v) => floats("vec3<f32>", v),
+        Value::Vec4(v) => floats("vec4<f32>", v),
+        Value::Mat2(v) => floats("mat2x2<f32>", v),
+        Value::Mat3(v) => floats("mat3x3<f32>", v),
+        Value::Mat4(v) => floats("mat4x4<f32>", v),
+        _ => None,
+    }
+}
+
+/// Where an assignment stores.
+enum Place {
+    /// One assignable WGSL expression.
+    Whole(String),
+    /// Components assigned one by one (a multi-component swizzle, which
+    /// WGSL cannot assign as a whole).
+    Components(Vec<String>),
+}
+
+/// Generator for WGSL.
+pub struct Wgsl<'a> {
+    env: Env<'a>,
+    /// Counter for generated temporaries (`_skt0`, `_skt1`, ...).
+    next_temp: usize,
+    /// Locals renamed because their `SkSL` name is not usable in WGSL.
+    renamed: HashSet<String>,
+}
+
+impl<'a> Wgsl<'a> {
+    pub fn new(program: &'a SkslProgram) -> Self {
+        Self {
+            env: Env::new(program),
+            next_temp: 0,
+            renamed: HashSet::new(),
+        }
+    }
+
+    fn temp(&mut self) -> String {
+        let name = format!("_skt{}", self.next_temp);
+        self.next_temp += 1;
+        name
+    }
+
+    /// Check a module-scope name (function, constant, uniform): these keep
+    /// their names, so they must be usable as they are.
+    pub fn check_module_ident(name: &str) -> EmitResult<()> {
+        if WGSL_KEYWORDS.contains(&name)
+            || WGSL_PREDECLARED.contains(&name)
+            || name.starts_with("_sk")
+            || name.starts_with("__")
+            || name == "_"
+        {
+            return Err(format!(
+                "the identifier '{name}' is reserved in WGSL (or used by the generated code); \
+                 rename it"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The WGSL name of a local: its own, unless WGSL reserves it.
+    fn local_name(&mut self, name: &str) -> String {
+        if Self::check_module_ident(name).is_err() {
+            self.renamed.insert(name.to_string());
+        }
+        self.local_ref(name)
+    }
+
+    fn local_ref(&self, name: &str) -> String {
+        if self.renamed.contains(name) {
+            format!("_skl_{name}")
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// One function definition.
+    pub fn function(&mut self, func: &FnDecl) -> EmitResult<String> {
+        Self::check_module_ident(&func.name)?;
+        self.renamed.clear();
+        self.env.scopes.clear();
+        self.env.push();
+        let mut output = format!("fn {}(", func.name);
+        let mut copies = String::new();
+        for (i, param) in func.params.iter().enumerate() {
+            if i > 0 {
+                output.push_str(", ");
+            }
+            let name = self.local_name(&param.name);
+            let ty = wgsl_type(&param.ty);
+            if matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut) {
+                let _ = write!(output, "{name}: ptr<function, {ty}>");
+                self.env
+                    .declare(&param.name, param.ty.clone(), Binding::Pointer);
+                continue;
+            }
+            // WGSL parameters are immutable: one the body writes to is
+            // copied into a variable of the same name.
+            if stmt_writes(&func.body, &param.name, &self.env.functions) {
+                let _ = write!(output, "_skp_{}: {ty}", param.name);
+                let _ = writeln!(copies, "    var {name}: {ty} = _skp_{};", param.name);
+            } else {
+                let _ = write!(output, "{name}: {ty}");
+            }
+            self.env
+                .declare(&param.name, param.ty.clone(), Binding::Local);
+        }
+        output.push(')');
+        if !matches!(func.return_type, SkslType::Void) {
+            let _ = write!(output, " -> {}", wgsl_type(&func.return_type));
+        }
+        output.push_str(" {\n");
+        output.push_str(&copies);
+        // The body's outermost block shares the parameters' scope.
+        match &func.body {
+            Stmt::Block(stmts) => {
+                for stmt in stmts {
+                    self.stmt(stmt, 1, &mut output)?;
+                }
+            }
+            other => self.stmt(other, 1, &mut output)?,
+        }
+        output.push_str("}\n");
+        self.env.pop();
+        Ok(output)
+    }
+
+    /// Write hoisted statements (possibly multi-line) at an indentation.
+    fn flush(pre: &mut Vec<String>, indent: usize, output: &mut String) {
+        let ind = "    ".repeat(indent);
+        for entry in pre.drain(..) {
+            for line in entry.lines() {
+                let _ = writeln!(output, "{ind}{line}");
+            }
+        }
+    }
+
+    /// A braced body with a scope of its own, on the current line.
+    fn block(&mut self, stmt: &Stmt, indent: usize, output: &mut String) -> EmitResult<()> {
+        let ind = "    ".repeat(indent);
+        output.push_str("{\n");
+        self.env.push();
+        match stmt {
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    self.stmt(s, indent + 1, output)?;
+                }
+            }
+            other => self.stmt(other, indent + 1, output)?,
+        }
+        self.env.pop();
+        let _ = writeln!(output, "{ind}}}");
+        Ok(())
+    }
+
+    /// The statements a declaration, expression statement or group lowers
+    /// to, one per element (used for loop headers).
+    fn simple_stmt_lines(&mut self, stmt: &Stmt) -> EmitResult<Vec<String>> {
+        let mut text = String::new();
+        self.stmt(stmt, 0, &mut text)?;
+        Ok(text.lines().map(str::to_string).collect())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one match arm per Stmt variant; splitting would obscure the pairing with the other generators"
+    )]
+    fn stmt(&mut self, stmt: &Stmt, indent: usize, output: &mut String) -> EmitResult<()> {
+        let ind = "    ".repeat(indent);
+        let mut pre = Vec::new();
+        match stmt {
+            Stmt::Expr(expr) => {
+                self.effect(expr, &mut pre)?;
+                Self::flush(&mut pre, indent, output);
+            }
+            Stmt::VarDecl { ty, name, init, .. } => {
+                let init = match init {
+                    Some(init) => Some(self.expr(init, &mut pre)?),
+                    None => None,
+                };
+                Self::flush(&mut pre, indent, output);
+                self.env.declare(name, ty.clone(), Binding::Local);
+                let name = self.local_name(name);
+                let ty = wgsl_type(ty);
+                match init {
+                    Some(init) => {
+                        let _ = writeln!(output, "{ind}var {name}: {ty} = {init};");
+                    }
+                    None => {
+                        let _ = writeln!(output, "{ind}var {name}: {ty};");
+                    }
+                }
+            }
+            // WGSL declares one variable per statement.
+            Stmt::Decls(decls) => {
+                for decl in decls {
+                    self.stmt(decl, indent, output)?;
+                }
+            }
+            Stmt::Block(_) => {
+                output.push_str(&ind);
+                self.block(stmt, indent, output)?;
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cond = self.expr(cond, &mut pre)?;
+                Self::flush(&mut pre, indent, output);
+                let _ = write!(output, "{ind}if ({cond}) ");
+                self.block(then_branch, indent, output)?;
+                // `else if` chains stay flat (they can be long) as long as
+                // the next condition needs no statements of its own.
+                let mut rest = else_branch.as_deref();
+                while let Some(else_b) = rest {
+                    rest = None;
+                    if let Stmt::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    } = else_b
+                    {
+                        let saved_temp = self.next_temp;
+                        let cond = self.expr(cond, &mut pre)?;
+                        if pre.is_empty() {
+                            let _ = write!(output, "{ind}else if ({cond}) ");
+                            self.block(then_branch, indent, output)?;
+                            rest = else_branch.as_deref();
+                            continue;
+                        }
+                        pre.clear();
+                        self.next_temp = saved_temp;
+                    }
+                    let _ = write!(output, "{ind}else ");
+                    self.block(else_b, indent, output)?;
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                self.env.push();
+                let init_lines = match init {
+                    Some(init) => self.simple_stmt_lines(init)?,
+                    None => Vec::new(),
+                };
+                let mut cond_pre = Vec::new();
+                let cond_text = match cond {
+                    Some(cond) => Some(self.expr(cond, &mut cond_pre)?),
+                    None => None,
+                };
+                let mut update_lines = Vec::new();
+                if let Some(update) = update {
+                    self.effect(update, &mut update_lines)?;
+                }
+                let native = init_lines.len() <= 1
+                    && cond_pre.is_empty()
+                    && update_lines.len() <= 1
+                    && update_lines.iter().all(|l| !l.contains('\n'));
+                if native {
+                    let header_init = init_lines.first().map_or("", |l| l.trim_end_matches(';'));
+                    let header_update =
+                        update_lines.first().map_or("", |l| l.trim_end_matches(';'));
+                    let _ = write!(
+                        output,
+                        "{ind}for ({header_init}; {}; {header_update}) ",
+                        cond_text.as_deref().unwrap_or("")
+                    );
+                    self.block(body, indent, output)?;
+                } else {
+                    // The general form: the header's statements do not fit
+                    // a WGSL `for`.
+                    let inner = "    ".repeat(indent + 1);
+                    let _ = writeln!(output, "{ind}{{");
+                    for line in &init_lines {
+                        let _ = writeln!(output, "{inner}{line}");
+                    }
+                    let _ = writeln!(output, "{inner}loop {{");
+                    Self::flush(&mut cond_pre, indent + 2, output);
+                    if let Some(cond_text) = &cond_text {
+                        let _ = writeln!(output, "{inner}    if (!({cond_text})) {{ break; }}");
+                    }
+                    let _ = write!(output, "{inner}    ");
+                    self.block(body, indent + 2, output)?;
+                    if !update_lines.is_empty() {
+                        let _ = writeln!(output, "{inner}    continuing {{");
+                        Self::flush(&mut update_lines, indent + 3, output);
+                        let _ = writeln!(output, "{inner}    }}");
+                    }
+                    let _ = writeln!(output, "{inner}}}");
+                    let _ = writeln!(output, "{ind}}}");
+                }
+                self.env.pop();
+            }
+            Stmt::While { cond, body } => {
+                let cond = self.expr(cond, &mut pre)?;
+                let _ = writeln!(output, "{ind}loop {{");
+                Self::flush(&mut pre, indent + 1, output);
+                let _ = writeln!(output, "{ind}    if (!({cond})) {{ break; }}");
+                let _ = write!(output, "{ind}    ");
+                self.block(body, indent + 1, output)?;
+                let _ = writeln!(output, "{ind}}}");
+            }
+            Stmt::DoWhile { body, cond } => {
+                // The test sits in `continuing`, where `continue` in the
+                // body jumps to (a test at the end of the loop body would
+                // be skipped by it).
+                let _ = writeln!(output, "{ind}loop {{");
+                let _ = write!(output, "{ind}    ");
+                self.block(body, indent + 1, output)?;
+                let cond = self.expr(cond, &mut pre)?;
+                let _ = writeln!(output, "{ind}    continuing {{");
+                Self::flush(&mut pre, indent + 2, output);
+                let _ = writeln!(output, "{ind}        break if !({cond});");
+                let _ = writeln!(output, "{ind}    }}");
+                let _ = writeln!(output, "{ind}}}");
+            }
+            Stmt::Return(expr) => match expr {
+                Some(expr) => {
+                    let value = self.expr(expr, &mut pre)?;
+                    Self::flush(&mut pre, indent, output);
+                    let _ = writeln!(output, "{ind}return {value};");
+                }
+                None => {
+                    let _ = writeln!(output, "{ind}return;");
+                }
+            },
+            Stmt::Break => {
+                let _ = writeln!(output, "{ind}break;");
+            }
+            Stmt::Continue => {
+                let _ = writeln!(output, "{ind}continue;");
+            }
+            Stmt::Discard => {
+                let _ = writeln!(output, "{ind}discard;");
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower an expression evaluated for its effect only (an expression
+    /// statement or a loop update) into statements.
+    fn effect(&mut self, expr: &Expr, pre: &mut Vec<String>) -> EmitResult<()> {
+        match expr {
+            Expr::Assign { target, value } => self.assign(target, None, value, pre),
+            Expr::CompoundAssign { target, op, value } => {
+                self.assign(target, Some(*op), value, pre)
+            }
+            Expr::PostIncDec { expr, inc } | Expr::PreIncDec { expr, inc } => {
+                self.step(expr, *inc, pre)
+            }
+            Expr::Call { name, args } if self.env.is_user_fn(name) => {
+                let text = self.expr(expr, pre)?;
+                // A call with `out` arguments is already hoisted and
+                // leaves only a temporary (or nothing) behind.
+                if text.ends_with(')') {
+                    let returns_value = self
+                        .env
+                        .functions
+                        .get(name.as_str())
+                        .is_some_and(|f| !matches!(f.return_type, SkslType::Void));
+                    let _ = args;
+                    if returns_value {
+                        pre.push(format!("_ = {text};"));
+                    } else {
+                        pre.push(format!("{text};"));
+                    }
+                }
+                Ok(())
+            }
+            other => {
+                // A value computed and dropped: WGSL has no expression
+                // statements, so it is assigned to nothing.
+                let text = self.expr(other, pre)?;
+                pre.push(format!("_ = {text};"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Where `target` stores, with index expressions lowered.
+    fn place(&mut self, target: &Expr, pre: &mut Vec<String>) -> EmitResult<Place> {
+        match target {
+            Expr::Var(_) => Ok(Place::Whole(self.expr(target, pre)?)),
+            Expr::Index { expr, index } => {
+                let base = self.place(expr, pre)?;
+                let index_text = self.expr(index, pre)?;
+                match base {
+                    Place::Whole(base) => Ok(Place::Whole(format!("{base}[{index_text}]"))),
+                    Place::Components(parts) => match index.as_ref() {
+                        Expr::IntLit(i) => usize::try_from(*i)
+                            .ok()
+                            .and_then(|i| parts.get(i).cloned())
+                            .map(Place::Whole)
+                            .ok_or_else(|| "swizzle index out of range".to_string()),
+                        _ => Err("assignment through a computed index of a swizzle is not \
+                                  supported in WGSL"
+                            .into()),
+                    },
+                }
+            }
+            Expr::Field { expr, field } => {
+                let base = self.place(expr, pre)?;
+                let picks: Vec<usize> = field.chars().filter_map(swizzle_component).collect();
+                let parts: Vec<String> = match base {
+                    Place::Whole(base) => picks
+                        .iter()
+                        .map(|&i| format!("{base}.{}", COMPONENTS[i]))
+                        .collect(),
+                    Place::Components(parts) => picks
+                        .iter()
+                        .filter_map(|&i| parts.get(i).cloned())
+                        .collect(),
+                };
+                if parts.len() != picks.len() {
+                    return Err("swizzle component out of range".into());
+                }
+                match <[String; 1]>::try_from(parts) {
+                    Ok([single]) => Ok(Place::Whole(single)),
+                    Err(parts) => Ok(Place::Components(parts)),
+                }
+            }
+            _ => Err("assignment target is not a variable, component or element".into()),
+        }
+    }
+
+    /// Store `value` (a WGSL expression) into a place.
+    fn store(&mut self, place: Place, value: &str, pre: &mut Vec<String>) {
+        match place {
+            Place::Whole(target) => pre.push(format!("{target} = {value};")),
+            Place::Components(parts) => {
+                let temp = self.temp();
+                pre.push(format!("let {temp} = {value};"));
+                for (i, part) in parts.iter().enumerate() {
+                    pre.push(format!("{part} = {temp}[{i}];"));
+                }
+            }
+        }
+    }
+
+    /// `target = value` or `target op= value` as statements.
+    fn assign(
+        &mut self,
+        target: &Expr,
+        op: Option<BinaryOp>,
+        value: &Expr,
+        pre: &mut Vec<String>,
+    ) -> EmitResult<()> {
+        let target_ty = self.env.type_of(target);
+        let value_ty = self.env.type_of(value);
+        let place = self.place(target, pre)?;
+        let value_text = self.expr(value, pre)?;
+        let Some(op) = op else {
+            self.store(place, &value_text, pre);
+            return Ok(());
+        };
+        // `a op= b` where WGSL has the same compound assignment.
+        let plain = !target_ty.is_matrix()
+            && !value_ty.is_matrix()
+            && !matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+        if plain && let Place::Whole(target_text) = &place {
+            pre.push(format!("{target_text} {}= {value_text};", op.glsl_str()));
+            return Ok(());
+        }
+        let current = self.expr(target, pre)?;
+        let combined = self.binary(op, &current, &target_ty, &value_text, &value_ty, pre);
+        self.store(place, &combined, pre);
+        Ok(())
+    }
+
+    /// `target++` / `target--` as statements.
+    fn step(&mut self, target: &Expr, inc: bool, pre: &mut Vec<String>) -> EmitResult<()> {
+        let ty = self.env.type_of(target);
+        let place = self.place(target, pre)?;
+        if matches!(ty, SkslType::Int)
+            && let Place::Whole(target_text) = &place
+        {
+            pre.push(format!("{target_text}{};", if inc { "++" } else { "--" }));
+            return Ok(());
+        }
+        if ty.is_matrix() {
+            return Err("++/-- on a matrix is not supported in WGSL".into());
+        }
+        let one = if matches!(ty, SkslType::Int) {
+            "1i"
+        } else {
+            "1.0"
+        };
+        let current = self.expr(target, pre)?;
+        let sign = if inc { '+' } else { '-' };
+        self.store(place, &format!("({current} {sign} {one})"), pre);
+        Ok(())
+    }
+
+    /// A scalar argument converted to `f32` where WGSL would not convert.
+    fn as_f32(text: &str, ty: &SkslType) -> String {
+        if matches!(ty, SkslType::Int | SkslType::Bool) {
+            format!("f32({text})")
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// The scalar components of constructor arguments, in order (vectors
+    /// and matrices are held in temporaries and taken apart).
+    fn flatten(
+        &mut self,
+        args: &[(String, SkslType)],
+        pre: &mut Vec<String>,
+    ) -> EmitResult<Vec<String>> {
+        let mut parts = Vec::new();
+        for (text, ty) in args {
+            if let Some(n) = ty.vector_size() {
+                let temp = self.temp();
+                pre.push(format!("let {temp} = {text};"));
+                for component in COMPONENTS.iter().take(n) {
+                    parts.push(format!("{temp}.{component}"));
+                }
+            } else if let Some(dim) = matrix_dim(ty) {
+                let temp = self.temp();
+                pre.push(format!("let {temp} = {text};"));
+                for column in 0..dim {
+                    for row in 0..dim {
+                        parts.push(format!("{temp}[{column}][{row}]"));
+                    }
+                }
+            } else if component_count(ty) == Some(1) {
+                parts.push(Self::as_f32(text, ty));
+            } else {
+                return Err(format!("{ty} cannot be a constructor argument"));
+            }
+        }
+        Ok(parts)
+    }
+
+    fn constructor(
+        &mut self,
+        ty: &SkslType,
+        args: &[Expr],
+        pre: &mut Vec<String>,
+    ) -> EmitResult<String> {
+        let mut lowered = Vec::with_capacity(args.len());
+        for arg in args {
+            let arg_ty = self.env.type_of(arg);
+            lowered.push((self.expr(arg, pre)?, arg_ty));
+        }
+        let name = wgsl_type(ty);
+        let single = match lowered.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        };
+        // Scalar conversions.
+        if matches!(
+            ty,
+            SkslType::Bool | SkslType::Int | SkslType::Float | SkslType::Half
+        ) {
+            let (text, _) = single.ok_or("a scalar constructor takes one argument")?;
+            return Ok(format!("{name}({text})"));
+        }
+        if let Some(want) = ty.vector_size() {
+            if let Some((text, arg_ty)) = single {
+                if component_count(arg_ty) == Some(1) && !arg_ty.is_vector() {
+                    return Ok(format!("{name}({})", Self::as_f32(text, arg_ty)));
+                }
+                if let Some(have) = arg_ty.vector_size() {
+                    return Ok(if have == want {
+                        text.clone()
+                    } else {
+                        format!("({text}).{}", &"xyzw"[..want])
+                    });
+                }
+            }
+            if lowered.iter().any(|(_, t)| t.is_matrix()) {
+                let parts = self.flatten(&lowered, pre)?;
+                return Ok(format!("{name}({})", parts.join(", ")));
+            }
+            let parts: Vec<String> = lowered
+                .iter()
+                .map(|(text, arg_ty)| Self::as_f32(text, arg_ty))
+                .collect();
+            return Ok(format!("{name}({})", parts.join(", ")));
+        }
+        if let Some(dim) = matrix_dim(ty) {
+            if let Some((text, arg_ty)) = single {
+                if arg_ty.is_matrix() {
+                    return Ok(text.clone());
+                }
+                if component_count(arg_ty) == Some(1) {
+                    // Diagonal matrix.
+                    let temp = self.temp();
+                    pre.push(format!("let {temp} = {};", Self::as_f32(text, arg_ty)));
+                    let mut parts = Vec::with_capacity(dim * dim);
+                    for column in 0..dim {
+                        for row in 0..dim {
+                            parts.push(if column == row { temp.as_str() } else { "0.0" });
+                        }
+                    }
+                    return Ok(format!("{name}({})", parts.join(", ")));
+                }
+            }
+            let parts = self.flatten(&lowered, pre)?;
+            return Ok(format!("{name}({})", parts.join(", ")));
+        }
+        Err(format!("{ty} cannot be constructed in WGSL"))
+    }
+
+    /// Combine two lowered operands with a binary operator.
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        l: &str,
+        lt: &SkslType,
+        r: &str,
+        rt: &SkslType,
+        pre: &mut Vec<String>,
+    ) -> String {
+        let symbol = op.glsl_str();
+        match op {
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let equal = matches!(op, BinaryOp::Eq);
+                if lt.is_vector() {
+                    let fold = if equal { "all" } else { "any" };
+                    return format!("{fold}({l} {symbol} {r})");
+                }
+                if let Some(dim) = matrix_dim(lt) {
+                    let (a, b) = (self.temp(), self.temp());
+                    pre.push(format!("let {a} = {l};"));
+                    pre.push(format!("let {b} = {r};"));
+                    let columns: Vec<String> = (0..dim)
+                        .map(|c| format!("all({a}[{c}] == {b}[{c}])"))
+                        .collect();
+                    let all = format!("({})", columns.join(" && "));
+                    return if equal { all } else { format!("(!{all})") };
+                }
+                format!("({l} {symbol} {r})")
+            }
+            // The count is unsigned in WGSL, and taken modulo the width
+            // (as the interpreter takes it).
+            BinaryOp::Shl | BinaryOp::Shr => format!("({l} {symbol} (u32({r}) & 31u))"),
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div if lt.is_matrix() || rt.is_matrix() => {
+                // WGSL has matrix + and - between matrices only, and no
+                // matrix division: go column by column.
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub) && lt.is_matrix() && rt.is_matrix() {
+                    return format!("({l} {symbol} {r})");
+                }
+                let matrix_ty = if lt.is_matrix() { lt } else { rt };
+                let dim = matrix_dim(matrix_ty).unwrap_or(2);
+                let (a, b) = (self.temp(), self.temp());
+                pre.push(format!("let {a} = {l};"));
+                pre.push(format!("let {b} = {r};"));
+                let column = |text: &str, ty: &SkslType, c: usize| {
+                    if ty.is_matrix() {
+                        format!("{text}[{c}]")
+                    } else {
+                        text.to_string()
+                    }
+                };
+                let columns: Vec<String> = (0..dim)
+                    .map(|c| format!("{} {symbol} {}", column(&a, lt, c), column(&b, rt, c)))
+                    .collect();
+                format!("{}({})", wgsl_type(matrix_ty), columns.join(", "))
+            }
+            _ => format!("({l} {symbol} {r})"),
+        }
+    }
+
+    /// A call of a user function, with `out` arguments passed through
+    /// temporaries and copied back.
+    fn user_call(
+        &mut self,
+        func: &'a FnDecl,
+        args: &[Expr],
+        pre: &mut Vec<String>,
+    ) -> EmitResult<String> {
+        let mut texts = Vec::with_capacity(args.len());
+        let mut copy_back = Vec::new();
+        for (param, arg) in func.params.iter().zip(args) {
+            match param.qualifier {
+                ParamQualifier::Out | ParamQualifier::InOut => {
+                    let temp = self.temp();
+                    let ty = wgsl_type(&param.ty);
+                    if matches!(param.qualifier, ParamQualifier::InOut) {
+                        let current = self.expr(arg, pre)?;
+                        pre.push(format!("var {temp}: {ty} = {current};"));
+                    } else {
+                        pre.push(format!("var {temp}: {ty};"));
+                    }
+                    texts.push(format!("&{temp}"));
+                    copy_back.push((arg, temp));
+                }
+                ParamQualifier::None | ParamQualifier::In => texts.push(self.expr(arg, pre)?),
+            }
+        }
+        let call = format!("{}({})", func.name, texts.join(", "));
+        if copy_back.is_empty() {
+            return Ok(call);
+        }
+        let result = if matches!(func.return_type, SkslType::Void) {
+            pre.push(format!("{call};"));
+            String::new()
+        } else {
+            let temp = self.temp();
+            pre.push(format!("let {temp} = {call};"));
+            temp
+        };
+        for (arg, temp) in copy_back {
+            let place = self.place(arg, pre)?;
+            self.store(place, &temp, pre);
+        }
+        Ok(result)
+    }
+
+    /// A built-in call, by WGSL's name and argument shapes.
+    fn builtin(&mut self, name: &str, args: &[Expr], pre: &mut Vec<String>) -> EmitResult<String> {
+        let types: Vec<SkslType> = args.iter().map(|a| self.env.type_of(a)).collect();
+        let result = builtin_result_type(name, &types).unwrap_or(SkslType::Float);
+        let mut texts = Vec::with_capacity(args.len());
+        for arg in args {
+            texts.push(self.expr(arg, pre)?);
+        }
+        let scalar = !types.first().is_some_and(SkslType::is_vector);
+        match (name, texts.as_slice()) {
+            ("mod", [x, y]) => {
+                let (a, b) = (self.temp(), self.temp());
+                pre.push(format!("let {a} = {x};"));
+                pre.push(format!("let {b} = {y};"));
+                return Ok(format!("({a} - {b} * floor({a} / {b}))"));
+            }
+            ("atan2" | "atan", [y, x]) => return Ok(format!("atan2({y}, {x})")),
+            ("inversesqrt", [x]) => return Ok(format!("inverseSqrt({x})")),
+            // WGSL's geometric functions take vectors only.
+            ("dot", [a, b]) if scalar => return Ok(format!("({a} * {b})")),
+            ("length", [x]) if scalar => return Ok(format!("abs({x})")),
+            ("distance", [a, b]) if scalar => return Ok(format!("abs({a} - {b})")),
+            ("normalize", [x]) if scalar => return Ok(format!("sign({x})")),
+            ("reflect" | "refract", _) if scalar => {
+                return Err(format!("'{name}' of scalars is not available in WGSL"));
+            }
+            _ => {}
+        }
+        // Scalar arguments next to vector ones are splatted: WGSL wants
+        // every operand of these to have one type. (`mix` and `refract`
+        // take their scalar as it is.)
+        if let Some(n) = result.vector_size()
+            && matches!(
+                name,
+                "min" | "max" | "pow" | "step" | "clamp" | "smoothstep"
+            )
+        {
+            for (text, ty) in texts.iter_mut().zip(&types) {
+                if !ty.is_vector() {
+                    *text = format!("{}({text})", wgsl_vec(n));
+                }
+            }
+        }
+        Ok(format!("{name}({})", texts.join(", ")))
+    }
+
+    /// Lower an expression to a WGSL expression, pushing the statements
+    /// its side effects need onto `pre`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one match arm per Expr variant; splitting would obscure the pairing with the other generators"
+    )]
+    pub fn expr(&mut self, expr: &Expr, pre: &mut Vec<String>) -> EmitResult<String> {
+        Ok(match expr {
+            Expr::IntLit(n) => int_literal(*n, "i"),
+            Expr::FloatLit(n) => float_literal(*n)?,
+            Expr::BoolLit(b) => b.to_string(),
+            Expr::Var(name) => match self.env.lookup(name) {
+                Some((_, Binding::Uniform)) => format!("uniforms.{name}"),
+                Some((_, Binding::Pointer)) => format!("(*{})", self.local_ref(name)),
+                Some((_, Binding::Local)) => self.local_ref(name),
+                Some((_, Binding::Global)) | None => name.clone(),
+            },
+            Expr::Binary { left, op, right } => {
+                let lt = self.env.type_of(left);
+                let rt = self.env.type_of(right);
+                let l = self.expr(left, pre)?;
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let mut right_pre = Vec::new();
+                    let r = self.expr(right, &mut right_pre)?;
+                    if right_pre.is_empty() && !calls_user_fn(right, &self.env.functions) {
+                        return Ok(format!("({l} {} {r})", op.glsl_str()));
+                    }
+                    // The right side has effects: evaluate it only when
+                    // the left side does not decide the result.
+                    let temp = self.temp();
+                    pre.push(format!("var {temp}: bool = {l};"));
+                    let guard = if matches!(op, BinaryOp::And) {
+                        temp.clone()
+                    } else {
+                        format!("!{temp}")
+                    };
+                    let mut block = format!("if ({guard}) {{\n");
+                    for entry in right_pre {
+                        for line in entry.lines() {
+                            let _ = writeln!(block, "    {line}");
+                        }
+                    }
+                    let _ = writeln!(block, "    {temp} = {r};");
+                    block.push('}');
+                    pre.push(block);
+                    return Ok(temp);
+                }
+                let r = self.expr(right, pre)?;
+                self.binary(*op, &l, &lt, &r, &rt, pre)
+            }
+            Expr::Unary { op, expr } => {
+                let ty = self.env.type_of(expr);
+                let inner = self.expr(expr, pre)?;
+                if matches!(op, UnaryOp::Neg) && ty.is_matrix() {
+                    // WGSL negates scalars and vectors only.
+                    format!("({inner} * (-1.0))")
+                } else {
+                    format!("({}{inner})", op.glsl_str())
+                }
+            }
+            Expr::Call { name, args } => {
+                if let Some(func) = self.env.functions.get(name.as_str()).copied() {
+                    self.user_call(func, args, pre)?
+                } else {
+                    self.builtin(name, args, pre)?
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                // Child eval helper-call naming convention (see the GLSL
+                // generator).
+                let receiver = match receiver.as_ref() {
+                    Expr::Var(name) => name.clone(),
+                    other => self.expr(other, pre)?,
+                };
+                let mut texts = Vec::with_capacity(args.len());
+                for arg in args {
+                    texts.push(self.expr(arg, pre)?);
+                }
+                format!("{receiver}_{method}({})", texts.join(", "))
+            }
+            Expr::Constructor { ty, args } => self.constructor(ty, args, pre)?,
+            Expr::Field { expr, field } => {
+                format!("{}.{}", self.expr(expr, pre)?, xyzw(field))
+            }
+            Expr::Index { expr, index } => {
+                let base = self.expr(expr, pre)?;
+                format!("{base}[{}]", self.expr(index, pre)?)
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let cond_text = self.expr(cond, pre)?;
+                let (mut then_pre, mut else_pre) = (Vec::new(), Vec::new());
+                let then_text = self.expr(then_expr, &mut then_pre)?;
+                let else_text = self.expr(else_expr, &mut else_pre)?;
+                let arms_are_pure = then_pre.is_empty()
+                    && else_pre.is_empty()
+                    && !calls_user_fn(then_expr, &self.env.functions)
+                    && !calls_user_fn(else_expr, &self.env.functions);
+                if arms_are_pure {
+                    return Ok(format!("select({else_text}, {then_text}, {cond_text})"));
+                }
+                // An arm has effects: only the chosen one may run.
+                let temp = self.temp();
+                let ty = wgsl_type(&self.env.type_of(then_expr));
+                pre.push(format!("var {temp}: {ty};"));
+                let mut block = format!("if ({cond_text}) {{\n");
+                let arm = |block: &mut String, arm_pre: Vec<String>, text: &str| {
+                    for entry in arm_pre {
+                        for line in entry.lines() {
+                            let _ = writeln!(block, "    {line}");
+                        }
+                    }
+                    let _ = writeln!(block, "    {temp} = {text};");
+                };
+                arm(&mut block, then_pre, &then_text);
+                block.push_str("} else {\n");
+                arm(&mut block, else_pre, &else_text);
+                block.push('}');
+                pre.push(block);
+                temp
+            }
+            Expr::Assign { target, value } => {
+                self.assign(target, None, value, pre)?;
+                self.expr(target, pre)?
+            }
+            Expr::CompoundAssign { target, op, value } => {
+                self.assign(target, Some(*op), value, pre)?;
+                self.expr(target, pre)?
+            }
+            Expr::PreIncDec { expr, inc } => {
+                self.step(expr, *inc, pre)?;
+                self.expr(expr, pre)?
+            }
+            Expr::PostIncDec { expr, inc } => {
+                let before = self.expr(expr, pre)?;
+                let temp = self.temp();
+                pre.push(format!("let {temp} = {before};"));
+                self.step(expr, *inc, pre)?;
+                temp
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime_effect::{RuntimeEffect, RuntimeEffectError, ShaderTarget, UniformData};
+    use crate::shader::Shader as _;
+    use std::sync::Arc;
+
+    fn effect(body: &str) -> RuntimeEffect {
+        RuntimeEffect::make_for_shader(body).unwrap_or_else(|e| panic!("{body}: {e}"))
+    }
+
+    fn sample(effect: RuntimeEffect, x: f32, y: f32) -> [f32; 4] {
+        let effect = Arc::new(effect);
+        let shader = effect
+            .make_shader(&UniformData::from_effect(&effect), &[])
+            .unwrap();
+        let c = shader.sample(x, y);
+        [c.r, c.g, c.b, c.a]
+    }
+
+    /// Every target accepts `src`, and the WGSL lowers to SPIR-V.
+    fn all_targets(src: &str) -> [String; 3] {
+        let effect = effect(src);
+        let glsl = effect.compile_to(ShaderTarget::GlslEs300);
+        let wgsl = effect.compile_to(ShaderTarget::Wgsl);
+        let msl = effect.compile_to(ShaderTarget::Msl);
+        if let Err(e) = effect.compile_to_spirv() {
+            panic!("{src}: {e}");
+        }
+        [glsl, wgsl, msl].map(|r| r.unwrap_or_else(|e| panic!("{src}: {e}")))
+    }
+
+    fn rejected(src: &str) -> String {
+        match RuntimeEffect::make_for_shader(src) {
+            Err(RuntimeEffectError::ValidationFailed(message)) => message,
+            Err(other) => panic!("{src}: unexpected error {other}"),
+            Ok(_) => panic!("{src}: accepted"),
+        }
+    }
+
+    #[test]
+    fn test_out_and_inout_parameters_reach_every_target() {
+        let src = "void setit(out vec2 o, inout float k) { o = vec2(1, 2); k += 1.0; }
+                   vec4 main(vec2 c) { vec4 v = vec4(0); setit(v.zw, v.x); return v; }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 0.0, 1.0, 2.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(
+            glsl.contains("void setit(out vec2 o, inout float k)"),
+            "{glsl}"
+        );
+        assert!(msl.contains("void setit(float2& o, float& k)"), "{msl}");
+        assert!(
+            wgsl.contains("fn setit(o: ptr<function, vec2<f32>>, k: ptr<function, f32>)"),
+            "{wgsl}"
+        );
+        // Copy in, call through pointers, copy out.
+        assert!(wgsl.contains("var _skt1: f32 = v.x;"), "{wgsl}");
+        assert!(wgsl.contains("setit(&_skt0, &_skt1);"), "{wgsl}");
+        assert!(wgsl.contains("v.x = _skt1;"), "{wgsl}");
+    }
+
+    #[test]
+    fn test_do_while_continue_reaches_the_condition_in_wgsl() {
+        // `continue` must run the loop test: a test at the end of the loop
+        // body would be skipped and the loop would never end.
+        let src = "vec4 main(vec2 c) { int i = 0;
+                   do { i++; if (i == 1) { continue; } } while (i < 0);
+                   return vec4(float(i)); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [1.0; 4]);
+        let [_, wgsl, _] = all_targets(src);
+        let continuing = wgsl.find("continuing {").expect("continuing block");
+        let test = wgsl.find("break if !((i < 0i));").expect("loop test");
+        assert!(test > continuing, "{wgsl}");
+    }
+
+    #[test]
+    fn test_operators_without_a_common_meaning_are_rejected() {
+        let main = |body: &str| format!("vec4 main(vec2 c) {{ {body} }}");
+        // `%` is the integer remainder only (GLSL has no float `%`, and
+        // WGSL's truncates where `mod` floors).
+        assert!(rejected(&main("return vec4(c.x % 2.0);")).contains("'%'"));
+        // No implicit int -> float conversion of values.
+        assert!(rejected(&main("int i = 1; return vec4(float(i < c.x));")).contains("'<'"));
+        assert!(rejected(&main("int i = 2; return vec4(i * c, 0, 1);")).contains("'*'"));
+        // The explicit forms are accepted everywhere.
+        all_targets(&main(
+            "int i = 2; return vec4(mod(c.x, 2.0), float(float(i) < c.x), float(i) * c);",
+        ));
+    }
+
+    #[test]
+    fn test_redeclaration_in_one_scope_is_rejected() {
+        for body in [
+            "float x = 1.0; float x = 2.0; return vec4(x);",
+            // Parameters share the scope of the function body ...
+            "float c = 1.0; return vec4(c);",
+            // ... and a loop variable that of the loop body.
+            "for (int i = 0; i < 2; i++) { float i = 1.0; } return vec4(0);",
+        ] {
+            let message = rejected(&format!("vec4 main(vec2 c) {{ {body} }}"));
+            assert!(message.contains("redeclaration"), "{body}: {message}");
+        }
+        // Shadowing in a nested scope stays legal, on every target.
+        let src = "uniform float u;
+                   vec4 main(vec2 c) { float x = 1.0; { float x = 2.0; x += 1.0; }
+                   float u = 2.0; return vec4(x + u); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [3.0; 4]);
+        all_targets(src);
+    }
+
+    #[test]
+    fn test_literals_coerce_through_ternaries_and_builtins() {
+        let src = "vec4 main(vec2 c) {
+                       float x = c.x > 1 ? 1 : 0;
+                       float y = x + (x > 0 ? 2 : 3);
+                       float z = (x > 0 ? 7 : 1) / 2;
+                       return vec4(x, y, z, max(0.5, 1) + pow(2, 3) + clamp(c.x, 0, 1));
+                   }";
+        assert_eq!(sample(effect(src), 4.0, 0.0), [1.0, 3.0, 3.0, 10.0]);
+        all_targets(src);
+        // The integer overloads return `int`, which does not convert.
+        let message = rejected("vec4 main(vec2 c) { return vec4(clamp(5, 0, 1) + 0.5); }");
+        assert!(message.contains("'+'"), "{message}");
+    }
+
+    #[test]
+    fn test_const_locals_are_read_only() {
+        let message =
+            rejected("vec4 main(vec2 c) { const float k = 2.0; k = 3.0; return vec4(k); }");
+        assert!(message.contains("read-only"), "{message}");
+        let message = rejected("vec4 main(vec2 c) { const float k = 2.0; k++; return vec4(k); }");
+        assert!(message.contains("read-only"), "{message}");
+        assert!(
+            RuntimeEffect::make_for_shader("vec4 main(vec2 c) { const float k; return vec4(1); }")
+                .is_err()
+        );
+        all_targets("vec4 main(vec2 c) { const float k = 2.0; return vec4(k * c.x); }");
+    }
+
+    #[test]
+    fn test_public_wgsl_is_a_valid_module() {
+        // Uniforms are bound, and `half` needs no f16 extension.
+        for src in [
+            "uniform float u; uniform half4 tint; half4 main(vec2 c) { half a = 0.5; return tint * half4(c.x * u * a); }",
+            "uniform float u; vec4 main(vec2 c) { float u = 2.0; return vec4(u); }",
+        ] {
+            let wgsl = effect(src).compile_to(ShaderTarget::Wgsl).unwrap();
+            assert!(!wgsl.contains("f16"), "{wgsl}");
+            let module = naga::front::wgsl::parse_str(&wgsl)
+                .unwrap_or_else(|e| panic!("{}\n{wgsl}", e.message()));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}\n{wgsl}"));
+        }
+        let wgsl = effect("uniform float u; vec4 main(vec2 c) { return vec4(c.x * u); }")
+            .compile_to(ShaderTarget::Wgsl)
+            .unwrap();
+        assert!(wgsl.contains("(c.x * uniforms.u)"), "{wgsl}");
+    }
+
+    #[test]
+    fn test_msl_threads_the_uniform_struct_through_functions() {
+        let msl = effect(
+            "uniform float u; float f(float x) { return x * u; }
+             vec4 main(vec2 c) { return vec4(f(c.x), mod(c.y, 2.0), 0, 1); }",
+        )
+        .compile_to(ShaderTarget::Msl)
+        .unwrap();
+        assert!(
+            msl.contains("float f(const Uniforms& uniforms, float x)"),
+            "{msl}"
+        );
+        assert!(msl.contains("(x * uniforms.u)"), "{msl}");
+        assert!(msl.contains("f(uniforms, c.x)"), "{msl}");
+        assert!(msl.contains("sk_mod(c.y, 2.0)"), "{msl}");
+    }
+
+    #[test]
+    fn test_ordinary_constructs_lower_to_spirv() {
+        // Each of these was accepted by the validator and run by the
+        // interpreter, but failed in the WGSL lowering.
+        for (src, want) in [
+            (
+                "vec4 main(vec2 c) { vec3 v = vec3(1, c); mat2 m = mat2(2); return vec4(v, m[1][1]) + vec4(vec2(v), 1, float(true)); }",
+                [2.0, 6.0, 3.0, 3.0],
+            ),
+            (
+                "float twice(float x) { x *= 2.0; return x; } vec4 main(vec2 c) { c += 1.0; return vec4(twice(c.x), c, 1); }",
+                [8.0, 4.0, 3.0, 1.0],
+            ),
+            (
+                "vec4 main(vec2 c) { vec4 v = vec4(1); float a = (++v).x; float b = (v.y++); return vec4(a, b, v.zw); }",
+                [2.0, 2.0, 2.0, 2.0],
+            ),
+            (
+                "vec4 main(vec2 c) { int i = 0xFFFFFFFF; int j = -2147483648; return vec4(float(- -1), float(-i), float(j < i), - -1.5); }",
+                [1.0, 1.0, 1.0, 1.5],
+            ),
+            (
+                "vec4 main(vec2 c) { float a; float b = (a = 2.0) + 1.0; int i = 1; int j = i++ + i; return vec4(a, b, float(i), float(j)); }",
+                [2.0, 3.0, 2.0, 3.0],
+            ),
+            (
+                "vec4 main(vec2 c) { vec2 v = c; v++; --v.x; return vec4(v, atan2(c.x, 4.0), inversesqrt(c.x)); }",
+                [3.0, 3.0, 0.643_501_1, 0.577_350_3],
+            ),
+            (
+                "vec4 main(vec2 c) { int i = 1; i = i << 3; i = i >> 1; bool e = c == c.xy; bool n = vec3(c, 1) != vec3(c, 2); return vec4(float(i), float(e), float(n), 1); }",
+                [4.0, 1.0, 1.0, 1.0],
+            ),
+            (
+                "vec4 main(vec2 c) { return vec4(mix(c.x, 1.0, 0.5), clamp(c, 0.0, 2.5), min(c, 1.0).y) + step(0.5, vec4(1)) * pow(vec4(2), 2.0); }",
+                [6.0, 6.5, 6.0, 5.0],
+            ),
+            (
+                "vec4 main(vec2 c) { mat2 m = mat2(1, 2, 3, 4); mat2 n = m / 2.0 + 1.0; n -= m; mat2 k = -n; return vec4(k[0], k[1]) + float(m == m); }",
+                [0.5, 1.0, 1.5, 2.0],
+            ),
+            (
+                "vec4 main(vec2 c) { float mod = 1.0; float length = 2.0; float target = mod + length; return vec4(target); }",
+                [3.0; 4],
+            ),
+            (
+                "float bump(inout float o) { o += 1.0; return o; } vec4 main(vec2 c) { float a = 0.0; bool b = c.x > 100 && bump(a) > 0; bool d = c.x > 1 || bump(a) > 0; int i = 0; float x = c.x > 1 ? float(i++) : float(--i); return vec4(a, float(b), float(d), x + float(i)); }",
+                [0.0, 0.0, 1.0, 1.0],
+            ),
+            (
+                "vec4 main(vec2 c) { float s = 0; int j = 0; for (int i = 0; (j = i) < 5; i += 2) { if (i == 2) { continue; } s += 1; } return vec4(s, float(j), 0, 1); }",
+                [2.0, 6.0, 0.0, 1.0],
+            ),
+        ] {
+            let got = sample(effect(src), 3.0, 2.0);
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-5, "{src}: {got:?} vs {want:?}");
+            }
+            all_targets(src);
+        }
+    }
+
+    #[test]
+    fn test_glsl_keeps_increment_and_negative_literal_grouping() {
+        let [glsl, _, _] = all_targets(
+            "vec4 main(vec2 c) { vec4 v = vec4(1); int i = -0xFFFFFFFF; return vec4((++v).x, float(i), atan2(c.y, c.x), 0); }",
+        );
+        assert!(glsl.contains("(++v).x"), "{glsl}");
+        assert!(!glsl.contains("--"), "{glsl}");
+        assert!(glsl.contains("atan(c.y, c.x)"), "{glsl}");
+    }
+
+    #[test]
+    fn test_what_a_target_cannot_express_is_an_error() {
+        // A name the target reserves, at module scope.
+        let e = effect(
+            "float filter(float x) { return x; } vec4 main(vec2 c) { return vec4(filter(c.x)); }",
+        );
+        assert!(
+            matches!(e.compile_to(ShaderTarget::Wgsl), Err(RuntimeEffectError::CompileError(m)) if m.contains("'filter'"))
+        );
+        assert!(e.compile_to_spirv().is_err());
+        let e = effect("vec4 main(vec2 c) { float gl_x = c.x; return vec4(gl_x); }");
+        assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
+        assert!(e.compile_to(ShaderTarget::Glsl450).is_err());
+        assert!(e.compile_to(ShaderTarget::Wgsl).is_ok());
+        // A constant that overflows to infinity has no literal.
+        let e = effect("const float BIG = 1e30 * 1e30; vec4 main(vec2 c) { return vec4(BIG); }");
+        assert!(e.compile_to(ShaderTarget::Wgsl).is_err());
+        // Tightly packed uniform arrays cannot be declared in WGSL.
+        let e = effect("uniform float arr[3]; vec4 main(vec2 c) { return vec4(arr[1]); }");
+        assert!(e.compile_to(ShaderTarget::GlslEs300).is_ok());
+        assert!(
+            matches!(e.compile_to(ShaderTarget::Wgsl), Err(RuntimeEffectError::CompileError(m)) if m.contains("arr"))
+        );
+        // Children have no generated bindings.
+        let e = effect("uniform shader child; vec4 main(vec2 c) { return child.eval(c); }");
+        assert!(
+            e.compile_to(ShaderTarget::Wgsl)
+                .unwrap()
+                .contains("child_eval(c)")
+        );
+        assert!(
+            matches!(e.compile_to_spirv(), Err(RuntimeEffectError::CompileError(m)) if m.contains("child"))
+        );
+        // An error is not cached as a success.
+        assert!(e.compile_to_spirv().is_err());
+    }
+
+    #[test]
+    fn test_literals_out_of_range_and_comments_in_directives() {
+        // `1e999` used to become `inf` in the generated code.
+        assert!(
+            RuntimeEffect::make_for_shader("vec4 main(vec2 c) { return vec4(1e999); }").is_err()
+        );
+        // A block comment that spans lines inside a `#define` does not end
+        // the directive early (and line numbers stay right).
+        let src = "#define TWO /* a\n comment */ 2.0\nvec4 main(vec2 c) { return vec4(TWO); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [2.0; 4]);
+    }
+}
