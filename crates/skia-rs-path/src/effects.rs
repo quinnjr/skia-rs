@@ -1145,7 +1145,7 @@ impl DiscreteEffect {
     /// `SkDiscretePathEffect::filterPath`. With `do_fill` (a fill stroke
     /// record) every contour is measured as closed, so a filled shape's
     /// implicit closing edge is jittered too.
-    fn discrete(&self, path: &Path, do_fill: bool) -> Option<Path> {
+    fn discrete(&self, path: &Path, do_fill: bool, res_scale: Scalar) -> Option<Path> {
         use crate::PathMeasure;
         use skia_rs_core::cast::floor_to_i32;
 
@@ -1176,7 +1176,7 @@ impl DiscreteEffect {
                 if closed {
                     b.close();
                 }
-                let measure = PathMeasure::new(&b.build());
+                let measure = PathMeasure::with_res_scale(&b.build(), res_scale);
                 let length = measure.contour_length(0)?;
                 Some((elements, closed, measure, length))
             })
@@ -1338,13 +1338,26 @@ impl PathEffect for DiscreteEffect {
     /// As for a non-fill stroke record (contours are not forced closed);
     /// see [`filter_path`](PathEffect::filter_path).
     fn apply(&self, path: &Path) -> Option<Path> {
-        self.discrete(path, false)
+        self.discrete(path, false, 1.0)
     }
 
     /// `SkDiscretePathEffect::filterPath`: a fill record measures every
     /// contour as closed.
     fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
-        self.discrete(path, rec.is_fill_style())
+        self.discrete(path, rec.is_fill_style(), 1.0)
+    }
+
+    /// As [`filter_path`](PathEffect::filter_path), following curves
+    /// finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = cull;
+        self.discrete(path, rec.is_fill_style(), res_scale)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -1415,8 +1428,14 @@ impl TrimEffect {
     }
 }
 
-impl PathEffect for TrimEffect {
-    fn apply(&self, path: &Path) -> Option<Path> {
+impl TrimEffect {
+    /// Trim `path`, measured for drawing at `res_scale` (see
+    /// [`crate::PathMeasure::with_res_scale`]).
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "returned as is by PathEffect::apply and filter_path_culled, whose Option says whether the effect applied (SkTrimPathEffect always does)"
+    )]
+    fn trim(&self, path: &Path, res_scale: Scalar) -> Option<Path> {
         // SkTrimPathEffect::Make returns no effect for a full normal trim
         // and an empty inverted one: the source is drawn as is (a
         // zero-length one still gets its capped dot).
@@ -1427,7 +1446,7 @@ impl PathEffect for TrimEffect {
         if no_effect {
             return Some(path.clone());
         }
-        let measure = crate::measure::PathMeasure::new(path);
+        let measure = crate::measure::PathMeasure::with_res_scale(path, res_scale);
         let total = measure.length();
         if total <= 0.0 {
             // SkTrimPE adds no segments for a zero-length source and still
@@ -1475,6 +1494,25 @@ impl PathEffect for TrimEffect {
                 Some(builder.build())
             }
         }
+    }
+}
+
+impl PathEffect for TrimEffect {
+    fn apply(&self, path: &Path) -> Option<Path> {
+        self.trim(path, 1.0)
+    }
+
+    /// As [`apply`](PathEffect::apply) (the record is left alone), with the
+    /// kept part following curves finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = (rec, cull);
+        self.trim(path, res_scale)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -1859,20 +1897,16 @@ fn morph_stamp(
     }
 }
 
-impl PathEffect for Path1DEffect {
-    fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
-        // SkPath1DPathEffect::onFilterPath: rec->setFillStyle(), then filter.
-        rec.set_fill_style();
-        self.apply(path)
-    }
-
-    fn apply(&self, src_path: &Path) -> Option<Path> {
+impl Path1DEffect {
+    /// Stamp along `src_path`, measured for drawing at `res_scale` (see
+    /// [`crate::PathMeasure::with_res_scale`]).
+    fn stamp_along(&self, src_path: &Path, res_scale: Scalar) -> Option<Path> {
         use crate::PathMeasure;
 
         // Sk1DPathEffect::onFilterPath succeeds with nothing for a source
         // without contours (an inverse-filled empty path must not flood
         // the clip), so there is no early failure here.
-        let measure = PathMeasure::new(src_path);
+        let measure = PathMeasure::with_res_scale(src_path, res_scale);
         // Output guard: at most MAX_PATH1D_POINTS points (stamps times the
         // stamp's point count); past it the stamps are truncated, like the
         // 2D effects, rather than failing (which would fill the source).
@@ -1965,6 +1999,31 @@ impl PathEffect for Path1DEffect {
             }
         }
         Some(builder.build())
+    }
+}
+
+impl PathEffect for Path1DEffect {
+    fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
+        self.filter_path_culled(path, rec, None, 1.0)
+    }
+
+    /// As [`filter_path`](PathEffect::filter_path), with the stamps placed
+    /// along curves finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = cull;
+        // SkPath1DPathEffect::onFilterPath: rec->setFillStyle(), then filter.
+        rec.set_fill_style();
+        self.stamp_along(path, res_scale)
+    }
+
+    fn apply(&self, src_path: &Path) -> Option<Path> {
+        self.stamp_along(src_path, 1.0)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -4641,5 +4700,99 @@ mod tests {
         assert!(out.point_count() <= MAX_PATH1D_POINTS);
         // The same stamp a few times is fine.
         assert_eq!(effect.apply(&hline(9.5)).unwrap().contour_count(), 10);
+    }
+
+    /// Largest distance (in units) between radius `r` and the midpoints of
+    /// the line segments of `path`, which is drawn around the origin.
+    fn worst_chord_error(path: &Path, r: Scalar) -> Scalar {
+        let mut worst: Scalar = 0.0;
+        let mut last = Point::zero();
+        for element in path {
+            match element {
+                PathElement::Move(p) => last = p,
+                PathElement::Line(p) => {
+                    let mid = Point::new(last.x.midpoint(p.x), last.y.midpoint(p.y));
+                    worst = worst.max((mid.length() - r).abs());
+                    last = p;
+                }
+                _ => {}
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn test_trim_and_path_measure_follow_curves_at_the_res_scale() {
+        // A radius-1.5 circle drawn at 50x: at scale 1 the measure's
+        // polyline is whole device pixels off the circle, at scale 50 a
+        // fraction of one.
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.5);
+        let circle = b.build();
+        let trim = TrimEffect::new(0.0, 0.5, TrimMode::Normal).unwrap();
+        let mut rec = StrokeRec::Stroke(0.04);
+        let coarse = trim.filter_path(&circle, &mut rec).unwrap();
+        let fine = trim
+            .filter_path_culled(&circle, &mut rec, None, 50.0)
+            .unwrap();
+        assert!(matches!(rec, StrokeRec::Stroke(_)));
+        assert!(worst_chord_error(&coarse, 1.5) * 50.0 > 2.0);
+        assert!(worst_chord_error(&fine, 1.5) * 50.0 < 0.5);
+        assert_eq!(trim.apply(&circle).unwrap().points(), coarse.points());
+
+        // The measure itself: its length converges on the circumference.
+        let exact = std::f32::consts::TAU * 1.5;
+        let at_1 = crate::PathMeasure::new(&circle).length();
+        let at_50 = crate::PathMeasure::with_res_scale(&circle, 50.0).length();
+        assert!((exact - at_50).abs() < (exact - at_1).abs());
+        assert!((exact - at_50).abs() < 0.02);
+        // Bad scales count as 1.
+        for bad in [0.0, -1.0, Scalar::NAN, Scalar::INFINITY] {
+            let m = crate::PathMeasure::with_res_scale(&circle, bad);
+            assert!((m.length() - at_1).abs() < 1e-6, "scale {bad}");
+        }
+    }
+
+    #[test]
+    fn test_path_1d_and_discrete_stamp_along_curves_at_the_res_scale() {
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.5);
+        let circle = b.build();
+        // Path1D: a tiny dot stamped every 0.05 along the circle; every
+        // stamp origin must sit on the circle to a fraction of a device
+        // pixel at scale 50.
+        let mut dot = PathBuilder::new();
+        dot.move_to(0.0, 0.0).line_to(0.001, 0.0);
+        let effect = Path1DEffect::new(dot.build(), 0.05, 0.0, Path1DStyle::Translate).unwrap();
+        let worst_origin = |res_scale: Scalar| {
+            let mut rec = StrokeRec::Hairline;
+            let out = effect
+                .filter_path_culled(&circle, &mut rec, None, res_scale)
+                .unwrap();
+            assert!(rec.is_fill_style());
+            out.iter()
+                .filter_map(|e| match e {
+                    PathElement::Move(p) => Some((p.length() - 1.5).abs()),
+                    _ => None,
+                })
+                .fold(0.0, Scalar::max)
+        };
+        assert!(worst_origin(1.0) * 50.0 > 2.0);
+        assert!(worst_origin(50.0) * 50.0 < 0.5);
+
+        // Discrete with no deviation re-samples the contour: same check.
+        let discrete = DiscreteEffect::new(0.05, 0.0, 0).unwrap();
+        let worst_point = |res_scale: Scalar| {
+            let mut rec = StrokeRec::Hairline;
+            discrete
+                .filter_path_culled(&circle, &mut rec, None, res_scale)
+                .unwrap()
+                .points()
+                .iter()
+                .map(|p| (p.length() - 1.5).abs())
+                .fold(0.0, Scalar::max)
+        };
+        assert!(worst_point(1.0) * 50.0 > 2.0);
+        assert!(worst_point(50.0) * 50.0 < 0.5);
     }
 }

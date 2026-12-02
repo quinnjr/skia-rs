@@ -68,6 +68,16 @@ pub enum PathOp {
 /// Concave polygons, holes, partial overlaps and self-intersecting input all
 /// produce correct results.
 ///
+/// The cost grows with the number of intersections between the flattened
+/// contours, which can be quadratic in their segment count (thousands of
+/// mutually overlapping contours take seconds to minutes): bound the size
+/// of untrusted input before calling this.
+///
+/// Returns `None` if either path contains a non-finite coordinate or conic
+/// weight, flattens to a non-finite point, or the operation cannot be
+/// computed by the backend (degenerate input it rejects), like Skia's `Op`
+/// returning `false`.
+///
 /// [`BooleanOps`]: geo::BooleanOps
 pub fn op(path1: &Path, path2: &Path, op: PathOp) -> Option<Path> {
     if !is_finite_path(path1) || !is_finite_path(path2) {
@@ -84,7 +94,8 @@ pub fn op(path1: &Path, path2: &Path, op: PathOp) -> Option<Path> {
 /// input), like Skia's `Simplify`.
 ///
 /// Returns `None` if the path contains a non-finite coordinate or conic
-/// weight, or flattens to a non-finite point.
+/// weight, flattens to a non-finite point, or cannot be resolved by the
+/// boolean-operation backend (degenerate input it rejects).
 pub fn simplify(path: &Path) -> Option<Path> {
     if !is_finite_path(path) {
         return None;
@@ -245,13 +256,13 @@ impl<'a> PathOps<'a> {
 
         // Both regions are normalized (non-overlapping rings), so geo's
         // default even-odd evaluation is exact here.
-        let result = match op {
+        let result = guard_backend(|| match op {
             PathOp::Union => region1.union(&region2),
             PathOp::Intersect => region1.intersection(&region2),
             PathOp::Difference => region1.difference(&region2),
             PathOp::ReverseDifference => region2.difference(&region1),
             PathOp::Xor => region1.xor(&region2),
-        };
+        })?;
 
         Some(region_to_path(&result, inverse))
     }
@@ -436,7 +447,22 @@ fn path_to_region(path: &Path) -> Option<MultiPolygon<f64>> {
 
     // A union with the empty set under the path's fill rule resolves
     // self-intersections and overlapping contours into a clean region.
-    Some(MultiPolygon(rings).union_with_fill_rule(&MultiPolygon::<f64>(Vec::new()), fill_rule))
+    guard_backend(|| {
+        MultiPolygon(rings).union_with_fill_rule(&MultiPolygon::<f64>(Vec::new()), fill_rule)
+    })
+}
+
+/// Run a boolean operation of the sweep-line backend, turning a panic
+/// inside it into `None`.
+///
+/// The backend checks its own invariants with assertions, and some
+/// degenerate inputs (coordinates near `f32::MAX`, slivers that collapse in
+/// its fixed-point grid) trip them. A path operation that cannot be
+/// computed must fail like Skia's `Op` (which returns `false`), not unwind
+/// through the caller's draw. The closure only reads its captures and its
+/// result is discarded on failure, so no broken state can be observed.
+fn guard_backend<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).ok()
 }
 
 /// Convert a `geo` ring back into path points, dropping the duplicated
@@ -485,6 +511,18 @@ fn region_to_path(region: &MultiPolygon<f64>, inverse: bool) -> Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_backend_panic_is_a_failed_operation() {
+        // The sweep-line backend asserts on some degenerate inputs; a panic
+        // inside it must surface as `None`, not unwind through the caller.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let failed: Option<u8> = guard_backend(|| panic!("backend invariant"));
+        std::panic::set_hook(hook);
+        assert_eq!(failed, None);
+        assert_eq!(guard_backend(|| 7), Some(7));
+    }
 
     #[test]
     fn test_empty_paths() {

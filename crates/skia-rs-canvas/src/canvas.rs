@@ -146,6 +146,10 @@ pub struct Canvas<'a> {
     /// one inside the other (see
     /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)).
     picture_depth: usize,
+    /// Commands of nested pictures the playback in progress may still
+    /// execute (see
+    /// [`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS)).
+    nested_picture_ops: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -175,6 +179,7 @@ impl<'a> Canvas<'a> {
             height,
             layer_stack: Vec::new(),
             picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -195,6 +200,7 @@ impl<'a> Canvas<'a> {
             height,
             layer_stack: Vec::new(),
             picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -213,6 +219,7 @@ impl<'a> Canvas<'a> {
             height,
             layer_stack: Vec::new(),
             picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -236,7 +243,27 @@ impl<'a> Canvas<'a> {
         if self.picture_depth > crate::picture::MAX_PICTURE_NESTING_DEPTH {
             return false;
         }
+        if self.picture_depth == 0 {
+            // An outermost playback starts with a full allowance.
+            self.nested_picture_ops = crate::picture::MAX_NESTED_PICTURE_OPS;
+        }
         self.picture_depth += 1;
+        true
+    }
+
+    /// Account for one command of the picture being played. Returns `false`
+    /// when it must not be executed: it belongs to a nested picture and the
+    /// playback's allowance for those
+    /// ([`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS))
+    /// is spent. The outermost picture's own commands are never refused.
+    pub(crate) const fn charge_picture_op(&mut self) -> bool {
+        if self.picture_depth <= 1 {
+            return true;
+        }
+        if self.nested_picture_ops == 0 {
+            return false;
+        }
+        self.nested_picture_ops -= 1;
         true
     }
 
@@ -1567,7 +1594,10 @@ impl<'a> Canvas<'a> {
     ///
     /// A picture nested more than
     /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)
-    /// levels below the one being played is skipped.
+    /// levels below the one being played is skipped, and nested pictures
+    /// stop playing once one outermost playback has executed
+    /// [`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS)
+    /// of their commands.
     pub fn draw_picture(
         &mut self,
         picture: &crate::Picture,

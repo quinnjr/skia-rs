@@ -497,18 +497,144 @@ impl<'e> ActiveEdges<'e> {
                 .map(|&index| (edges[index].x_at(y), edges[index].winding, index)),
         );
         // By x, ties in path order (what a stable sort of the edges in path
-        // order gives).
-        self.crossings.sort_unstable_by(|a, b| {
+        // order gives). The active list is kept in the order found, so the
+        // next scanline starts from an almost sorted list, which the
+        // (run-adaptive) sort finishes in close to linear time.
+        self.crossings.sort_by(|a, b| {
             a.0.partial_cmp(&b.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.2.cmp(&b.2))
         });
+        for (slot, crossing) in self.active.iter_mut().zip(&self.crossings) {
+            *slot = crossing.2;
+        }
         spans_from_crossings(
             self.crossings.iter().map(|&(x, winding, _)| (x, winding)),
             fill_type,
             spans,
         );
     }
+}
+
+/// The fill spans of a path, optionally united with those of its stroke
+/// outline (`StrokeAndFill`).
+///
+/// The union is taken per scanline, on the spans: the area covered is
+/// exactly "inside the path (by its fill type) or inside the outline (by
+/// the non-zero rule)", for the cost of scanning both edge lists, with no
+/// boolean path operation. For an inverse fill type the spans are, as for
+/// a plain fill, those of the *uncovered* part (the caller complements
+/// them).
+struct FillSpans<'e> {
+    path: ActiveEdges<'e>,
+    fill_type: FillType,
+    outline: Option<ActiveEdges<'e>>,
+    /// Scratch: the spans of the path.
+    path_spans: Vec<(f32, f32)>,
+    /// Scratch: the spans of the outline.
+    outline_spans: Vec<(f32, f32)>,
+}
+
+impl<'e> FillSpans<'e> {
+    fn new(edges: &'e [Edge], fill_type: FillType, outline: Option<&'e [Edge]>) -> Self {
+        Self {
+            path: ActiveEdges::new(edges),
+            fill_type,
+            outline: outline.map(ActiveEdges::new),
+            path_spans: Vec::new(),
+            outline_spans: Vec::new(),
+        }
+    }
+
+    /// The sorted, disjoint spans at scanline `y`, as
+    /// [`ActiveEdges::spans_at`] (and under the same top-to-bottom rule).
+    fn spans_at(&mut self, y: f32, spans: &mut Vec<(f32, f32)>) {
+        let Some(outline) = &mut self.outline else {
+            self.path.spans_at(y, self.fill_type, spans);
+            return;
+        };
+        self.path.spans_at(y, self.fill_type, &mut self.path_spans);
+        outline.spans_at(y, FillType::Winding, &mut self.outline_spans);
+        if self.fill_type.is_inverse() {
+            // The fill is the complement of these spans, so the outline is
+            // taken *out* of them: not (path minus outline) is "outside the
+            // path, or inside the outline".
+            subtract_spans(&self.path_spans, &self.outline_spans, spans);
+        } else {
+            unite_spans(&self.path_spans, &self.outline_spans, spans);
+        }
+    }
+}
+
+/// Write the parts of the sorted, disjoint `spans` that none of the sorted,
+/// disjoint `cuts` covers into `out` (sorted and disjoint).
+fn subtract_spans(spans: &[(f32, f32)], cuts: &[(f32, f32)], out: &mut Vec<(f32, f32)>) {
+    out.clear();
+    let mut first_cut = 0;
+    for &(start, end) in spans {
+        let mut cursor = start;
+        // Cuts that end before this span starts cannot matter to it or to
+        // any later span.
+        while cuts.get(first_cut).is_some_and(|cut| cut.1 <= cursor) {
+            first_cut += 1;
+        }
+        for cut in &cuts[first_cut..] {
+            if cut.0 >= end {
+                break;
+            }
+            if cut.0 > cursor {
+                out.push((cursor, cut.0));
+            }
+            cursor = cursor.max(cut.1);
+        }
+        if cursor < end {
+            out.push((cursor, end));
+        }
+    }
+}
+
+/// Write the union of two sorted, disjoint span lists into `out` (sorted
+/// and disjoint again). Spans with a NaN end are dropped.
+fn unite_spans(first: &[(f32, f32)], second: &[(f32, f32)], out: &mut Vec<(f32, f32)>) {
+    out.clear();
+    let mut first = first.iter().copied().peekable();
+    let mut second = second.iter().copied().peekable();
+    loop {
+        // The span that starts first, from either list.
+        let take_first = match (first.peek(), second.peek()) {
+            (Some(left), Some(right)) => left.0 <= right.0,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let Some(next) = (if take_first {
+            first.next()
+        } else {
+            second.next()
+        }) else {
+            break;
+        };
+        if next.0.is_nan() || next.1.is_nan() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+}
+
+/// Top and bottom of the scanlines `edges` reach (`None` without edges).
+fn edges_y_range(edges: &[Edge]) -> Option<(f32, f32)> {
+    if edges.is_empty() {
+        return None;
+    }
+    let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
+    let ymax = edges
+        .iter()
+        .map(|e| e.y_max)
+        .fold(f32::NEG_INFINITY, f32::max);
+    Some((ymin, ymax))
 }
 
 /// Rasterizer for drawing to a pixel buffer.
@@ -1627,7 +1753,7 @@ impl<'a> Rasterizer<'a> {
         // segment by segment. Filling the anti-aliased outline gives the
         // same coverage while keeping the caps and one blend per pixel.
         if paint.stroke_width() > 0.0 {
-            if let Some(outline) = stroke_outline(path, paint) {
+            if let Some(outline) = self.visible_stroke_outline(path, paint) {
                 self.fill_path(&outline, paint);
             }
             return;
@@ -1635,24 +1761,92 @@ impl<'a> Rasterizer<'a> {
         self.stroke_path_hairline(path, paint);
     }
 
+    /// The stroke outline of `path`, built for what can be seen of it.
+    ///
+    /// The stroker is given the clip in local coordinates, so a curve far
+    /// larger than the surface, or a path of very many contours (a dashed
+    /// line that runs far off the surface), costs about what is visible:
+    /// neither the stroker nor the scan converter works on the rest.
+    fn visible_stroke_outline(&self, path: &Path, paint: &Paint) -> Option<Path> {
+        // A matrix with a non-finite entry maps every point of the outline
+        // to a non-finite one: there is nothing to scan, so nothing to
+        // build either.
+        if !self.matrix.values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        stroke_outline(
+            path,
+            paint,
+            self.res_scale(),
+            self.local_visible_rect().as_ref(),
+        )
+    }
+
+    /// The clip in local coordinates, with a margin for anti-aliasing.
+    /// `None` when it cannot be computed (perspective, a singular matrix, an
+    /// empty clip), which means "do not cull".
+    fn local_visible_rect(&self) -> Option<Rect> {
+        use skia_rs_core::cast::scalar_from_i32;
+        if self.matrix.has_perspective() {
+            return None;
+        }
+        let inverse = self.matrix.invert()?;
+        // Two pixels of margin for anti-aliasing and rounding. The buffer
+        // rectangle and its device position are both covered, so the result
+        // is conservative whichever the matrix maps to.
+        let visible = self.visible_rect(2.0)?;
+        let (ox, oy) = (
+            scalar_from_i32(self.origin.0),
+            scalar_from_i32(self.origin.1),
+        );
+        let device = Rect::new(
+            visible.left.min(visible.left + ox),
+            visible.top.min(visible.top + oy),
+            visible.right.max(visible.right + ox),
+            visible.bottom.max(visible.bottom + oy),
+        );
+        let local = inverse.map_rect(&device);
+        local.is_finite().then_some(local)
+    }
+
+    /// The scale strokes are approximated for, as Skia's
+    /// `SkMatrixPriv::ComputeResScaleForStroking`: the longer of the
+    /// matrix's 2x2 column vectors (perspective is ignored), capped at 1e5,
+    /// or 1 when that is not finite and positive. Curves, round joins and
+    /// round caps are then accurate in device pixels, whatever the CTM
+    /// magnifies them by.
+    fn res_scale(&self) -> Scalar {
+        const MAX_STROKE_SCALE: Scalar = 1e5;
+        let v = &self.matrix.values;
+        let sx = v[Matrix::SCALE_X].hypot(v[Matrix::SKEW_Y]);
+        let sy = v[Matrix::SKEW_X].hypot(v[Matrix::SCALE_Y]);
+        let scale = sx.max(sy);
+        if sx.is_finite() && sy.is_finite() && scale > 0.0 {
+            scale.min(MAX_STROKE_SCALE)
+        } else {
+            1.0
+        }
+    }
+
     /// `StrokeAndFill`: fill the union of the fill geometry and the stroke
     /// outline exactly once, so translucent paints don't double-blend the
     /// overlap (`SkStrokeRec::kStrokeAndFill_Style`).
+    ///
+    /// The union is taken by the scan converter, on the spans of each
+    /// scanline ([`FillSpans`]), so the draw costs one scan of the path and
+    /// one of its outline. (A boolean path operation here cost tens of
+    /// times a plain stroke, and failed on open contours.)
     fn stroke_and_fill_path(&mut self, path: &Path, paint: &Paint) {
         if paint.stroke_width() <= 0.0 {
             // Hairline StrokeAndFill degenerates to a plain fill.
             self.fill_path(path, paint);
             return;
         }
-        let combined = stroke_outline(path, paint)
-            .and_then(|outline| skia_rs_path::op(path, &outline, skia_rs_path::PathOp::Union));
-        if let Some(c) = combined {
-            self.fill_path(&c, paint);
-        } else {
-            // Union unavailable (open/degenerate contours): fill then stroke.
+        let Some(outline) = self.visible_stroke_outline(path, paint) else {
             self.fill_path(path, paint);
-            self.stroke_path(path, paint);
-        }
+            return;
+        };
+        self.fill_path_with_outline(path, Some(&outline), paint);
     }
 
     /// Draw one hairline curve segment from `start`: `eval` gives the local
@@ -1802,69 +1996,87 @@ impl<'a> Rasterizer<'a> {
     /// Fill a path, routing anti-aliased paints through [`fill_path_aa`]
     /// (`paint.isAntiAlias()` selects the AA blitter in `SkDraw::drawPath`).
     fn fill_path(&mut self, path: &Path, paint: &Paint) {
+        self.fill_path_with_outline(path, None, paint);
+    }
+
+    /// Fill `path`, united with `outline` (its stroke outline, filled by
+    /// the non-zero rule) when there is one.
+    fn fill_path_with_outline(&mut self, path: &Path, outline: Option<&Path>, paint: &Paint) {
         // SkPathPriv::PerspectiveClip: under perspective, geometry at or
         // behind the w = 0 plane maps to flipped or non-finite points, so the
         // path is first clipped to w > kW0PlaneDistance in local space.
         let clipped = perspective_clip(path, &self.matrix);
         let path = clipped.as_ref().unwrap_or(path);
-        if paint.is_anti_alias() {
-            self.fill_path_aa(path, paint);
-        } else {
-            self.fill_path_bw(path, paint);
-        }
-    }
-
-    /// Fill a path without anti-aliasing.
-    ///
-    /// Scanline algorithm sampling pixel centers; supports all four fill
-    /// types (the inverse types fill the complement of the path within the
-    /// clip), shaders (sampled in local space), and the full clip stack.
-    #[allow(
-        clippy::similar_names,
-        reason = "clip_x0/clip_y0/clip_x1/clip_y1 are the natural names for a 2D clip-rect bound tuple"
-    )]
-    fn fill_path_bw(&mut self, path: &Path, paint: &Paint) {
-        use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, round_to_i32, scalar_from_i32};
-        let fill_type = path.fill_type();
-        let inverse = matches!(
-            fill_type,
-            FillType::InverseWinding | FillType::InverseEvenOdd
-        );
-        let source = self.make_source(paint);
-        let blend_mode = paint.blend_mode();
+        let clipped_outline = outline.and_then(|o| perspective_clip(o, &self.matrix));
+        let outline = clipped_outline.as_ref().or(outline);
 
         // Nothing is visible through an empty clip (not even an inverse fill).
         let Some(visible) = self.visible_rect(0.0) else {
             return;
         };
         let edges = collect_edges(path, &self.matrix, &visible);
-        if edges.is_empty() && !inverse {
+        let outline_edges = outline.map(|o| collect_edges(o, &self.matrix, &visible));
+        let fill_type = path.fill_type();
+        if edges.is_empty()
+            && outline_edges.as_ref().is_none_or(Vec::is_empty)
+            && !fill_type.is_inverse()
+        {
             return;
         }
+        // Rows either edge list reaches.
+        let rows = match (
+            edges_y_range(&edges),
+            outline_edges.as_deref().and_then(edges_y_range),
+        ) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        };
+        let mut spans = FillSpans::new(&edges, fill_type, outline_edges.as_deref());
+        if paint.is_anti_alias() {
+            self.fill_spans_aa(&mut spans, rows, paint);
+        } else {
+            self.fill_spans_bw(&mut spans, rows, paint);
+        }
+    }
+
+    /// Fill spans without anti-aliasing.
+    ///
+    /// Scanline algorithm sampling pixel centers; supports all four fill
+    /// types (the inverse types fill the complement of the path within the
+    /// clip), shaders (sampled in local space), and the full clip stack.
+    /// `rows` is the vertical extent of the edges, if there are any.
+    #[allow(
+        clippy::similar_names,
+        reason = "clip_x0/clip_y0/clip_x1/clip_y1 are the natural names for a 2D clip-rect bound tuple"
+    )]
+    fn fill_spans_bw(
+        &mut self,
+        source_spans: &mut FillSpans<'_>,
+        rows: Option<(f32, f32)>,
+        paint: &Paint,
+    ) {
+        use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, round_to_i32, scalar_from_i32};
+        let inverse = source_spans.fill_type.is_inverse();
+        let source = self.make_source(paint);
+        let blend_mode = paint.blend_mode();
 
         let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
-        let mut active = ActiveEdges::new(&edges);
         let mut spans: Vec<(f32, f32)> = Vec::new();
 
         // Row range: inverse fills cover the whole clip; regular fills only
         // the path's vertical extent (clamped to the clip).
-        let (y_min, y_max) = if inverse {
-            (clip_y0, clip_y1)
-        } else {
-            let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
-            let ymax = edges
-                .iter()
-                .map(|e| e.y_max)
-                .fold(f32::NEG_INFINITY, f32::max);
-            (
+        let (y_min, y_max) = match (inverse, rows) {
+            (true, _) => (clip_y0, clip_y1),
+            (false, None) => return,
+            (false, Some((ymin, ymax))) => (
                 floor_to_i32(ymin).max(clip_y0),
                 ceil_to_i32(ymax).min(clip_y1),
-            )
+            ),
         };
 
         for y in y_min..y_max {
             let scanline = scalar_from_i32(y) + 0.5;
-            active.spans_at(scanline, fill_type, &mut spans);
+            source_spans.spans_at(scanline, &mut spans);
             let mut int_spans: Vec<(i32, i32)> = spans
                 .iter()
                 .map(|&(a, b)| (round_to_i32(a), round_to_i32(b)))
@@ -1902,51 +2114,48 @@ impl<'a> Rasterizer<'a> {
     /// sample scanline), the clip is applied per pixel, shaders sample in
     /// local space, and inverse fill types fill the complement within the
     /// clip.
-    #[allow(
-        clippy::similar_names,
-        reason = "clip_x0/clip_y0/clip_x1/clip_y1 are the natural names for a 2D clip-rect bound tuple"
-    )]
     pub fn fill_path_aa(&mut self, path: &Path, paint: &Paint) {
-        use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32};
-
-        let fill_type = path.fill_type();
-        let inverse = matches!(
-            fill_type,
-            FillType::InverseWinding | FillType::InverseEvenOdd
-        );
-        let source = self.make_source(paint);
-        let blend_mode = paint.blend_mode();
-
         let Some(visible) = self.visible_rect(0.0) else {
             return;
         };
         let edges = collect_edges(path, &self.matrix, &visible);
-        if edges.is_empty() && !inverse {
-            return;
-        }
+        let mut spans = FillSpans::new(&edges, path.fill_type(), None);
+        self.fill_spans_aa(&mut spans, edges_y_range(&edges), paint);
+    }
+
+    /// Fill spans with anti-aliasing; see [`Self::fill_path_aa`]. `rows` is
+    /// the vertical extent of the edges, if there are any.
+    #[allow(
+        clippy::similar_names,
+        reason = "clip_x0/clip_y0/clip_x1/clip_y1 are the natural names for a 2D clip-rect bound tuple"
+    )]
+    fn fill_spans_aa(
+        &mut self,
+        spans: &mut FillSpans<'_>,
+        rows: Option<(f32, f32)>,
+        paint: &Paint,
+    ) {
+        use skia_rs_core::cast::{ceil_to_i32, f32_to_u8_sat, floor_to_i32};
+
+        let inverse = spans.fill_type.is_inverse();
+        let source = self.make_source(paint);
+        let blend_mode = paint.blend_mode();
 
         let (clip_x0, clip_y0, clip_x1, clip_y1) = self.clip_pixel_bounds();
-        let mut active = ActiveEdges::new(&edges);
-
-        let (y_min, y_max) = if inverse {
-            (clip_y0, clip_y1)
-        } else {
-            let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
-            let ymax = edges
-                .iter()
-                .map(|e| e.y_max)
-                .fold(f32::NEG_INFINITY, f32::max);
-            (
+        let (y_min, y_max) = match (inverse, rows) {
+            (true, _) => (clip_y0, clip_y1),
+            (false, None) => return,
+            (false, Some((ymin, ymax))) => (
                 floor_to_i32(ymin).max(clip_y0),
                 ceil_to_i32(ymax).min(clip_y1),
-            )
+            ),
         };
 
         let row_width = usize::try_from(clip_x1 - clip_x0).unwrap_or(0);
         let mut coverage = vec![0.0f32; row_width];
 
         for y in y_min..y_max {
-            accumulate_row_coverage(&mut active, fill_type, y, clip_x0, &mut coverage);
+            accumulate_row_coverage(spans, y, clip_x0, &mut coverage);
 
             for (i, &cov) in coverage.iter().enumerate() {
                 let mut cov = cov.min(1.0);
@@ -1964,9 +2173,16 @@ impl<'a> Rasterizer<'a> {
 }
 
 /// Build the stroke outline for `path` from the paint's stroke parameters
-/// (width, cap, join, miter limit), delegating to `skia-rs-path`'s
-/// `stroke_to_fill`.
-fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
+/// (width, cap, join, miter limit), accurate at `res_scale` (see
+/// `Rasterizer::res_scale`) and, when `visible` (local coordinates) is
+/// given, complete only where it can be seen. Delegates to `skia-rs-path`'s
+/// stroker.
+fn stroke_outline(
+    path: &Path,
+    paint: &Paint,
+    res_scale: Scalar,
+    visible: Option<&Rect>,
+) -> Option<Path> {
     use skia_rs_path::{StrokeCap, StrokeJoin, StrokeParams};
 
     let cap = match paint.stroke_cap() {
@@ -1983,7 +2199,14 @@ fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
         .with_cap(cap)
         .with_join(join)
         .with_miter_limit(paint.stroke_miter());
-    skia_rs_path::stroke_to_fill(path, &params)
+    visible
+        .map_or_else(
+            || skia_rs_path::stroke_to_fill_bounded(path, &params, res_scale, usize::MAX),
+            |visible| {
+                skia_rs_path::stroke_to_fill_culled(path, &params, res_scale, usize::MAX, visible)
+            },
+        )
+        .ok()
 }
 
 /// Accumulate the anti-aliased coverage (0.0-1.0) of pixel row `y` into
@@ -1994,8 +2217,7 @@ fn stroke_outline(path: &Path, paint: &Paint) -> Option<Path> {
 /// on edge pixels. Rows must be visited top to bottom (see
 /// [`ActiveEdges::spans_at`]).
 fn accumulate_row_coverage(
-    active: &mut ActiveEdges<'_>,
-    fill_type: FillType,
+    source: &mut FillSpans<'_>,
     y: i32,
     x_origin: i32,
     coverage: &mut [f32],
@@ -2010,7 +2232,7 @@ fn accumulate_row_coverage(
     let mut spans: Vec<(f32, f32)> = Vec::new();
     for &offset in &SAMPLE_OFFSETS {
         let scanline = scalar_from_i32(y) + offset;
-        active.spans_at(scanline, fill_type, &mut spans);
+        source.spans_at(scanline, &mut spans);
         for &(x0, x1) in &spans {
             // `max`/`min` also discard NaN intersections.
             let x0 = x0.max(left_edge);
@@ -2063,18 +2285,16 @@ pub(crate) fn rasterize_path_coverage(path: &Path, bounds: &IRect, out: &mut [u8
     if edges.is_empty() {
         return;
     }
-    let mut active = ActiveEdges::new(&edges);
-    let ymin = edges.iter().map(|e| e.y_min).fold(f32::INFINITY, f32::min);
-    let ymax = edges
-        .iter()
-        .map(|e| e.y_max)
-        .fold(f32::NEG_INFINITY, f32::max);
+    let mut active = FillSpans::new(&edges, fill_type, None);
+    let Some((ymin, ymax)) = edges_y_range(&edges) else {
+        return;
+    };
     let y_start = floor_to_i32(ymin).max(bounds.top);
     let y_end = ceil_to_i32(ymax).min(bounds.bottom);
 
     let mut coverage = vec![0.0f32; width];
     for y in y_start..y_end {
-        accumulate_row_coverage(&mut active, fill_type, y, bounds.left, &mut coverage);
+        accumulate_row_coverage(&mut active, y, bounds.left, &mut coverage);
         let row = usize::try_from(y - bounds.top).unwrap_or(0) * width;
         let Some(dst) = out.get_mut(row..row + width) else {
             continue;
@@ -2122,19 +2342,15 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Option<Region>
         return None;
     }
 
-    let mut get = GlobalEdgeTable::new(collect_edges(
-        path,
-        &Matrix::IDENTITY,
-        &Rect::from(*clip_bounds),
-    ));
+    let edges = collect_edges(path, &Matrix::IDENTITY, &Rect::from(*clip_bounds));
     // Row range: the path's vertical extent, or the whole of `clip_bounds`
     // for inverse fills (rows the path does not reach are fully inside).
-    let (row_start, row_end) = match (inverse, get.y_min()) {
+    let (row_start, row_end) = match (inverse, edges_y_range(&edges)) {
         (true, _) => (clip_bounds.top, clip_bounds.bottom),
         (false, None) => return Some(Region::new()),
-        (false, Some(y_start)) => (
+        (false, Some((y_start, y_end))) => (
             floor_to_i32(y_start).max(clip_bounds.top),
-            ceil_to_i32(get.y_max()).min(clip_bounds.bottom),
+            ceil_to_i32(y_end).min(clip_bounds.bottom),
         ),
     };
     if height > i64::from(i32::MAX)
@@ -2148,31 +2364,30 @@ pub(crate) fn path_to_region(path: &Path, clip_bounds: &IRect) -> Option<Region>
     let mut rects: Vec<IRect> = Vec::new();
     let mut prev_row_start = 0usize;
     let mut row: Vec<(i32, i32)> = Vec::new();
-    let mut aet = ActiveEdgeTable::new();
+    // The same scan as the non-anti-aliased fill (`fill_spans_bw`): every
+    // crossing in closed form, sorted per row. So a path clip covers exactly
+    // the pixels a fill of the path does, and a row costs its crossings
+    // (an incrementally stepped, insertion-sorted edge list drifted on
+    // long edges and was quadratic in the edges crossing a row).
+    let mut active = ActiveEdges::new(&edges);
+    let mut spans: Vec<(f32, f32)> = Vec::new();
 
     for y in row_start..row_end {
         let scanline = scalar_from_i32(y) + 0.5;
-        // The first visited scanline activates every edge that started
-        // above it at its exact x for that scanline.
-        aet.add_edges(get.get_new_edges_at(scanline), scanline);
-        aet.remove_inactive(scanline);
+        active.spans_at(scanline, fill_type, &mut spans);
 
         // Sorted, disjoint, non-empty spans of this row within the clip.
         row.clear();
-        if !aet.is_empty() {
-            aet.sort_by_x();
-            for (x0, x1) in aet.get_spans(fill_type) {
-                let xs = round_to_i32(x0).max(clip_bounds.left);
-                let xe = round_to_i32(x1).min(clip_bounds.right);
-                if xs >= xe {
-                    continue;
-                }
-                match row.last_mut() {
-                    Some(last) if xs <= last.1 => last.1 = last.1.max(xe),
-                    _ => row.push((xs, xe)),
-                }
+        for &(x0, x1) in &spans {
+            let xs = round_to_i32(x0).max(clip_bounds.left);
+            let xe = round_to_i32(x1).min(clip_bounds.right);
+            if xs >= xe {
+                continue;
             }
-            aet.step_all();
+            match row.last_mut() {
+                Some(last) if xs <= last.1 => last.1 = last.1.max(xe),
+                _ => row.push((xs, xe)),
+            }
         }
         if inverse {
             let mut complement = Vec::with_capacity(row.len() + 1);
@@ -2284,195 +2499,6 @@ impl Edge {
     #[allow(dead_code)]
     fn is_active_at(&self, y: f32) -> bool {
         y >= self.y_min && y < self.y_max
-    }
-}
-
-/// Active edge entry for the Active Edge Table.
-///
-/// Contains the current x-intercept and a reference to the edge.
-#[derive(Debug, Clone)]
-struct ActiveEdge {
-    /// Current x-intercept at the current scanline.
-    x: f32,
-    /// Inverse slope for incremental updates.
-    inv_slope: f32,
-    /// Winding direction.
-    winding: i32,
-    /// Maximum y coordinate (for removal).
-    y_max: f32,
-}
-
-impl ActiveEdge {
-    /// Create a new active edge from an Edge at a given scanline.
-    fn from_edge(edge: &Edge, y: f32) -> Self {
-        Self {
-            x: edge.x_at(y),
-            inv_slope: edge.inv_slope,
-            winding: edge.winding,
-            y_max: edge.y_max,
-        }
-    }
-
-    /// Update x-intercept for the next scanline.
-    #[inline]
-    fn step(&mut self) {
-        self.x += self.inv_slope;
-    }
-
-    /// Check if this edge is still active at the given y.
-    #[inline]
-    fn is_active_at(&self, y: f32) -> bool {
-        y < self.y_max
-    }
-}
-
-/// Global Edge Table - edges sorted by `y_min` for efficient scanline processing.
-struct GlobalEdgeTable {
-    /// Edges sorted by `y_min`.
-    edges: Vec<Edge>,
-    /// Current index into the edge list.
-    current_index: usize,
-}
-
-impl GlobalEdgeTable {
-    /// Create a new GET from a list of edges.
-    fn new(mut edges: Vec<Edge>) -> Self {
-        // Sort edges by y_min (primary), then by x_at_y_min (secondary)
-        edges.sort_by(|a, b| {
-            a.y_min
-                .partial_cmp(&b.y_min)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    a.x_at_y_min
-                        .partial_cmp(&b.x_at_y_min)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
-
-        Self {
-            edges,
-            current_index: 0,
-        }
-    }
-
-    /// Get the minimum y coordinate where edges start.
-    fn y_min(&self) -> Option<f32> {
-        self.edges.first().map(|e| e.y_min)
-    }
-
-    /// Get the maximum y coordinate where edges end.
-    fn y_max(&self) -> f32 {
-        self.edges
-            .iter()
-            .map(|e| e.y_max)
-            .fold(f32::NEG_INFINITY, f32::max)
-    }
-
-    /// Get all edges that become active at the given scanline.
-    fn get_new_edges_at(&mut self, y: f32) -> impl Iterator<Item = &Edge> {
-        let start = self.current_index;
-        while self.current_index < self.edges.len() && self.edges[self.current_index].y_min <= y {
-            self.current_index += 1;
-        }
-        self.edges[start..self.current_index].iter()
-    }
-}
-
-/// Active Edge Table - maintains edges intersecting the current scanline.
-struct ActiveEdgeTable {
-    /// Active edges, sorted by x-intercept.
-    edges: Vec<ActiveEdge>,
-}
-
-impl ActiveEdgeTable {
-    /// Create a new empty AET.
-    const fn new() -> Self {
-        Self { edges: Vec::new() }
-    }
-
-    /// Add new edges that become active at the given scanline.
-    fn add_edges<'a>(&mut self, new_edges: impl Iterator<Item = &'a Edge>, y: f32) {
-        for edge in new_edges {
-            self.edges.push(ActiveEdge::from_edge(edge, y));
-        }
-    }
-
-    /// Remove edges that are no longer active at the given scanline.
-    fn remove_inactive(&mut self, y: f32) {
-        self.edges.retain(|e| e.is_active_at(y));
-    }
-
-    /// Sort edges by x-intercept using insertion sort.
-    ///
-    /// Insertion sort is optimal here because the list is nearly sorted
-    /// (edges only move slightly between scanlines).
-    fn sort_by_x(&mut self) {
-        // Insertion sort - optimal for nearly sorted data
-        for i in 1..self.edges.len() {
-            let mut j = i;
-            while j > 0 && self.edges[j - 1].x > self.edges[j].x {
-                self.edges.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-    }
-
-    /// Step all edges to the next scanline.
-    fn step_all(&mut self) {
-        for edge in &mut self.edges {
-            edge.step();
-        }
-    }
-
-    /// Get span pairs for filling using the specified fill rule.
-    fn get_spans(&self, fill_type: FillType) -> Vec<(f32, f32)> {
-        let mut spans = Vec::new();
-
-        match fill_type {
-            FillType::Winding | FillType::InverseWinding => {
-                // Non-zero winding rule
-                let mut winding = 0i32;
-                let mut span_start: Option<f32> = None;
-
-                for edge in &self.edges {
-                    let was_inside = winding != 0;
-                    winding += edge.winding;
-                    let is_inside = winding != 0;
-
-                    if !was_inside && is_inside {
-                        span_start = Some(edge.x);
-                    } else if was_inside
-                        && !is_inside
-                        && let Some(start) = span_start
-                    {
-                        spans.push((start, edge.x));
-                        span_start = None;
-                    }
-                }
-            }
-            FillType::EvenOdd | FillType::InverseEvenOdd => {
-                // Even-odd rule - fill between alternating pairs
-                let mut inside = false;
-                let mut span_start: Option<f32> = None;
-
-                for edge in &self.edges {
-                    inside = !inside;
-                    if inside {
-                        span_start = Some(edge.x);
-                    } else if let Some(start) = span_start {
-                        spans.push((start, edge.x));
-                        span_start = None;
-                    }
-                }
-            }
-        }
-
-        spans
-    }
-
-    /// Check if the AET is empty.
-    const fn is_empty(&self) -> bool {
-        self.edges.is_empty()
     }
 }
 
@@ -3567,18 +3593,11 @@ mod tests {
         let p1 = Point::new(100.0, 100.0);
         let edge = Edge::new(p0, p1).unwrap();
 
-        let mut active = ActiveEdge::from_edge(&edge, 0.5);
-        let initial_x = active.x;
-        active.step();
-        // After stepping, x should increase by inv_slope
-        assert!((active.x - initial_x - 1.0).abs() < 0.001);
+        // One scanline down, x moves by the inverse slope.
+        assert!((edge.x_at(1.5) - edge.x_at(0.5) - 1.0).abs() < 0.001);
     }
 
     #[test]
-    #[allow(
-        clippy::float_cmp,
-        reason = "exact test: y_min values are exact literals copied straight through Edge::new"
-    )]
     fn test_global_edge_table_ordering() {
         let edges = vec![
             Edge::new(Point::new(0.0, 50.0), Point::new(10.0, 100.0)).unwrap(),
@@ -3586,26 +3605,21 @@ mod tests {
             Edge::new(Point::new(0.0, 25.0), Point::new(10.0, 75.0)).unwrap(),
         ];
 
-        let get = GlobalEdgeTable::new(edges);
-
-        // Edges should be sorted by y_min
-        assert_eq!(get.edges[0].y_min, 0.0);
-        assert_eq!(get.edges[1].y_min, 25.0);
-        assert_eq!(get.edges[2].y_min, 50.0);
+        // Edges are activated in order of their top.
+        let active = ActiveEdges::new(&edges);
+        assert_eq!(active.order, [1, 2, 0]);
     }
 
     #[test]
     fn test_active_edge_table_spans_even_odd() {
-        let mut aet = ActiveEdgeTable::new();
-
-        // Simulate a square: 4 vertical edges
-        let left_edge = Edge::new(Point::new(10.0, 0.0), Point::new(10.0, 100.0)).unwrap();
-        let right_edge = Edge::new(Point::new(50.0, 0.0), Point::new(50.0, 100.0)).unwrap();
-
-        aet.add_edges([&left_edge, &right_edge].into_iter(), 50.0);
-        aet.sort_by_x();
-
-        let spans = aet.get_spans(FillType::EvenOdd);
+        // Simulate a square: 2 vertical edges
+        let edges = [
+            Edge::new(Point::new(10.0, 0.0), Point::new(10.0, 100.0)).unwrap(),
+            Edge::new(Point::new(50.0, 0.0), Point::new(50.0, 100.0)).unwrap(),
+        ];
+        let mut active = ActiveEdges::new(&edges);
+        let mut spans = Vec::new();
+        active.spans_at(50.0, FillType::EvenOdd, &mut spans);
         assert_eq!(spans.len(), 1);
         assert!((spans[0].0 - 10.0).abs() < 0.001);
         assert!((spans[0].1 - 50.0).abs() < 0.001);
@@ -3613,25 +3627,314 @@ mod tests {
 
     #[test]
     fn test_active_edge_table_spans_nonzero() {
-        let mut aet = ActiveEdgeTable::new();
+        // A square traversed clockwise: the left edge goes down (winding
+        // +1), the right edge goes up (winding -1).
+        let edges = [
+            Edge::new(Point::new(10.0, 0.0), Point::new(10.0, 100.0)).unwrap(),
+            Edge::new(Point::new(50.0, 100.0), Point::new(50.0, 0.0)).unwrap(),
+        ];
+        let mut active = ActiveEdges::new(&edges);
+        let mut spans = Vec::new();
+        active.spans_at(50.0, FillType::Winding, &mut spans);
 
-        // Create a proper polygon contour - a square traversed clockwise
-        // Left edge goes down (winding +1), right edge goes up (winding -1)
-        let left_edge = Edge::new(Point::new(10.0, 0.0), Point::new(10.0, 100.0)).unwrap();
-        // Reverse the right edge so it goes up (from bottom to top)
-        let right_edge = Edge::new(Point::new(50.0, 100.0), Point::new(50.0, 0.0)).unwrap();
-
-        aet.add_edges([&left_edge, &right_edge].into_iter(), 50.0);
-        aet.sort_by_x();
-
-        let spans = aet.get_spans(FillType::Winding);
-
-        // Left edge winding +1, right edge winding -1
-        // At scanline: winding goes 0 -> +1 -> 0
-        // Should produce one span from left to right
+        // At the scanline the winding goes 0 -> +1 -> 0: one span from
+        // left to right.
         assert_eq!(spans.len(), 1);
         assert!((spans[0].0 - 10.0).abs() < 0.001);
         assert!((spans[0].1 - 50.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_strokes_under_magnification_follow_the_curve_in_device_pixels() {
+        // A radius-1.5 circle stroked 0.04 wide under a 50x CTM: a 2 px
+        // ring of radius 75. Flattened at a local-space tolerance the ring
+        // was a coarse polygon up to 5.6 px off; every painted pixel must be
+        // within a pixel of the true ring and every pixel well inside the
+        // ring painted.
+        for anti_alias in [false, true] {
+            let mut buffer = PixelBuffer::new(200, 200);
+            let mut r = Rasterizer::new(&mut buffer);
+            let mut m = Matrix::translate(100.0, 100.0);
+            m = m.concat(&Matrix::scale(50.0, 50.0));
+            r.set_matrix(&m);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 255, 255));
+            paint.set_style(Style::Stroke);
+            paint.set_stroke_width(0.04);
+            paint.set_anti_alias(anti_alias);
+            let mut b = PathBuilder::new();
+            b.add_circle(0.0, 0.0, 1.5);
+            r.draw_path(&b.build(), &paint);
+
+            for y in 0..200_i16 {
+                for x in 0..200_i16 {
+                    let (dx, dy) = (f32::from(x) - 99.5, f32::from(y) - 99.5);
+                    let off_ring = (dx.hypot(dy) - 75.0).abs();
+                    let alpha = buffer
+                        .get_pixel(i32::from(x), i32::from(y))
+                        .unwrap()
+                        .alpha();
+                    if off_ring > 2.0 {
+                        assert_eq!(alpha, 0, "aa={anti_alias}: stray pixel ({x}, {y})");
+                    } else if off_ring < 0.25 {
+                        assert_eq!(alpha, 255, "aa={anti_alias}: gap at ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A closed regular `n`-gon of radius 150 around (200, 200).
+    fn regular_polygon(sides: u16) -> Path {
+        let mut builder = PathBuilder::new();
+        for side in 0..sides {
+            let angle = f32::from(side) / f32::from(sides) * std::f32::consts::TAU;
+            let (x, y) = (
+                150.0f32.mul_add(angle.cos(), 200.0),
+                150.0f32.mul_add(angle.sin(), 200.0),
+            );
+            if side == 0 {
+                builder.move_to(x, y);
+            } else {
+                builder.line_to(x, y);
+            }
+        }
+        builder.close();
+        builder.build()
+    }
+
+    #[test]
+    fn test_stroke_and_fill_is_the_union_blended_once() {
+        // Translucent StrokeAndFill: every pixel inside the path or its
+        // stroke is blended exactly once, whatever the contours (open,
+        // self-intersecting, even-odd with a hole the stroke overlaps).
+        let mut open = PathBuilder::new();
+        open.move_to(20.0, 20.0)
+            .line_to(80.0, 30.0)
+            .line_to(40.0, 80.0);
+        let mut star = PathBuilder::new();
+        star.move_to(50.0, 10.0)
+            .line_to(74.0, 85.0)
+            .line_to(12.0, 38.0)
+            .line_to(88.0, 38.0)
+            .line_to(26.0, 85.0)
+            .close();
+        let star = star.build();
+        let mut even_odd_star = star.clone();
+        even_odd_star.set_fill_type(FillType::EvenOdd);
+        for (name, path) in [
+            ("open", open.build()),
+            ("star", star),
+            ("even-odd star", even_odd_star),
+        ] {
+            for anti_alias in [false, true] {
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(128, 255, 0, 0));
+                paint.set_stroke_width(6.0);
+                paint.set_anti_alias(anti_alias);
+                let draw = |style: Style| {
+                    let mut buffer = PixelBuffer::new(100, 100);
+                    let mut p = paint.clone();
+                    p.set_style(style);
+                    Rasterizer::new(&mut buffer).draw_path(&path, &p);
+                    buffer
+                };
+                let (both, fill, stroke) = (
+                    draw(Style::StrokeAndFill),
+                    draw(Style::Fill),
+                    draw(Style::Stroke),
+                );
+                for y in 0..100 {
+                    for x in 0..100 {
+                        let alpha = |b: &PixelBuffer| b.get_pixel(x, y).unwrap().alpha();
+                        let (a, f, s) = (alpha(&both), alpha(&fill), alpha(&stroke));
+                        let what = format!("{name} aa={anti_alias} ({x}, {y})");
+                        // Never more than one blend, at least what either
+                        // part covers alone, nothing where neither is.
+                        assert!(a <= 128, "{what}: double blend {a}");
+                        assert!(a >= f.max(s), "{what}: {a} < max({f}, {s})");
+                        assert!(a == 0 || f > 0 || s > 0, "{what}: stray {a}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stroke_and_fill_costs_a_scan_not_a_path_operation() {
+        // The union used to be a boolean path operation: 25 to 60 times
+        // the cost of the stroke alone. It is now a second edge list in
+        // the same scan.
+        let path = regular_polygon(500);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 0, 0, 255));
+        paint.set_stroke_width(4.0);
+        paint.set_anti_alias(true);
+        let best_of = |style: Style| {
+            let mut p = paint.clone();
+            p.set_style(style);
+            (0..5)
+                .map(|_| {
+                    let mut buffer = PixelBuffer::new(400, 400);
+                    let start = std::time::Instant::now();
+                    Rasterizer::new(&mut buffer).draw_path(&path, &p);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let stroke = best_of(Style::Stroke);
+        let fill = best_of(Style::Fill);
+        let both = best_of(Style::StrokeAndFill);
+        assert!(
+            both < (stroke + fill) * 6,
+            "StrokeAndFill {both:?} vs stroke {stroke:?} + fill {fill:?}"
+        );
+    }
+
+    /// 400 separate strokes fanned over a 400x400 area, most of them far
+    /// from the top-left corner.
+    fn many_contours() -> Path {
+        let mut builder = PathBuilder::new();
+        for step in 0..400_u16 {
+            let t = f32::from(step);
+            let (x, y) = ((t * 37.0) % 400.0, (t * 91.0) % 400.0);
+            builder
+                .move_to(x, y)
+                .line_to(x + 9.0, y + 4.0)
+                .line_to(x + 2.0, y + 11.0);
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn test_only_contours_whose_stroke_is_visible_are_stroked() {
+        let path = many_contours();
+        // The outline built for a 48x48 view is a small part of the whole
+        // one...
+        let mut paint = Paint::new();
+        paint.set_style(Style::Stroke);
+        paint.set_stroke_width(7.0);
+        let whole = stroke_outline(&path, &paint, 1.0, None).unwrap();
+        let view = Rect::new(-2.0, -2.0, 50.0, 50.0);
+        let seen = stroke_outline(&path, &paint, 1.0, Some(&view)).unwrap();
+        assert!(seen.verb_count() > 0);
+        assert!(
+            seen.verb_count() * 10 < whole.verb_count(),
+            "{} of {} verbs",
+            seen.verb_count(),
+            whole.verb_count()
+        );
+
+        // ...and culling changes no pixel: the 48x48 corner of a draw on a
+        // surface that shows everything is what a 48x48 surface gets, for
+        // every cap and join (wide miters and square caps reach in from
+        // contours whose points are outside).
+        for (cap, join) in [
+            (
+                skia_rs_paint::StrokeCap::Butt,
+                skia_rs_paint::StrokeJoin::Miter,
+            ),
+            (
+                skia_rs_paint::StrokeCap::Square,
+                skia_rs_paint::StrokeJoin::Bevel,
+            ),
+            (
+                skia_rs_paint::StrokeCap::Round,
+                skia_rs_paint::StrokeJoin::Round,
+            ),
+        ] {
+            for (style, anti_alias) in [
+                (Style::Stroke, false),
+                (Style::Stroke, true),
+                (Style::StrokeAndFill, true),
+            ] {
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(160, 0, 0, 255));
+                paint.set_style(style);
+                paint.set_stroke_width(7.0);
+                paint.set_stroke_cap(cap);
+                paint.set_stroke_join(join);
+                paint.set_anti_alias(anti_alias);
+                let draw = |size: i32| {
+                    let mut buffer = PixelBuffer::new(size, size);
+                    let mut r = Rasterizer::new(&mut buffer);
+                    r.set_matrix(&Matrix::translate(-3.0, -5.0));
+                    r.draw_path(&path, &paint);
+                    buffer
+                };
+                let (whole, corner) = (draw(420), draw(48));
+                for y in 0..48 {
+                    for x in 0..48 {
+                        assert_eq!(
+                            corner.get_pixel(x, y),
+                            whole.get_pixel(x, y),
+                            "{cap:?} {join:?} {style:?} aa={anti_alias} ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unite_spans_merges_overlaps_and_keeps_order() {
+        let mut out = Vec::new();
+        unite_spans(
+            &[(0.0, 2.0), (5.0, 6.0), (10.0, 11.0)],
+            &[(1.0, 3.0), (3.0, 4.0), (8.0, 9.0), (10.5, 12.0)],
+            &mut out,
+        );
+        assert_eq!(out, [(0.0, 4.0), (5.0, 6.0), (8.0, 9.0), (10.0, 12.0)]);
+        unite_spans(&[], &[(1.0, 2.0)], &mut out);
+        assert_eq!(out, [(1.0, 2.0)]);
+        unite_spans(&[(f32::NAN, 2.0)], &[], &mut out);
+        assert_eq!(out, Vec::new());
+
+        subtract_spans(
+            &[(0.0, 10.0), (20.0, 30.0), (40.0, 50.0)],
+            &[
+                (-5.0, 1.0),
+                (3.0, 4.0),
+                (9.0, 22.0),
+                (25.0, 26.0),
+                (39.0, 60.0),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, [(1.0, 3.0), (4.0, 9.0), (22.0, 25.0), (26.0, 30.0)]);
+        subtract_spans(&[(0.0, 1.0)], &[], &mut out);
+        assert_eq!(out, [(0.0, 1.0)]);
+    }
+
+    #[test]
+    fn test_stroke_and_fill_of_an_inverse_path_keeps_the_stroke_band() {
+        // Inverse fill: everything outside the square, plus the stroke
+        // band that reaches 3 px into it. Translucent, blended once.
+        let mut b = PathBuilder::new();
+        b.add_rect(&Rect::new(20.0, 20.0, 60.0, 60.0));
+        let mut path = b.build();
+        path.set_fill_type(FillType::InverseWinding);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 0, 255, 0));
+        paint.set_style(Style::StrokeAndFill);
+        paint.set_stroke_width(6.0);
+        for anti_alias in [false, true] {
+            paint.set_anti_alias(anti_alias);
+            let mut buffer = PixelBuffer::new(80, 80);
+            Rasterizer::new(&mut buffer).draw_path(&path, &paint);
+            for y in 0..80 {
+                for x in 0..80 {
+                    let inside = (23..57).contains(&x) && (23..57).contains(&y);
+                    let expected = if inside { 0 } else { 128 };
+                    assert_eq!(
+                        buffer.get_pixel(x, y).unwrap().alpha(),
+                        expected,
+                        "aa={anti_alias} ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4930,23 +5233,20 @@ mod tests {
             let expected = reference_fill(&path, &Matrix::IDENTITY, 100, true);
             assert_eq!(mask, expected, "round {round}: AA mask");
 
-            // The region scan steps x incrementally, so it is compared with
-            // itself on a much taller clip instead of with the closed-form
-            // reference: culling must not change the rows both cover.
+            // The region scan is the non-AA fill's scan: a path clip covers
+            // exactly the pixels a fill of the path does.
             let region = path_to_region(&path, &bounds).unwrap();
-            let covered = (0..100)
-                .flat_map(|y| (0..100).map(move |x| (x, y)))
-                .filter(|&(x, y)| region.contains(x, y))
-                .count();
             let bw = reference_fill(&path, &Matrix::IDENTITY, 100, false);
-            let expected_count = bw.iter().filter(|&&a| a != 0).count();
-            // Incremental stepping may move a span edge by a pixel on long
-            // edges; the covered area still has to agree closely.
-            let slack = 200 + expected_count / 50;
-            assert!(
-                covered.abs_diff(expected_count) <= slack,
-                "round {round}: region covers {covered}, fill covers {expected_count}"
-            );
+            for y in 0..100_i32 {
+                for x in 0..100_i32 {
+                    let index = usize::try_from(y * 100 + x).unwrap();
+                    assert_eq!(
+                        region.contains(x, y),
+                        bw[index] != 0,
+                        "round {round}: pixel ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 

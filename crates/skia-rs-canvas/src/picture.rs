@@ -18,6 +18,20 @@ use std::sync::Arc;
 /// long chain of pictures cannot overflow the stack.
 pub const MAX_PICTURE_NESTING_DEPTH: usize = 64;
 
+/// How many commands of *nested* pictures one playback executes.
+///
+/// A picture that draws another picture twice, which draws a third twice,
+/// and so on, executes `2^depth` commands from a handful of recorded ones.
+/// So the commands of the pictures nested inside the one being played
+/// (through [`Picture::playback`] or [`Canvas::draw_picture`]) share one
+/// allowance for the whole playback, however they are nested: once it is
+/// spent, the remaining commands of nested pictures are skipped (each
+/// picture's saves are still balanced). The outermost picture's own
+/// commands are not counted: their number is the size of the picture the
+/// caller holds. The same limit bounds what flattening a nested picture
+/// into a recording canvas can record.
+pub const MAX_NESTED_PICTURE_OPS: usize = 1 << 20;
+
 /// A recorded picture that can be played back to a canvas.
 ///
 /// Corresponds to Skia's `SkPicture`.
@@ -77,7 +91,8 @@ impl Picture {
     /// recording's later draws; a re-recorded picture grows by that pair.
     ///
     /// Pictures nested more than [`MAX_PICTURE_NESTING_DEPTH`] levels deep
-    /// are not played.
+    /// are not played, and nested pictures stop playing once the playback
+    /// has executed [`MAX_NESTED_PICTURE_OPS`] of their commands.
     pub fn playback(&self, canvas: &mut Canvas) {
         if !canvas.enter_picture() {
             return;
@@ -91,6 +106,9 @@ impl Picture {
         let restore_count = canvas.save();
         let floor = canvas.save_count();
         for command in &self.commands {
+            if !canvas.charge_picture_op() {
+                break;
+            }
             command.execute_with_base(canvas, &initial, floor);
         }
         canvas.restore_to_count(restore_count);
@@ -1651,6 +1669,69 @@ mod tests {
             drop(chain);
             drop(other);
         });
+    }
+
+    #[test]
+    fn test_nested_picture_fan_out_shares_one_work_budget() {
+        // Each level draws the level below twice: 2^40 leaf draws from 81
+        // recorded commands. Playback must stop at the nested-command
+        // allowance, and leave the canvas balanced and usable.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 1.0, 1.0), &paint);
+        let mut level = recorder.finish_recording().unwrap();
+        for _ in 0..40 {
+            let mut recorder = PictureRecorder::new();
+            let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            canvas.draw_picture(&level, None, None);
+            canvas.draw_picture(&level, None, None);
+            level = recorder.finish_recording().unwrap();
+        }
+
+        // Counted, not timed: a recording canvas flattens what is played
+        // into it, so the commands it receives are the work done.
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 8, 8);
+            let saves = canvas.save_count();
+            level.playback(&mut canvas);
+            assert_eq!(canvas.save_count(), saves);
+        }
+        let rects = commands
+            .iter()
+            .filter(|c| matches!(c, DrawCommand::DrawRect { .. }))
+            .count();
+        assert!(rects > 0);
+        assert!(rects <= MAX_NESTED_PICTURE_OPS, "{rects} leaf draws");
+        // Every nested command executed records at most itself and the
+        // two save/restore pairs that wrap a nested picture.
+        assert!(
+            commands.len() <= 5 * MAX_NESTED_PICTURE_OPS + 64,
+            "{} commands recorded",
+            commands.len()
+        );
+        drop(commands);
+
+        // The allowance is per outermost playback: a later, honest picture
+        // is played in full, on the same canvas.
+        let mut buffer = PixelBuffer::new(8, 8);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            level.playback(&mut canvas);
+            assert_eq!(canvas.save_count(), 1);
+            let mut recorder = PictureRecorder::new();
+            let rec = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            rec.draw_rect(&Rect::from_xywh(4.0, 4.0, 2.0, 2.0), &paint);
+            let inner = recorder.finish_recording().unwrap();
+            let mut recorder = PictureRecorder::new();
+            let rec = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            rec.draw_picture(&inner, None, None);
+            recorder.finish_recording().unwrap().playback(&mut canvas);
+        }
+        assert_eq!(buffer.get_pixel(0, 0).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().red(), 255);
     }
 
     #[test]

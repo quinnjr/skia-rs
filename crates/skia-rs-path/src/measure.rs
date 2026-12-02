@@ -15,7 +15,8 @@ pub(crate) fn lerp(a: Scalar, b: Scalar, t: Scalar) -> Scalar {
     (b - a) * t + a
 }
 
-/// Tolerance used when flattening curves for length measurement.
+/// Tolerance used when flattening curves for length measurement, at
+/// resolution scale 1.
 const FLATTEN_TOLERANCE: Scalar = 0.25;
 
 /// A line segment with cumulative length up to its endpoint.
@@ -44,13 +45,36 @@ pub struct PathMeasure {
 
 impl PathMeasure {
     /// Create a new path measure.
+    ///
+    /// Curves are measured along a polyline within a quarter of a unit of
+    /// them; see [`Self::with_res_scale`] for a path that is drawn
+    /// magnified.
+    #[must_use]
     pub fn new(path: &Path) -> Self {
+        Self::with_res_scale(path, 1.0)
+    }
+
+    /// Create a path measure for a path drawn at `res_scale` (the `resScale`
+    /// argument of `SkContourMeasureIter`): curves are followed to within a
+    /// quarter of a unit *divided by `res_scale`*, so positions, tangents
+    /// and extracted segments stay accurate to a fraction of a device pixel
+    /// under magnification. `res_scale` is clamped to `1/1024..=1e5`; a
+    /// value that is not a positive finite number counts as `1.0`. Each
+    /// curve is split into at most a few thousand segments whatever the
+    /// scale.
+    #[must_use]
+    pub fn with_res_scale(path: &Path, res_scale: Scalar) -> Self {
+        let res_scale = if res_scale.is_finite() && res_scale > 0.0 {
+            res_scale.clamp(1.0 / 1024.0, 1e5)
+        } else {
+            1.0
+        };
         let mut measure = Self {
             contours: Vec::new(),
             contour_lengths: Vec::new(),
             total_length: 0.0,
         };
-        measure.compute_lengths(path);
+        measure.compute_lengths(path, FLATTEN_TOLERANCE / res_scale);
         measure
     }
 
@@ -294,7 +318,7 @@ impl PathMeasure {
         clippy::too_many_lines,
         reason = "faithful port of SkContourMeasureIter's per-verb contour length/segment accumulation"
     )]
-    fn compute_lengths(&mut self, path: &Path) {
+    fn compute_lengths(&mut self, path: &Path, tolerance: Scalar) {
         let mut current_contour: Option<Contour> = None;
         let mut current_pt = Point::new(0.0, 0.0);
         let mut contour_start = Point::new(0.0, 0.0);
@@ -341,13 +365,7 @@ impl PathMeasure {
                 PathElement::Quad(ctrl, end) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_quad_adaptive(
-                            &mut points,
-                            current_pt,
-                            ctrl,
-                            end,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_quad_adaptive(&mut points, current_pt, ctrl, end, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);
@@ -359,14 +377,7 @@ impl PathMeasure {
                 PathElement::Cubic(c1, c2, end) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_cubic_adaptive(
-                            &mut points,
-                            current_pt,
-                            c1,
-                            c2,
-                            end,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_cubic_adaptive(&mut points, current_pt, c1, c2, end, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);
@@ -378,14 +389,7 @@ impl PathMeasure {
                 PathElement::Conic(ctrl, end, w) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_conic_adaptive(
-                            &mut points,
-                            current_pt,
-                            ctrl,
-                            end,
-                            w,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_conic_adaptive(&mut points, current_pt, ctrl, end, w, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);

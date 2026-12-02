@@ -25,7 +25,10 @@ pub use effects::*;
 pub use measure::*;
 pub use ops::*;
 pub use path::{FillType, Path, PathConvexity, PathDirection, PathElement, PathIter, Verb};
-pub use path_utils::{StrokeCap, StrokeJoin, StrokeParams, stroke_to_fill};
+pub use path_utils::{
+    StrokeCap, StrokeError, StrokeJoin, StrokeParams, stroke_to_fill, stroke_to_fill_bounded,
+    stroke_to_fill_culled,
+};
 pub use svg::{SvgPathError, parse_svg_path};
 
 /// The wall-clock bound of a test whose only observable is time: a test

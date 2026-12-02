@@ -3,10 +3,13 @@
 //! This module provides utility functions for path manipulation,
 //! including stroke-to-fill conversion.
 
-use crate::flatten::{flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive};
+use crate::flatten::{
+    flatten_conic_adaptive, flatten_conic_adaptive_culled, flatten_cubic_adaptive,
+    flatten_cubic_adaptive_culled, flatten_quad_adaptive, flatten_quad_adaptive_culled,
+};
 use crate::{Path, PathBuilder, PathElement};
 use skia_rs_core::cast::{ceil_to_i32, scalar_from_i32};
-use skia_rs_core::{Point, Scalar};
+use skia_rs_core::{Point, Rect, Scalar};
 
 /// Tolerance for flattening curves to polylines before stroking.
 const STROKE_FLATTEN_TOLERANCE: Scalar = 0.25;
@@ -21,7 +24,70 @@ const MAX_ARC_STEP: Scalar = std::f32::consts::FRAC_PI_8;
 
 /// Upper bound on the number of line segments used for one round join or
 /// cap (at most half a turn).
-const MAX_ARC_SEGMENTS: i32 = 256;
+const MAX_ARC_SEGMENTS: i32 = 1024;
+
+/// Range the resolution scale of a stroke is clamped to: the tolerances
+/// divide by it, and the flatteners cap their own subdivision anyway.
+const RES_SCALE_RANGE: (Scalar, Scalar) = (1.0 / 1024.0, 1e5);
+
+/// Why [`stroke_to_fill_bounded`] produced no outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StrokeError {
+    /// There is nothing to stroke: the path is empty, the stroke width is
+    /// not a positive finite number, the miter limit is NaN, or the path has
+    /// a non-finite coordinate. [`stroke_to_fill`] returns `None` for these.
+    NothingToStroke,
+    /// The stroke needs more line segments than the caller allowed. The
+    /// stroker stopped as soon as the allowance ran out.
+    LimitExceeded,
+}
+
+impl std::fmt::Display for StrokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NothingToStroke => "nothing to stroke",
+            Self::LimitExceeded => "stroke exceeds the segment limit",
+        })
+    }
+}
+
+impl std::error::Error for StrokeError {}
+
+/// The outline being built, with the tolerance its arcs are held to and the
+/// line segments the stroke may still spend.
+struct StrokeSink {
+    builder: PathBuilder,
+    /// Maximum distance between a round join or cap and its polygon.
+    arc_tolerance: Scalar,
+    /// Line segments left before the stroke is abandoned.
+    remaining: usize,
+    /// The allowance ran out: nothing more is emitted.
+    exceeded: bool,
+    /// The area that can be seen, if the stroke is culled: a piece of the
+    /// outline wholly on one side of it is not emitted.
+    visible: Option<Rect>,
+}
+
+/// True when every point is on one side of `rect` (left, right, above or
+/// below, edges included). A NaN coordinate is never "on one side".
+fn all_on_one_side(points: &[Point], rect: &Rect) -> bool {
+    points.iter().all(|p| p.x <= rect.left)
+        || points.iter().all(|p| p.x >= rect.right)
+        || points.iter().all(|p| p.y <= rect.top)
+        || points.iter().all(|p| p.y >= rect.bottom)
+}
+
+impl StrokeSink {
+    /// Spend `segments` of the allowance; `false` once it has run out.
+    const fn charge(&mut self, segments: usize) -> bool {
+        if self.exceeded || segments > self.remaining {
+            self.exceeded = true;
+            return false;
+        }
+        self.remaining -= segments;
+        true
+    }
+}
 
 /// Stroke cap style for stroke-to-fill conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -111,6 +177,9 @@ impl StrokeParams {
 ///
 /// This creates an outline around the input path that, when filled,
 /// would produce the same visual result as stroking the original path.
+/// Curves, round joins and round caps are approximated for a path drawn at
+/// its own scale; use [`stroke_to_fill_bounded`] to stroke for a path that
+/// will be drawn magnified, or to limit the work.
 ///
 /// The outline is built from pieces that all wind the same way — one
 /// quadrilateral per (flattened) segment, one wedge on the outer side of
@@ -134,20 +203,122 @@ impl StrokeParams {
 /// the stroke width is not a positive finite number, the miter limit is NaN,
 /// or the path contains a non-finite coordinate.
 pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
+    stroke_to_fill_bounded(path, params, 1.0, usize::MAX).ok()
+}
+
+/// [`stroke_to_fill`] for a given resolution, within a segment allowance.
+///
+/// `res_scale` is the scale the outline will be drawn at (Skia's
+/// `SkStrokeRec` "resScale", the larger axis scale of the matrix): the
+/// outline stays within a quarter of a *device* pixel of the true stroke on
+/// curves, and a tenth on round joins and caps, instead of the same
+/// distances in the path's own units. `1.0` is [`stroke_to_fill`]. It is
+/// clamped to `1/1024..=1e5`, and a value that is not a positive finite
+/// number counts as `1.0`.
+///
+/// `max_segments` bounds the work: the stroker counts every line segment it
+/// flattens the path into and every edge of the outline it emits, and stops
+/// with [`StrokeError::LimitExceeded`] as soon as the count would pass
+/// `max_segments`. So a refused stroke costs at most `max_segments` segments
+/// of work (plus the flattening of the one curve that crossed the limit, at
+/// most a few thousand points), however large the path, the width or the
+/// scale. The outline of an accepted stroke has at most `max_segments`
+/// verbs. Pass `usize::MAX` for no limit.
+///
+/// # Errors
+/// [`StrokeError::NothingToStroke`] where [`stroke_to_fill`] returns `None`;
+/// [`StrokeError::LimitExceeded`] when the allowance runs out.
+pub fn stroke_to_fill_bounded(
+    path: &Path,
+    params: &StrokeParams,
+    res_scale: Scalar,
+    max_segments: usize,
+) -> Result<Path, StrokeError> {
+    stroke_outline(path, params, res_scale, max_segments, None)
+}
+
+/// [`stroke_to_fill_bounded`] for a stroke of which only `visible` (a
+/// rectangle in the path's coordinates) will be seen.
+///
+/// Inside `visible` the outline fills exactly what the unculled one does.
+/// Outside it the stroker does as little as it can: curves that cannot
+/// reach `visible` (allowing for the stroke's width and miter limit) are
+/// followed by their chords instead of being flattened, and pieces of the
+/// outline that lie wholly beside `visible` are left out. So a huge curve,
+/// or a path of very many contours (a long dashed line), costs about what
+/// is seen of it, and only the pieces emitted count against
+/// `max_segments` (with the segments the path is flattened into). With
+/// miter joins the reach allowed for is the miter limit times half the
+/// width, so a very large miter limit leaves little to cull. The result
+/// may be an empty path. Include in `visible` any margin the caller
+/// needs for anti-aliasing. A `visible` that is not finite is ignored.
+///
+/// # Errors
+/// As [`stroke_to_fill_bounded`].
+pub fn stroke_to_fill_culled(
+    path: &Path,
+    params: &StrokeParams,
+    res_scale: Scalar,
+    max_segments: usize,
+    visible: &Rect,
+) -> Result<Path, StrokeError> {
+    stroke_outline(path, params, res_scale, max_segments, Some(visible))
+}
+
+/// The stroker behind [`stroke_to_fill`], [`stroke_to_fill_bounded`] and
+/// [`stroke_to_fill_culled`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the path's verbs; each arm flattens one curve type, culled or not"
+)]
+fn stroke_outline(
+    path: &Path,
+    params: &StrokeParams,
+    res_scale: Scalar,
+    max_segments: usize,
+    visible: Option<&Rect>,
+) -> Result<Path, StrokeError> {
     if path.is_empty() || params.width <= 0.0 {
-        return None;
+        return Err(StrokeError::NothingToStroke);
     }
     // Non-finite geometry cannot be offset: the segment normals degenerate to
     // NaN and every derived quantity (join angles, segment counts) with them.
     if !params.width.is_finite() || params.miter_limit.is_nan() {
-        return None;
+        return Err(StrokeError::NothingToStroke);
     }
     if !path.points().iter().all(Point::is_finite) {
-        return None;
+        return Err(StrokeError::NothingToStroke);
     }
+    let res_scale = if res_scale.is_finite() && res_scale > 0.0 {
+        res_scale.clamp(RES_SCALE_RANGE.0, RES_SCALE_RANGE.1)
+    } else {
+        1.0
+    };
+    let flatten_tolerance = STROKE_FLATTEN_TOLERANCE / res_scale;
 
     let half_width = params.width / 2.0;
-    let mut builder = PathBuilder::new();
+    let visible = visible.copied().filter(Rect::is_finite);
+    // Where the path itself matters: the visible area grown by how far the
+    // stroke reaches from the path (miter tips, square caps) and by the
+    // flattening error.
+    // (Only miter joins reach further than a square cap's corner.)
+    let reach_factor = if params.join == StrokeJoin::Miter {
+        params.miter_limit.max(1.5)
+    } else {
+        1.5
+    };
+    let reach = half_width.mul_add(reach_factor, flatten_tolerance);
+    let near = visible
+        .map(|v| v.inset(-reach, -reach))
+        .filter(Rect::is_finite);
+    let mut out = StrokeSink {
+        builder: PathBuilder::new(),
+        arc_tolerance: STROKE_ARC_TOLERANCE / res_scale,
+        remaining: max_segments,
+        exceeded: false,
+        // (Pieces are tested against the view itself, whatever the reach.)
+        visible,
+    };
 
     // Collect path elements into contours, tracking per contour whether it
     // was closed and whether it has any segment at all.
@@ -155,6 +326,7 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
     let mut current = Contour::default();
 
     for element in path {
+        let before = current.points.len();
         match element {
             PathElement::Move(p) => {
                 if !current.points.is_empty() {
@@ -170,27 +342,39 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
             PathElement::Quad(ctrl, end) => {
                 // Flatten quadratic to lines with error-driven subdivision.
                 if let Some(&start) = current.points.last() {
-                    flatten_quad_adaptive(
-                        &mut current.points,
-                        start,
-                        ctrl,
-                        end,
-                        STROKE_FLATTEN_TOLERANCE,
-                    );
+                    let points = &mut current.points;
+                    if let Some(near) = &near {
+                        flatten_quad_adaptive_culled(
+                            points,
+                            start,
+                            ctrl,
+                            end,
+                            flatten_tolerance,
+                            near,
+                        );
+                    } else {
+                        flatten_quad_adaptive(points, start, ctrl, end, flatten_tolerance);
+                    }
                 }
                 current.has_segment = true;
             }
             PathElement::Cubic(ctrl1, ctrl2, end) => {
                 // Flatten cubic to lines with error-driven subdivision.
                 if let Some(&start) = current.points.last() {
-                    flatten_cubic_adaptive(
-                        &mut current.points,
-                        start,
-                        ctrl1,
-                        ctrl2,
-                        end,
-                        STROKE_FLATTEN_TOLERANCE,
-                    );
+                    let points = &mut current.points;
+                    if let Some(near) = &near {
+                        flatten_cubic_adaptive_culled(
+                            points,
+                            start,
+                            ctrl1,
+                            ctrl2,
+                            end,
+                            flatten_tolerance,
+                            near,
+                        );
+                    } else {
+                        flatten_cubic_adaptive(points, start, ctrl1, ctrl2, end, flatten_tolerance);
+                    }
                 }
                 current.has_segment = true;
             }
@@ -198,14 +382,20 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
                 // Flatten conic via its exact rational form (not a broken
                 // single-quad approximation), with error-driven subdivision.
                 if let Some(&start) = current.points.last() {
-                    flatten_conic_adaptive(
-                        &mut current.points,
-                        start,
-                        ctrl,
-                        end,
-                        weight,
-                        STROKE_FLATTEN_TOLERANCE,
-                    );
+                    let points = &mut current.points;
+                    if let Some(near) = &near {
+                        flatten_conic_adaptive_culled(
+                            points,
+                            start,
+                            ctrl,
+                            end,
+                            weight,
+                            flatten_tolerance,
+                            near,
+                        );
+                    } else {
+                        flatten_conic_adaptive(points, start, ctrl, end, weight, flatten_tolerance);
+                    }
                 }
                 current.has_segment = true;
             }
@@ -213,6 +403,11 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
                 current.closed = true;
                 current.has_segment = true;
             }
+        }
+        // Flattened segments are charged as they are made, so a path that
+        // flattens past the allowance is refused before any of it is offset.
+        if !out.charge(current.points.len().saturating_sub(before)) {
+            return Err(StrokeError::LimitExceeded);
         }
     }
 
@@ -222,10 +417,13 @@ pub fn stroke_to_fill(path: &Path, params: &StrokeParams) -> Option<Path> {
 
     // Process each contour using its own closed state
     for contour in &contours {
-        stroke_contour(&mut builder, contour, half_width, params);
+        stroke_contour(&mut out, contour, half_width, params);
+        if out.exceeded {
+            return Err(StrokeError::LimitExceeded);
+        }
     }
 
-    Some(builder.build())
+    Ok(out.builder.build())
 }
 
 /// One flattened contour of the path being stroked.
@@ -271,10 +469,23 @@ const fn offset_point(center: Point, v: Point, scale: Scalar) -> Point {
 /// shoelace area), so that every piece of a stroke adds to the non-zero
 /// winding of the area it covers. Degenerate (zero-area) and non-finite
 /// polygons cover nothing and are dropped.
-fn emit_polygon(builder: &mut PathBuilder, points: &[Point]) {
+fn emit_polygon(out: &mut StrokeSink, points: &[Point]) {
     if points.len() < 3 {
         return;
     }
+    // A convex piece (or a join's fan) with every vertex on one side of
+    // the visible area covers nothing of it.
+    if out
+        .visible
+        .as_ref()
+        .is_some_and(|v| all_on_one_side(points, v))
+    {
+        return;
+    }
+    if !out.charge(points.len()) {
+        return;
+    }
+    let builder = &mut out.builder;
     let mut doubled_area = 0.0f64;
     for (i, p) in points.iter().enumerate() {
         let q = points[(i + 1) % points.len()];
@@ -304,12 +515,18 @@ fn emit_polygon(builder: &mut PathBuilder, points: &[Point]) {
 
 /// Append the points of the arc of radius `radius` around `center` that
 /// starts at angle `start` and sweeps `sweep` radians (both end points
-/// included), fine enough to stay within [`STROKE_ARC_TOLERANCE`] of the
-/// circle.
-fn push_arc(points: &mut Vec<Point>, center: Point, radius: Scalar, start: Scalar, sweep: Scalar) {
+/// included), fine enough to stay within `tolerance` of the circle.
+fn push_arc(
+    points: &mut Vec<Point>,
+    tolerance: Scalar,
+    center: Point,
+    radius: Scalar,
+    start: Scalar,
+    sweep: Scalar,
+) {
     // The sagitta of a chord spanning `step` is `radius * (1 - cos(step / 2))`.
-    let step = if radius > STROKE_ARC_TOLERANCE {
-        (2.0 * (1.0 - STROKE_ARC_TOLERANCE / radius).acos()).min(MAX_ARC_STEP)
+    let step = if radius > tolerance {
+        (2.0 * (1.0 - tolerance / radius).acos()).min(MAX_ARC_STEP)
     } else {
         MAX_ARC_STEP
     };
@@ -330,10 +547,10 @@ fn push_arc(points: &mut Vec<Point>, center: Point, radius: Scalar, start: Scala
 
 /// Emit the quadrilateral covering everything within `half_width` of the
 /// segment `a -> b` measured across it (direction `d`).
-fn emit_segment(builder: &mut PathBuilder, a: Point, b: Point, d: Point, half_width: Scalar) {
+fn emit_segment(out: &mut StrokeSink, a: Point, b: Point, d: Point, half_width: Scalar) {
     let n = left_normal(d);
     emit_polygon(
-        builder,
+        out,
         &[
             offset_point(a, n, half_width),
             offset_point(b, n, half_width),
@@ -353,7 +570,7 @@ fn emit_segment(builder: &mut PathBuilder, a: Point, b: Point, d: Point, half_wi
 /// outer side: miter and bevel leave the tip squared off, round caps it
 /// with a half disc.
 fn emit_join(
-    builder: &mut PathBuilder,
+    out: &mut StrokeSink,
     vertex: Point,
     d1: Point,
     d2: Point,
@@ -379,12 +596,13 @@ fn emit_join(
             // From the left offset, round the front, to the right offset.
             push_arc(
                 scratch,
+                out.arc_tolerance,
                 vertex,
                 half_width,
                 n1.y.atan2(n1.x),
                 -std::f32::consts::PI,
             );
-            emit_polygon(builder, scratch);
+            emit_polygon(out, scratch);
         }
         return;
     }
@@ -396,7 +614,7 @@ fn emit_join(
     let to = offset_point(vertex, n2, side);
 
     match params.join {
-        StrokeJoin::Bevel => emit_polygon(builder, &[vertex, from, to]),
+        StrokeJoin::Bevel => emit_polygon(out, &[vertex, from, to]),
         StrokeJoin::Miter => {
             let avg = Point::new(n1.x + n2.x, n1.y + n2.y);
             let avg_len = avg.length();
@@ -405,9 +623,9 @@ fn emit_join(
             // near a 180-degree turn) the join falls back to a bevel.
             if avg_len > 0.001 && 2.0 / avg_len <= params.miter_limit {
                 let tip = offset_point(vertex, avg, side * 2.0 / (avg_len * avg_len));
-                emit_polygon(builder, &[vertex, from, tip, to]);
+                emit_polygon(out, &[vertex, from, tip, to]);
             } else {
-                emit_polygon(builder, &[vertex, from, to]);
+                emit_polygon(out, &[vertex, from, to]);
             }
         }
         StrokeJoin::Round => {
@@ -422,13 +640,13 @@ fn emit_join(
             }
             scratch.clear();
             scratch.push(vertex);
-            push_arc(scratch, vertex, half_width, start, sweep);
+            push_arc(scratch, out.arc_tolerance, vertex, half_width, start, sweep);
             // Land exactly on the corners of the two quadrilaterals.
             if let [_, first, .., last] = scratch.as_mut_slice() {
                 *first = from;
                 *last = to;
             }
-            emit_polygon(builder, scratch);
+            emit_polygon(out, scratch);
         }
     }
 }
@@ -436,7 +654,7 @@ fn emit_join(
 /// Emit the cap at an end of an open contour: `end` is the end point and
 /// `outward` the unit direction pointing away from the contour there.
 fn emit_cap(
-    builder: &mut PathBuilder,
+    out: &mut StrokeSink,
     end: Point,
     outward: Point,
     half_width: Scalar,
@@ -449,7 +667,7 @@ fn emit_cap(
         StrokeCap::Square => {
             let far = offset_point(end, outward, half_width);
             emit_polygon(
-                builder,
+                out,
                 &[
                     offset_point(end, n, half_width),
                     offset_point(far, n, half_width),
@@ -463,12 +681,13 @@ fn emit_cap(
             // From the left offset, round the outward side, to the right.
             push_arc(
                 scratch,
+                out.arc_tolerance,
                 end,
                 half_width,
                 n.y.atan2(n.x),
                 -std::f32::consts::PI,
             );
-            emit_polygon(builder, scratch);
+            emit_polygon(out, scratch);
         }
     }
 }
@@ -476,7 +695,7 @@ fn emit_cap(
 /// Emit a cap-shaped dot for a zero-length contour (Round -> disc, Square ->
 /// square, Butt -> nothing), matching Skia's zero-length-segment handling.
 fn emit_cap_dot(
-    builder: &mut PathBuilder,
+    out: &mut StrokeSink,
     center: Point,
     half_width: Scalar,
     cap: StrokeCap,
@@ -485,7 +704,7 @@ fn emit_cap_dot(
     match cap {
         StrokeCap::Butt => {}
         StrokeCap::Square => emit_polygon(
-            builder,
+            out,
             &[
                 Point::new(center.x - half_width, center.y - half_width),
                 Point::new(center.x + half_width, center.y - half_width),
@@ -495,17 +714,25 @@ fn emit_cap_dot(
         ),
         StrokeCap::Round => {
             scratch.clear();
-            push_arc(scratch, center, half_width, 0.0, std::f32::consts::PI);
+            push_arc(
+                scratch,
+                out.arc_tolerance,
+                center,
+                half_width,
+                0.0,
+                std::f32::consts::PI,
+            );
             scratch.pop();
             push_arc(
                 scratch,
+                out.arc_tolerance,
                 center,
                 half_width,
                 std::f32::consts::PI,
                 std::f32::consts::PI,
             );
             scratch.pop();
-            emit_polygon(builder, scratch);
+            emit_polygon(out, scratch);
         }
     }
 }
@@ -514,7 +741,7 @@ fn emit_cap_dot(
 /// between two segments (including the start vertex of a closed contour),
 /// and a cap at both ends of an open one.
 fn stroke_contour(
-    builder: &mut PathBuilder,
+    out: &mut StrokeSink,
     contour: &Contour,
     half_width: Scalar,
     params: &StrokeParams,
@@ -541,7 +768,7 @@ fn stroke_contour(
     if n < 2 {
         // Zero-length contour: round/square caps still paint a dot.
         if let Some(&p) = pts.first() {
-            emit_cap_dot(builder, p, half_width, params.cap, &mut scratch);
+            emit_cap_dot(out, p, half_width, params.cap, &mut scratch);
         }
         return;
     }
@@ -553,13 +780,16 @@ fn stroke_contour(
     let mut first_dir: Option<Point> = None;
     let mut prev_dir: Option<Point> = None;
     for i in 0..segment_count {
+        if out.exceeded {
+            return;
+        }
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         let Some(d) = seg_direction(a, b) else {
             continue;
         };
-        emit_segment(builder, a, b, d, half_width);
+        emit_segment(out, a, b, d, half_width);
         if let Some(prev) = prev_dir {
-            emit_join(builder, a, prev, d, half_width, params, &mut scratch);
+            emit_join(out, a, prev, d, half_width, params, &mut scratch);
         } else {
             first_dir = Some(d);
         }
@@ -568,37 +798,22 @@ fn stroke_contour(
 
     let (Some(first), Some(last)) = (first_dir, prev_dir) else {
         // Every segment was degenerate: treat as a zero-length contour.
-        emit_cap_dot(builder, pts[0], half_width, params.cap, &mut scratch);
+        emit_cap_dot(out, pts[0], half_width, params.cap, &mut scratch);
         return;
     };
 
     if contour.closed {
-        emit_join(
-            builder,
-            pts[0],
-            last,
-            first,
-            half_width,
-            params,
-            &mut scratch,
-        );
+        emit_join(out, pts[0], last, first, half_width, params, &mut scratch);
     } else {
         emit_cap(
-            builder,
+            out,
             pts[0],
             Point::new(-first.x, -first.y),
             half_width,
             params.cap,
             &mut scratch,
         );
-        emit_cap(
-            builder,
-            pts[n - 1],
-            last,
-            half_width,
-            params.cap,
-            &mut scratch,
-        );
+        emit_cap(out, pts[n - 1], last, half_width, params.cap, &mut scratch);
     }
 }
 
@@ -1034,6 +1249,178 @@ mod tests {
             "bounded join output, got {} verbs",
             stroked.verb_count()
         );
+    }
+
+    #[test]
+    fn test_stroke_to_fill_bounded_matches_unbounded_within_the_limit() {
+        let path = elbow_path();
+        let params = StrokeParams::new(4.0).with_join(StrokeJoin::Round);
+        let plain = stroke_to_fill(&path, &params).unwrap();
+        let bounded = stroke_to_fill_bounded(&path, &params, 1.0, usize::MAX).unwrap();
+        assert_eq!(plain.points(), bounded.points());
+        // The outline of an accepted stroke fits the allowance it was
+        // given, and the same allowance is enough again.
+        let needed = plain.verb_count() + path.verb_count();
+        let again = stroke_to_fill_bounded(&path, &params, 1.0, needed).unwrap();
+        assert_eq!(again.points(), plain.points());
+        assert!(again.verb_count() <= needed);
+    }
+
+    #[test]
+    fn test_stroke_to_fill_bounded_refuses_before_doing_the_work() {
+        // 100 000 segments with round joins: far more outline than the
+        // allowance. The stroker must stop at the allowance, not build the
+        // outline and count afterwards.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 1..100_000 {
+            let x = scalar_from_i32(i);
+            b.line_to(x, if i % 2 == 0 { 0.0 } else { 5.0 });
+        }
+        let path = b.build();
+        let params = StrokeParams::new(3.0).with_join(StrokeJoin::Round);
+        for limit in [0, 1, 100, 10_000] {
+            assert_eq!(
+                stroke_to_fill_bounded(&path, &params, 1.0, limit),
+                Err(StrokeError::LimitExceeded),
+                "limit {limit}"
+            );
+        }
+        // A curve that flattens past the allowance is refused while
+        // flattening.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0).cubic_to(1e4, 3e4, -2e4, -1e4, 5e3, 0.0);
+        assert_eq!(
+            stroke_to_fill_bounded(&b.build(), &params, 1.0, 16),
+            Err(StrokeError::LimitExceeded)
+        );
+        // What stroke_to_fill refuses is not a limit failure.
+        assert_eq!(
+            stroke_to_fill_bounded(&Path::new(), &params, 1.0, 10),
+            Err(StrokeError::NothingToStroke)
+        );
+        assert_eq!(
+            stroke_to_fill_bounded(&elbow_path(), &StrokeParams::new(0.0), 1.0, 10),
+            Err(StrokeError::NothingToStroke)
+        );
+    }
+
+    #[test]
+    fn test_stroke_res_scale_keeps_curves_accurate_when_magnified() {
+        // A circle of radius 1.5 stroked 0.04 wide, to be drawn at 50x. The
+        // outline's vertices must stay within a fraction of a *device*
+        // pixel of the true stroke edges (radius 1.5 +- 0.02); at scale 1
+        // the same stroke is several device pixels off.
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.5);
+        let circle = b.build();
+        let params = StrokeParams::new(0.04).with_join(StrokeJoin::Round);
+        let worst_device_error = |res_scale: Scalar| {
+            let outline = stroke_to_fill_bounded(&circle, &params, res_scale, usize::MAX).unwrap();
+            // Midpoints of the outline's edges that run along the stroke
+            // edges are where a coarse polyline cuts inside the true curve.
+            let pts = outline.points();
+            pts.windows(2)
+                .map(|w| Point::new(w[0].x.midpoint(w[1].x), w[0].y.midpoint(w[1].y)))
+                .map(|m| {
+                    let r = m.length();
+                    (1.48 - r).max(r - 1.52).max(0.0) * 50.0
+                })
+                .fold(0.0, Scalar::max)
+        };
+        let coarse = worst_device_error(1.0);
+        let fine = worst_device_error(50.0);
+        assert!(coarse > 2.0, "scale-1 stroke error {coarse}px");
+        assert!(fine < 0.5, "scale-50 stroke error {fine}px");
+        // A bad scale is 1, and a tiny one is clamped, not divided by.
+        for bad in [0.0, -3.0, Scalar::NAN, Scalar::INFINITY, 1e-30] {
+            assert!(stroke_to_fill_bounded(&circle, &params, bad, usize::MAX).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_culled_stroke_fills_the_same_area_inside_the_view() {
+        // Curves and corners that cross, graze and miss a 60x60 view, with
+        // wide miters and square caps reaching in from outside.
+        let mut b = PathBuilder::new();
+        b.move_to(-40.0, 30.0)
+            .cubic_to(10.0, -80.0, 50.0, 140.0, 100.0, 30.0)
+            .line_to(63.0, -3.0)
+            .line_to(66.0, 70.0)
+            .quad_to(30.0, 20.0, -6.0, 66.0);
+        b.move_to(-30.0, -30.0).line_to(-9.0, -9.0);
+        b.move_to(500.0, 500.0)
+            .conic_to(900.0, 500.0, 900.0, 900.0, 0.7);
+        b.close();
+        let path = b.build();
+        let view = Rect::new(0.0, 0.0, 60.0, 60.0);
+        for (cap, join) in [
+            (StrokeCap::Butt, StrokeJoin::Miter),
+            (StrokeCap::Square, StrokeJoin::Bevel),
+            (StrokeCap::Round, StrokeJoin::Round),
+        ] {
+            let params = StrokeParams::new(9.0)
+                .with_cap(cap)
+                .with_join(join)
+                .with_miter_limit(10.0);
+            let whole = stroke_to_fill(&path, &params).unwrap();
+            let culled = stroke_to_fill_culled(&path, &params, 1.0, usize::MAX, &view).unwrap();
+            assert!(culled.verb_count() < whole.verb_count(), "{cap:?} {join:?}");
+            for iy in 0..120_u8 {
+                for ix in 0..120_u8 {
+                    let p = Point::new(
+                        f32::from(ix).mul_add(0.5, 0.25),
+                        f32::from(iy).mul_add(0.5, 0.25),
+                    );
+                    assert_eq!(
+                        culled.contains(p),
+                        whole.contains(p),
+                        "{cap:?} {join:?} at {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_culled_stroke_costs_what_is_visible() {
+        // An arc a billion units across of which a 48x48 corner is seen,
+        // and a million-unit dashed line: the outline is a few pieces, and
+        // fits an allowance the whole stroke is far beyond.
+        let view = Rect::new(0.0, 0.0, 48.0, 48.0);
+        let params = StrokeParams::new(4.0).with_join(StrokeJoin::Round);
+        let mut b = PathBuilder::new();
+        b.move_to(-1.0e9, 20.0)
+            .conic_to(0.0, -1.0e9, 1.0e9, 20.0, 0.5)
+            .cubic_to(1.0e9, 1.0e9, -1.0e9, 1.0e9, -1.0e9, 20.0);
+        let huge = b.build();
+        let whole = stroke_to_fill(&huge, &params).unwrap();
+        let culled = stroke_to_fill_culled(&huge, &params, 1.0, 100, &view).unwrap();
+        assert!(whole.verb_count() > 1_000, "{}", whole.verb_count());
+        assert!(culled.verb_count() < 100, "{}", culled.verb_count());
+        assert_eq!(
+            stroke_to_fill_bounded(&huge, &params, 1.0, 100),
+            Err(StrokeError::LimitExceeded)
+        );
+
+        let mut b = PathBuilder::new();
+        for dash in 0..50_000_u16 {
+            let x = f32::from(dash).mul_add(20.0, -100.0);
+            b.move_to(x, 24.0).line_to(x + 10.0, 24.5);
+        }
+        let dashes = b.build();
+        let culled = stroke_to_fill_culled(&dashes, &params, 1.0, usize::MAX, &view).unwrap();
+        // Only the dashes near the view are stroked.
+        assert!(culled.verb_count() > 0);
+        assert!(culled.verb_count() < 500, "{}", culled.verb_count());
+        // Nothing in view: an empty outline, not an error.
+        let far = Rect::new(-5000.0, -5000.0, -4000.0, -4000.0);
+        let none = stroke_to_fill_culled(&dashes, &params, 1.0, usize::MAX, &far).unwrap();
+        assert!(none.is_empty());
+        // A view that is not finite culls nothing.
+        let unbounded = Rect::new(0.0, 0.0, Scalar::INFINITY, 48.0);
+        let all = stroke_to_fill_culled(&huge, &params, 1.0, usize::MAX, &unbounded).unwrap();
+        assert_eq!(all.verb_count(), whole.verb_count());
     }
 
     #[test]
