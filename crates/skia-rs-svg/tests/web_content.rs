@@ -716,3 +716,55 @@ fn layers_outside_masks_and_patterns_do_not_spend_pixel_work() {
         "all fifty layers composited"
     );
 }
+
+#[test]
+fn very_long_selector_is_ignored_instead_of_overflowing_the_stack() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10"><style>{}rect{{fill:blue}} rect{{fill:red}}</style>
+            <rect width="10" height="10"/></svg>"#,
+        "g ".repeat(20_000)
+    );
+    let surface = finishes_within(SECONDS_30, move || render(&svg, 10, 10));
+    assert_eq!(pixel(&surface, 5, 5), RED);
+}
+
+#[test]
+fn large_stylesheet_on_a_large_document_finishes() {
+    let rules = "x g { fill: red }".repeat(5000);
+    let nested_open = "<g>".repeat(120);
+    let nested_close = "</g>".repeat(120);
+    let groups = "<g/>".repeat(5000);
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10"><style>{rules}</style>{nested_open}{groups}{nested_close}</svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || render(&svg, 10, 10));
+}
+
+#[test]
+fn deeply_nested_layers_finish() {
+    let rect = r#"<rect width="500" height="500" fill="red"/>"#;
+    for attribute in [
+        r#"opacity="0.9""#,
+        r#"mask="url(#m)""#,
+        r#"filter="url(#f)""#,
+    ] {
+        let open = format!("<g {attribute}>").repeat(120);
+        let close = "</g>".repeat(120);
+        let svg = format!(
+            r#"<svg {NS} width="500" height="500">
+                <mask id="m"><rect width="500" height="500" fill="white"/></mask>
+                <filter id="f"><feGaussianBlur stdDeviation="2"/></filter>
+                {open}{rect}{close}</svg>"#
+        );
+        let _ = finishes_within(SECONDS_30, move || render(&svg, 500, 500));
+    }
+}
+
+#[test]
+fn image_formats_without_a_reliable_size_are_not_decoded() {
+    // An ICO directory entry can claim 16x16 for any embedded image.
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10"><image href="data:image/x-icon;base64,AAABAAEAEBAAAAEAIAAoBQAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAD/AAD/" width="10" height="10"/></svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), CLEAR);
+}

@@ -58,7 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rendering at a given time; set it when rendering untrusted documents. A
   `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
   many times through `<use>` is decoded once. An `<image>` is only decoded
-  when its header declares at most 2^25 pixels.
+  when it is a PNG, JPEG or GIF whose header declares at most 2^25 pixels,
+  and one document's images may decode to 2^26 pixels in all. Layers nested
+  inside one another may together cost a quarter of the pixel work.
+- `skia-rs-svg`: a stylesheet keeps at most 1024 rules, a selector with more
+  than 32 parts is ignored, and applying a stylesheet stops after a fixed
+  amount of matching work.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered
@@ -76,8 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.
-- `skia-rs-svg`: a `<filter>` with tens of thousands of primitives
-  overflowed the stack, and masks or patterns that refer to themselves, or
+- `skia-rs-svg`: a CSS selector with thousands of parts overflowed the
+  stack while parsing, and a `<filter>` with tens of thousands of
+  primitives overflowed it while rendering, and masks or patterns that refer to themselves, or
   chain through one another, took exponential time.
 - `skia-rs-paint`: `BlurMaskFilter` did not clamp its sigma, so a huge
   sigma made blurring take time proportional to it.

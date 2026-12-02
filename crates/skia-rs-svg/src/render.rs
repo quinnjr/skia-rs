@@ -52,6 +52,14 @@ const MAX_RESOURCE_DEPTH: u32 = 8;
 /// exponentially from a tiny document; past this budget the rest is skipped.
 const MAX_RENDERED_NODES: u32 = 1_000_000;
 
+/// The pixel work of a mask's layers per pixel: the element layer, the mask
+/// layer, and compositing the mask's luminance into the element.
+const MASK_LAYER_COST: u64 = 6;
+
+/// The most pixels the `<image>`s of one document may decode to together
+/// (256 MiB of RGBA): decoded images are kept for the whole render.
+const MAX_CACHED_IMAGE_PIXELS: u64 = 1 << 26;
+
 /// The most pixels an `<image>` may decode to (128 MiB of RGBA). A small
 /// compressed image can declare an enormous size, and decoding allocates it
 /// all at once.
@@ -274,6 +282,8 @@ struct RenderContext<'a> {
     budget: Cell<u32>,
     /// The whole pixel work budget.
     max_pixel_work: u64,
+    /// The pixel work of the layers open now (see [`Self::open_layer`]).
+    open_layer_pixels: Cell<u64>,
     /// How much more pixel work may be done (see
     /// [`SvgRenderOptions::max_pixel_work`]).
     pixel_work: Cell<u64>,
@@ -282,6 +292,8 @@ struct RenderContext<'a> {
     /// Decoded `<image>` data, by the address and length of its `href`, so
     /// that an image drawn many times (through `<use>`) is decoded once.
     images: RefCell<HashMap<(usize, usize), DecodedImage>>,
+    /// The pixels of the images in `images` (see [`MAX_CACHED_IMAGE_PIXELS`]).
+    image_pixels: Cell<u64>,
     /// The masks and patterns whose content is being rendered. A mask or
     /// pattern used inside its own content is a reference cycle, and the
     /// element using it is not drawn.
@@ -299,10 +311,12 @@ impl<'a> RenderContext<'a> {
             resource_depth: Cell::new(0),
             budget: Cell::new(MAX_RENDERED_NODES),
             max_pixel_work: options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK),
+            open_layer_pixels: Cell::new(0),
             pixel_work: Cell::new(options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK)),
             active_resources: RefCell::new(Vec::new()),
             deadline: options.deadline,
             images: RefCell::new(HashMap::new()),
+            image_pixels: Cell::new(0),
         }
     }
 
@@ -312,19 +326,34 @@ impl<'a> RenderContext<'a> {
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
     }
 
-    /// Spend `pixels` of pixel work for a layer. Only layers inside mask and
-    /// pattern content are spent from the total, since that is where content
-    /// is redrawn exponentially; elsewhere a layer only has to fit the whole
-    /// budget on its own, and their total is bounded by the node budget and
-    /// the deadline. Otherwise ordinary drawings with many translucent,
-    /// masked or filtered elements would lose them, because a layer here
-    /// covers the whole clip rather than just its element.
-    fn spend_layer_pixels(&self, pixels: u64) -> bool {
-        if self.resource_depth.get() == 0 {
-            pixels <= self.max_pixel_work
-        } else {
-            self.spend_pixels(pixels)
+    /// Open a layer costing `pixels` of pixel work, or return `false` when it
+    /// cannot be afforded (the caller then does without it).
+    ///
+    /// The layers open at once, nested inside one another, may together cost
+    /// at most a quarter of the budget: their work all runs as they close,
+    /// after the deadline may have passed. Only layers inside mask and
+    /// pattern content are also spent from the total, since that is where
+    /// content is redrawn exponentially; other layers one after another are
+    /// bounded by the node budget and the deadline. Otherwise ordinary
+    /// drawings with many translucent, masked or filtered elements would
+    /// lose them, because a layer covers the whole clip rather than just its
+    /// element. Pair with [`Self::close_layer`].
+    fn open_layer(&self, pixels: u64) -> bool {
+        let open = self.open_layer_pixels.get();
+        if open.saturating_add(pixels) > self.max_pixel_work / 4 {
+            return false;
         }
+        if self.resource_depth.get() > 0 && !self.spend_pixels(pixels) {
+            return false;
+        }
+        self.open_layer_pixels.set(open + pixels);
+        true
+    }
+
+    /// Close layers that [`Self::open_layer`] opened, costing `pixels` together.
+    fn close_layer(&self, pixels: u64) {
+        self.open_layer_pixels
+            .set(self.open_layer_pixels.get().saturating_sub(pixels));
     }
 
     /// Spend `pixels` of pixel work, or return `false` (spending nothing)
@@ -633,6 +662,8 @@ struct NodeScope<'dom> {
     mask: Option<&'dom SvgNode>,
     /// Whether a filter layer is open.
     filter_open: bool,
+    /// The pixel work of the layers this node opened.
+    opened: u64,
 }
 
 /// Start rendering `node`: save the canvas and apply the node's transform,
@@ -702,9 +733,15 @@ fn enter_node<'dom>(
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
-    if use_layer && !ctx.spend_layer_pixels(layer_pixels(canvas)) {
-        canvas.restore();
-        return None;
+    // The pixel work of the layers this node opens.
+    let mut opened = 0;
+    if use_layer {
+        let pixels = layer_pixels(canvas);
+        if !ctx.open_layer(pixels) {
+            canvas.restore();
+            return None;
+        }
+        opened += pixels;
     }
     let layer_open = if use_layer {
         let mut layer_paint = Paint::new();
@@ -727,10 +764,12 @@ fn enter_node<'dom>(
         if layer_open {
             canvas.restore();
         }
+        ctx.close_layer(opened);
         canvas.restore();
         return None;
     };
     if mask.is_some() {
+        opened += MASK_LAYER_COST * layer_pixels(canvas);
         canvas.save_layer(&SaveLayerRec {
             bounds: None,
             paint: None,
@@ -739,22 +778,9 @@ fn enter_node<'dom>(
     }
 
     // A filter applies to the element as a unit, before clipping and masking.
-    // Its layer, plus each primitive's passes over it.
-    let filter = ctx
-        .lookup_unknown(node, "filter", "filter")
-        .and_then(build_filter)
-        .filter(|(_, passes)| ctx.spend_layer_pixels((1 + passes) * layer_pixels(canvas)))
-        .map(|(filter, _)| filter);
-    let filter_open = filter.is_some();
-    if let Some(filter) = &filter {
-        let mut filter_paint = Paint::new();
-        filter_paint.set_image_filter(Some(filter.clone()));
-        canvas.save_layer(&SaveLayerRec {
-            bounds: None,
-            paint: Some(&filter_paint),
-            flags: SaveLayerFlags::default(),
-        });
-    }
+    let filter_pixels = open_filter_layer(node, canvas, ctx);
+    let filter_open = filter_pixels.is_some();
+    opened += filter_pixels.unwrap_or(0);
 
     Some(NodeScope {
         state,
@@ -764,7 +790,33 @@ fn enter_node<'dom>(
         layer_open,
         mask,
         filter_open,
+        opened,
     })
+}
+
+/// Open the layer `node`'s filter applies through, if it has a supported
+/// filter the pixel work can afford: its layer plus each primitive's passes
+/// over it. Returns the pixel work of the layer opened.
+fn open_filter_layer(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+) -> Option<u64> {
+    let (filter, passes) = ctx
+        .lookup_unknown(node, "filter", "filter")
+        .and_then(build_filter)?;
+    let pixels = (1 + passes) * layer_pixels(canvas);
+    if !ctx.open_layer(pixels) {
+        return None;
+    }
+    let mut filter_paint = Paint::new();
+    filter_paint.set_image_filter(Some(filter));
+    canvas.save_layer(&SaveLayerRec {
+        bounds: None,
+        paint: Some(&filter_paint),
+        flags: SaveLayerFlags::default(),
+    });
+    Some(pixels)
 }
 
 /// The mask `node` is drawn through, if any. Masks nested deeper than
@@ -782,7 +834,7 @@ fn node_mask<'dom>(
     let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
         return Ok(None);
     };
-    if ctx.is_active(mask) || !ctx.spend_layer_pixels(6 * layer_pixels(canvas)) {
+    if ctx.is_active(mask) || !ctx.open_layer(MASK_LAYER_COST * layer_pixels(canvas)) {
         return Err(());
     }
     Ok(Some(mask))
@@ -802,6 +854,7 @@ fn leave_node(scope: &NodeScope<'_>, canvas: &mut Canvas<'_>, ctx: &RenderContex
     if scope.layer_open {
         canvas.restore();
     }
+    ctx.close_layer(scope.opened);
     canvas.restore();
 }
 
@@ -1604,32 +1657,43 @@ fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar, ctx: &
 }
 
 /// `img`'s decoded data, decoded once per document however many times the
-/// element is drawn. Decoding is charged by the decoded pixel count, which is
-/// read from the image's header first: an image larger than
-/// [`MAX_DECODED_IMAGE_PIXELS`], or than the pixel work left, or whose size
-/// cannot be read without decoding it, is not decoded.
+/// element is drawn.
+///
+/// The size is read from the header first: an image larger than
+/// [`MAX_DECODED_IMAGE_PIXELS`], than the pixel work left, or than the room
+/// left for decoded images in this document ([`MAX_CACHED_IMAGE_PIXELS`]) is
+/// not decoded, and one that decodes to a different size is dropped. Only
+/// PNG, JPEG and GIF are decoded: their headers give the size the decoder
+/// allocates, unlike a container such as ICO.
 fn decoded_image(img: &SvgImage, ctx: &RenderContext<'_>) -> DecodedImage {
     let key = (img.href.as_ptr() as usize, img.href.len());
     if let Some(image) = ctx.images.borrow().get(&key) {
         return image.clone();
     }
-    let image = decode_image_href(&img.href)
-        .filter(|data| {
-            image_dimensions(data).is_some_and(|(width, height)| {
-                let pixels = u64::from(width.unsigned_abs()) * u64::from(height.unsigned_abs());
-                pixels <= MAX_DECODED_IMAGE_PIXELS && ctx.spend_pixels(pixels)
-            })
-        })
-        .and_then(|data| decode_image(&data).ok())
-        .map(Arc::new);
+    let image = decode_image_href(&img.href).and_then(|data| {
+        let (width, height) = image_dimensions(&data)?;
+        let pixels = u64::from(width.unsigned_abs()) * u64::from(height.unsigned_abs());
+        let cached = ctx.image_pixels.get().saturating_add(pixels);
+        if pixels > MAX_DECODED_IMAGE_PIXELS
+            || cached > MAX_CACHED_IMAGE_PIXELS
+            || !ctx.spend_pixels(pixels)
+        {
+            return None;
+        }
+        ctx.image_pixels.set(cached);
+        let image = decode_image(&data).ok()?;
+        (image.width() == width && image.height() == height).then(|| Arc::new(image))
+    });
     ctx.images.borrow_mut().insert(key, image.clone());
     image
 }
 
-/// The width and height an encoded image declares in its header.
+/// The width and height a PNG, JPEG or GIF declares in its header.
 fn image_dimensions(data: &[u8]) -> Option<(i32, i32)> {
-    if let Ok(dimensions) = get_image_dimensions(data) {
-        return Some(dimensions);
+    let png = data.starts_with(b"\x89PNG");
+    let jpeg = data.starts_with(&[0xFF, 0xD8]);
+    if png || jpeg {
+        return get_image_dimensions(data).ok();
     }
     // The codec has no probe for GIF: its logical screen size follows the
     // six-byte signature.

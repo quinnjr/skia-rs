@@ -101,10 +101,15 @@ impl Stylesheet {
             // Parse declarations
             let declarations = parse_declarations(&declarations_str);
 
-            // Parse selector into multiple selectors (comma-separated)
+            // Parse selector into multiple selectors (comma-separated). A
+            // selector with too many parts is dropped: parsing and matching
+            // it recurse once per part.
             for sel in selector.split(',') {
                 let sel = sel.trim();
-                if !sel.is_empty() {
+                if stylesheet.rules.len() >= MAX_RULES {
+                    break;
+                }
+                if !sel.is_empty() && sel.split_whitespace().count() <= MAX_SELECTOR_PARTS {
                     stylesheet.rules.push(CssRule {
                         selector: CssSelector::parse(sel),
                         declarations: declarations.clone(),
@@ -395,12 +400,40 @@ pub fn parse_inline_style(style: &str) -> StyleDeclarations {
     parse_declarations(style)
 }
 
+/// Most rules a stylesheet keeps; later ones are ignored.
+const MAX_RULES: usize = 1024;
+
+/// Most whitespace-separated parts (compound selectors and combinators) in a
+/// selector; a longer one is ignored.
+const MAX_SELECTOR_PARTS: usize = 32;
+
+/// Most selector-matching work [`apply_stylesheet`] does, counted as one step
+/// per rule per node and ancestor. Each node tests every rule, so a large
+/// stylesheet on a large document is quadratic; past this, the nodes not
+/// styled yet keep their attributes.
+const MAX_STYLE_WORK: u64 = 1 << 24;
+
 /// Apply a stylesheet to an SVG DOM.
 pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
-    apply_stylesheet_to_node(&mut dom.root, stylesheet, &[]);
+    let mut work = MAX_STYLE_WORK;
+    apply_stylesheet_to_node(&mut dom.root, stylesheet, &[], &mut work);
 }
 
-fn apply_stylesheet_to_node(node: &mut SvgNode, stylesheet: &Stylesheet, ancestors: &[&SvgNode]) {
+fn apply_stylesheet_to_node(
+    node: &mut SvgNode,
+    stylesheet: &Stylesheet,
+    ancestors: &[&SvgNode],
+    work: &mut u64,
+) {
+    let rules = u64::try_from(stylesheet.rules.len()).unwrap_or(u64::MAX);
+    let ancestors_len = u64::try_from(ancestors.len()).unwrap_or(u64::MAX);
+    let cost = rules.saturating_mul(ancestors_len.saturating_add(1));
+    if cost > *work {
+        *work = 0;
+        return;
+    }
+    *work -= cost;
+
     // Collect matching rules with their specificity
     let mut matching_rules: Vec<(&CssRule, (u32, u32, u32))> = stylesheet
         .rules
@@ -431,7 +464,7 @@ fn apply_stylesheet_to_node(node: &mut SvgNode, stylesheet: &Stylesheet, ancesto
     new_ancestors.push(unsafe { &*node_ptr });
 
     for child in &mut node.children {
-        apply_stylesheet_to_node(child, stylesheet, &new_ancestors);
+        apply_stylesheet_to_node(child, stylesheet, &new_ancestors, work);
     }
 }
 
