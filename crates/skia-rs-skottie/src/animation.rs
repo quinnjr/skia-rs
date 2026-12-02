@@ -75,62 +75,119 @@ pub struct ImageAsset {
     pub embedded_data: Option<String>,
 }
 
+/// Parse a Lottie document into its model.
+///
+/// The document is deserialized straight into the model, which needs no
+/// intermediate copy of it. Only when that fails on a duplicated object key
+/// is it parsed again through a generic JSON value, where a duplicated key
+/// resolves to its last occurrence (as in other Lottie players and in
+/// JavaScript) instead of failing the whole document. That second pass
+/// holds the generic tree and the model at once, so it is kept for the
+/// documents that need it.
+fn parse_model(bytes: &[u8]) -> Result<LottieModel> {
+    if bytes.len() > Animation::MAX_JSON_BYTES {
+        return Err(crate::SkottieError::InvalidData(format!(
+            "document is {} bytes; the limit is {} bytes",
+            bytes.len(),
+            Animation::MAX_JSON_BYTES
+        )));
+    }
+    match serde_json::from_slice::<LottieModel>(bytes) {
+        Ok(model) => Ok(model),
+        Err(error) if is_duplicate_field(&error) => {
+            let value: serde_json::Value = serde_json::from_slice(bytes)?;
+            Ok(serde_json::from_value(value)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a deserialization error is serde's "duplicate field" error,
+/// raised when an object repeats a key the model has a field for.
+fn is_duplicate_field(error: &serde_json::Error) -> bool {
+    error.is_data() && error.to_string().contains("duplicate field")
+}
+
 impl Animation {
+    /// Largest document, in bytes, that [`Animation::from_json`],
+    /// [`Animation::from_bytes`] and [`Animation::from_file`] accept
+    /// (256 MiB). The parsed model takes several times the size of the
+    /// document, so anything larger is rejected with
+    /// [`SkottieError::InvalidData`](crate::SkottieError::InvalidData)
+    /// before any of it is parsed.
+    pub const MAX_JSON_BYTES: usize = 256 * 1024 * 1024;
+
     /// Load an animation from a JSON string.
+    ///
+    /// A duplicated object key resolves to its last occurrence.
     ///
     /// # Errors
     ///
-    /// Returns an error if `json` is not valid Lottie/Bodymovin JSON.
+    /// Returns an error if `json` is not valid Lottie/Bodymovin JSON or is
+    /// longer than [`Animation::MAX_JSON_BYTES`].
     pub fn from_json(json: &str) -> Result<Self> {
-        // Parsed through a generic JSON value first: a duplicated object key
-        // then resolves to its last occurrence (as in other Lottie players
-        // and in JavaScript) instead of failing the whole document with a
-        // "duplicate field" error.
-        let value: serde_json::Value = serde_json::from_str(json)?;
-        let model: LottieModel = serde_json::from_value(value)?;
-        Ok(Self::from_model(model))
+        Self::from_bytes(json.as_bytes())
     }
 
     /// Load an animation from a JSON byte slice.
     ///
+    /// A duplicated object key resolves to its last occurrence.
+    ///
     /// # Errors
     ///
-    /// Returns an error if `bytes` is not valid Lottie/Bodymovin JSON.
+    /// Returns an error if `bytes` is not valid Lottie/Bodymovin JSON or is
+    /// longer than [`Animation::MAX_JSON_BYTES`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        // See `from_json` for why this goes through a generic value.
-        let value: serde_json::Value = serde_json::from_slice(bytes)?;
-        let model: LottieModel = serde_json::from_value(value)?;
-        Ok(Self::from_model(model))
+        Ok(Self::from_model(parse_model(bytes)?))
     }
 
     /// Load an animation from a file.
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` cannot be read or does not contain valid
+    /// Returns an error if `path` cannot be read, is larger than
+    /// [`Animation::MAX_JSON_BYTES`], or does not contain valid
     /// Lottie/Bodymovin JSON.
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
-        let contents = std::fs::read_to_string(path)?;
-        Self::from_json(&contents)
+        // Checked before reading, so an oversized file is never loaded.
+        let length = std::fs::metadata(path)?.len();
+        if usize::try_from(length).map_or(true, |length| length > Self::MAX_JSON_BYTES) {
+            return Err(crate::SkottieError::InvalidData(format!(
+                "file is {length} bytes; the limit is {} bytes",
+                Self::MAX_JSON_BYTES
+            )));
+        }
+        let contents = std::fs::read(path)?;
+        Self::from_bytes(&contents)
     }
 
     /// Build an animation from a parsed Lottie model.
     fn from_model(model: LottieModel) -> Self {
-        // Parse layers
-        let layers: Vec<Layer> = model.layers.iter().map(Layer::from_lottie).collect();
+        // The model is consumed layer by layer, each model layer being
+        // freed as soon as it is converted, so that the model and the
+        // animation built from it are never both held in full.
+        let layers: Vec<Layer> = model
+            .layers
+            .into_iter()
+            .map(|layer| Layer::from_lottie(&layer))
+            .collect();
 
         // Parse assets
         let mut assets = HashMap::new();
-        for asset in &model.assets {
+        for asset in model.assets {
             if !asset.layers.is_empty() {
                 // Precomp
                 let precomp = PrecompAsset {
                     id: asset.id.clone(),
                     width: asset.width.unwrap_or(model.width),
                     height: asset.height.unwrap_or(model.height),
-                    layers: asset.layers.iter().map(Layer::from_lottie).collect(),
+                    layers: asset
+                        .layers
+                        .into_iter()
+                        .map(|layer| Layer::from_lottie(&layer))
+                        .collect(),
                 };
-                assets.insert(asset.id.clone(), Asset::Precomp(precomp));
+                assets.insert(asset.id, Asset::Precomp(precomp));
             } else if asset.filename.is_some() {
                 // Image
                 let image = ImageAsset {
@@ -145,7 +202,7 @@ impl Animation {
                         None
                     },
                 };
-                assets.insert(asset.id.clone(), Asset::Image(image));
+                assets.insert(asset.id, Asset::Image(image));
             }
         }
 
@@ -715,5 +772,45 @@ mod tests {
         let anim = AnimationBuilder::new().load(SIMPLE_ANIMATION).unwrap();
 
         assert_eq!(anim.name(), "Test Animation");
+    }
+
+    #[test]
+    fn test_duplicate_keys_take_the_fallback_and_resolve_to_the_last() {
+        // Top level and nested, a field of the model each time.
+        let json = r#"{"fr":30,"ip":0,"op":60,"w":10,"w":200,"h":200,"layers":[
+            {"ty":3,"ip":0,"op":10,"op":60,"ks":{}}]}"#;
+        let direct = serde_json::from_str::<LottieModel>(json).unwrap_err();
+        assert!(is_duplicate_field(&direct), "{direct}");
+        let anim = Animation::from_json(json).unwrap();
+        assert_eq!(anim.width(), 200.0);
+        assert_eq!(anim.layers()[0].out_point, 60.0);
+
+        // Other errors are not retried and are reported as they are.
+        let broken = serde_json::from_str::<LottieModel>(r#"{"fr":30,"layers":[}"#).unwrap_err();
+        assert!(!is_duplicate_field(&broken));
+        assert!(Animation::from_json(r#"{"fr":30,"layers":[}"#).is_err());
+        assert!(Animation::from_json(r#"{"w":"wide","w":"wider"}"#).is_err());
+    }
+
+    #[test]
+    fn test_documents_without_duplicate_keys_parse_directly() {
+        // The direct parse and the generic-value parse agree.
+        let direct: LottieModel = serde_json::from_str(SIMPLE_ANIMATION).unwrap();
+        let value: serde_json::Value = serde_json::from_str(SIMPLE_ANIMATION).unwrap();
+        let through_value: LottieModel = serde_json::from_value(value).unwrap();
+        assert_eq!(direct.layers.len(), through_value.layers.len());
+        assert_eq!(direct.width, through_value.width);
+        assert_eq!(direct.frame_rate, through_value.frame_rate);
+    }
+
+    #[test]
+    fn test_oversized_documents_are_rejected_before_parsing() {
+        // Zeroed pages are never touched: the length check comes first.
+        let oversized = vec![0_u8; Animation::MAX_JSON_BYTES + 1];
+        let error = Animation::from_bytes(&oversized).unwrap_err();
+        assert!(
+            matches!(&error, crate::SkottieError::InvalidData(message) if message.contains("limit")),
+            "{error}"
+        );
     }
 }

@@ -50,7 +50,7 @@ reflects the current state:
 
 Resolved in Phase 7I (`feat(ffi): expand API surface ...`):
 
-- ✅ **Clip API on sk_canvas_t**: `sk_canvas_clip_rect(rect, op, anti_alias)`, `sk_canvas_clip_path(path, op, anti_alias)`, `sk_canvas_get_clip_ibounds(out)` — AA flag propagated to the clip stack; both Intersect and Difference ops supported.
+- ✅ **Clip API on sk_canvas_t**: `sk_canvas_clip_rect(rect, op, anti_alias)`, `sk_canvas_clip_path(path, op, anti_alias)`, `sk_canvas_get_clip_ibounds(out)` — AA flag propagated to the clip stack; both Intersect and Difference ops supported. Consecutive hard-edged rectangle intersections are merged; a canvas keeps at most `SK_MAX_CLIP_ENTRIES` (4,096) clips at once, past which the clip calls return false and leave the clip unchanged.
 - ✅ **Canvas save_layer**: `sk_canvas_save_layer(bounds, paint)` — both args nullable; always pushes a save and returns the save count before it (Skia convention).
 - ✅ **Matrix44 basics**: opaque `sk_matrix44_t` (column-major `[f32; 16]`) plus `sk_matrix44_new / _from_array / _map_point / _invert / _is_identity / _determinant / _concat`.
 - ✅ **ColorSpace basics**: `sk_colorspace_t` (RefCounted) with `sk_colorspace_new_srgb / _srgb_linear / _display_p3 / _from_icc / _is_srgb / _is_linear / _ref / _unref`. ICC parsing routes through `skia_rs_core::IccProfile::from_bytes`.

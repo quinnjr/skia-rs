@@ -45,10 +45,12 @@ pub struct RenderContext<'a> {
     /// Remaining path verbs shape layers may paint in the current frame
     /// (see [`MAX_SHAPE_VERBS_PER_FRAME`]).
     shape_verb_budget: usize,
-    /// Remaining offscreen layers that group opacity, blend modes and
-    /// partially opaque masks may open in the current frame (see
-    /// [`MAX_COMPOSITE_LAYERS_PER_FRAME`]).
-    composite_layer_budget: u32,
+    /// Remaining rendering work allowed in the current frame, in work
+    /// units (see [`MAX_WORK_PER_FRAME`]).
+    work_budget: u64,
+    /// The frame's own rectangle (the root composition bounds when the
+    /// frame started), which draw areas are measured against.
+    frame_rect: Rect,
     /// Whether an [`crate::Animation`] frame is in progress (the budget is
     /// then scoped to the whole frame rather than to one top-level layer).
     in_frame: bool,
@@ -270,13 +272,66 @@ const MAX_PRECOMP_INSTANCES_PER_FRAME: u32 = 10_000;
 /// far below it (a paint over 1,000 fifty-verb paths costs 50,000).
 const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
 
-/// Maximum number of offscreen layers opened per frame for group/layer
-/// opacity, layer blend modes and partially opaque (or expanded) masks.
-/// Each one is a full-surface buffer, so the count must not grow without
-/// bound with the document. Past the budget, opacity falls back to scaling
-/// each paint's alpha, blend modes are set on each paint, and masks fall
-/// back to their fully opaque clip.
-const MAX_COMPOSITE_LAYERS_PER_FRAME: u32 = 2_000;
+/// Rendering work allowed per frame, in work units.
+///
+/// The other per-frame caps each bound one kind of object, but not what
+/// the objects cost together: ten thousand precomp instances of a few
+/// hundred layers each, a few thousand full-frame solids, a thousand track
+/// mattes (three offscreen layers each) or a few million stroked path
+/// segments are each within their own cap and each take from tens of
+/// seconds to hours to draw. Everything a frame renders is therefore also
+/// charged to this one budget, in units calibrated to roughly a
+/// microsecond of raster time on a 500 x 500 frame:
+///
+/// - every rendered layer and precomp instance, whatever its type
+///   ([`LAYER_WORK`]);
+/// - every offscreen layer, including the three a track matte takes
+///   ([`OFFSCREEN_LAYER_WORK`]);
+/// - every solid and every shape paint, by the share of the frame it
+///   covers ([`FRAME_FILL_WORK`] for the whole frame) plus, for shape
+///   paints, its path verbs ([`FILL_VERB_WORK`], [`STROKE_VERB_WORK`]) and
+///   the pixel rows its edges cross ([`EDGE_ROWS_PER_WORK`]).
+///
+/// What the frame can no longer afford is not drawn: layers, solids and
+/// shape paints are skipped, opacity, blend modes and masks use their
+/// layer-free fallbacks, and matted layers are skipped. That keeps
+/// the worst frame to a few seconds at 500 x 500 (the time grows with the
+/// frame's pixel count). Ordinary animations use a small fraction of it: a
+/// frame of 200 layers, 50 offscreen layers and 300 paints over 30,000
+/// verbs costs about 500,000.
+const MAX_WORK_PER_FRAME: u64 = 3_000_000;
+
+/// Work charged for rendering one layer or precomp instance, before
+/// anything it draws: its transform, visibility and mask bookkeeping.
+const LAYER_WORK: u64 = 15;
+
+/// Work charged for filling the whole frame once. Draws are charged this
+/// times the share of the frame they cover, and never less than
+/// [`MIN_DRAW_WORK`].
+const FRAME_FILL_WORK: u64 = 1_300;
+
+/// Least work charged for one draw, however small its area.
+const MIN_DRAW_WORK: u64 = 20;
+
+/// Work charged for one offscreen layer: allocating, clearing and
+/// compositing a frame-sized buffer.
+const OFFSCREEN_LAYER_WORK: u64 = 5_500;
+
+/// Work charged per path verb of a filled shape paint.
+const FILL_VERB_WORK: u64 = 1;
+
+/// Work charged per path verb of a stroked shape paint (stroking builds an
+/// outline of several segments per verb before it is filled).
+const STROKE_VERB_WORK: u64 = 5;
+
+/// Pixel rows crossed by a filled path's edges per unit of work (the
+/// rasterizer visits every edge on every row it crosses). Rows are counted
+/// on a frame 500 rows high, whatever the frame's real height, and twice
+/// for a stroke, whose outline runs along both sides of the path.
+const EDGE_ROWS_PER_WORK: f64 = 16.0;
+
+/// The frame height the work units are calibrated to.
+const CALIBRATION_ROWS: f64 = 500.0;
 
 /// Maximum number of dash intervals a single stroke may be split into,
 /// matching Skia's `kMaxDashCount`. Past it the stroke is drawn undashed.
@@ -345,7 +400,8 @@ impl<'a> RenderContext<'a> {
             precomp_stack: Vec::new(),
             precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
             shape_verb_budget: MAX_SHAPE_VERBS_PER_FRAME,
-            composite_layer_budget: MAX_COMPOSITE_LAYERS_PER_FRAME,
+            work_budget: MAX_WORK_PER_FRAME,
+            frame_rect: Rect::from_xywh(0.0, 0.0, 100_000.0, 100_000.0),
             in_frame: false,
             compositions: HashMap::new(),
             generation: 0,
@@ -353,14 +409,111 @@ impl<'a> RenderContext<'a> {
         }
     }
 
-    /// Start a frame: resets the per-frame precomp budget and scopes it to
+    /// Start a frame: resets the per-frame budgets and scopes them to
     /// everything rendered until [`RenderContext::end_frame`].
     pub(crate) fn begin_frame(&mut self) {
         self.in_frame = true;
+        self.reset_budgets();
+        self.forget_compositions();
+    }
+
+    /// Give the frame that starts here its full budgets, and take the
+    /// current composition bounds as the frame's rectangle.
+    const fn reset_budgets(&mut self) {
         self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
         self.shape_verb_budget = MAX_SHAPE_VERBS_PER_FRAME;
-        self.composite_layer_budget = MAX_COMPOSITE_LAYERS_PER_FRAME;
-        self.forget_compositions();
+        self.work_budget = MAX_WORK_PER_FRAME;
+        self.frame_rect = self.bounds;
+    }
+
+    /// Charge `cost` work units to the frame. `false` when the frame cannot
+    /// afford it, in which case nothing is charged and the caller must not
+    /// do the work; something cheaper later in the frame may still fit.
+    const fn charge(&mut self, cost: u64) -> bool {
+        if self.work_budget < cost {
+            return false;
+        }
+        self.work_budget -= cost;
+        true
+    }
+
+    /// Work units for a draw covering `rect` (in the current local space):
+    /// [`FRAME_FILL_WORK`] times the share of the frame it covers, at least
+    /// [`MIN_DRAW_WORK`]. An area that cannot be measured counts as the
+    /// whole frame.
+    fn fill_work(&self, rect: &Rect, matrix: &Matrix) -> u64 {
+        let frame = self.frame_rect;
+        let frame_area = f64::from(frame.width()) * f64::from(frame.height());
+        let mapped = self.current_transform.concat(matrix).map_rect(rect);
+        let width = f64::from(mapped.right.min(frame.right) - mapped.left.max(frame.left));
+        let height = f64::from(mapped.bottom.min(frame.bottom) - mapped.top.max(frame.top));
+        let share = if frame_area.is_finite() && frame_area > 0.0 {
+            // NaN (unmeasurable) falls through `max`/`min` as the other
+            // operand only on one side, so it is mapped explicitly.
+            let share = width.max(0.0) * height.max(0.0) / frame_area;
+            if share.is_nan() { 1.0 } else { share.min(1.0) }
+        } else {
+            1.0
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "share is within 0..=1, so the product is within 0..=FRAME_FILL_WORK"
+        )]
+        let work = (share * FRAME_FILL_WORK as f64).ceil() as u64;
+        work.max(MIN_DRAW_WORK)
+    }
+
+    /// Work units for painting `path` under `matrix` (relative to the
+    /// current transform): the area it covers, its verbs, and the pixel
+    /// rows its edges cross.
+    fn path_work(&self, path: &Path, matrix: &Matrix, stroked: bool) -> u64 {
+        let total = self.current_transform.concat(matrix);
+        let (verb_work, sides) = if stroked {
+            (STROKE_VERB_WORK, 2.0)
+        } else {
+            (FILL_VERB_WORK, 1.0)
+        };
+        let verbs = u64::try_from(path.verb_count()).unwrap_or(u64::MAX);
+
+        // Vertical distance travelled along the path's point list, in
+        // device space: the number of (edge, row) pairs the rasterizer
+        // visits, give or take the curvature of curves.
+        let device_y = |p: &Point| {
+            f64::from(total.scale_y())
+                .mul_add(f64::from(p.y), f64::from(total.skew_y()) * f64::from(p.x))
+        };
+        let points = path.points();
+        let travel: f64 = points
+            .iter()
+            .zip(points.iter().skip(1))
+            .map(|(a, b)| (device_y(b) - device_y(a)).abs())
+            .sum();
+        let frame_height = f64::from(self.frame_rect.height());
+        let rows = if frame_height.is_finite() && frame_height > 0.0 {
+            travel / frame_height * CALIBRATION_ROWS
+        } else {
+            travel
+        };
+        // No edge is visited on more rows than the frame has; a travel that
+        // cannot be measured counts as every edge crossing the whole frame.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "an estimate; verb counts are far below 2^52"
+        )]
+        let most = verbs as f64 * CALIBRATION_ROWS;
+        let rows = if rows.is_nan() { most } else { rows.min(most) };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative and bounded by `most`, far below u64::MAX"
+        )]
+        let edge_work = (rows * sides / EDGE_ROWS_PER_WORK).ceil() as u64;
+
+        self.fill_work(&path.bounds(), matrix)
+            .saturating_add(verbs.saturating_mul(verb_work))
+            .saturating_add(edge_work)
     }
 
     /// End the frame started by [`RenderContext::begin_frame`].
@@ -516,9 +669,7 @@ impl<'a> RenderContext<'a> {
         // generation makes every cache verify its index map before relying
         // on it and recompute its matrices.
         if !self.in_frame && self.precomp_depth == 0 {
-            self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
-            self.shape_verb_budget = MAX_SHAPE_VERBS_PER_FRAME;
-            self.composite_layer_budget = MAX_COMPOSITE_LAYERS_PER_FRAME;
+            self.reset_budgets();
             let key = (siblings.as_ptr().addr(), siblings.len(), frame.to_bits());
             if self.direct_key != Some(key)
                 || self.compositions.len() > MAX_PRECOMP_INSTANCES_PER_FRAME as usize
@@ -553,7 +704,14 @@ impl<'a> RenderContext<'a> {
                 // empty mask layer means zero coverage — the consumer is
                 // masked out entirely (or fully shown, for inverted modes)
                 // rather than rendered unmasked.
-                self.render_matte_composite(layer, source, mode, frame, assets, siblings);
+                //
+                // On a canvas with real layers the three layers a matte
+                // takes come out of the frame's budgets; a matted layer
+                // that no longer fits is skipped, since drawing it
+                // unmatted would show content the document hides.
+                if !self.canvas.supports_layers() || self.take_composite_layers(3) {
+                    self.render_matte_composite(layer, source, mode, frame, assets, siblings);
+                }
                 return;
             }
         }
@@ -561,20 +719,28 @@ impl<'a> RenderContext<'a> {
         self.render_layer_content(layer, frame, assets, siblings, true);
     }
 
-    /// Take one offscreen layer out of the per-frame budget. `false` when
-    /// the canvas has no real layers or the budget is spent, in which case
-    /// the caller must use its layer-free fallback.
+    /// Take one offscreen layer (for group or layer opacity, a blend mode,
+    /// mask coverage or a track matte) out of the frame's work budget.
+    /// `false` when the canvas has no real layers or the frame cannot
+    /// afford one, in which case the caller must use its layer-free
+    /// fallback: opacity scales each paint's alpha, blend modes are set on
+    /// each paint, and masks fall back to their fully opaque clip.
     fn take_composite_layer(&mut self) -> bool {
         self.take_composite_layers(1)
     }
 
     /// Like [`take_composite_layer`](Self::take_composite_layer) for
     /// `count` layers at once (all or nothing).
+    ///
+    /// Each layer is charged [`OFFSCREEN_LAYER_WORK`]; layers the frame
+    /// cannot afford are refused without spending what is left, because
+    /// the fallback costs far less.
     fn take_composite_layers(&mut self, count: u32) -> bool {
-        if !self.canvas.supports_layers() || self.composite_layer_budget < count {
+        let work = u64::from(count) * OFFSCREEN_LAYER_WORK;
+        if !self.canvas.supports_layers() || self.work_budget < work {
             return false;
         }
-        self.composite_layer_budget -= count;
+        self.work_budget -= work;
         true
     }
 
@@ -602,6 +768,11 @@ impl<'a> RenderContext<'a> {
         siblings: &[Layer],
         apply_blend: bool,
     ) {
+        // Every rendered layer costs something, whatever it draws.
+        if !self.charge(LAYER_WORK) {
+            return;
+        }
+
         let opacity = layer.opacity_at(frame);
 
         self.save();
@@ -765,6 +936,10 @@ impl<'a> RenderContext<'a> {
                 self.paint_shape_draws(draws, groups, alpha, blend);
             }
             LayerDraws::Solid { rect, paint } => {
+                let work = self.fill_work(rect, &Matrix::IDENTITY);
+                if !self.charge(work) {
+                    return;
+                }
                 let mut paint = paint.clone();
                 scale_paint_alpha(&mut paint, alpha);
                 paint.set_blend_mode(blend);
@@ -909,11 +1084,14 @@ impl<'a> RenderContext<'a> {
             groups: Vec::new(),
             verb_budget: self.shape_verb_budget,
             layer_budget: if self.canvas.supports_layers() {
-                self.composite_layer_budget
+                // No more layers than the frame's work budget can pay for.
+                let affordable = self.work_budget / OFFSCREEN_LAYER_WORK;
+                u32::try_from(affordable).unwrap_or(u32::MAX)
             } else {
                 0
             },
         };
+        let offered_layers = output.layer_budget;
         let scope = ShapeScope {
             frame,
             matrix: Matrix::IDENTITY,
@@ -923,7 +1101,10 @@ impl<'a> RenderContext<'a> {
         let _ = collect_shape_draws(shapes, None, &scope, &mut output);
         self.shape_verb_budget = output.verb_budget;
         if self.canvas.supports_layers() {
-            self.composite_layer_budget = output.layer_budget;
+            let used = offered_layers - output.layer_budget;
+            self.work_budget = self
+                .work_budget
+                .saturating_sub(u64::from(used) * OFFSCREEN_LAYER_WORK);
         }
         (output.draws, output.groups)
     }
@@ -953,6 +1134,18 @@ impl<'a> RenderContext<'a> {
             }
         }
 
+        // Draws are charged to the frame's work budget in list order, so
+        // that when the frame cannot afford them all it is the paints at
+        // the top of the list (painted last, and so on top) that are kept.
+        let affordable: Vec<bool> = draws
+            .iter()
+            .map(|draw| {
+                let stroked = draw.paint.style() != Style::Fill;
+                let work = self.path_work(&draw.path, &draw.matrix, stroked);
+                self.charge(work)
+            })
+            .collect();
+
         for (index, draw) in draws.iter().enumerate().rev() {
             if let Some(opening) = opens.get(index) {
                 // Outermost first.
@@ -961,17 +1154,22 @@ impl<'a> RenderContext<'a> {
                 }
             }
 
-            self.save();
-            self.concat(&draw.matrix);
-            if alpha >= 1.0 && blend == BlendMode::SrcOver {
-                self.draw_path(&draw.path, &draw.paint);
-            } else {
-                let mut paint = draw.paint.clone();
-                scale_paint_alpha(&mut paint, alpha);
-                paint.set_blend_mode(blend);
-                self.draw_path(&draw.path, &paint);
+            // A draw the frame can no longer afford is skipped; the group
+            // layers around it still open and close so the canvas stays
+            // balanced.
+            if affordable[index] {
+                self.save();
+                self.concat(&draw.matrix);
+                if alpha >= 1.0 && blend == BlendMode::SrcOver {
+                    self.draw_path(&draw.path, &draw.paint);
+                } else {
+                    let mut paint = draw.paint.clone();
+                    scale_paint_alpha(&mut paint, alpha);
+                    paint.set_blend_mode(blend);
+                    self.draw_path(&draw.path, &paint);
+                }
+                self.restore();
             }
-            self.restore();
 
             for _ in 0..closes.get(index).copied().unwrap_or(0) {
                 self.restore_layer();
@@ -1001,7 +1199,7 @@ impl<'a> RenderContext<'a> {
             return;
         }
         // Bound the total work per frame as well as the depth.
-        if self.precomp_budget == 0 {
+        if self.precomp_budget == 0 || !self.charge(LAYER_WORK) {
             return;
         }
         self.precomp_budget -= 1;
@@ -1092,7 +1290,7 @@ struct ShapeOutput {
     /// [`MAX_SHAPE_VERBS_PER_FRAME`]).
     verb_budget: usize,
     /// Remaining offscreen layers for group opacity; `0` on a canvas
-    /// without real layers (see [`MAX_COMPOSITE_LAYERS_PER_FRAME`]).
+    /// without real layers (see [`OFFSCREEN_LAYER_WORK`]).
     layer_budget: u32,
 }
 
@@ -3616,8 +3814,18 @@ mod tests {
             painted <= MAX_SHAPE_VERBS_PER_FRAME,
             "painted {painted} verbs"
         );
-        // The paints at the top of the list (the cheapest) are all there.
-        assert!(canvas.draws.len() > 1000, "{} draws", canvas.draws.len());
+        // The paints at the top of the list (the cheapest) are there; the
+        // frame's work budget ends the list before the verb budget does.
+        assert!(canvas.draws.len() > 500, "{} draws", canvas.draws.len());
+        let one = comp200(&[&shape_layer_with("", "", &items[..1])], "");
+        let one_shape = RecordingCanvas::render(&one, 0.0).draws[0]
+            .path
+            .verb_count();
+        assert_eq!(
+            canvas.draws.last().unwrap().path.verb_count(),
+            one_shape,
+            "the topmost paint (over one shape, painted last) is kept"
+        );
 
         // An ordinary document is far below the budget and fully painted.
         let few: Vec<&str> = items[..20].to_vec();
@@ -3625,8 +3833,9 @@ mod tests {
         assert_eq!(RecordingCanvas::render(&json, 0.0).draws.len(), 20);
     }
 
-    /// The budget for offscreen opacity layers falls back to per-paint
-    /// alpha instead of opening an unbounded number of layers.
+    /// Offscreen opacity layers are charged to the frame's work budget;
+    /// past it, opacity falls back to per-paint alpha instead of opening an
+    /// unbounded number of layers.
     #[test]
     fn test_group_opacity_layers_are_bounded_per_frame() {
         struct CountingCanvas {
@@ -3664,14 +3873,19 @@ mod tests {
         let mut canvas = CountingCanvas { layers: 0 };
         let mut ctx = RenderContext::new(&mut canvas);
         anim.render_frame(&mut ctx, 0.0);
-        assert_eq!(canvas.layers, MAX_COMPOSITE_LAYERS_PER_FRAME);
+        // 3,000 groups ask for 3,000 layers; the frame's work budget pays
+        // for a few hundred, and the rest take the per-paint fallback.
+        let affordable = u32::try_from(MAX_WORK_PER_FRAME / OFFSCREEN_LAYER_WORK).unwrap();
+        let first_frame = canvas.layers;
+        assert!(first_frame <= affordable, "{first_frame} layers");
+        assert!(first_frame > affordable / 2, "{first_frame} layers");
 
         // The budget is per frame.
         let mut canvas = CountingCanvas { layers: 0 };
         let mut ctx = RenderContext::new(&mut canvas);
         anim.render_frame(&mut ctx, 0.0);
         anim.render_frame(&mut ctx, 1.0);
-        assert_eq!(canvas.layers, 2 * MAX_COMPOSITE_LAYERS_PER_FRAME);
+        assert_eq!(canvas.layers, 2 * first_frame);
     }
 
     #[test]
@@ -3717,5 +3931,229 @@ mod tests {
         );
         let buffer = rasterize(json, 0.0, 200, 200);
         assert_rgba(&buffer, 100, 100, RED_PX, "last solid colour wins");
+    }
+
+    /// A canvas with real layers that only counts what it is asked to do.
+    #[derive(Default)]
+    struct WorkCanvas {
+        layers: u64,
+        rects: u64,
+        fill_verbs: u64,
+        stroke_verbs: u64,
+    }
+
+    impl WorkCanvas {
+        fn render(json: &str) -> Self {
+            let anim = Animation::from_json(json).unwrap();
+            let mut canvas = Self::default();
+            let mut ctx = RenderContext::new(&mut canvas);
+            anim.render_frame(&mut ctx, 0.0);
+            canvas
+        }
+
+        /// What the counted operations cost, by the renderer's own rates
+        /// (every rect counted as a whole frame).
+        const fn work(&self) -> u64 {
+            self.layers * OFFSCREEN_LAYER_WORK
+                + self.rects * FRAME_FILL_WORK
+                + self.fill_verbs * FILL_VERB_WORK
+                + self.stroke_verbs * STROKE_VERB_WORK
+        }
+    }
+
+    impl Canvas for WorkCanvas {
+        fn save(&mut self) {}
+        fn restore(&mut self) {}
+        fn concat(&mut self, _: &Matrix) {}
+        fn draw_path(&mut self, path: &Path, paint: &Paint) {
+            let verbs = u64::try_from(path.verb_count()).unwrap();
+            if paint.style() == Style::Fill {
+                self.fill_verbs += verbs;
+            } else {
+                self.stroke_verbs += verbs;
+            }
+        }
+        fn draw_rect(&mut self, _: &Rect, _: &Paint) {
+            self.rects += 1;
+        }
+        fn clip_path(&mut self, _: &Path) {}
+        fn clip_rect(&mut self, _: &Rect) {}
+        fn get_transform(&self) -> Matrix {
+            Matrix::IDENTITY
+        }
+        fn set_transform(&mut self, _: &Matrix) {}
+        fn save_layer(&mut self, _: Option<&Paint>) {
+            self.layers += 1;
+        }
+        fn supports_layers(&self) -> bool {
+            true
+        }
+    }
+
+    /// A full-frame solid layer of the 200 x 200 test composition.
+    fn solid200(extra: &str) -> String {
+        format!(r##"{{"ty":1,"sc":"#ff0000","sw":200,"sh":200,"ip":0,"op":60{extra}}}"##)
+    }
+
+    /// Thousands of full-frame solids are each cheap to describe and each
+    /// repaint the whole frame; the work budget stops the frame.
+    #[test]
+    fn test_work_budget_bounds_full_frame_solids() {
+        let solid = solid200("");
+        let layers: Vec<&str> = std::iter::repeat_n(solid.as_str(), 20_000).collect();
+        let canvas = WorkCanvas::render(&comp200(&layers, ""));
+        assert!(canvas.work() <= MAX_WORK_PER_FRAME, "{}", canvas.work());
+        // The budget is spent on solids, not lost.
+        assert!(canvas.rects > 1_500, "{} solids", canvas.rects);
+
+        // An ordinary number of layers is drawn in full.
+        assert_eq!(WorkCanvas::render(&comp200(&layers[..300], "")).rects, 300);
+    }
+
+    /// Each track matte takes three frame-sized layers; they come out of
+    /// the work budget, and a matted layer that no longer fits is skipped
+    /// rather than drawn unmatted.
+    #[test]
+    fn test_work_budget_bounds_track_mattes() {
+        let pair = format!("{},{}", solid200(r#","td":1"#), solid200(r#","tt":1"#));
+        let pairs: Vec<&str> = std::iter::repeat_n(pair.as_str(), 5_000).collect();
+        let canvas = WorkCanvas::render(&comp200(&pairs, ""));
+        assert!(canvas.work() <= MAX_WORK_PER_FRAME, "{}", canvas.work());
+        assert!(canvas.layers >= 300, "{} layers", canvas.layers);
+        assert_eq!(canvas.layers % 3, 0, "mattes take all three layers or none");
+        // Source and consumer are drawn once per composited matte, and no
+        // consumer is drawn without its matte.
+        assert_eq!(canvas.rects, canvas.layers / 3 * 2);
+
+        let canvas = WorkCanvas::render(&comp200(&pairs[..20], ""));
+        assert_eq!((canvas.layers, canvas.rects), (60, 40));
+    }
+
+    /// Precomp instances are capped, but each can hold any number of
+    /// layers: every rendered layer is charged, whatever its type.
+    #[test]
+    fn test_work_budget_bounds_precomp_instances_times_layers() {
+        let null = r#"{"ty":3,"ip":0,"op":60}"#;
+        let nulls: Vec<&str> = std::iter::repeat_n(null, 1_000).collect();
+        let asset = precomp_asset("many", &nulls, "");
+        let instance = precomp_layer("many", "");
+        // The marker is first in the list, so it is rendered last.
+        let marker = solid200("");
+        let render = |instances: usize| {
+            let mut layers: Vec<&str> = vec![&marker];
+            layers.extend(std::iter::repeat_n(instance.as_str(), instances));
+            WorkCanvas::render(&comp200(&layers, &asset))
+        };
+        // 1,000 x 1,000 null layers: the budget runs out and the rest of
+        // the frame, marker included, is not rendered.
+        assert_eq!(render(1_000).rects, 0);
+        // 50 x 1,000 is affordable and leaves the marker in place.
+        assert_eq!(render(50).rects, 1);
+    }
+
+    /// Stroking costs several times what filling does per verb, and the
+    /// verb budget alone let a frame of stroked stars run for most of a
+    /// minute.
+    #[test]
+    fn test_work_budget_bounds_stroked_verbs() {
+        let star = r#"{"ty":"sr","sy":1,"pt":{"a":0,"k":10000},"p":{"a":0,"k":[100,100]},
+            "or":{"a":0,"k":80},"ir":{"a":0,"k":40},"r":{"a":0,"k":0}},
+            {"ty":"st","c":{"a":0,"k":[1,0,0,1]},"w":{"a":0,"k":3}}"#;
+        let stars: Vec<&str> = std::iter::repeat_n(star, 60).collect();
+        let canvas = WorkCanvas::render(&comp200(&[&shape_layer_with("", "", &stars)], ""));
+        assert!(canvas.stroke_verbs > 0);
+        assert!(
+            canvas.stroke_verbs * STROKE_VERB_WORK <= MAX_WORK_PER_FRAME,
+            "{} stroked verbs",
+            canvas.stroke_verbs
+        );
+    }
+
+    /// A mask at 0% opacity contributes zero coverage; it is not skipped.
+    #[test]
+    fn test_mask_at_zero_opacity_contributes_no_coverage() {
+        // The only mask is an Add at 0%: nothing of the layer shows.
+        let layer = masked_red_layer(&[&square_mask("a", "", 60.0, 140.0, 0.0)]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, CLEAR_PX, "inside an Add at 0%");
+        assert_rgba(&buffer, 30, 100, CLEAR_PX, "outside an Add at 0%");
+
+        // An opaque Add, then an Add at 0%: only the first one counts.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 100.0, 100.0),
+            &square_mask("a", "", 60.0, 140.0, 0.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 40, 40, RED_PX, "first mask");
+        assert_rgba(&buffer, 120, 120, CLEAR_PX, "the 0% mask adds nothing");
+
+        // Subtract at 0% is a no-op, after another mask or on its own.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 100.0),
+            &square_mask("s", "", 60.0, 140.0, 0.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, RED_PX, "nothing subtracted");
+        assert_rgba(&buffer, 14, 100, CLEAR_PX, "outside the first mask");
+        let layer = masked_red_layer(&[&square_mask("s", "", 60.0, 140.0, 0.0)]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, RED_PX, "a lone Subtract at 0%: inside");
+        assert_rgba(&buffer, 30, 100, RED_PX, "a lone Subtract at 0%: outside");
+
+        // Intersect at 0% leaves nothing.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 100.0),
+            &square_mask("i", "", 60.0, 140.0, 0.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, CLEAR_PX, "intersection with nothing");
+        assert_rgba(&buffer, 40, 100, CLEAR_PX, "intersection with nothing");
+
+        // With a partially opaque mask alongside (the coverage path), the
+        // 0% masks behave the same.
+        let layer = masked_red_layer(&[
+            &square_mask("a", "", 20.0, 180.0, 50.0),
+            &square_mask("s", "", 60.0, 140.0, 0.0),
+            &square_mask("a", "", 0.0, 200.0, 0.0),
+        ]);
+        let buffer = render200(&[&layer], "");
+        assert_rgba(&buffer, 100, 100, HALF_RED_PX, "0% masks change nothing");
+        assert_rgba(&buffer, 10, 100, CLEAR_PX, "0% Add adds nothing");
+
+        // Zero-opacity masks need no offscreen layers.
+        let layer = masked_red_layer(&[&square_mask("a", "", 60.0, 140.0, 0.0)]);
+        assert_eq!(WorkCanvas::render(&comp200(&[&layer], "")).layers, 0);
+    }
+
+    /// A mask opacity animated down to 0% ends at zero coverage (Add) or
+    /// at no effect (Subtract), continuously.
+    #[test]
+    fn test_animated_mask_opacity_reaches_zero() {
+        let animated = |mode: &str| {
+            format!(
+                r#"{{"mode":"{mode}","pt":{{"a":0,"k":{{"v":[[60,60],[140,60],[140,140],[60,140]],
+                    "i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"c":true}}}},
+                    "o":{{"a":1,"k":[{{"t":0,"s":[100]}},{{"t":40,"s":[0]}}]}}}}"#
+            )
+        };
+        let alpha = |mode: &str, frame: Scalar, x: usize| {
+            let json = comp200(&[&masked_red_layer(&[&animated(mode)])], "");
+            rgba(&rasterize(&json, frame, 200, 200), x, 100)[3]
+        };
+
+        // Add: full, about a quarter, then nothing, and still nothing after.
+        assert_eq!(alpha("a", 0.0, 100), 255);
+        assert!((50..=80).contains(&alpha("a", 30.0, 100)));
+        assert_eq!(alpha("a", 40.0, 100), 0);
+        assert_eq!(alpha("a", 50.0, 100), 0);
+        assert_eq!(alpha("a", 40.0, 30), 0);
+
+        // Subtract: the hole fills in until the layer is whole.
+        assert_eq!(alpha("s", 0.0, 100), 0);
+        assert_eq!(alpha("s", 0.0, 30), 255);
+        assert!((175..=205).contains(&alpha("s", 30.0, 100)));
+        assert_eq!(alpha("s", 30.0, 30), 255);
+        assert_eq!(alpha("s", 40.0, 100), 255);
+        assert_eq!(alpha("s", 40.0, 30), 255);
     }
 }

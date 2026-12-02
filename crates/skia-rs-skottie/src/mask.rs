@@ -141,10 +141,16 @@ impl Mask {
         self.expansion.value_at(frame).as_scalar().unwrap_or(0.0)
     }
 
-    /// Check if this mask affects rendering (not None mode with zero opacity).
+    /// Check if this mask takes part in rendering: every mask whose mode
+    /// is not None does, at any opacity.
+    ///
+    /// A mask at 0% opacity is not the same as no mask. It contributes zero
+    /// coverage, so a layer whose only mask is an Add at 0% is hidden, and
+    /// an Intersect at 0% hides whatever the masks before it let through.
+    /// Only a Subtract (or Difference) at 0% leaves the result unchanged.
     #[must_use]
-    pub fn is_active(&self, frame: Scalar) -> bool {
-        self.mode != MaskMode::None && self.opacity_at(frame) > 0.0
+    pub fn is_active(&self, _frame: Scalar) -> bool {
+        self.mode != MaskMode::None
     }
 }
 
@@ -268,9 +274,14 @@ fn finite_expansion(mask: &Mask, frame: Scalar) -> Scalar {
 /// Whether a layer's masks cannot be expressed as a clip path at `frame`
 /// because one of them is partially opaque or has an expansion, and so
 /// must be rendered as coverage (see [`coverage_steps`]).
+///
+/// A mask at exactly 0% is not partially opaque: its contribution is known
+/// without rendering it (see [`build_clip`]).
 pub(crate) fn needs_coverage(masks: &[Mask], frame: Scalar) -> bool {
-    effective_masks(masks, frame)
-        .any(|(mask, _)| mask.opacity_at(frame) < 1.0 || finite_expansion(mask, frame) != 0.0)
+    effective_masks(masks, frame).any(|(mask, _)| {
+        let opacity = mask.opacity_at(frame);
+        opacity > 0.0 && (opacity < 1.0 || finite_expansion(mask, frame) != 0.0)
+    })
 }
 
 /// One mask of a layer, resolved for coverage rendering: its outline is
@@ -297,19 +308,35 @@ pub(crate) struct CoverageStep {
 ///
 /// The combination rules are those of [`build_clip`] (upstream
 /// `AttachMask`, `Layer.cpp`), expressed as blend modes so that each mask's
-/// opacity scales its contribution: the first mask draws as source (with
-/// its inversion flipped when its mode is Subtract), Add is source-over,
-/// Subtract destination-out, Intersect destination-in and Difference xor.
+/// opacity scales its contribution: the first mask draws as source, Add is
+/// source-over, Subtract destination-out, Intersect destination-in and
+/// Difference xor.
+///
+/// A first mask whose mode is Subtract removes its outline from the whole
+/// of `bounds`: the coverage is seeded with `bounds` and the mask is then
+/// applied as destination-out like any later Subtract. At full opacity that
+/// is the inverted outline `build_clip` uses; at partial opacity the mask
+/// removes only that fraction, down to nothing at 0%, so an opacity
+/// animated to zero fades the mask out instead of hiding the layer.
 pub(crate) fn coverage_steps(masks: &[Mask], frame: Scalar, bounds: Rect) -> Vec<CoverageStep> {
     use skia_rs_paint::BlendMode;
 
     let mut steps: Vec<CoverageStep> = Vec::new();
     for (mask, path) in effective_masks(masks, frame) {
+        if steps.is_empty() && mask.mode == MaskMode::Subtract {
+            let mut everything = PathBuilder::new();
+            everything.add_rect(&bounds);
+            steps.push(CoverageStep {
+                path: everything.build(),
+                inverted: false,
+                bounds,
+                expansion: 0.0,
+                opacity: 1.0,
+                blend: BlendMode::SrcOver,
+            });
+        }
         let (inverted, blend) = if steps.is_empty() {
-            (
-                mask.inverted != (mask.mode == MaskMode::Subtract),
-                BlendMode::SrcOver,
-            )
+            (mask.inverted, BlendMode::SrcOver)
         } else {
             let blend = match mask.mode {
                 MaskMode::Add => BlendMode::SrcOver,
@@ -340,14 +367,33 @@ pub(crate) fn coverage_steps(masks: &[Mask], frame: Scalar, bounds: Rect) -> Vec
 /// *first* mask in the stack always draws in "source" mode, with its
 /// effective inversion flipped when its own mode is Subtract.
 ///
-/// The clip treats every active mask as fully opaque and ignores mask
-/// expansion; the renderer uses it when no mask needs more than that. At
-/// most [`MAX_MASKS_PER_LAYER`] active masks are combined.
+/// The clip treats every active mask as fully opaque, except one at
+/// exactly 0% opacity, and ignores mask expansion; the renderer uses it
+/// when no mask needs more than that. A mask at 0% contributes zero
+/// coverage: as the first mask it leaves nothing (everything, for a
+/// Subtract, which then removes nothing); later, an Add, Subtract or
+/// Difference changes nothing and an Intersect leaves nothing. At most
+/// [`MAX_MASKS_PER_LAYER`] active masks are combined.
+///
+/// Returns `None` when there is nothing to clip to (no active mask with
+/// geometry); an empty path means the layer is masked out entirely.
 #[must_use]
 pub fn build_clip(masks: &[Mask], frame: Scalar, bounds: Rect) -> Option<Path> {
     let mut result: Option<Path> = None;
 
     for (mask, path) in effective_masks(masks, frame) {
+        if mask.opacity_at(frame) <= 0.0 {
+            result = Some(match (result, mask.mode) {
+                (None, MaskMode::Subtract) => {
+                    let mut everything = PathBuilder::new();
+                    everything.add_rect(&bounds);
+                    everything.build()
+                }
+                (None, _) | (Some(_), MaskMode::Intersect) => Path::default(),
+                (Some(acc), _) => acc,
+            });
+            continue;
+        }
         // "First" means the mask that seeds the accumulated clip, i.e. the
         // first active mask that actually has geometry — not merely the
         // first active entry.
@@ -560,8 +606,10 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                // First mask: source, Subtract flips its inversion.
-                (BlendMode::SrcOver, true, 0.5, 0.0),
+                // First mask is a Subtract: the bounds as source, then the
+                // mask removed from them at its opacity.
+                (BlendMode::SrcOver, false, 1.0, 0.0),
+                (BlendMode::DstOut, false, 0.5, 0.0),
                 (BlendMode::SrcOver, false, 1.0, 0.0),
                 (BlendMode::DstOut, false, 0.5, 0.0),
                 (BlendMode::DstIn, true, 1.0, 4.0),

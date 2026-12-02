@@ -104,13 +104,44 @@ frame; ordinary animations stay far below every cap.
 
 | Limit | Value | Past the limit |
 |-------|-------|----------------|
+| Rendering work per frame | 3,000,000 work units | what no longer fits is not drawn (see below) |
 | Precomp instances per frame | 10,000 | further precomps are skipped |
 | Precomp nesting depth | 64 | deeper precomps are skipped |
-| Path verbs painted by shape layers per frame | 4,000,000 | further shape paints are skipped |
-| Offscreen layers for opacity, blend modes and mask coverage per frame | 2,000 | per-paint fallback (see above) |
+| Path verbs resolved for shape paints per frame | 4,000,000 | further shape paints are skipped |
 | Masks combined per layer | 32 | further masks are ignored |
 | Polystar points | 10,000 | clamped |
 | Dashes per stroke | 1,000,000 | the stroke is drawn undashed |
+| Document size | 256 MiB (`Animation::MAX_JSON_BYTES`) | loading fails with `SkottieError::InvalidData` |
+
+The work budget covers everything a frame renders, in units of roughly a
+microsecond of raster time on a 500 x 500 frame, so that the slowest frame a
+document can describe takes a few seconds at that size (time grows with the
+frame's pixel count):
+
+| Charged | Work units |
+|---------|-----------|
+| Each rendered layer and precomp instance, of any type | 15 |
+| Each offscreen layer (group or layer opacity, blend mode, mask coverage; three per track matte) | 5,500 |
+| Each solid or shape paint, by the share of the frame it covers | 20 to 1,300 |
+| Each path verb of a shape paint | 1 filled, 5 stroked |
+| Each 16 pixel rows crossed by a shape paint's edges (counted twice for strokes) | 1 |
+
+When the frame cannot afford something, it is left out and cheaper things
+after it may still be drawn: layers, solids and shape paints are skipped
+(within a shape layer the paints at the top of the list are kept), opacity
+and blend modes fall back to the per-paint behaviour described above, masks
+fall back to their opaque clip, and a layer with a track matte is skipped
+rather than drawn unmatted. A frame of 200 layers, 50 offscreen layers and
+300 paints over 30,000 verbs costs about 500,000 units.
+
+A mask at 0% opacity still takes part: it contributes no coverage, so a
+layer whose only mask is an Add at 0% is hidden and an Intersect at 0% hides
+the layer, while a Subtract or Difference at 0% changes nothing.
+
+Documents are parsed straight into the model. A document that repeats an
+object key is parsed a second time through a generic JSON tree, where the
+last occurrence wins; that pass needs roughly two and a half times the
+memory.
 
 ## Unsupported
 

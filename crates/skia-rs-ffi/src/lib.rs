@@ -239,23 +239,43 @@ impl<T> RefCounted<T> {
     /// # Safety
     /// Pointer must be null or point to a live `RefCounted<T>`.
     pub unsafe fn ref_ptr(ptr: *mut Self) {
-        if let Some(rc) = ptr.as_ref() {
-            debug_assert_eq!(rc.tag, REFCOUNT_TAG, "sk refcount tag corrupted");
-            // A plain compare-exchange loop (rather than `fetch_add`) so a
-            // saturated count is left untouched instead of wrapping.
-            let mut current = rc.refcnt.load(Ordering::Relaxed);
-            while let Some(next) = current.checked_add(1) {
-                match rc.refcnt.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => current = observed,
-                }
+        let Some(refcnt) = Self::count_of(ptr) else {
+            return;
+        };
+        // A plain compare-exchange loop (rather than `fetch_add`) so a
+        // saturated count is left untouched instead of wrapping.
+        let mut current = refcnt.load(Ordering::Relaxed);
+        while let Some(next) = current.checked_add(1) {
+            match refcnt.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(observed) => current = observed,
             }
         }
+    }
+
+    /// The reference count of the object at `ptr`, or `None` if `ptr` is
+    /// null.
+    ///
+    /// Only the count field is borrowed, through a field projection of the
+    /// raw pointer: no reference to the object as a whole, or to its value,
+    /// is created. Counting references therefore never conflicts with a
+    /// pointer into the value that is held elsewhere (a locked canvas holds
+    /// one into its surface's pixels).
+    ///
+    /// # Safety
+    /// Pointer must be null or point to a live `RefCounted<T>`.
+    unsafe fn count_of<'a>(ptr: *const Self) -> Option<&'a AtomicU32> {
+        if ptr.is_null() {
+            return None;
+        }
+        debug_assert_eq!(
+            (&raw const (*ptr).tag).read(),
+            REFCOUNT_TAG,
+            "sk refcount tag corrupted"
+        );
+        // A borrow of the one field, through the raw pointer.
+        Some(&(*ptr).refcnt)
     }
 
     /// Decrement the reference count and free if it reaches 0.
@@ -267,20 +287,17 @@ impl<T> RefCounted<T> {
     /// Pointer must be null or point to a live `RefCounted<T>`; the caller
     /// must own one of its references.
     pub unsafe fn unref_ptr(ptr: *mut Self) -> bool {
-        if ptr.is_null() {
+        let Some(refcnt) = Self::count_of(ptr) else {
             return false;
-        }
-
-        let rc = &*ptr;
-        debug_assert_eq!(rc.tag, REFCOUNT_TAG, "sk refcount tag corrupted");
+        };
         // A saturated (immortal) count is never decremented; see `ref_ptr`.
         // AcqRel on success ensures proper synchronization with the free.
-        let mut current = rc.refcnt.load(Ordering::Acquire);
+        let mut current = refcnt.load(Ordering::Acquire);
         loop {
             if current == u32::MAX || current == 0 {
                 return false;
             }
-            match rc.refcnt.compare_exchange_weak(
+            match refcnt.compare_exchange_weak(
                 current,
                 current - 1,
                 Ordering::AcqRel,
@@ -304,8 +321,7 @@ impl<T> RefCounted<T> {
     /// # Safety
     /// Pointer must be valid and non-null.
     pub unsafe fn get_count(ptr: *const Self) -> u32 {
-        ptr.as_ref()
-            .map_or(0, |rc| rc.refcnt.load(Ordering::Relaxed))
+        Self::count_of(ptr).map_or(0, |refcnt| refcnt.load(Ordering::Relaxed))
     }
 
     /// Check if this is the only reference.
@@ -862,16 +878,66 @@ pub unsafe extern "C" fn sk_surface_is_unique(surface: *const sk_surface_t) -> b
     catch_panic(|| RefCounted::is_unique(surface))
 }
 
+/// What the `sk_surface_*` readers need of a surface: its declared format
+/// and its pixels.
+struct SurfaceView<'a> {
+    /// The surface's declared image info.
+    info: ImageInfo,
+    /// The surface's pixels (physically premultiplied RGBA).
+    pixels: &'a [u8],
+    /// Bytes per pixel row.
+    row_bytes: usize,
+}
+
+/// Run `read` on a view of `surface`; `None` if `surface` is null.
+///
+/// While the surface is locked by [`sk_surface_lock_canvas`] the canvas
+/// owns the only pointer into it. The view is then borrowed from that same
+/// pointer (kept in the locked-surfaces registry) instead of from the
+/// surface handle, so that reading a locked surface never creates a
+/// reference that competes with the canvas's.
+///
+/// # Safety
+/// `surface` must be null or a live surface handle, and no draw on its
+/// locked canvas may run concurrently.
+unsafe fn with_surface_view<R>(
+    surface: *const sk_surface_t,
+    read: impl FnOnce(&SurfaceView<'_>) -> R,
+) -> Option<R> {
+    if surface.is_null() {
+        return None;
+    }
+    let locked = locked_surface_set().get(&(surface as usize)).cloned();
+    if let Some(locked) = locked {
+        // SAFETY: the entry exists only while the canvas that registered it
+        // is alive, and that canvas keeps the surface (and so this buffer)
+        // alive. A shared reborrow of the canvas's own pointer leaves the
+        // pointer usable afterwards.
+        let buffer: &PixelBuffer = &*locked.buffer;
+        return Some(read(&SurfaceView {
+            info: locked.info,
+            pixels: &buffer.pixels,
+            row_bytes: buffer.stride,
+        }));
+    }
+    let s = RefCounted::get_ref(surface)?;
+    Some(read(&SurfaceView {
+        info: s.info().clone(),
+        pixels: s.pixels(),
+        row_bytes: s.row_bytes(),
+    }))
+}
+
 /// Get the width of a surface.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_get_width(surface: *const sk_surface_t) -> i32 {
-    catch_panic(|| RefCounted::get_ref(surface).map_or(0, skia_rs_canvas::Surface::width))
+    catch_panic(|| with_surface_view(surface, |view| view.info.width()).unwrap_or(0))
 }
 
 /// Get the height of a surface.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_get_height(surface: *const sk_surface_t) -> i32 {
-    catch_panic(|| RefCounted::get_ref(surface).map_or(0, skia_rs_canvas::Surface::height))
+    catch_panic(|| with_surface_view(surface, |view| view.info.height()).unwrap_or(0))
 }
 
 /// Get the pixel data from a surface (unsynchronized borrow).
@@ -890,6 +956,9 @@ pub unsafe extern "C" fn sk_surface_get_height(surface: *const sk_surface_t) -> 
 /// drawing call on this surface (e.g. [`sk_surface_draw_rect`]) may move
 /// or resize the underlying buffer, invalidating the pointer. Callers that
 /// need a stable snapshot should copy out via [`sk_surface_read_pixels`].
+///
+/// May be called while the surface is locked by [`sk_surface_lock_canvas`];
+/// the pointer must then not be read during a draw on that canvas.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_peek_pixels(
     surface: *const sk_surface_t,
@@ -901,20 +970,19 @@ pub unsafe extern "C" fn sk_surface_peek_pixels(
             return false;
         }
 
-        if let Some(s) = RefCounted::get_ref(surface) {
-            let info = s.info();
+        with_surface_view(surface, |view| {
+            let info = &view.info;
             if info.alpha_type == AlphaType::Unpremul || info.color_type == ColorType::Bgra8888 {
                 // The borrowed buffer is physically premultiplied RGBA; we
                 // cannot hand back unpremultiplied or BGRA-ordered bytes
                 // without copying.
                 return false;
             }
-            *out_pixels = s.pixels().as_ptr();
-            *out_row_bytes = s.row_bytes();
+            *out_pixels = view.pixels.as_ptr();
+            *out_row_bytes = view.row_bytes;
             true
-        } else {
-            false
-        }
+        })
+        .unwrap_or(false)
     })
 }
 
@@ -932,6 +1000,10 @@ pub unsafe extern "C" fn sk_surface_peek_pixels(
 ///
 /// Returns the number of bytes written, or 0 on failure (null surface,
 /// null/undersized destination buffer).
+///
+/// May be called while the surface is locked by [`sk_surface_lock_canvas`]:
+/// it then copies what the canvas has drawn into the surface so far
+/// (content of layers still open is not in the surface yet).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_read_pixels(
     surface: *const sk_surface_t,
@@ -942,31 +1014,31 @@ pub unsafe extern "C" fn sk_surface_read_pixels(
         if dst.is_null() {
             return 0;
         }
-        let Some(s) = RefCounted::get_ref(surface) else {
-            return 0;
-        };
-        let src = s.pixels();
-        if dst_len < src.len() {
-            return 0;
-        }
-        let info = s.info();
-        let unpremul = info.alpha_type == AlphaType::Unpremul;
-        let bgra = info.color_type == ColorType::Bgra8888;
-        if unpremul || bgra {
-            // Convert in an owned copy so no `&mut [u8]` is ever formed over
-            // the caller's (possibly uninitialized) destination buffer.
-            let mut converted = src.to_vec();
-            if unpremul {
-                skia_rs_core::unpremultiply_in_place(&mut converted);
+        with_surface_view(surface, |view| {
+            let src = view.pixels;
+            if dst_len < src.len() {
+                return 0;
             }
-            if bgra {
-                skia_rs_core::swizzle_rb_in_place(&mut converted);
+            let unpremul = view.info.alpha_type == AlphaType::Unpremul;
+            let bgra = view.info.color_type == ColorType::Bgra8888;
+            if unpremul || bgra {
+                // Convert in an owned copy so no `&mut [u8]` is ever formed
+                // over the caller's (possibly uninitialized) destination
+                // buffer.
+                let mut converted = src.to_vec();
+                if unpremul {
+                    skia_rs_core::unpremultiply_in_place(&mut converted);
+                }
+                if bgra {
+                    skia_rs_core::swizzle_rb_in_place(&mut converted);
+                }
+                ptr::copy_nonoverlapping(converted.as_ptr(), dst, converted.len());
+            } else {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
             }
-            ptr::copy_nonoverlapping(converted.as_ptr(), dst, converted.len());
-        } else {
-            ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        }
-        src.len()
+            src.len()
+        })
+        .unwrap_or(0)
     })
 }
 
@@ -1816,31 +1888,52 @@ pub const unsafe extern "C" fn sk_is_available() -> bool {
 // Surface drawing helpers (simplified path; prefer sk_canvas_* for parity)
 // =============================================================================
 
-/// The [`locked_surfaces`] set, usable even if another thread panicked
-/// while holding its mutex (the set stays consistent: every update is a
-/// single insert or remove), so a stale entry can never outlive its surface.
-fn locked_surface_set() -> std::sync::MutexGuard<'static, std::collections::HashSet<usize>> {
+/// What the registry keeps for a locked surface: the canvas's pointer to
+/// the surface's pixel buffer and the surface's declared format, so that
+/// the surface can be read through the canvas's pointer while it is locked
+/// (see [`with_surface_view`]).
+#[derive(Clone)]
+struct LockedSurface {
+    /// The locked canvas's pointer to the surface's own pixel buffer.
+    buffer: *mut PixelBuffer,
+    /// The surface's declared image info.
+    info: ImageInfo,
+}
+
+// SAFETY: the pointer is only dereferenced by `sk_surface_*` calls on the
+// locked surface, whose callers must already serialize them with the draws
+// on its canvas (the C API's handles are not thread-safe); the registry
+// itself only stores it.
+unsafe impl Send for LockedSurface {}
+
+/// Registry of locked surfaces, keyed by surface address.
+type LockedSurfaces = std::collections::HashMap<usize, LockedSurface>;
+
+/// The [`locked_surfaces`] registry, usable even if another thread panicked
+/// while holding its mutex (it stays consistent: every update is a single
+/// insert or remove), so a stale entry can never outlive its surface.
+fn locked_surface_set() -> std::sync::MutexGuard<'static, LockedSurfaces> {
     locked_surfaces()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Global set of surface pointer addresses currently locked via
+/// Global registry of the surfaces (by pointer address) currently locked via
 /// [`sk_surface_lock_canvas`]. Backs the documented lock contract: only one
 /// canvas may be held per surface at a time, and the `sk_surface_draw_*` /
 /// [`sk_surface_clear`] convenience helpers (which draw directly on the
 /// surface, bypassing the locked canvas) are rejected while a lock is held.
 /// Access it through [`locked_surface_set`].
-fn locked_surfaces() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static LOCKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+fn locked_surfaces() -> &'static std::sync::Mutex<LockedSurfaces> {
+    static LOCKED: std::sync::OnceLock<std::sync::Mutex<LockedSurfaces>> =
         std::sync::OnceLock::new();
-    LOCKED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    LOCKED.get_or_init(|| std::sync::Mutex::new(LockedSurfaces::new()))
 }
 
 /// Returns true if `surface` currently has an outstanding lock from
 /// [`sk_surface_lock_canvas`].
 unsafe fn is_surface_locked(surface: *const sk_surface_t) -> bool {
-    !surface.is_null() && locked_surface_set().contains(&(surface as usize))
+    !surface.is_null() && locked_surface_set().contains_key(&(surface as usize))
 }
 
 /// Clear a surface with a color. No-op while the surface is locked (see
@@ -2001,6 +2094,46 @@ enum ClipEntry {
     },
 }
 
+/// Maximum number of clip entries a canvas keeps at once (4,096).
+///
+/// Clips are popped by [`sk_canvas_restore`], and consecutive hard-edged
+/// rectangle intersections are merged, so only clips that cannot be merged
+/// and are never restored count towards it. Past the limit
+/// [`sk_canvas_clip_rect`] and [`sk_canvas_clip_path`] return false and
+/// leave the clip unchanged.
+pub const SK_MAX_CLIP_ENTRIES: usize = 4096;
+
+impl ClipEntry {
+    /// The device-space rectangle of a clip that can be merged with its
+    /// neighbours: a hard-edged (not anti-aliased) rectangle intersection
+    /// whose transform keeps rectangles axis-aligned and finite.
+    fn as_device_rect(&self) -> Option<Rect> {
+        match self {
+            Self::Rect {
+                rect,
+                matrix,
+                op: ClipOp::Intersect,
+                anti_alias: false,
+            } => previous_device_rect(rect, matrix),
+            _ => None,
+        }
+    }
+}
+
+/// `rect` mapped by `matrix` when that is still an axis-aligned, finite
+/// rectangle (scale and translate only); `None` otherwise.
+fn previous_device_rect(rect: &Rect, matrix: &Matrix) -> Option<Rect> {
+    if !matrix.is_scale_translate() {
+        return None;
+    }
+    let mapped = matrix.map_rect(rect);
+    let finite = mapped.left.is_finite()
+        && mapped.top.is_finite()
+        && mapped.right.is_finite()
+        && mapped.bottom.is_finite();
+    finite.then_some(mapped)
+}
+
 /// An offscreen layer pushed by [`sk_canvas_save_layer`]: draws go into its
 /// pixels until the matching restore composites them onto `parent`.
 struct FfiLayer {
@@ -2084,6 +2217,50 @@ impl CanvasState {
             layer,
         });
         count
+    }
+
+    /// Add a clip to the stack. Returns false, leaving the clip unchanged,
+    /// when the stack already holds [`SK_MAX_CLIP_ENTRIES`] entries.
+    ///
+    /// Every entry is replayed before every draw, so the stack must not
+    /// grow with the number of clip calls. A hard-edged intersecting
+    /// rectangle under a transform that keeps rectangles axis-aligned is
+    /// therefore folded into the entry before it when that one is of the
+    /// same kind and belongs to the same save (intersecting two such
+    /// rectangles in device space is exactly what replaying both does): a
+    /// caller that clips to a rectangle before every draw without saving
+    /// keeps a single entry.
+    fn push_clip(&mut self, entry: ClipEntry) -> bool {
+        let floor = self.stack.last().map_or(0, |frame| frame.clip_len);
+        if let Some(device) = entry.as_device_rect() {
+            let previous = if self.clips.len() > floor {
+                self.clips.last_mut()
+            } else {
+                None
+            };
+            if let Some(ClipEntry::Rect { rect, matrix, .. }) = previous
+                && let Some(existing) = previous_device_rect(rect, matrix)
+            {
+                // An empty intersection stays an (empty) rectangle, which
+                // clips everything, as the two clips together do.
+                let left = existing.left.max(device.left);
+                let top = existing.top.max(device.top);
+                let merged = Rect::new(
+                    left,
+                    top,
+                    existing.right.min(device.right).max(left),
+                    existing.bottom.min(device.bottom).max(top),
+                );
+                *rect = merged;
+                *matrix = Matrix::IDENTITY;
+                return true;
+            }
+        }
+        if self.clips.len() >= SK_MAX_CLIP_ENTRIES {
+            return false;
+        }
+        self.clips.push(entry);
+        true
     }
 
     /// Pop the top save frame, restoring matrix and clip, and return it.
@@ -2274,11 +2451,21 @@ impl sk_canvas_t {
 /// surface before releasing the canvas (in any order) — the surface and its
 /// pixels stay alive until the canvas is released. Only one canvas may be
 /// held per surface at a time — attempting to lock twice returns null.
-/// While a surface is
-/// locked, the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers
-/// (which bypass the locked canvas and draw directly on the surface) are
-/// rejected (no-op) to avoid two independent mutable views of the same
-/// pixel buffer.
+///
+/// While a surface is locked, the canvas is the only writer of its pixels:
+///
+/// - the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers (which
+///   bypass the locked canvas and draw directly on the surface) are
+///   rejected (no-op);
+/// - [`sk_surface_get_width`], [`sk_surface_get_height`],
+///   [`sk_surface_read_pixels`] and [`sk_surface_peek_pixels`] keep
+///   working and see what the canvas has drawn so far (not the content of
+///   layers that are still open);
+/// - [`sk_surface_ref`], [`sk_surface_unref`], [`sk_surface_get_refcnt`]
+///   and [`sk_surface_is_unique`] keep working.
+///
+/// As with every handle of this API, calls on a surface and on its canvas
+/// must not run concurrently on different threads.
 ///
 /// # Safety
 /// `surface` must be null or a live surface handle. The returned canvas must
@@ -2290,17 +2477,22 @@ pub unsafe extern "C" fn sk_surface_lock_canvas(surface: *mut sk_surface_t) -> *
             return ptr::null_mut();
         }
         let key = surface as usize;
-        if !locked_surface_set().insert(key) {
+        if locked_surface_set().contains_key(&key) {
             // Already locked.
             return ptr::null_mut();
         }
         let Some(s) = RefCounted::get_mut(surface) else {
-            locked_surface_set().remove(&key);
             return ptr::null_mut();
         };
         let width = s.width();
         let height = s.height();
+        let info = s.info().clone();
+        // From here until the release, this pointer is the only way the
+        // surface's contents are reached: every `sk_surface_*` call on a
+        // locked surface either goes through it (the readers), touches only
+        // the reference count, or does nothing (the draw helpers).
         let buffer: *mut PixelBuffer = s.pixel_buffer_mut();
+        locked_surface_set().insert(key, LockedSurface { buffer, info });
         // The canvas keeps the surface (and therefore `buffer`) alive until
         // `sk_canvas_release`, whatever order the caller unrefs things in.
         RefCounted::ref_ptr(surface);
@@ -2625,8 +2817,11 @@ pub unsafe extern "C" fn sk_canvas_draw_path(
 /// transform changes (matching upstream `SkCanvas::clipRect`).
 ///
 /// `op` follows upstream `SkClipOp`: 0 = Difference, 1 = Intersect (see
-/// `decode_clip_op`). Returns false if the canvas handle or `rect` is null
-/// or `op` is out of range; otherwise true.
+/// `decode_clip_op`). Returns false if the canvas handle or `rect` is null,
+/// `op` is out of range, or the canvas already holds
+/// [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then unchanged); otherwise
+/// true. Consecutive hard-edged (`anti_alias` false) intersections under a
+/// scale/translate transform are merged and count as one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_clip_rect(
     canvas: *mut sk_canvas_t,
@@ -2644,13 +2839,12 @@ pub unsafe extern "C" fn sk_canvas_clip_rect(
         let Some(clip_op) = decode_clip_op(op) else {
             return false;
         };
-        c.state.clips.push(ClipEntry::Rect {
+        c.state.push_clip(ClipEntry::Rect {
             rect: Rect::from(*r),
             matrix: c.state.matrix,
             op: clip_op,
             anti_alias,
-        });
-        true
+        })
     })
 }
 
@@ -2661,7 +2855,9 @@ pub unsafe extern "C" fn sk_canvas_clip_rect(
 /// transform changes (matching upstream `SkCanvas::clipPath`).
 ///
 /// `op` follows upstream `SkClipOp`; see `decode_clip_op`. Returns false
-/// if the canvas handle or `path` is null or `op` is out of range.
+/// if the canvas handle or `path` is null, `op` is out of range, or the
+/// canvas already holds [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then
+/// unchanged).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_clip_path(
     canvas: *mut sk_canvas_t,
@@ -2679,13 +2875,12 @@ pub unsafe extern "C" fn sk_canvas_clip_path(
         let Some(clip_op) = decode_clip_op(op) else {
             return false;
         };
-        c.state.clips.push(ClipEntry::Path {
+        c.state.push_clip(ClipEntry::Path {
             path: Box::new(p.clone()),
             matrix: c.state.matrix,
             op: clip_op,
             anti_alias,
-        });
-        true
+        })
     })
 }
 
@@ -5907,7 +6102,7 @@ mod tests {
             // Releasing the canvas unlocks and frees the surface.
             let key = surface as usize;
             sk_canvas_release(canvas);
-            assert!(!locked_surfaces().lock().unwrap().contains(&key));
+            assert!(!locked_surfaces().lock().unwrap().contains_key(&key));
             assert!(!sk_last_call_panicked());
         }
     }
@@ -7017,6 +7212,178 @@ mod tests {
             assert_eq!(sk_matrix44_from_array(misaligned).values, identity);
             let values: [f32; 16] = std::array::from_fn(|i| f32::from(u8::try_from(i).unwrap()));
             assert_eq!(sk_matrix44_from_array(values.as_ptr()).values, values);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_repeated_rect_clips_do_not_accumulate() {
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let white = paint_with_color(0xFFFF_FFFF);
+
+            // A caller that clips before every draw and never saves.
+            let clip = |left: f32, right: f32| sk_rect_t {
+                left,
+                top: 2.0,
+                right,
+                bottom: 18.0,
+            };
+            let wide = clip(2.0, 18.0);
+            for _ in 0..10_000 {
+                assert!(sk_canvas_clip_rect(canvas, &raw const wide, 1, false));
+            }
+            assert_eq!((*canvas).state.clips.len(), 1);
+
+            // Merged clips intersect exactly as separate ones do, also
+            // under a scale and translate.
+            sk_canvas_translate(canvas, 4.0, 0.0);
+            sk_canvas_scale(canvas, 2.0, 1.0);
+            let narrow = clip(1.0, 4.0); // device x 6..12
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, false));
+            assert_eq!((*canvas).state.clips.len(), 1);
+            let big = sk_rect_t {
+                left: -100.0,
+                top: -100.0,
+                right: 100.0,
+                bottom: 100.0,
+            };
+            sk_canvas_draw_rect(canvas, &raw const big, white);
+            let px = read_rgba(surface, 20, 20);
+            assert_eq!(px(8, 10), WHITE);
+            assert_eq!(px(11, 10), WHITE);
+            assert_eq!(px(5, 10), BLACK, "left of the merged clip");
+            assert_eq!(px(12, 10), BLACK, "right of the merged clip");
+            assert_eq!(px(8, 1), BLACK, "above the merged clip");
+            assert_eq!(px(8, 18), BLACK, "below the merged clip");
+
+            // Clips that cannot be merged are kept apart: anti-aliased,
+            // difference, rotated, or made under another save.
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, true));
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, true));
+            assert_eq!((*canvas).state.clips.len(), 3);
+            sk_canvas_save(canvas);
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, false));
+            assert_eq!((*canvas).state.clips.len(), 4, "not merged across a save");
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, false));
+            assert_eq!((*canvas).state.clips.len(), 4);
+            sk_canvas_restore(canvas);
+            assert_eq!((*canvas).state.clips.len(), 3);
+
+            // Disjoint rectangles merge into an empty clip: nothing draws.
+            sk_canvas_restore_to_count(canvas, 1);
+            let away = clip(50.0, 60.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const narrow, 1, false));
+            assert!(sk_canvas_clip_rect(canvas, &raw const away, 1, false));
+            sk_canvas_clear(canvas, 0xFF00_0000);
+            let before = read_rgba(surface, 20, 20);
+            sk_canvas_draw_rect(canvas, &raw const big, white);
+            let after = read_rgba(surface, 20, 20);
+            for (x, y) in [(8, 10), (0, 0), (19, 19), (6, 2)] {
+                assert_eq!(after(x, y), before(x, y), "drew through an empty clip");
+            }
+
+            sk_paint_unref(white);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_clip_entries_are_capped() {
+        unsafe {
+            let surface = sk_surface_new_raster(8, 8);
+            let canvas = sk_surface_lock_canvas(surface);
+            let r = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 8.0,
+                bottom: 8.0,
+            };
+            // Anti-aliased rectangles are never merged.
+            for _ in 0..SK_MAX_CLIP_ENTRIES {
+                assert!(sk_canvas_clip_rect(canvas, &raw const r, 1, true));
+            }
+            assert!(!sk_canvas_clip_rect(canvas, &raw const r, 1, true));
+            let b = sk_pathbuilder_new();
+            sk_pathbuilder_add_rect(b, &raw const r);
+            let path = sk_pathbuilder_detach(b);
+            sk_pathbuilder_delete(b);
+            assert!(!sk_canvas_clip_path(canvas, path, 1, false));
+            assert_eq!((*canvas).state.clips.len(), SK_MAX_CLIP_ENTRIES);
+            sk_path_unref(path);
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_surface_can_be_read_and_counted_while_locked() {
+        unsafe {
+            let surface = sk_surface_new_raster(6, 4);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFFFF_FFFF);
+
+            // Interleave every surface call that stays valid during a lock
+            // with draws on the canvas.
+            assert_eq!(sk_surface_get_width(surface), 6);
+            assert_eq!(sk_surface_get_height(surface), 4);
+            sk_surface_ref(surface);
+            assert_eq!(sk_surface_get_refcnt(surface), 3);
+            assert!(!sk_surface_is_unique(surface));
+            sk_surface_unref(surface);
+
+            let mut buf = vec![0_u8; 6 * 4 * 4];
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(&buf[0..4], &[255, 255, 255, 255]);
+
+            sk_canvas_clear(canvas, 0xFFFF_0000);
+            let mut pixels: *const u8 = ptr::null();
+            let mut row_bytes = 0_usize;
+            assert!(sk_surface_peek_pixels(
+                surface,
+                &raw mut pixels,
+                &raw mut row_bytes
+            ));
+            assert_eq!(row_bytes, 24);
+            assert_eq!(std::slice::from_raw_parts(pixels, 4), &[255, 0, 0, 255]);
+
+            // The draw helpers stay rejected, and the canvas still draws.
+            sk_surface_clear(surface, 0xFF00_FF00);
+            sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
+            sk_canvas_clear(canvas, 0xFF00_00FF);
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(
+                &buf[0..4],
+                &[255, 0, 0, 255],
+                "the open layer is not in yet"
+            );
+            sk_canvas_restore(canvas);
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(&buf[0..4], &[0, 0, 255, 255]);
+
+            sk_canvas_release(canvas);
+            assert_eq!(sk_surface_get_refcnt(surface), 1);
+            assert_eq!(sk_surface_get_width(surface), 6);
+            assert_eq!(
+                sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()),
+                buf.len()
+            );
+            assert_eq!(&buf[0..4], &[0, 0, 255, 255]);
+            sk_surface_unref(surface);
             assert!(!sk_last_call_panicked());
         }
     }

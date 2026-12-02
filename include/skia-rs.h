@@ -46,6 +46,15 @@
 // Sentinel verb code returned once the iterator is exhausted.
 #define SK_PATH_VERB_DONE 6
 
+// Maximum number of clip entries a canvas keeps at once (4,096).
+//
+// Clips are popped by [`sk_canvas_restore`], and consecutive hard-edged
+// rectangle intersections are merged, so only clips that cannot be merged
+// and are never restored count towards it. Past the limit
+// [`sk_canvas_clip_rect`] and [`sk_canvas_clip_path`] return false and
+// leave the clip unchanged.
+#define SK_MAX_CLIP_ENTRIES 4096
+
 // ABI version major number
 #define SK_ABI_VERSION_MAJOR 1
 
@@ -361,6 +370,9 @@ int32_t sk_surface_get_height(const sk_surface_t *surface);
 // drawing call on this surface (e.g. [`sk_surface_draw_rect`]) may move
 // or resize the underlying buffer, invalidating the pointer. Callers that
 // need a stable snapshot should copy out via [`sk_surface_read_pixels`].
+//
+// May be called while the surface is locked by [`sk_surface_lock_canvas`];
+// the pointer must then not be read during a draw on that canvas.
 bool sk_surface_peek_pixels(const sk_surface_t *surface,
                             const uint8_t **out_pixels,
                             uintptr_t *out_row_bytes);
@@ -379,6 +391,10 @@ bool sk_surface_peek_pixels(const sk_surface_t *surface,
 //
 // Returns the number of bytes written, or 0 on failure (null surface,
 // null/undersized destination buffer).
+//
+// May be called while the surface is locked by [`sk_surface_lock_canvas`]:
+// it then copies what the canvas has drawn into the surface so far
+// (content of layers still open is not in the surface yet).
 uintptr_t sk_surface_read_pixels(const sk_surface_t *surface,
                                  uint8_t *dst,
                                  uintptr_t dst_len);
@@ -706,11 +722,21 @@ void sk_surface_draw_line(sk_surface_t *surface,
 // surface before releasing the canvas (in any order) — the surface and its
 // pixels stay alive until the canvas is released. Only one canvas may be
 // held per surface at a time — attempting to lock twice returns null.
-// While a surface is
-// locked, the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers
-// (which bypass the locked canvas and draw directly on the surface) are
-// rejected (no-op) to avoid two independent mutable views of the same
-// pixel buffer.
+//
+// While a surface is locked, the canvas is the only writer of its pixels:
+//
+// - the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers (which
+//   bypass the locked canvas and draw directly on the surface) are
+//   rejected (no-op);
+// - [`sk_surface_get_width`], [`sk_surface_get_height`],
+//   [`sk_surface_read_pixels`] and [`sk_surface_peek_pixels`] keep
+//   working and see what the canvas has drawn so far (not the content of
+//   layers that are still open);
+// - [`sk_surface_ref`], [`sk_surface_unref`], [`sk_surface_get_refcnt`]
+//   and [`sk_surface_is_unique`] keep working.
+//
+// As with every handle of this API, calls on a surface and on its canvas
+// must not run concurrently on different threads.
 //
 // # Safety
 // `surface` must be null or a live surface handle. The returned canvas must
@@ -855,8 +881,11 @@ void sk_canvas_draw_path(struct sk_canvas_t *canvas,
 // transform changes (matching upstream `SkCanvas::clipRect`).
 //
 // `op` follows upstream `SkClipOp`: 0 = Difference, 1 = Intersect (see
-// `decode_clip_op`). Returns false if the canvas handle or `rect` is null
-// or `op` is out of range; otherwise true.
+// `decode_clip_op`). Returns false if the canvas handle or `rect` is null,
+// `op` is out of range, or the canvas already holds
+// [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then unchanged); otherwise
+// true. Consecutive hard-edged (`anti_alias` false) intersections under a
+// scale/translate transform are merged and count as one.
 bool sk_canvas_clip_rect(struct sk_canvas_t *canvas,
                          const struct sk_rect_t *rect,
                          sk_clip_op_t op,
@@ -869,7 +898,9 @@ bool sk_canvas_clip_rect(struct sk_canvas_t *canvas,
 // transform changes (matching upstream `SkCanvas::clipPath`).
 //
 // `op` follows upstream `SkClipOp`; see `decode_clip_op`. Returns false
-// if the canvas handle or `path` is null or `op` is out of range.
+// if the canvas handle or `path` is null, `op` is out of range, or the
+// canvas already holds [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then
+// unchanged).
 bool sk_canvas_clip_path(struct sk_canvas_t *canvas,
                          const sk_path_t *path,
                          sk_clip_op_t op,
