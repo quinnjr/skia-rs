@@ -52,9 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-svg`: a mask or pattern used inside its own content is a
   reference cycle, and the element using it is not drawn. Rendering one
   document does at most `SvgRenderOptions::max_pixel_work` pixels of work
-  (by default 2^28: each shape's bounds within the clip, each layer, filter
-  pass and pattern tile) and skips what no longer fits, and a `<filter>`
-  with more than 16 primitives is ignored.
+  (by default 2^28: each shape's bounds within the clip, each decoded image
+  and pattern tile, and the layers and filter passes inside mask and pattern
+  content) and skips what no longer fits. `SvgRenderOptions::deadline` stops
+  rendering at a given time; set it when rendering untrusted documents. A
+  `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
+  many times through `<use>` is decoded once.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered

@@ -45,6 +45,26 @@ fn render_with_pixel_work(svg: &str, width: i32, height: i32, max_pixel_work: u6
     surface
 }
 
+/// Render `svg` like [`render`], stopping at `deadline` from now.
+fn render_with_deadline(
+    svg: &str,
+    width: i32,
+    height: i32,
+    deadline: std::time::Duration,
+) -> Surface {
+    let dom = parse_svg(svg).expect("parses");
+    let mut surface = Surface::new_raster_n32_premul(width, height).expect("surface");
+    render_svg_with_options(
+        &dom,
+        &mut surface.canvas(),
+        &SvgRenderOptions {
+            deadline: Some(std::time::Instant::now() + deadline),
+            ..SvgRenderOptions::default()
+        },
+    );
+    surface
+}
+
 /// Pixel work for the tests that only check rendering stops: small enough
 /// to exhaust quickly in an unoptimized build.
 const SMALL_PIXEL_WORK: u64 = 1 << 24;
@@ -593,7 +613,7 @@ fn many_heavily_filtered_elements_finish() {
         r#"<svg {NS} width="1000" height="1000"><filter id="f">{blurs}</filter>{rects}</svg>"#
     );
     let _ = finishes_within(SECONDS_30, move || {
-        render_with_pixel_work(&svg, 1000, 1000, SMALL_PIXEL_WORK)
+        render_with_deadline(&svg, 1000, 1000, std::time::Duration::from_secs(1))
     });
 }
 
@@ -634,4 +654,65 @@ fn work_that_no_longer_fits_is_skipped() {
     assert_eq!(pixel(&surface, 5, 5), BLUE, "the small rect still fits");
     let surface = render_with_pixel_work(&svg, 100, 100, 25_000);
     assert_eq!(pixel(&surface, 50, 50), BLUE);
+}
+
+/// `<use>` fan-out to a million instances of `element`.
+fn use_fan_out(element: &str, size: u32) -> String {
+    let mut svg =
+        format!(r#"<svg {NS} width="{size}" height="{size}"><defs><g id="l0">{element}</g>"#);
+    for level in 1..=6 {
+        let uses = format!(r##"<use href="#l{}"/>"##, level - 1).repeat(10);
+        write!(svg, r#"<g id="l{level}">{uses}</g>"#).expect("write to a string");
+    }
+    svg.push_str(r##"</defs><use href="#l6"/></svg>"##);
+    svg
+}
+
+#[test]
+fn deadline_stops_work_that_pixel_work_does_not_count() {
+    // Polygons and clip paths are not charged by their area, so a million
+    // of them would take hours; the deadline ends rendering.
+    let polygons = use_fan_out(
+        r#"<polygon points="0,0 500,0 500,500 0,500" fill="red"/>"#,
+        500,
+    );
+    let clipped = use_fan_out(
+        r#"<clipPath id="c"><circle cx="250" cy="250" r="200"/></clipPath><rect width="1" height="1" clip-path="url(#c)"/>"#,
+        500,
+    );
+    for svg in [polygons, clipped] {
+        let surface = finishes_within(SECONDS_30, move || {
+            render_with_deadline(&svg, 500, 500, std::time::Duration::from_secs(1))
+        });
+        drop(surface);
+    }
+}
+
+#[test]
+fn image_reused_through_use_is_decoded_once() {
+    // A 1x1 PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let image = format!(r#"<image href="data:image/png;base64,{PNG}" width="10" height="10"/>"#);
+    let mut svg = format!(r#"<svg {NS} width="10" height="10"><defs><g id="l0">{image}</g>"#);
+    for level in 1..=4 {
+        let uses = format!(r##"<use href="#l{}"/>"##, level - 1).repeat(10);
+        write!(svg, r#"<g id="l{level}">{uses}</g>"#).expect("write to a string");
+    }
+    svg.push_str(r##"</defs><use href="#l4"/></svg>"##);
+    let surface = finishes_within(SECONDS_30, move || render(&svg, 10, 10));
+    assert!(pixel(&surface, 5, 5)[3] > 0, "the image is drawn");
+}
+
+#[test]
+fn layers_outside_masks_and_patterns_do_not_spend_pixel_work() {
+    // Many full-canvas translucent groups, with only enough pixel work for
+    // their shapes: all of them draw.
+    let groups = r#"<g opacity="0.5"><rect width="100" height="100" fill="red"/></g>"#.repeat(50);
+    let svg = format!(r#"<svg {NS} width="100" height="100">{groups}</svg>"#);
+    let surface = render_with_pixel_work(&svg, 100, 100, 50 * 10_000);
+    assert_eq!(
+        pixel(&surface, 50, 50)[3],
+        255,
+        "all fifty layers composited"
+    );
 }

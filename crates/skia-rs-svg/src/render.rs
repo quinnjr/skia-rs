@@ -14,7 +14,7 @@ use crate::dom::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
-use skia_rs_codec::decode_image;
+use skia_rs_codec::{Image, decode_image};
 use skia_rs_core::{AlphaType, Color, Color4f, ColorType, ImageInfo, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{
     BlendMode, BlurImageFilter, ColorFilter, ComposeImageFilter, DropShadowImageFilter,
@@ -96,13 +96,21 @@ pub struct SvgRenderOptions<'a> {
     pub font_provider: Option<&'a dyn SvgFontProvider>,
     /// The most pixel work rendering one document may do, counted as the
     /// device pixels each operation touches: every shape drawn (its bounds
-    /// within the clip), every layer that group opacity, masks and filters
-    /// render through (the clip), each filter pass, and each pattern tile.
-    /// `<use>`, masks and patterns that reuse content can multiply this work
-    /// exponentially from a tiny document. Work that no longer fits is
-    /// skipped: a shape or masked element is not drawn, a filter is not
-    /// applied. `None` is 2^28 pixels.
+    /// within the clip), each decoded image, each pattern tile, and inside
+    /// mask and pattern content every layer that group opacity, masks and
+    /// filters render through (the clip) and each filter pass. Masks and
+    /// patterns that reuse content can multiply this work exponentially from
+    /// a tiny document. Work that no longer fits is skipped: a shape or
+    /// masked element is not drawn, a filter is not applied. A layer outside
+    /// masks and patterns only has to fit this budget on its own. `None` is
+    /// 2^28 pixels.
     pub max_pixel_work: Option<u64>,
+    /// When to stop rendering: elements reached after this instant are not
+    /// drawn. Pixel work does not account exactly for every element (text,
+    /// complex paths, clip paths, images), so an embedder rendering
+    /// untrusted documents should set a deadline as well. `None` renders to
+    /// the end.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for SvgRenderOptions<'_> {
@@ -110,6 +118,7 @@ impl std::fmt::Debug for SvgRenderOptions<'_> {
         f.debug_struct("SvgRenderOptions")
             .field("font_provider", &self.font_provider.is_some())
             .field("max_pixel_work", &self.max_pixel_work)
+            .field("deadline", &self.deadline)
             .finish()
     }
 }
@@ -238,6 +247,10 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
     }
 }
 
+/// An `<image>`'s decoded data, or `None` if it could not be decoded or the
+/// pixel work could not afford it.
+type DecodedImage = Option<Arc<Image>>;
+
 /// Resolved context passed through the render walk.
 ///
 /// Built once at the top of `render_svg` so that every call to
@@ -254,9 +267,16 @@ struct RenderContext<'a> {
     resource_depth: Cell<u32>,
     /// How many more nodes may be rendered (see [`MAX_RENDERED_NODES`]).
     budget: Cell<u32>,
+    /// The whole pixel work budget.
+    max_pixel_work: u64,
     /// How much more pixel work may be done (see
     /// [`SvgRenderOptions::max_pixel_work`]).
     pixel_work: Cell<u64>,
+    /// See [`SvgRenderOptions::deadline`].
+    deadline: Option<std::time::Instant>,
+    /// Decoded `<image>` data, by the address and length of its `href`, so
+    /// that an image drawn many times (through `<use>`) is decoded once.
+    images: RefCell<HashMap<(usize, usize), DecodedImage>>,
     /// The masks and patterns whose content is being rendered. A mask or
     /// pattern used inside its own content is a reference cycle, and the
     /// element using it is not drawn.
@@ -273,8 +293,32 @@ impl<'a> RenderContext<'a> {
             recursion: Cell::new(0),
             resource_depth: Cell::new(0),
             budget: Cell::new(MAX_RENDERED_NODES),
+            max_pixel_work: options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK),
             pixel_work: Cell::new(options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK)),
             active_resources: RefCell::new(Vec::new()),
+            deadline: options.deadline,
+            images: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the deadline has passed.
+    fn out_of_time(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    /// Spend `pixels` of pixel work for a layer. Only layers inside mask and
+    /// pattern content are spent from the total, since that is where content
+    /// is redrawn exponentially; elsewhere a layer only has to fit the whole
+    /// budget on its own, and their total is bounded by the node budget and
+    /// the deadline. Otherwise ordinary drawings with many translucent,
+    /// masked or filtered elements would lose them, because a layer here
+    /// covers the whole clip rather than just its element.
+    fn spend_layer_pixels(&self, pixels: u64) -> bool {
+        if self.resource_depth.get() == 0 {
+            pixels <= self.max_pixel_work
+        } else {
+            self.spend_pixels(pixels)
         }
     }
 
@@ -518,7 +562,11 @@ fn render_node(
         return;
     }
     let (recursion, budget) = (ctx.recursion.get(), ctx.budget.get());
-    if recursion >= MAX_RENDER_RECURSION || budget == 0 || ctx.pixel_work.get() == 0 {
+    if recursion >= MAX_RENDER_RECURSION
+        || budget == 0
+        || ctx.pixel_work.get() == 0
+        || ctx.out_of_time()
+    {
         return;
     }
     ctx.budget.set(budget - 1);
@@ -649,7 +697,7 @@ fn enter_node<'dom>(
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
-    if use_layer && !ctx.spend_pixels(layer_pixels(canvas)) {
+    if use_layer && !ctx.spend_layer_pixels(layer_pixels(canvas)) {
         canvas.restore();
         return None;
     }
@@ -690,7 +738,7 @@ fn enter_node<'dom>(
     let filter = ctx
         .lookup_unknown(node, "filter", "filter")
         .and_then(build_filter)
-        .filter(|(_, passes)| ctx.spend_pixels((1 + passes) * layer_pixels(canvas)))
+        .filter(|(_, passes)| ctx.spend_layer_pixels((1 + passes) * layer_pixels(canvas)))
         .map(|(filter, _)| filter);
     let filter_open = filter.is_some();
     if let Some(filter) = &filter {
@@ -729,7 +777,7 @@ fn node_mask<'dom>(
     let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
         return Ok(None);
     };
-    if ctx.is_active(mask) || !ctx.spend_pixels(2 * layer_pixels(canvas)) {
+    if ctx.is_active(mask) || !ctx.spend_layer_pixels(6 * layer_pixels(canvas)) {
         return Err(());
     }
     Ok(Some(mask))
@@ -949,7 +997,7 @@ fn draw_shape(
             );
         }
         SvgNodeKind::Image(img) => {
-            render_image(img, canvas, opacity);
+            render_image(img, canvas, opacity, ctx);
         }
         // Containers are walked by `render_node`; definition-only elements
         // (and a rect with a non-positive size) draw nothing.
@@ -1517,12 +1565,8 @@ fn render_text(
 /// Render an `<image>` element. Supports `data:` URIs; falls back silently
 /// for other schemes since network fetching is out of scope for this
 /// crate.
-fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar) {
-    let Some(data) = decode_image_href(&img.href) else {
-        return;
-    };
-
-    let Ok(image) = decode_image(&data) else {
+fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar, ctx: &RenderContext<'_>) {
+    let Some(image) = decoded_image(img, ctx) else {
         return;
     };
 
@@ -1545,10 +1589,32 @@ fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar) {
         image.height() as Scalar
     };
     let dst = Rect::from_xywh(img.x, img.y, target_w, target_h);
+    if !ctx.spend_pixels(device_pixels(canvas, dst)) {
+        return;
+    }
 
     let mut paint = Paint::new();
     paint.set_alpha(opacity);
     canvas.draw_image_rect(&image, None, &dst, Some(&paint));
+}
+
+/// `img`'s decoded data, decoded once per document however many times the
+/// element is drawn. Decoding is charged by the decoded pixel count.
+fn decoded_image(img: &SvgImage, ctx: &RenderContext<'_>) -> DecodedImage {
+    let key = (img.href.as_ptr() as usize, img.href.len());
+    if let Some(image) = ctx.images.borrow().get(&key) {
+        return image.clone();
+    }
+    let image = decode_image_href(&img.href)
+        .and_then(|data| decode_image(&data).ok())
+        .map(Arc::new)
+        .filter(|image| {
+            ctx.spend_pixels(
+                u64::from(image.width().unsigned_abs()) * u64::from(image.height().unsigned_abs()),
+            )
+        });
+    ctx.images.borrow_mut().insert(key, image.clone());
+    image
 }
 
 /// Decode a `data:` URI into raw bytes. Returns None for non-data-URI
