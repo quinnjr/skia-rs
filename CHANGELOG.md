@@ -62,8 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and one document's images may decode to 2^26 pixels in all. Layers nested
   inside one another may together cost a quarter of the pixel work, or
   eight times the canvas if that is more; a translucent group past that is
-  drawn opaque instead of in a layer. The deadline is checked as elements
-  start, so the layers still open when it passes can take a further time
+  not drawn. An element with `opacity="0"` is skipped. The deadline is
+  checked as elements start, so the layers still open when it passes can take a further time
   that grows with the canvas (about 1.5 s for a release build at 5000x5000).
 - `skia-rs-svg`: a stylesheet keeps at most 1024 rules, a selector with more
   than 32 parts is ignored, and applying a stylesheet stops after a fixed

@@ -783,3 +783,15 @@ fn masks_and_translucent_groups_draw_on_a_large_canvas() {
     assert_eq!(pixel(&surface, 5, 5), RED);
     assert_ne!(pixel(&surface, 25, 5), CLEAR);
 }
+
+#[test]
+fn transparent_group_stays_hidden_under_many_translucent_groups() {
+    let open = r#"<g opacity="0.99">"#.repeat(20);
+    let close = "</g>".repeat(20);
+    let svg = format!(
+        r#"<svg {NS} width="500" height="500">{open}<g opacity="0">
+            <rect width="10" height="10" fill="red"/><rect x="5" width="10" height="10" fill="red"/>
+            </g>{close}</svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 500, 500), 2, 2), CLEAR);
+}

@@ -738,21 +738,26 @@ fn enter_node<'dom>(
     let has_fill = !matches!(state.fill, SvgPaint::None);
     let has_stroke = !matches!(state.stroke, SvgPaint::None);
     let opacity = node.opacity.clamp(0.0, 1.0);
+    // A fully transparent element draws nothing.
+    if opacity.is_nan() || opacity <= 0.0 {
+        canvas.restore();
+        return None;
+    }
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
-    // The pixel work of the layers this node opens.
-    // A group the pixel work cannot afford a layer for is drawn without
-    // one, at full opacity, rather than not at all.
+    // The pixel work of the layers this node opens. A group the pixel work
+    // cannot afford a layer for is not drawn: drawing it without one would
+    // show it at full opacity.
     let mut opened = 0;
-    let use_layer = use_layer && {
+    if use_layer {
         let pixels = layer_pixels(canvas);
-        let open = ctx.open_layer(pixels);
-        if open {
-            opened += pixels;
+        if !ctx.open_layer(pixels) {
+            canvas.restore();
+            return None;
         }
-        open
-    };
+        opened += pixels;
+    }
     let layer_open = if use_layer {
         let mut layer_paint = Paint::new();
         layer_paint.set_alpha(opacity);
