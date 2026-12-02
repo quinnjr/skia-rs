@@ -14,7 +14,7 @@ use crate::dom::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
-use skia_rs_codec::{Image, decode_image};
+use skia_rs_codec::{Image, decode_image, get_image_dimensions};
 use skia_rs_core::{AlphaType, Color, Color4f, ColorType, ImageInfo, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{
     BlendMode, BlurImageFilter, ColorFilter, ComposeImageFilter, DropShadowImageFilter,
@@ -51,6 +51,11 @@ const MAX_RESOURCE_DEPTH: u32 = 8;
 /// each instantiate the previous one several times multiply the work
 /// exponentially from a tiny document; past this budget the rest is skipped.
 const MAX_RENDERED_NODES: u32 = 1_000_000;
+
+/// The most pixels an `<image>` may decode to (128 MiB of RGBA). A small
+/// compressed image can declare an enormous size, and decoding allocates it
+/// all at once.
+const MAX_DECODED_IMAGE_PIXELS: u64 = 1 << 25;
 
 /// Default for [`SvgRenderOptions::max_pixel_work`]: a few seconds of
 /// rendering in an optimized build.
@@ -1599,22 +1604,41 @@ fn render_image(img: &SvgImage, canvas: &mut Canvas<'_>, opacity: Scalar, ctx: &
 }
 
 /// `img`'s decoded data, decoded once per document however many times the
-/// element is drawn. Decoding is charged by the decoded pixel count.
+/// element is drawn. Decoding is charged by the decoded pixel count, which is
+/// read from the image's header first: an image larger than
+/// [`MAX_DECODED_IMAGE_PIXELS`], or than the pixel work left, or whose size
+/// cannot be read without decoding it, is not decoded.
 fn decoded_image(img: &SvgImage, ctx: &RenderContext<'_>) -> DecodedImage {
     let key = (img.href.as_ptr() as usize, img.href.len());
     if let Some(image) = ctx.images.borrow().get(&key) {
         return image.clone();
     }
     let image = decode_image_href(&img.href)
+        .filter(|data| {
+            image_dimensions(data).is_some_and(|(width, height)| {
+                let pixels = u64::from(width.unsigned_abs()) * u64::from(height.unsigned_abs());
+                pixels <= MAX_DECODED_IMAGE_PIXELS && ctx.spend_pixels(pixels)
+            })
+        })
         .and_then(|data| decode_image(&data).ok())
-        .map(Arc::new)
-        .filter(|image| {
-            ctx.spend_pixels(
-                u64::from(image.width().unsigned_abs()) * u64::from(image.height().unsigned_abs()),
-            )
-        });
+        .map(Arc::new);
     ctx.images.borrow_mut().insert(key, image.clone());
     image
+}
+
+/// The width and height an encoded image declares in its header.
+fn image_dimensions(data: &[u8]) -> Option<(i32, i32)> {
+    if let Ok(dimensions) = get_image_dimensions(data) {
+        return Some(dimensions);
+    }
+    // The codec has no probe for GIF: its logical screen size follows the
+    // six-byte signature.
+    if data.starts_with(b"GIF8") && data.len() >= 10 {
+        let width = u16::from_le_bytes([data[6], data[7]]);
+        let height = u16::from_le_bytes([data[8], data[9]]);
+        return Some((i32::from(width), i32::from(height)));
+    }
+    None
 }
 
 /// Decode a `data:` URI into raw bytes. Returns None for non-data-URI

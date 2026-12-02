@@ -57,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content) and skips what no longer fits. `SvgRenderOptions::deadline` stops
   rendering at a given time; set it when rendering untrusted documents. A
   `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
-  many times through `<use>` is decoded once.
+  many times through `<use>` is decoded once. An `<image>` is only decoded
+  when its header declares at most 2^25 pixels.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered
