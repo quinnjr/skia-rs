@@ -736,7 +736,8 @@ fn parse_opacity(s: &str) -> Option<Scalar> {
     } else {
         s.parse::<Scalar>().ok()?
     };
-    Some(v.clamp(0.0, 1.0))
+    // `parse` accepts "NaN" and "inf", which CSS does not.
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
 }
 
 /// Which viewport dimension a percentage length resolves against

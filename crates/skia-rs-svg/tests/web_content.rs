@@ -795,3 +795,11 @@ fn transparent_group_stays_hidden_under_many_translucent_groups() {
     );
     assert_eq!(pixel(&render(&svg, 500, 500), 2, 2), CLEAR);
 }
+
+#[test]
+fn non_finite_opacity_is_ignored() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10"><rect width="10" height="10" fill="red" opacity="NaN"/></svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), RED);
+}

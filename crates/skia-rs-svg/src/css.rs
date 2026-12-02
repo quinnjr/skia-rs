@@ -598,7 +598,8 @@ fn parse_opacity_value(s: &str) -> Option<Scalar> {
     } else {
         s.parse::<Scalar>().ok()?
     };
-    Some(v.clamp(0.0, 1.0))
+    // `parse` accepts "NaN" and "inf", which CSS does not.
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
 }
 
 #[allow(
