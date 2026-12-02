@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `skia-rs-svg`: `<mask>` (luminance and `mask-type="alpha"`), `<pattern>`
+  fills and strokes, `<filter>` with `feGaussianBlur`, `feOffset` and
+  `feDropShadow`, nested `<svg>` viewports, and `<symbol>` instantiated by
+  `<use>`.
+- `skia-rs-svg`: `SvgFontProvider`, `SvgFontQuery`, `SvgRenderOptions` and
+  `render_svg_with_options`, so an embedder can supply the typefaces
+  `<text>` is drawn with.
+- `skia-rs-paint`: a `spirv` feature for `RuntimeEffect::compile_to_spirv`.
+- `skia-rs-text`: `shaping` and `system-fonts` features (both on by default)
+  for the `rustybuzz` and `fontdb` dependencies. Without `shaping`,
+  `Shaper` maps each character to its glyph.
+- `skia-rs-codec`: `jpeg-decode` and `jpeg-encode` features; `jpeg` enables
+  both.
+
+### Changed
+
+- **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
+  `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
+  error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
+- **Breaking**: `parse_svg` sizes a document as browsers size an SVG image.
+  `SvgDom::width`/`height` come from an absolute `width`/`height`, else the
+  `viewBox` (keeping its aspect ratio when one dimension is given), else
+  300×150. They were 100 when missing, and a percentage was read as a
+  fraction of a pixel.
+- `skia-rs-svg`: elements without a typed node (`SvgNodeKind::Unknown`) keep
+  all their attributes, and the content of `<mask>`, `<pattern>`,
+  `<filter>`, `<symbol>`, `<marker>`, `<title>`, `<desc>`, `<metadata>` and
+  `<script>` is no longer drawn where the element appears.
+- `skia-rs-svg`: `font-weight="bold"` is read as 700.
+- `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
+  than 128 deep, and rendering stops following references past 192 nested
+  nodes, eight nested masks or pattern tiles, or one million rendered
+  nodes.
+- **Breaking**: `skia-rs-canvas`'s `text` feature and `skia-rs-svg` no
+  longer turn on text shaping or `fontdb`, and `skia-rs-svg` no longer pulls
+  in the JPEG encoder. Depend on `skia-rs-text` or `skia-rs-codec` with the
+  features you need (the `skia-rs` and `skia-rs-safe` crates still enable
+  them).
+- Dependencies: `roxmltree` 0.21, `png` 0.18, `gif` 0.14, `ttf-parser` 0.25,
+  `rustybuzz` 0.20 and `fontdb` 0.23.
+
+### Fixed
+
+- `skia-rs-svg`: documents with a `<!DOCTYPE>` (including internal entity
+  declarations) failed to parse.
+- `skia-rs-svg`: a deeply nested document overflowed the stack while
+  parsing or rendering (from a few hundred elements deep in an unoptimized
+  build), and `<use>` chains could overflow it or take exponential time
+  while rendering.
+- `skia-rs-canvas`: anti-aliased path clips with sloped or curved edges were
+  misshapen, because the clip mask stepped its edges a full scanline for
+  each quarter-scanline sample.
+- `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
+  `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
+  (the drop shadow with a box instead of a Gaussian profile).
+
 ## [0.5.1] - 2026-11-25
 
 ### Added

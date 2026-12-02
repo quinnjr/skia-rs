@@ -39,19 +39,32 @@ pub enum SvgError {
 ///
 /// # Errors
 ///
-/// Returns [`SvgError::XmlError`] if `svg` is not well-formed XML.
+/// Returns [`SvgError::XmlError`] if `svg` is not well-formed XML, and
+/// [`SvgError::Unsupported`] if its elements nest more than 128 deep.
 pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
-    let doc = roxmltree::Document::parse(svg).map_err(|e| SvgError::XmlError(e.to_string()))?;
+    // Documents written by authoring tools usually carry a `<!DOCTYPE>`, and
+    // some declare entities in its internal subset. roxmltree rejects any
+    // DTD unless asked to allow it; it never fetches the external subset and
+    // it detects entity reference loops, so allowing one is safe.
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(svg, options)
+        .map_err(|e| SvgError::XmlError(e.to_string()))?;
 
     let root = doc.root_element();
     let mut dom = SvgDom::new();
 
     // Parse the root <svg> element's own attributes.
-    dom.width = parse_length(root.attribute("width").unwrap_or("100"));
-    dom.height = parse_length(root.attribute("height").unwrap_or("100"));
     if let Some(vb) = root.attribute("viewBox") {
         dom.view_box = parse_viewbox(vb);
     }
+    (dom.width, dom.height) = natural_size(
+        root.attribute("width"),
+        root.attribute("height"),
+        dom.view_box,
+    );
     if let Some(par) = root.attribute("preserveAspectRatio") {
         dom.preserve_aspect_ratio = parse_preserve_aspect_ratio(par);
     }
@@ -77,15 +90,65 @@ pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
     let mut root_node = SvgNode::new(SvgNodeKind::Svg);
     apply_common_attrs(&mut root_node, &attrs_of(root));
 
-    for child in root.children() {
-        if let Some(node) = build_node(child, &mut dom.stylesheet, lctx)? {
-            root_node.add_child(node);
-        }
-    }
+    build_children(root, &mut root_node, &mut dom.stylesheet, lctx, 1)?;
 
     dom.root = root_node;
     Ok(dom)
 }
+
+/// The width of the default object a replaced element is sized to when it has
+/// no natural width (CSS 2 §10.3.2).
+const DEFAULT_OBJECT_WIDTH: Scalar = 300.0;
+/// The height of that default object (CSS 2 §10.6.2).
+const DEFAULT_OBJECT_HEIGHT: Scalar = 150.0;
+
+/// The natural size of a document from its root `width`, `height` and
+/// `viewBox`, as a browser sizes an SVG image (CSS Images 3 §5.3 "default
+/// sizing algorithm" with the 300×150 default object).
+///
+/// An absolute `width`/`height` is used as given. A missing one, `auto` or a
+/// percentage (there is nothing to resolve a percentage of) is not a natural
+/// dimension: it comes from the other dimension through the `viewBox` aspect
+/// ratio, else from the `viewBox` size, else from the default object.
+fn natural_size(
+    width: Option<&str>,
+    height: Option<&str>,
+    view_box: Option<Rect>,
+) -> (Scalar, Scalar) {
+    let absolute = |v: Option<&str>| {
+        v.filter(|v| is_length(v) && !v.trim().ends_with('%'))
+            .map(parse_length)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let ratio = view_box
+        .filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)
+        .map(|vb| vb.width() / vb.height());
+    let view_box = view_box.filter(|_| ratio.is_some());
+
+    match (absolute(width), absolute(height), ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(ratio)) => (w, w / ratio),
+        (None, Some(h), Some(ratio)) => (h * ratio, h),
+        (Some(w), None, None) => (w, DEFAULT_OBJECT_HEIGHT),
+        (None, Some(h), None) => (DEFAULT_OBJECT_WIDTH, h),
+        (None, None, _) => view_box.map_or((DEFAULT_OBJECT_WIDTH, DEFAULT_OBJECT_HEIGHT), |vb| {
+            (vb.width(), vb.height())
+        }),
+    }
+}
+
+/// How deep elements may nest. The DOM is built, styled, rendered and dropped
+/// recursively, so a document nested without limit (trivial to write, and
+/// never legitimate) would overflow the stack, which cannot be caught.
+///
+/// Sized so that an unoptimized build parses and renders a document at the
+/// limit within a 1 MiB thread stack (rendering takes about 4 KiB a level
+/// there; see `MAX_RENDER_RECURSION` in the renderer).
+pub(crate) const MAX_ELEMENT_DEPTH: u32 = 128;
+
+/// Attribute key under which a nested `<svg>` keeps its resolved viewport
+/// (`x y width height` in the parent's user units).
+pub(crate) const VIEWPORT_ATTR: &str = "__viewport";
 
 /// Collect all attributes of a roxmltree node into a `HashMap`.
 ///
@@ -131,9 +194,64 @@ fn collect_text(node: roxmltree::Node) -> String {
     out
 }
 
-/// Build an `SvgNode` from a roxmltree element. Returns `None` for text or
-/// non-element nodes at the position being iterated. Stop elements are
-/// handled by their parent gradient builder and are skipped here.
+/// Build the child nodes of `parent` from the child elements of `xml_node`,
+/// and their subtrees. `depth` is the nesting depth of those children.
+///
+/// This is the recursive half of node construction and is kept small on
+/// purpose: its stack frame is paid once per nesting level, up to
+/// [`MAX_ELEMENT_DEPTH`] deep, in builds that may not be optimized. It never
+/// holds a node by value; each one is built and attached by
+/// [`append_element`], whose much larger frame is gone again before the
+/// node's own children are visited.
+fn build_children(
+    xml_node: roxmltree::Node,
+    parent: &mut SvgNode,
+    stylesheet: &mut Stylesheet,
+    lctx: LengthContext,
+    depth: u32,
+) -> Result<(), SvgError> {
+    for child in xml_node.children() {
+        if !child.is_element() {
+            continue;
+        }
+        if depth > MAX_ELEMENT_DEPTH {
+            return Err(SvgError::Unsupported(format!(
+                "elements nested more than {MAX_ELEMENT_DEPTH} deep"
+            )));
+        }
+        if let Some(child_lctx) = append_element(child, parent, stylesheet, lctx)
+            && let Some(node) = parent.children.last_mut()
+        {
+            build_children(child, node, stylesheet, child_lctx, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build the node for the element `xml_node` and add it to `parent`.
+///
+/// Returns the length context the element's children resolve percentages
+/// against when its child elements become child nodes; `None` when they do
+/// not (`<style>`, which keeps its text) or when no node was added
+/// (`<stop>`).
+#[inline(never)]
+fn append_element(
+    xml_node: roxmltree::Node,
+    parent: &mut SvgNode,
+    stylesheet: &mut Stylesheet,
+    lctx: LengthContext,
+) -> Option<LengthContext> {
+    let (node, child_lctx, has_child_nodes) = build_element(xml_node, stylesheet, lctx)?;
+    parent.add_child(node);
+    has_child_nodes.then_some(child_lctx)
+}
+
+/// Build the `SvgNode` for one element, without its children.
+///
+/// Returns the node, the length context its children resolve percentages
+/// against, and whether its child elements become child nodes (`<style>`
+/// keeps its text instead). `None` for `<stop>`, which its parent gradient
+/// consumes.
 #[allow(
     clippy::too_many_lines,
     reason = "one match arm per SVG element kind; splitting would scatter closely related parsing logic and harm readability"
@@ -142,15 +260,12 @@ fn collect_text(node: roxmltree::Node) -> String {
     clippy::similar_names,
     reason = "fx/fy mirror the SVG `fx`/`fy` attribute names; renaming would obscure the correspondence"
 )]
-fn build_node(
+#[inline(never)]
+fn build_element(
     xml_node: roxmltree::Node,
     stylesheet: &mut Stylesheet,
     lctx: LengthContext,
-) -> Result<Option<SvgNode>, SvgError> {
-    if !xml_node.is_element() {
-        return Ok(None);
-    }
-
+) -> Option<(SvgNode, LengthContext, bool)> {
     let tag = xml_node.tag_name().name();
     let attrs = attrs_of(xml_node);
 
@@ -184,11 +299,35 @@ fn build_node(
         apply_common_attrs(&mut node, &attrs);
         node.attributes
             .insert("__text_content".to_string(), css_text);
-        return Ok(Some(node));
+        return Some((node, lctx, false));
     }
 
+    // A nested `<svg>` establishes a new viewport: its children resolve
+    // percentages against it (its `viewBox` when it has one).
+    let mut child_lctx = lctx;
+
     let mut node = match tag {
-        "svg" => SvgNode::new(SvgNodeKind::Svg),
+        "svg" => {
+            let (x, y) = (hlen("x", "0"), vlen("y", "0"));
+            let (w, h) = (hlen("width", "100%"), vlen("height", "100%"));
+            let view_box = attrs.get("viewBox").and_then(|vb| parse_viewbox(vb));
+            child_lctx = match view_box {
+                Some(vb) if vb.width() > 0.0 && vb.height() > 0.0 => LengthContext {
+                    vw: vb.width(),
+                    vh: vb.height(),
+                },
+                _ => LengthContext { vw: w, vh: h },
+            };
+            let mut node = SvgNode::new(SvgNodeKind::Svg);
+            node.attributes
+                .insert(VIEWPORT_ATTR.to_string(), format!("{x} {y} {w} {h}"));
+            for key in ["viewBox", "preserveAspectRatio", "overflow"] {
+                if let Some(v) = attrs.get(key) {
+                    node.attributes.insert(key.to_string(), v.clone());
+                }
+            }
+            node
+        }
         "g" => SvgNode::new(SvgNodeKind::Group),
         "rect" => {
             // SkSVGRect's ResolveOptionalRadii (SVG 2): a missing rx/ry is
@@ -251,10 +390,11 @@ fn build_node(
                 content,
                 font_family: attrs.get("font-family").cloned(),
                 font_size: olen("font-size", "12"),
-                font_weight: attrs
-                    .get("font-weight")
-                    .and_then(|w| w.parse().ok())
-                    .unwrap_or(400),
+                font_weight: match attrs.get("font-weight").map(|w| w.trim()) {
+                    Some("bold") => 700,
+                    Some(w) => w.parse().unwrap_or(400),
+                    None => 400,
+                },
                 text_anchor: match attrs.get("text-anchor").map(String::as_str) {
                     Some("middle") => TextAnchor::Middle,
                     Some("end") => TextAnchor::End,
@@ -326,8 +466,15 @@ fn build_node(
         }
         // Stops are consumed by their parent gradient; drop them here so
         // they don't appear as Unknown nodes in the rendered tree.
-        "stop" => return Ok(None),
-        _ => SvgNode::new(SvgNodeKind::Unknown(tag.to_string())),
+        "stop" => return None,
+        _ => {
+            // Elements without a typed node (`<mask>`, `<pattern>`,
+            // `<filter>` and its primitives, `<symbol>`…) keep every
+            // attribute so the renderer can read the ones it understands.
+            let mut node = SvgNode::new(SvgNodeKind::Unknown(tag.to_string()));
+            node.attributes.clone_from(&attrs);
+            node
+        }
     };
 
     apply_common_attrs(&mut node, &attrs);
@@ -342,14 +489,7 @@ fn build_node(
         }
     }
 
-    // Recurse into children.
-    for child in xml_node.children() {
-        if let Some(child_node) = build_node(child, stylesheet, lctx)? {
-            node.add_child(child_node);
-        }
-    }
-
-    Ok(Some(node))
+    Some((node, child_lctx, true))
 }
 
 /// Apply common presentation attributes to a node.
@@ -426,6 +566,9 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         "stroke-dashoffset",
         "fill-rule",
         "clip-path",
+        "mask",
+        "filter",
+        "font-style",
     ] {
         if let Some(v) = attrs.get(key) {
             node.attributes.insert(key.to_string(), v.clone());
@@ -641,7 +784,7 @@ impl LengthContext {
 /// Parse a `preserveAspectRatio` value (SVG 1.1 §7.8). Grammar:
 /// `[defer] <align> [<meetOrSlice>]`. Unknown/malformed input falls back to
 /// the initial `xMidYMid meet`.
-fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
+pub(crate) fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
     let mut tokens = s.split_whitespace().peekable();
     // Optional `defer` keyword (only meaningful on <image>, ignored here).
     if tokens.peek() == Some(&"defer") {
@@ -672,7 +815,7 @@ fn parse_preserve_aspect_ratio(s: &str) -> PreserveAspectRatio {
 }
 
 /// Parse a viewBox attribute.
-fn parse_viewbox(s: &str) -> Option<Rect> {
+pub(crate) fn parse_viewbox(s: &str) -> Option<Rect> {
     let parts: Vec<Scalar> = s
         .split_whitespace()
         .flat_map(|p| p.split(','))

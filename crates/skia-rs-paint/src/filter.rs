@@ -322,9 +322,8 @@ impl MaskFilter for BlurMaskFilter {
         if width == 0 || height == 0 {
             return;
         }
-        // SkBlurMask::ConvertSigmaToRadius; do not truncate sigma directly.
-        let radius = sigma_to_int_box_radius(self.sigma);
-        if radius == 0 {
+        let radii = gaussian_box_radii(self.sigma);
+        if radii == [0; 3] {
             // No effective blur. Per SkBlurMask::BoxBlur, Outer style then
             // produces an empty mask; other styles keep the original.
             if self.style == BlurStyle::Outer {
@@ -338,7 +337,7 @@ impl MaskFilter for BlurMaskFilter {
 
         // Separable box blur (horizontal then vertical), three passes for
         // the classic three-box Gaussian approximation.
-        for _ in 0..3 {
+        for radius in radii.into_iter().filter(|r| *r > 0) {
             box_blur_horizontal(mask, width, height, radius);
             box_blur_vertical(mask, width, height, radius);
         }
@@ -685,14 +684,10 @@ impl ImageFilter for BlurImageFilter {
         let Some(pixels) = image_part(pixels, width, height) else {
             return;
         };
-        // SkBlurMask::ConvertSigmaToRadius; do not truncate sigma directly.
-        let rx = sigma_to_int_box_radius(max_sigma(self.sigma_x));
-        let ry = sigma_to_int_box_radius(max_sigma(self.sigma_y));
-        if rx == 0 && ry == 0 {
-            return;
-        }
         // Three-box approximation of a Gaussian.
-        for _ in 0..3 {
+        let radii_x = gaussian_box_radii(max_sigma(self.sigma_x));
+        let radii_y = gaussian_box_radii(max_sigma(self.sigma_y));
+        for (rx, ry) in radii_x.into_iter().zip(radii_y) {
             if rx > 0 {
                 rgba_box_blur_horizontal(pixels, width, height, rx);
             }
@@ -822,14 +817,16 @@ impl ImageFilter for DropShadowImageFilter {
         for i in 0..width * height {
             shadow[i] = pixels[i * 4 + 3];
         }
-        // 2. Blur shadow (sigma converted per SkBlurMask::ConvertSigmaToRadius)
-        let rx = sigma_to_int_box_radius(max_sigma(self.sigma_x));
-        let ry = sigma_to_int_box_radius(max_sigma(self.sigma_y));
-        if rx > 0 {
-            box_blur_horizontal(&mut shadow, width, height, rx);
-        }
-        if ry > 0 {
-            box_blur_vertical(&mut shadow, width, height, ry);
+        // 2. Blur shadow (three-box approximation of a Gaussian)
+        let radii_x = gaussian_box_radii(max_sigma(self.sigma_x));
+        let radii_y = gaussian_box_radii(max_sigma(self.sigma_y));
+        for (rx, ry) in radii_x.into_iter().zip(radii_y) {
+            if rx > 0 {
+                box_blur_horizontal(&mut shadow, width, height, rx);
+            }
+            if ry > 0 {
+                box_blur_vertical(&mut shadow, width, height, ry);
+            }
         }
         // 3. Colorize and offset the shadow, then composite
         let dx = saturate_to_i32(self.dx.round());
@@ -2731,24 +2728,44 @@ pub type ImageFilterRef = Arc<dyn ImageFilter + Send + Sync>;
 // Box Blur Helpers
 // =============================================================================
 
-/// Convert a Gaussian sigma to the box-blur radius of the three-box
-/// approximation, per `SkBlurMask::ConvertSigmaToRadius`:
-/// `radius = sigma > 0.5 ? (sigma - 0.5) / 0.57735 : 0`.
-#[inline]
-fn sigma_to_box_radius(sigma: Scalar) -> Scalar {
-    const K_BLUR_SIGMA_SCALE: Scalar = 0.57735;
-    if sigma > 0.5 {
-        (sigma - 0.5) / K_BLUR_SIGMA_SCALE
-    } else {
-        0.0
+/// The radii of the three successive box blurs that approximate a Gaussian
+/// blur of standard deviation `sigma`.
+///
+/// A box blur of radius `r` (window `2r + 1`) has variance `r(r + 1) / 3`,
+/// and the variances of successive blurs add. The radii are the two integers
+/// around the ideal fractional radius, mixed so that the summed variance is
+/// as close to `sigma²` as three whole-pixel boxes can get; using one radius
+/// for all three would be off by up to a pixel of sigma for small blurs.
+/// All zero when `sigma` is too small to blur by a whole pixel.
+fn gaussian_box_radii(sigma: Scalar) -> [usize; 3] {
+    if sigma <= 0.0 || !sigma.is_finite() {
+        return [0; 3];
     }
-}
-
-/// Integer box radius for the three-box passes. Rounds to nearest instead of
-/// truncating so that e.g. sigma 0.9 (radius ~0.69) still blurs.
-#[inline]
-fn sigma_to_int_box_radius(sigma: Scalar) -> usize {
-    usize::try_from(round_to_i32(sigma_to_box_radius(sigma).max(0.0))).unwrap_or(0)
+    let target = sigma * sigma;
+    // Solve r(r + 1) = sigma² for the per-pass radius.
+    let ideal = (4.0f32.mul_add(target, 1.0).sqrt() - 1.0) / 2.0;
+    let low = round_to_i32(ideal.floor()).max(0);
+    let variance = |r: i32| {
+        let r = skia_rs_core::cast::scalar_from_i32(r);
+        r * (r + 1.0) / 3.0
+    };
+    // The summed variance when `larger` of the three passes use `low + 1`.
+    let error = |larger: u8| {
+        let larger = Scalar::from(larger);
+        let sum = variance(low).mul_add(3.0 - larger, variance(low.saturating_add(1)) * larger);
+        (sum - target).abs()
+    };
+    let larger = (0..=3u8)
+        .min_by(|a, b| error(*a).total_cmp(&error(*b)))
+        .unwrap_or(0);
+    let low = usize::try_from(low).unwrap_or(0);
+    std::array::from_fn(|pass| {
+        if pass < usize::from(larger) {
+            low.saturating_add(1)
+        } else {
+            low
+        }
+    })
 }
 
 fn box_blur_horizontal(buf: &mut [u8], width: usize, height: usize, radius: usize) {
@@ -3704,6 +3721,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn gaussian_box_radii_match_the_requested_sigma() {
+        // Three boxes of radius r have a combined variance of r(r + 1); the
+        // effective sigma must stay close to the one asked for.
+        for sigma in [1.0_f32, 2.0, 4.0, 8.0, 25.0] {
+            let variance: f32 = gaussian_box_radii(sigma)
+                .into_iter()
+                .map(|r| {
+                    let r = f32::from(u16::try_from(r).expect("small radius"));
+                    r * (r + 1.0) / 3.0
+                })
+                .sum();
+            let effective = variance.sqrt();
+            assert!(
+                (effective - sigma).abs() <= sigma.mul_add(0.1, 0.25),
+                "sigma {sigma} blurred as {effective}"
+            );
+        }
+        assert_eq!(gaussian_box_radii(0.0), [0; 3]);
+        assert_eq!(gaussian_box_radii(f32::NAN), [0; 3]);
+    }
 
     #[test]
     fn multi_input_filters_combine_their_inputs() {

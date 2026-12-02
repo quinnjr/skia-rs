@@ -12,11 +12,19 @@ keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
 
+[features]
+default = ["shaping", "system-fonts"]
+# Complex text shaping (ligatures, kerning, bidi reordering) through rustybuzz.
+# Without it `Shaper` maps each character to its glyph.
+shaping = ["dep:rustybuzz"]
+# `Shaper::with_font_db`, for fallback through a fontdb database.
+system-fonts = ["dep:fontdb"]
+
 [dependencies]
 skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
-rustybuzz = { workspace = true }
-fontdb = { workspace = true }
+rustybuzz = { workspace = true, optional = true }
+fontdb = { workspace = true, optional = true }
 ttf-parser = { workspace = true }
 thiserror = { workspace = true }
 

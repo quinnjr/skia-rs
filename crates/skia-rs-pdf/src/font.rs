@@ -580,7 +580,7 @@ fn parse_truetype_metrics(data: &[u8]) -> TrueTypeMetrics {
 
     metrics.ascender = Scalar::from(face.ascender()) * scale;
     metrics.descender = Scalar::from(face.descender()) * scale;
-    metrics.italic_angle = face.italic_angle().unwrap_or(0.0) as Scalar;
+    metrics.italic_angle = face.italic_angle();
     metrics.cap_height = face
         .capital_height()
         .map_or(metrics.ascender * 0.875, |v| Scalar::from(v) * scale);

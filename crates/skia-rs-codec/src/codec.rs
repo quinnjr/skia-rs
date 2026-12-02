@@ -283,8 +283,11 @@ impl PngDecoder {
 
 impl ImageDecoder for PngDecoder {
     #[cfg(feature = "png")]
-    fn decode<R: Read>(&self, reader: R) -> CodecResult<Image> {
-        let mut decoder = png::Decoder::new(reader);
+    fn decode<R: Read>(&self, mut reader: R) -> CodecResult<Image> {
+        // `png` needs a seekable, buffered source.
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).map_err(CodecError::Io)?;
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
         // The `png` crate defaults to `Transformations::IDENTITY`, which
         // hands back raw palette indices for PNG-8 and 16-bit-per-channel
         // samples for deep images — neither of which our RGBA8 pipeline can
@@ -310,7 +313,11 @@ impl ImageDecoder for PngDecoder {
             .and_then(|bytes| skia_rs_core::IccProfile::from_bytes(bytes))
             .map(|profile| profile.color_space().clone());
 
-        let mut buf = vec![0; png_reader.output_buffer_size()];
+        // `None` when the decoded size does not fit in memory.
+        let buffer_size = png_reader
+            .output_buffer_size()
+            .ok_or_else(|| CodecError::DecodingError("PNG image is too large".into()))?;
+        let mut buf = vec![0; buffer_size];
         let info = png_reader
             .next_frame(&mut buf)
             .map_err(|e| CodecError::DecodingError(e.to_string()))?;
@@ -477,7 +484,7 @@ impl JpegDecoder {
 }
 
 impl ImageDecoder for JpegDecoder {
-    #[cfg(feature = "jpeg")]
+    #[cfg(feature = "jpeg-decode")]
     fn decode<R: Read>(&self, reader: R) -> CodecResult<Image> {
         let mut decoder = jpeg_decoder::Decoder::new(reader);
         let pixels = decoder
@@ -541,10 +548,10 @@ impl ImageDecoder for JpegDecoder {
             .ok_or_else(|| CodecError::DecodingError("Failed to create image".into()))
     }
 
-    #[cfg(not(feature = "jpeg"))]
+    #[cfg(not(feature = "jpeg-decode"))]
     fn decode<R: Read>(&self, _reader: R) -> CodecResult<Image> {
         Err(CodecError::Unsupported(
-            "JPEG decoding requires the 'jpeg' feature".into(),
+            "JPEG decoding requires the 'jpeg-decode' feature".into(),
         ))
     }
 
@@ -588,7 +595,7 @@ impl Default for JpegEncoder {
 }
 
 impl ImageEncoder for JpegEncoder {
-    #[cfg(feature = "jpeg")]
+    #[cfg(feature = "jpeg-encode")]
     fn encode<W: Write>(&self, image: &Image, mut writer: W) -> CodecResult<()> {
         let pixels = image
             .peek_pixels()
@@ -641,10 +648,10 @@ impl ImageEncoder for JpegEncoder {
         Ok(())
     }
 
-    #[cfg(not(feature = "jpeg"))]
+    #[cfg(not(feature = "jpeg-encode"))]
     fn encode<W: Write>(&self, _image: &Image, _writer: W) -> CodecResult<()> {
         Err(CodecError::Unsupported(
-            "JPEG encoding requires the 'jpeg' feature".into(),
+            "JPEG encoding requires the 'jpeg-encode' feature".into(),
         ))
     }
 
