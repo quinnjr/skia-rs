@@ -322,7 +322,9 @@ impl MaskFilter for BlurMaskFilter {
         if width == 0 || height == 0 {
             return;
         }
-        let radii = gaussian_box_radii(self.sigma);
+        // Clamped like the image filters' sigma: past it the blur is
+        // indistinguishable, and each pass costs O(radius) per row.
+        let radii = gaussian_box_radii(max_sigma(self.sigma));
         if radii == [0; 3] {
             // No effective blur. Per SkBlurMask::BoxBlur, Outer style then
             // produces an empty mask; other styles keep the original.

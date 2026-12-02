@@ -334,7 +334,7 @@ impl Shaper {
     fn create_face(typeface: &Typeface) -> Option<rustybuzz::Face<'_>> {
         // Try to get font data
         let data = typeface.font_data()?;
-        rustybuzz::Face::from_slice(data, 0)
+        rustybuzz::Face::from_slice(data, typeface.face_index())
     }
 }
 

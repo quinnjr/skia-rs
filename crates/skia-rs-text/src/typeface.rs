@@ -225,13 +225,29 @@ pub struct Typeface {
     /// Unique ID.
     id: u32,
     /// Font data (if loaded from bytes).
-    data: Option<Arc<Vec<u8>>>,
+    data: Option<SharedFontData>,
+    /// Index of the face within `data` when it is a font collection (`.ttc`/`.otc`).
+    face_index: u32,
     /// Units per EM.
     units_per_em: u16,
     /// Number of glyphs.
     glyph_count: u16,
     /// Cached parsed metadata (initialized on first access).
     parsed: OnceLock<Option<ParsedTypeface>>,
+}
+
+/// Font file bytes shared with whoever supplied them, such as a memory map
+/// or an embedder's font cache, so that a typeface does not copy them.
+pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// [`FontBytes`] held by a typeface.
+#[derive(Clone)]
+struct SharedFontData(FontBytes);
+
+impl std::fmt::Debug for SharedFontData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedFontData({} bytes)", (*self.0).as_ref().len())
+    }
 }
 
 /// Source of [`Typeface::unique_id`] values, shared by every constructor so
@@ -342,6 +358,7 @@ impl Typeface {
             data: None,
             units_per_em: 2048,
             glyph_count: 256,
+            face_index: 0,
             parsed: OnceLock::new(),
         }
     }
@@ -407,14 +424,33 @@ impl Typeface {
     ///
     /// The data is parsed with `ttf_parser` to extract real `units_per_em`,
     /// glyph count, family name, and style flags. Returns `None` if the data
-    /// is not a valid OpenType/TrueType font (or collection, index 0).
+    /// is not a valid OpenType/TrueType font. For a font collection this is
+    /// the first face; use [`Self::from_data_with_index`] for the others.
     #[must_use]
     pub fn from_data(data: Vec<u8>) -> Option<Self> {
-        if data.len() < 12 {
+        Self::from_data_with_index(data, 0)
+    }
+
+    /// Create a typeface from the face at `index` in font data.
+    ///
+    /// `index` selects a face within a font collection (`.ttc`/`.otc`); it
+    /// must be 0 for a single font. Returns `None` if the data is not a valid
+    /// font or has no face at `index`.
+    #[must_use]
+    pub fn from_data_with_index(data: Vec<u8>, index: u32) -> Option<Self> {
+        Self::from_shared_data(Arc::new(data), index)
+    }
+
+    /// Create a typeface from the face at `index` in font data it shares
+    /// rather than copies. Like [`Self::from_data_with_index`] otherwise.
+    #[must_use]
+    pub fn from_shared_data(data: FontBytes, index: u32) -> Option<Self> {
+        let bytes = (*data).as_ref();
+        if bytes.len() < 12 {
             return None;
         }
 
-        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        let face = ttf_parser::Face::parse(bytes, index).ok()?;
         let units_per_em = face.units_per_em();
         let glyph_count = face.number_of_glyphs();
 
@@ -444,9 +480,10 @@ impl Typeface {
                 slant,
             },
             id: next_typeface_id(),
-            data: Some(Arc::new(data)),
+            data: Some(SharedFontData(data)),
             units_per_em,
             glyph_count,
+            face_index: index,
             parsed: OnceLock::new(),
         })
     }
@@ -509,7 +546,7 @@ impl Typeface {
         self.parsed
             .get_or_init(|| {
                 let data = self.font_data()?;
-                let face = ttf_parser::Face::parse(data, 0).ok()?;
+                let face = ttf_parser::Face::parse(data, self.face_index).ok()?;
                 let (underline_position, underline_thickness) = face
                     .underline_metrics()
                     .map_or((None, None), |lm| (Some(lm.position), Some(lm.thickness)));
@@ -552,7 +589,7 @@ impl Typeface {
     /// data is available (the default typeface has no backing font).
     pub fn char_to_glyph(&self, c: char) -> u16 {
         if let Some(data) = self.font_data()
-            && let Ok(face) = ttf_parser::Face::parse(data, 0)
+            && let Ok(face) = ttf_parser::Face::parse(data, self.face_index)
         {
             return face.glyph_index(c).map_or(0, |g| g.0);
         }
@@ -568,8 +605,18 @@ impl Typeface {
     }
 
     /// Get direct access to font data (for shaping).
+    ///
+    /// For a font collection this is the whole collection; parse it at
+    /// [`Self::face_index`].
     pub fn font_data(&self) -> Option<&[u8]> {
-        self.data.as_ref().map(|d| d.as_slice())
+        self.data.as_ref().map(|d| (*d.0).as_ref())
+    }
+
+    /// Index of this typeface's face within [`Self::font_data`]. It is 0
+    /// unless the typeface was created from a font collection.
+    #[inline]
+    pub const fn face_index(&self) -> u32 {
+        self.face_index
     }
 
     /// Get raw font metrics in design units.

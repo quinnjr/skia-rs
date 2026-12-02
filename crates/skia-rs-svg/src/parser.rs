@@ -118,17 +118,21 @@ fn natural_size(
     let absolute = |v: Option<&str>| {
         v.filter(|v| is_length(v) && !v.trim().ends_with('%'))
             .map(parse_length)
-            .filter(|v| v.is_finite() && *v > 0.0)
+            // A zero length is a real zero size; a negative one is an error
+            // and treated as missing.
+            .filter(|v| v.is_finite() && *v >= 0.0)
     };
     let ratio = view_box
         .filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)
         .map(|vb| vb.width() / vb.height());
     let view_box = view_box.filter(|_| ratio.is_some());
 
+    // A dimension derived from the viewBox ratio can overflow.
+    let derived = |v: Scalar, fallback: Scalar| if v.is_finite() { v } else { fallback };
     match (absolute(width), absolute(height), ratio) {
         (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(ratio)) => (w, w / ratio),
-        (None, Some(h), Some(ratio)) => (h * ratio, h),
+        (Some(w), None, Some(ratio)) => (w, derived(w / ratio, DEFAULT_OBJECT_HEIGHT)),
+        (None, Some(h), Some(ratio)) => (derived(h * ratio, DEFAULT_OBJECT_WIDTH), h),
         (Some(w), None, None) => (w, DEFAULT_OBJECT_HEIGHT),
         (None, Some(h), None) => (DEFAULT_OBJECT_WIDTH, h),
         (None, None, _) => view_box.map_or((DEFAULT_OBJECT_WIDTH, DEFAULT_OBJECT_HEIGHT), |vb| {
@@ -732,7 +736,8 @@ fn parse_opacity(s: &str) -> Option<Scalar> {
     } else {
         s.parse::<Scalar>().ok()?
     };
-    Some(v.clamp(0.0, 1.0))
+    // `parse` accepts "NaN" and "inf", which CSS does not.
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
 }
 
 /// Which viewport dimension a percentage length resolves against

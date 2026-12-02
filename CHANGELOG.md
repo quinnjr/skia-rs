@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Shaper` maps each character to its glyph.
 - `skia-rs-codec`: `jpeg-decode` and `jpeg-encode` features; `jpeg` enables
   both.
+- `skia-rs-text`: `Typeface::from_data_with_index` and
+  `Typeface::face_index`, for a face other than the first in a font
+  collection (`.ttc`/`.otc`).
+- `skia-rs-text`: `Typeface::from_shared_data` and `FontBytes`, for a
+  typeface that reads font data shared with its supplier (a memory map, an
+  embedder's font cache) instead of a copy.
+- `skia-rs-canvas`: `Surface::into_pixels`, which returns the pixel buffer
+  without copying it.
 
 ### Changed
 
@@ -38,6 +46,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<filter>`, `<symbol>`, `<marker>`, `<title>`, `<desc>`, `<metadata>` and
   `<script>` is no longer drawn where the element appears.
 - `skia-rs-svg`: `font-weight="bold"` is read as 700.
+- `skia-rs-svg`: an explicit `width="0"` or `height="0"` gives a zero
+  natural size instead of being treated as missing, and a size derived from
+  an extreme `viewBox` ratio is never infinite.
+- `skia-rs-svg`: a mask or pattern used inside its own content is a
+  reference cycle, and the element using it is not drawn. Rendering one
+  document does at most `SvgRenderOptions::max_pixel_work` pixels of work
+  (by default 2^28: each shape's bounds within the clip, each decoded image
+  and pattern tile, and the layers and filter passes inside mask and pattern
+  content) and skips what no longer fits. `SvgRenderOptions::deadline` stops
+  rendering at a given time; set it when rendering untrusted documents. A
+  `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
+  many times through `<use>` is decoded once. An `<image>` is only decoded
+  when it is a PNG, JPEG or GIF whose header declares at most 2^25 pixels,
+  and one document's images may decode to 2^26 pixels in all. Layers nested
+  inside one another may together cost a quarter of the pixel work, or
+  eight times the canvas if that is more; a translucent group past that is
+  not drawn. An element with `opacity="0"` is skipped. The deadline is
+  checked as elements start, so the layers still open when it passes can take a further time
+  that grows with the canvas (about 1.5 s for a release build at 5000x5000).
+- `skia-rs-svg`: a stylesheet keeps at most 1024 rules, a selector with more
+  than 32 parts is ignored, and applying a stylesheet stops after a fixed
+  amount of matching work.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered
@@ -52,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
+  the collection index and always returned the first face. Glyph lookup,
+  outlines, metrics and shaping now read a typeface's own face.
+- `skia-rs-svg`: a CSS selector with thousands of parts overflowed the
+  stack while parsing, and a `<filter>` with tens of thousands of
+  primitives overflowed it while rendering, and masks or patterns that refer to themselves, or
+  chain through one another, took exponential time.
+- `skia-rs-paint`: `BlurMaskFilter` did not clamp its sigma, so a huge
+  sigma made blurring take time proportional to it.
 - `skia-rs-svg`: documents with a `<!DOCTYPE>` (including internal entity
   declarations) failed to parse.
 - `skia-rs-svg`: a deeply nested document overflowed the stack while

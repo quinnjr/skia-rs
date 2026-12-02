@@ -542,7 +542,7 @@ impl Font {
         let parsed = self
             .typeface
             .font_data()
-            .and_then(|data| ttf_parser::Face::parse(data, 0).ok());
+            .and_then(|data| ttf_parser::Face::parse(data, self.typeface.face_index()).ok());
 
         let scale = parsed.as_ref().map_or(1.0, |face| {
             let upem = face.units_per_em();
@@ -634,7 +634,7 @@ impl Font {
         // like any other and Skia advances the pen by it (a tofu box takes
         // up space). Do not special-case it to zero.
         if let Some(data) = self.typeface.font_data()
-            && let Ok(face) = ttf_parser::Face::parse(data, 0)
+            && let Ok(face) = ttf_parser::Face::parse(data, self.typeface.face_index())
         {
             let upem = face.units_per_em();
             if upem > 0
@@ -667,7 +667,7 @@ impl Font {
         // Glyph 0 (.notdef) has a real outline (the tofu box) and real
         // bounds; treat it like any other glyph.
         if let Some(data) = self.typeface.font_data()
-            && let Ok(face) = ttf_parser::Face::parse(data, 0)
+            && let Ok(face) = ttf_parser::Face::parse(data, self.typeface.face_index())
         {
             let upem = face.units_per_em();
             if upem > 0 {
@@ -720,7 +720,7 @@ impl Font {
         // Glyph 0 (.notdef) has a real outline (the tofu box) in a
         // well-formed font; emit it like any other glyph.
         let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = ttf_parser::Face::parse(data, self.typeface.face_index()).ok()?;
 
         let upem = face.units_per_em();
         if upem == 0 {
@@ -787,7 +787,7 @@ impl Font {
         let Some(data) = self.typeface.font_data() else {
             return false;
         };
-        let Ok(face) = ttf_parser::Face::parse(data, 0) else {
+        let Ok(face) = ttf_parser::Face::parse(data, self.typeface.face_index()) else {
             return false;
         };
 
@@ -831,7 +831,7 @@ impl Font {
             return None;
         }
         let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = ttf_parser::Face::parse(data, self.typeface.face_index()).ok()?;
         let gid = ttf_parser::GlyphId(glyph);
 
         let ppem = skia_rs_core::cast::f32_to_u16_sat(self.size.ceil().max(1.0));
@@ -886,7 +886,7 @@ impl Font {
             return None;
         }
         let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = ttf_parser::Face::parse(data, self.typeface.face_index()).ok()?;
         face.glyph_svg_image(ttf_parser::GlyphId(glyph))
             .map(|doc| doc.data.to_vec())
     }
@@ -897,7 +897,7 @@ impl Font {
     #[must_use]
     pub fn color_palette_count(&self) -> Option<u16> {
         let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = ttf_parser::Face::parse(data, self.typeface.face_index()).ok()?;
         Some(face.color_palettes()?.get())
     }
 
@@ -948,7 +948,7 @@ impl Font {
             return None;
         }
         let data = self.typeface.font_data()?;
-        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let face = ttf_parser::Face::parse(data, self.typeface.face_index()).ok()?;
         let gid = ttf_parser::GlyphId(glyph);
 
         if !face.is_color_glyph(gid) {
