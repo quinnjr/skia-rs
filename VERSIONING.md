@@ -7,26 +7,36 @@ This document outlines the versioning strategy for skia-rs and its relationship 
 skia-rs uses [Semantic Versioning 2.0.0](https://semver.org/):
 
 ```
-MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]
+MAJOR.MINOR.PATCH[-PRERELEASE]
 ```
 
 - **MAJOR**: Incompatible API changes
 - **MINOR**: New functionality in a backward-compatible manner
 - **PATCH**: Backward-compatible bug fixes
 - **PRERELEASE**: Optional (e.g., `-alpha.1`, `-beta.2`, `-rc.1`)
-- **BUILD**: Optional build metadata (e.g., `+skia.m128`)
+
+Versions carry no build metadata (`+...`). Every crate is released at the
+workspace version and the release tag is exactly `v` followed by it
+(`v0.5.1`, `v1.0.0-rc.1`); the release workflow rejects a tag that differs
+from the workspace version in any way, and crates.io ignores build metadata
+when comparing versions, so a `+skia.mNNN` suffix could neither be tagged nor
+tell two releases apart.
 
 ## Relationship to Skia Releases
 
 ### Skia Version Tracking
 
-Google Skia uses milestone-based versioning (e.g., `m128`, `m129`). skia-rs tracks Skia API compatibility through build metadata:
+Google Skia uses milestone-based versioning (e.g., `m128`, `m130`). The Skia
+milestone a skia-rs release line targets is recorded in the
+[Version Compatibility Matrix](#version-compatibility-matrix) below, not in
+the version number:
 
 | skia-rs Version | Skia Milestone | API Compatibility |
 |-----------------|----------------|-------------------|
-| 0.1.0+skia.m128 | m128 | Partial |
-| 0.2.0+skia.m129 | m129 | Partial |
-| 1.0.0+skia.m135 | m135 | Full |
+| 0.1.x | m128 | Partial |
+| 0.2.x | m130 | Partial |
+| 0.3.x - 0.5.x | not tracked | Partial |
+| 1.0.x | m135+ (planned) | Full |
 
 ### Compatibility Tiers
 

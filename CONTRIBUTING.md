@@ -31,7 +31,33 @@ cargo build --workspace
 
 # Run tests
 cargo test --workspace
+
+# Install the git hooks (once per clone; covers every worktree)
+./scripts/install-hooks.sh
 ```
+
+### Git Hooks
+
+The hooks live in `.cargo-husky/hooks`: `commit-msg` (Conventional Commits),
+`pre-commit` (rustfmt, clippy, `cargo check`) and `pre-push` (rustfmt, clippy,
+tests, docs, then the Git LFS upload).
+
+Install them with `./scripts/install-hooks.sh`, which runs
+`git config core.hooksPath .cargo-husky/hooks`. Do this even though
+`cargo-husky` is a dev-dependency: its build script copies the hooks into
+`.git/hooks` only when `.git` is a directory, so in a `git worktree` (where
+`.git` is a file) it installs nothing and commits go through unchecked.
+`core.hooksPath` is stored in the repository's shared config, so one run
+covers the main checkout and all worktrees. `./scripts/install-hooks.sh
+--check` reports whether the hooks are active and `--uninstall` removes the
+setting.
+
+With `core.hooksPath` set, git no longer runs the hooks `git lfs install`
+placed in `.git/hooks`; the hook directory carries its own `post-checkout`,
+`post-commit` and `post-merge` hooks that call git-lfs, and `pre-push` runs
+`git lfs pre-push` itself. Do not run `git lfs install` again afterwards
+without `--skip-repo` (it would write its stock hooks into the tracked
+directory).
 
 ## Development Workflow
 
@@ -74,8 +100,12 @@ Types:
 A scope may list several areas (`fix(svg,pdf): ...`), and `!` before the colon
 marks a breaking change (`feat(core)!: ...`). The `commit-msg` hook checks the
 subject line: it must match this format and be at most 100 characters (72 or
-fewer is recommended). Merge commits, `git revert` subjects and
-`fixup!`/`squash!` commits are accepted.
+fewer is recommended). The type is exactly one of the words above: a list of
+types (`test,ci: ...`) is rejected - use the type of the main change and put
+the areas in the scope (`test(ci): ...`). Subjects that git or a merge button
+generates (`Merge branch '...'`, `Merge pull request #...`,
+`Revert "..."`) and `fixup!`/`squash!` commits are accepted; a hand-written
+subject that merely starts with "Merge" is checked like any other.
 
 Examples:
 ```

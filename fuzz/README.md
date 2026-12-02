@@ -37,7 +37,7 @@ This directory contains fuzz targets for testing skia-rs with `cargo-fuzz` and l
 | `fuzz_codec_gif` | GIF decoder |
 | `fuzz_codec_webp` | WebP decoder |
 | `fuzz_format_detect` | Image format detection from magic bytes |
-| `fuzz_svg` | SVG document parser and renderer (64x64 target) |
+| `fuzz_svg` | SVG document parser and renderer (64x64 target; rendered once without fonts and once with a default typeface, so `<text>` is laid out and drawn) |
 | `fuzz_skottie` | Lottie/Bodymovin JSON loading, timeline seeking and rendering frames into a 64x64 surface |
 | `fuzz_pdf_font_subset` | TrueType subsetting and PDF font dictionaries from arbitrary font bytes |
 | `fuzz_typeface` | Font loading (`Typeface::from_data`), metrics, glyph outlines, shaping |

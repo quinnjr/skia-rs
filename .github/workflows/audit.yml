@@ -49,10 +49,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      # `cargo audit` fails on vulnerabilities. "unmaintained" and "unsound"
-      # advisories (currently rustybuzz, ttf-parser, paste, anyhow, memmap2,
-      # rand) are informational: they are printed as warnings and do not
-      # fail the job.
+      # `cargo audit` fails on vulnerabilities. "unmaintained", "unsound" and
+      # "yanked" notices are informational: they are printed as warnings and
+      # do not fail the job. The set changes with the advisory database; run
+      # `cargo audit` for the current one (in December 2026: anyhow,
+      # heapless, memmap2, paste, rand, rustix, rustybuzz and ttf-parser in
+      # Cargo.lock; heapless, rustybuzz, ttf-parser and a yanked
+      # pin-project-lite in fuzz/Cargo.lock).
       #
       # Ignored vulnerability:
       #   RUSTSEC-2022-0040 (owning_ref, no fixed release exists) - only in

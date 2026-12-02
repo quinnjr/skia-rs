@@ -202,6 +202,11 @@ jobs:
       # CMakeLists declares a minimum version that CMake 4 refuses to
       # configure without this override. Same setting as release.yml.
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      # The wgpu device tests render through a real adapter and skip when the
+      # host has none. Here a software adapter is installed (Mesa, below), so
+      # a missing adapter is a broken job, not a reason to skip: with this
+      # variable set those tests must fail instead of passing vacuously.
+      SKIA_RS_REQUIRE_GPU: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -229,10 +234,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm cmake
+      # A software Vulkan (lavapipe) / GL (llvmpipe) adapter for the wgpu
+      # device tests; hosted runners have no GPU. Same packages as the
+      # Conformance job (Ubuntu 24.04 names).
+      - name: Install a software GPU adapter (Mesa)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 libegl-mesa0 libgbm1
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test (all features)
         run: cargo test --workspace --all-features
+      # The same rustdoc invocation as release.yml's validation job, so that
+      # a rustdoc warning in feature-gated code (a broken intra-doc link in a
+      # GPU backend, say) fails the pull request instead of first failing
+      # after the release tag has been pushed. The Documentation job only
+      # builds the default features.
+      - name: Docs (all features, warnings are errors)
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # ==========================================================================
   # WebAssembly (check + lint)

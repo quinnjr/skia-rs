@@ -21,8 +21,19 @@ PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0
 MAX_SUBJECT_LENGTH=100
 RECOMMENDED_SUBJECT_LENGTH=72
 
-# Subjects git writes itself: merge commits and `git revert`.
-if printf '%s\n' "$SUBJECT" | grep -qE '^(Merge |Revert ")'; then
+# The type is exactly one of the words above. A comma-separated list of types
+# (`test,ci: ...`) is not Conventional Commits and is rejected: pick the type
+# of the main change and name the areas in the scope (`test(ci): ...`).
+
+# Subjects git writes itself: merge commits and `git revert`. Only the forms
+# git (or the GitHub/Bitbucket merge button) generates are exempt - a
+# hand-written subject that merely starts with "Merge" ("Merge the two
+# loops") is checked like any other.
+MERGE_PATTERN="^Merge (branch|branches|remote-tracking branch|remote-tracking branches|tag|tags|commit|commits) '|^Merge (pull|merge) request #[0-9]+|^Merged in [^ ]+ \\(pull request #[0-9]+\\)"
+if printf '%s\n' "$SUBJECT" | grep -qE "$MERGE_PATTERN"; then
+    exit 0
+fi
+if printf '%s\n' "$SUBJECT" | grep -qE '^Revert "'; then
     exit 0
 fi
 

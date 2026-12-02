@@ -128,9 +128,9 @@ path as the first argument to write somewhere else
 
 ### GPU Backends
 - 🔄 **wgpu** — Cross-platform GPU rendering (in progress)
-- 📋 **Vulkan** — Planned
-- 📋 **OpenGL** — Planned
-- 📋 **Metal** — Planned
+- 🔄 **Vulkan** — Experimental (`vulkan` feature; native context, drawing via a Vulkan-only wgpu executor)
+- 🔄 **OpenGL** — Experimental (`opengl` feature; native context, drawing via a GL-only wgpu executor)
+- 🔄 **Metal** — Experimental (`metal` feature, macOS/iOS; native context, drawing via a Metal-only wgpu executor)
 
 ## Crate Structure
 
@@ -143,7 +143,7 @@ skia-rs/
 ├── skia-rs-text     # Text layout and rendering
 ├── skia-rs-codec    # Image encoding/decoding
 ├── skia-rs-gpu      # GPU backends
-├── skia-rs-svg      # SVG parsing and rendering
+├── skia-rs-svg      # SVG parsing, rendering and export
 ├── skia-rs-pdf      # PDF generation
 ├── skia-rs-ffi      # C FFI bindings
 └── skia-rs-safe     # High-level unified API
@@ -157,7 +157,7 @@ The `skia-rs-safe` crate supports feature flags:
 |---------|---------|-------------|
 | `codec` | ✅ | Image codecs: PNG and JPEG read/write, GIF read |
 | `codec-webp` | ❌ | WebP read/write (links the libwebp C library) |
-| `svg`   | ✅ | SVG parsing and rendering |
+| `svg`   | ✅ | SVG parsing, rendering and export |
 | `text`  | ❌ | Fonts, shaping and text layout |
 | `pdf`   | ❌ | PDF document generation |
 | `gpu`   | ❌ | GPU support types only; no backend is enabled |
@@ -390,10 +390,10 @@ See [TODO.md](TODO.md) for the complete development roadmap.
 - Text shaping ✅
 - Image codecs (PNG, JPEG, WebP read/write; GIF read) ✅
 - C FFI bindings ✅
+- SVG parsing, rendering and export (`export_svg`) ✅
 
 **Planned**:
-- GPU rendering via wgpu
-- SVG export
+- GPU-backed `Canvas` (the wgpu backend executes command buffers today; `Canvas` itself rasterizes on the CPU)
 - Performance optimizations
 - Extended font support
 

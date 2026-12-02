@@ -421,11 +421,15 @@ test(paint): add property tests for color conversion
 
 ## Pre-commit Hooks
 
-The project uses `cargo-husky` for git hooks:
+The git hooks live in `.cargo-husky/hooks`. Install them once per clone with
+`./scripts/install-hooks.sh` (`git config core.hooksPath .cargo-husky/hooks`);
+`cargo-husky` alone installs nothing in a `git worktree`, where `.git` is a
+file:
 
 - **pre-commit**: Runs `cargo fmt --check` and `cargo clippy`
 - **pre-push**: Runs fmt, clippy and the full test suite, then uploads Git LFS objects (`git lfs pre-push`)
-- **commit-msg**: Validates Conventional Commits format (including `feat!:` / `feat(scope)!:` for breaking changes)
+- **commit-msg**: Validates Conventional Commits format (including `feat!:` / `feat(scope)!:` for breaking changes); exactly one type - `test,ci: ...` is rejected, use a scope list instead (`test(ci): ...`)
+- **post-checkout / post-commit / post-merge**: hand the event to git-lfs
 
 
 ## Cursor rule: `.cursor/rules/ffi.mdc`
@@ -546,7 +550,7 @@ cargo +nightly fuzz list
 - `fuzz_canvas` - Rasterization into a bounded raster surface
 - `fuzz_codec_png` / `fuzz_codec_jpeg` / `fuzz_codec_gif` / `fuzz_codec_webp` - Image decoders
 - `fuzz_format_detect` - Image format detection
-- `fuzz_svg` - SVG document parser and renderer
+- `fuzz_svg` - SVG document parser and renderer (with and without a font for `<text>`)
 - `fuzz_skottie` - Lottie JSON loading
 - `fuzz_pdf_font_subset` - TrueType subsetting for PDF
 - `fuzz_typeface` - Font loading, metrics and shaping
@@ -611,10 +615,17 @@ webgpu = ["wgpu-backend"]
 
 ## Backend Abstraction
 
+Every backend context implements `GpuContext` (`src/context.rs`); surfaces
+are created by the concrete context from `GpuSurfaceProps`
+(`WgpuContext::create_surface(&GpuSurfaceProps)`), not through the trait:
+
 ```rust
-pub trait GpuBackend: Send + Sync {
-    fn create_surface(&self, info: &ImageInfo) -> Result<GpuSurface, GpuError>;
+pub trait GpuContext: Send + Sync {
+    fn backend_type(&self) -> GpuBackendType;
+    fn adapter_info(&self) -> &GpuAdapterInfo;
     fn flush(&self);
+    fn submit_and_wait(&self);
+    fn is_valid(&self) -> bool;
 }
 ```
 

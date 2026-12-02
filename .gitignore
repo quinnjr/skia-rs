@@ -1,4 +1,8 @@
 /target
+# Examples and tests run from a crate directory (`cd crates/skia-rs-safe &&
+# cargo run --example ...`) resolve their default `target/...` output paths
+# there. Cargo itself only ever builds into the workspace-root /target.
+/crates/*/target/
 docs/superpowers
 
 # Fuzzing build output, crash inputs and coverage data
