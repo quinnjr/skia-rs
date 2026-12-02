@@ -10,7 +10,7 @@
 use crate::dom::{MAX_NESTING_DEPTH, SvgDom, SvgNode, SvgPaint};
 use skia_rs_core::{Matrix, Scalar};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Maximum number of rules kept from parsed CSS.
@@ -772,12 +772,13 @@ impl<'a> RuleIndex<'a> {
             candidates.push(list);
         }
         // A class repeated in the attribute must not apply its rules twice.
-        let mut seen: Vec<&str> = Vec::new();
+        // (A hash set: the class list is attacker-sized, so a linear scan
+        // per class would be quadratic.)
+        let mut seen: HashSet<&str> = HashSet::new();
         for class in &node.classes {
-            if seen.contains(&class.as_str()) {
+            if !seen.insert(class.as_str()) {
                 continue;
             }
-            seen.push(class);
             if let Some(list) = self.by_class.get(class.as_str()) {
                 candidates.push(list);
             }
@@ -827,6 +828,119 @@ impl<'a> RuleIndex<'a> {
 pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
     let index = RuleIndex::new(stylesheet);
     apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+    resolve_text_properties(&mut dom.root);
+}
+
+/// The names of the inherited text properties, as kept in
+/// `SvgNode::attributes` by the parser and by [`apply_style_property`].
+pub(crate) const TEXT_PROPERTIES: [&str; 4] =
+    ["font-family", "font-size", "font-weight", "text-anchor"];
+
+/// Font size text has when neither it nor an ancestor specifies one.
+const DEFAULT_FONT_SIZE: Scalar = 12.0;
+
+/// The inherited text properties in effect at some point of the tree; `None`
+/// where no element up to there specifies the property.
+#[derive(Clone, Default)]
+struct TextProperties {
+    family: Option<std::rc::Rc<str>>,
+    size: Option<Scalar>,
+    weight: Option<u16>,
+    anchor: Option<crate::dom::TextAnchor>,
+}
+
+/// Parse a `font-weight` value; `None` if it is not one.
+pub(crate) fn parse_font_weight(value: &str) -> Option<u16> {
+    match value.trim() {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        "lighter" => Some(300),
+        "bolder" => Some(800),
+        other => other.parse().ok().filter(|w| (1..=1000).contains(w)),
+    }
+}
+
+/// Parse a `text-anchor` value; `None` if it is not one.
+pub(crate) fn parse_text_anchor(value: &str) -> Option<crate::dom::TextAnchor> {
+    match value.trim() {
+        "start" => Some(crate::dom::TextAnchor::Start),
+        "middle" => Some(crate::dom::TextAnchor::Middle),
+        "end" => Some(crate::dom::TextAnchor::End),
+        _ => None,
+    }
+}
+
+/// A `font-size` relative to the parent's (`em` or `%`), as a factor.
+fn relative_font_size(value: &str) -> Option<Scalar> {
+    let value = value.trim();
+    let factor = if let Some(pct) = value.strip_suffix('%') {
+        pct.trim().parse::<Scalar>().ok()? / 100.0
+    } else if value.ends_with("rem") {
+        return None;
+    } else {
+        value.strip_suffix("em")?.parse::<Scalar>().ok()?
+    };
+    (factor.is_finite() && factor >= 0.0).then_some(factor)
+}
+
+/// Make `<text>` elements inherit `font-family`, `font-size`, `font-weight`
+/// and `text-anchor` from their ancestors.
+///
+/// Every element's own values of these properties (from presentation
+/// attributes or CSS) are kept in `SvgNode::attributes`. A text element's
+/// [`SvgText`](crate::dom::SvgText) field is set from the nearest ancestor
+/// specifying the property when the element itself does not; a field the
+/// element specifies itself is left as it is, except that a relative
+/// `font-size` (`em`, `%`) is resolved against the inherited size. Iterative,
+/// so safe on arbitrarily deep trees; idempotent.
+pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
+    let mut stack: Vec<(&mut SvgNode, TextProperties)> = vec![(root, TextProperties::default())];
+    while let Some((node, mut props)) = stack.pop() {
+        let own = |key: &str| {
+            node.attributes
+                .get(key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("inherit"))
+        };
+        let own_family = own("font-family")
+            .map(|v| std::rc::Rc::<str>::from(v.trim_matches(|c| c == '"' || c == '\'')));
+        let relative = own("font-size").and_then(relative_font_size);
+        let own_size = relative.map_or_else(
+            || {
+                own("font-size")
+                    .and_then(crate::parser::try_parse_length)
+                    .filter(|v| *v >= 0.0)
+            },
+            |factor| Some(props.size.unwrap_or(DEFAULT_FONT_SIZE) * factor),
+        );
+        let own_weight = own("font-weight").and_then(parse_font_weight);
+        let own_anchor = own("text-anchor").and_then(parse_text_anchor);
+
+        if let crate::dom::SvgNodeKind::Text(text) = &mut node.kind {
+            if let (None, Some(family)) = (&own_family, &props.family) {
+                text.font_family = Some(family.to_string());
+            }
+            match (own_size, props.size) {
+                (Some(size), _) if relative.is_some() => text.font_size = size,
+                (None, Some(size)) => text.font_size = size,
+                _ => {}
+            }
+            if let (None, Some(weight)) = (own_weight, props.weight) {
+                text.font_weight = weight;
+            }
+            if let (None, Some(anchor)) = (own_anchor, props.anchor) {
+                text.text_anchor = anchor;
+            }
+        }
+
+        props.family = own_family.or(props.family);
+        props.size = own_size.or(props.size);
+        props.weight = own_weight.or(props.weight);
+        props.anchor = own_anchor.or(props.anchor);
+        for child in &mut node.children {
+            stack.push((child, props.clone()));
+        }
+    }
 }
 
 fn apply_stylesheet_to_node(node: &mut SvgNode, index: &RuleIndex<'_>, ancestors: &[&SvgNode]) {
@@ -934,36 +1048,44 @@ pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
         "transform" => {
             node.transform = parse_css_transform(value);
         }
-        "font-family" => {
-            if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind {
-                text.font_family = Some(value.trim_matches('"').trim_matches('\'').to_string());
+        "font-family" | "font-size" | "font-weight" | "text-anchor" => {
+            // Inherited by descendant text: the value is kept on the element
+            // (whatever its kind) for `resolve_text_properties`, and applied
+            // directly when the element is itself a `<text>`.
+            if inherit {
+                node.attributes.remove(property);
+                return;
             }
-        }
-        "font-size" => {
-            if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind
-                && let Some(size) = crate::parser::try_parse_length(value)
-            {
-                text.font_size = size;
-            }
-        }
-        "font-weight" => {
+            node.attributes
+                .insert(property.to_string(), value.to_string());
             if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind {
-                text.font_weight = match value {
-                    "normal" => 400,
-                    "bold" => 700,
-                    "lighter" => 300,
-                    "bolder" => 800,
-                    _ => value.parse().unwrap_or(400),
-                };
-            }
-        }
-        "text-anchor" => {
-            if let crate::dom::SvgNodeKind::Text(ref mut text) = node.kind {
-                text.text_anchor = match value {
-                    "middle" => crate::dom::TextAnchor::Middle,
-                    "end" => crate::dom::TextAnchor::End,
-                    _ => crate::dom::TextAnchor::Start,
-                };
+                match property {
+                    "font-family" => {
+                        text.font_family =
+                            Some(value.trim_matches('"').trim_matches('\'').to_string());
+                    }
+                    "font-size" => {
+                        if let Some(size) = crate::parser::try_parse_length(value) {
+                            text.font_size = size;
+                        }
+                    }
+                    "font-weight" => {
+                        text.font_weight = match value {
+                            "normal" => 400,
+                            "bold" => 700,
+                            "lighter" => 300,
+                            "bolder" => 800,
+                            _ => value.parse().unwrap_or(400),
+                        };
+                    }
+                    _ => {
+                        text.text_anchor = match value {
+                            "middle" => crate::dom::TextAnchor::Middle,
+                            "end" => crate::dom::TextAnchor::End,
+                            _ => crate::dom::TextAnchor::Start,
+                        };
+                    }
+                }
             }
         }
         _ => {
@@ -1731,5 +1853,130 @@ mod tests {
             "a{fill:red}".repeat(MAX_STYLESHEET_RULES + 9)
         );
         assert_eq!(Stylesheet::parse(&many).rules.len(), MAX_STYLESHEET_RULES);
+    }
+
+    /// De-duplicating an element's classes is linear in their number: a
+    /// `class` attribute with hundreds of thousands of names used to cost a
+    /// quadratic scan (minutes).
+    #[test]
+    fn test_many_classes_on_one_element_are_matched_in_linear_time() {
+        use std::fmt::Write;
+        let mut classes = String::new();
+        for i in 0..400_000 {
+            write!(classes, "c{i} ").unwrap();
+        }
+        // Repeats must still apply their rule only once.
+        classes.push_str("q q c7");
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>.q{{fill:red}}</style>\
+             <rect class=\"{classes}\" width=\"1\" height=\"1\"/></svg>"
+        );
+        let mut dom = crate::parse_svg(&svg).unwrap();
+        let sheet = dom.stylesheet.clone();
+        let index = RuleIndex::new(&sheet);
+        let start = std::time::Instant::now();
+        let matched = index.matching(&dom.root.children[1], &[&dom.root]);
+        assert!(
+            start.elapsed() < crate::time_bound(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(matched, vec![0]);
+        apply_stylesheet(&mut dom, &sheet);
+        assert!(matches!(
+            dom.root.children[1].fill,
+            Some(SvgPaint::Color(c)) if c.red() == 255
+        ));
+    }
+
+    fn first_text(node: &SvgNode) -> Option<&crate::dom::SvgText> {
+        if let crate::dom::SvgNodeKind::Text(text) = &node.kind {
+            return Some(text);
+        }
+        node.children.iter().find_map(first_text)
+    }
+
+    /// `<text>` inherits `font-family`, `font-size`, `font-weight` and
+    /// `text-anchor` from its ancestors' presentation attributes.
+    #[test]
+    fn test_text_inherits_font_attributes_from_ancestors() {
+        let dom = crate::parse_svg(
+            "<svg xmlns='http://www.w3.org/2000/svg' font-family='Root Sans'>\
+             <g font-size='30' font-weight='bold' text-anchor='middle'><g>\
+             <text>a</text></g></g></svg>",
+        )
+        .unwrap();
+        let text = first_text(&dom.root).unwrap();
+        assert_eq!(text.font_family.as_deref(), Some("Root Sans"));
+        assert!((text.font_size - 30.0).abs() < 1e-6);
+        assert_eq!(text.font_weight, 700);
+        assert_eq!(text.text_anchor, crate::dom::TextAnchor::Middle);
+
+        // The element's own attributes win; a relative size applies to the
+        // inherited one.
+        let dom = crate::parse_svg(
+            "<svg xmlns='http://www.w3.org/2000/svg'>\
+             <g font-size='30' font-weight='bold' font-family='A' text-anchor='end'>\
+             <text font-size='2em' font-weight='300' font-family='B' text-anchor='start'>a</text>\
+             <text font-size='50%'>b</text><text font-size='7'>c</text></g></svg>",
+        )
+        .unwrap();
+        let texts: Vec<_> = dom.root.children[0]
+            .children
+            .iter()
+            .filter_map(first_text)
+            .collect();
+        assert!((texts[0].font_size - 60.0).abs() < 1e-6);
+        assert_eq!(texts[0].font_weight, 300);
+        assert_eq!(texts[0].font_family.as_deref(), Some("B"));
+        assert_eq!(texts[0].text_anchor, crate::dom::TextAnchor::Start);
+        assert!((texts[1].font_size - 15.0).abs() < 1e-6);
+        assert!((texts[2].font_size - 7.0).abs() < 1e-6);
+
+        // Nothing specified anywhere: the defaults stay.
+        let dom = crate::parse_svg("<svg xmlns='http://www.w3.org/2000/svg'><text>a</text></svg>")
+            .unwrap();
+        let text = first_text(&dom.root).unwrap();
+        assert!((text.font_size - 12.0).abs() < 1e-6);
+        assert_eq!(text.font_weight, 400);
+        assert_eq!(text.font_family, None);
+    }
+
+    /// The same inheritance applies to font properties set through CSS, on
+    /// an ancestor or on the text itself.
+    #[test]
+    fn test_text_inherits_font_properties_from_css() {
+        let mut dom = crate::parse_svg(
+            "<svg xmlns='http://www.w3.org/2000/svg'>\
+             <style>.big { font-size: 40px; font-family: 'Css Sans'; font-weight: bold } \
+             .own { font-size: 9px } #i { font-size: inherit }</style>\
+             <g class='big'><text>a</text><text class='own'>b</text>\
+             <text font-size='5'>c</text><text id='i' font-size='5'>d</text></g>\
+             <g style='text-anchor: end'><text>e</text></g></svg>",
+        )
+        .unwrap();
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        let texts: Vec<_> = dom.root.children[1]
+            .children
+            .iter()
+            .filter_map(first_text)
+            .collect();
+        assert!((texts[0].font_size - 40.0).abs() < 1e-6);
+        assert_eq!(texts[0].font_family.as_deref(), Some("Css Sans"));
+        assert_eq!(texts[0].font_weight, 700);
+        assert!((texts[1].font_size - 9.0).abs() < 1e-6, "own rule wins");
+        assert!(
+            (texts[2].font_size - 5.0).abs() < 1e-6,
+            "own attribute wins"
+        );
+        assert!((texts[3].font_size - 40.0).abs() < 1e-6, "inherit");
+        let anchored = first_text(&dom.root.children[2]).unwrap();
+        assert_eq!(anchored.text_anchor, crate::dom::TextAnchor::End);
+
+        // Applying the stylesheet again changes nothing.
+        let before = format!("{:?}", dom.root);
+        apply_stylesheet(&mut dom, &sheet);
+        assert_eq!(format!("{:?}", dom.root).len(), before.len());
     }
 }

@@ -344,6 +344,12 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             }
 
             export_common_attrs(output, node, options);
+            // Content that default white-space handling would change (leading,
+            // trailing or repeated white space) only survives a re-parse
+            // under `xml:space="preserve"`.
+            if !node.attributes.contains_key("xml:space") && !is_space_collapsed(&text.content) {
+                output.push_str(" xml:space=\"preserve\"");
+            }
             output.push('>');
             output.push_str(&escape_xml(&text.content));
             output.push_str("</text>");
@@ -524,6 +530,8 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                     }
                     // A "]]>" inside the CSS would end the CDATA section:
                     // split it across two sections.
+                    // Characters XML cannot represent are dropped.
+                    let css: String = css.chars().filter(|c| is_xml_char(*c)).collect();
                     let css = css.replace("]]>", "]]]]><![CDATA[>");
                     write!(output, "<![CDATA[{css}]]>").unwrap();
                     output.push_str(newline);
@@ -633,6 +641,13 @@ fn export_presentation_attrs(output: &mut String, node: &SvgNode, options: &SvgE
     // `visible == false` models `display: none`.
     if !node.visible {
         output.push_str(" display=\"none\"");
+    }
+
+    // The inherited text properties: a `<text>` writes its resolved values
+    // itself; any other element writes what it specifies, for the text
+    // below it to inherit.
+    if !matches!(node.kind, SvgNodeKind::Text(_)) {
+        export_kept_attrs(output, node, &crate::css::TEXT_PROPERTIES);
     }
 
     // Custom attributes (except internal ones), in a deterministic order.
@@ -1106,12 +1121,44 @@ const VIEWPORT_EXPORT_ATTRS: &[&str] = &[
     "preserveAspectRatio",
 ];
 
+/// Whether `s` is what default XML white-space handling of text content
+/// produces: no leading or trailing white space, no white space other than
+/// single spaces.
+fn is_space_collapsed(s: &str) -> bool {
+    !s.starts_with(' ') && !s.ends_with(' ') && !s.contains("  ") && !s.contains(['\t', '\n', '\r'])
+}
+
+/// Whether `c` may appear in an XML 1.0 document (the `Char` production).
+/// The other characters — most C0 controls, the surrogate block's
+/// neighbours U+FFFE and U+FFFF — cannot be written even as character
+/// references.
+const fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+}
+
+/// Escape `s` for use as XML character data or as an attribute value.
+///
+/// Characters XML cannot represent at all (see [`is_xml_char`]) are dropped,
+/// so that the output is always well-formed. Tabs, line feeds and carriage
+/// returns are written as character references: literal ones would be
+/// normalized to spaces in attribute values (and `\r` to `\n` everywhere).
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if is_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1785,5 +1832,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn text_contents(node: &SvgNode, out: &mut Vec<String>) {
+        if let SvgNodeKind::Text(text) = &node.kind {
+            out.push(text.content.clone());
+        }
+        for child in &node.children {
+            text_contents(child, out);
+        }
+    }
+
+    /// `xml:space="preserve"` survives an export, on the element or on an
+    /// ancestor, and is added for programmatic content that needs it.
+    #[test]
+    fn test_export_keeps_xml_space() {
+        use crate::parser::parse_svg;
+        let svg_in = "<svg xmlns='http://www.w3.org/2000/svg'>\
+            <text xml:space='preserve'>  a   b </text>\
+            <g xml:space='preserve'><text> c  d</text></g><text> e  f </text></svg>";
+        let dom = parse_svg(svg_in).unwrap();
+        let exported = export_svg(&dom);
+        let mut before = Vec::new();
+        text_contents(&dom.root, &mut before);
+        let mut after = Vec::new();
+        text_contents(&parse_svg(&exported).unwrap().root, &mut after);
+        assert_eq!(before, ["  a   b ", " c  d", "e f"]);
+        assert_eq!(after, before, "{exported}");
+
+        // Programmatic content with significant white space.
+        let mut dom = SvgDom::new();
+        dom.root
+            .add_child(SvgNode::new(SvgNodeKind::Text(crate::dom::SvgText {
+                content: " two  spaces\tand a tab\n".into(),
+                font_size: 12.0,
+                font_weight: 400,
+                ..Default::default()
+            })));
+        let exported = export_svg(&dom);
+        let mut after = Vec::new();
+        text_contents(&parse_svg(&exported).unwrap().root, &mut after);
+        assert_eq!(after, [" two  spaces\tand a tab\n"], "{exported}");
+    }
+
+    /// Font properties set on an ancestor are exported and still apply to
+    /// the text below after a re-parse.
+    #[test]
+    fn test_export_keeps_inherited_font_properties() {
+        use crate::parser::parse_svg;
+        let svg_in = "<svg xmlns='http://www.w3.org/2000/svg'>\
+            <g font-size='30' font-family='Some Sans' font-weight='bold' text-anchor='end'>\
+            <text>a</text></g></svg>";
+        let exported = export_svg(&parse_svg(svg_in).unwrap());
+        let group = attrs_of_first(&exported, "g");
+        assert_eq!(attr(&group, "font-size"), Some("30"));
+        assert_eq!(attr(&group, "font-family"), Some("Some Sans"));
+        let reparsed = parse_svg(&exported).unwrap();
+        let SvgNodeKind::Text(text) = &reparsed.root.children[0].children[0].kind else {
+            panic!("expected text: {exported}");
+        };
+        assert!((text.font_size - 30.0).abs() < 1e-6);
+        assert_eq!(text.font_family.as_deref(), Some("Some Sans"));
+        assert_eq!(text.font_weight, 700);
+        assert_eq!(text.text_anchor, TextAnchor::End);
+        // Exporting again gives the same document.
+        assert_eq!(export_svg(&reparsed), exported);
+    }
+
+    /// Characters XML cannot represent are dropped, so an export is always
+    /// well-formed; tabs and newlines in attribute values survive.
+    #[test]
+    fn test_export_strips_characters_xml_cannot_represent() {
+        use crate::parser::parse_svg;
+        let mut dom = SvgDom::new();
+        let mut node = SvgNode::new(SvgNodeKind::Text(crate::dom::SvgText {
+            content: "a\u{1}b\u{0}c\u{FFFE}d\u{7F}".into(),
+            font_family: Some("x\u{8}y".into()),
+            font_size: 12.0,
+            font_weight: 400,
+            ..Default::default()
+        }));
+        node.id = Some("i\u{1F}d".into());
+        node.attributes
+            .insert("data-note".into(), "tab\there\nline\u{B}".into());
+        dom.root.add_child(node);
+        let mut style = SvgNode::new(SvgNodeKind::Unknown("style".into()));
+        style.attributes.insert(
+            "__text_content".into(),
+            "rect { fill: red }\u{2}\u{0}".into(),
+        );
+        dom.root.add_child(style);
+
+        let exported = export_svg(&dom);
+        let reparsed = parse_svg(&exported).unwrap_or_else(|e| panic!("{e}: {exported:?}"));
+        let text = &reparsed.root.children[0];
+        assert_eq!(text.id.as_deref(), Some("id"));
+        let SvgNodeKind::Text(t) = &text.kind else {
+            panic!("expected text");
+        };
+        assert_eq!(t.content, "abcd\u{7F}");
+        assert_eq!(t.font_family.as_deref(), Some("xy"));
+        assert_eq!(reparsed.stylesheet.rules.len(), 1);
+        let attrs = attrs_of_first(&exported, "text");
+        assert_eq!(attr(&attrs, "data-note"), Some("tab\there\nline"));
     }
 }

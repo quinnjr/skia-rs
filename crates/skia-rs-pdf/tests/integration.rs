@@ -889,7 +889,9 @@ fn add_page(doc: &mut PdfDocument, draw: impl FnOnce(&mut skia_rs_pdf::PdfCanvas
 fn structure_of_empty_document_is_valid() {
     let mut doc = PdfDocument::new();
     let buf = write_checked(&mut doc);
-    assert!(String::from_utf8_lossy(&buf).contains("/Count 0"));
+    // A document without pages is written with one blank page: readers
+    // reject an empty page tree.
+    assert!(String::from_utf8_lossy(&buf).contains("/Count 1"));
 
     // And with an empty page plus metadata.
     let mut doc = PdfDocument::new();

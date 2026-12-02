@@ -26,8 +26,15 @@
 //! - a node budget ([`MAX_RENDER_NODES`]) charged per element visited, and
 //!   additionally by geometry size for everything instantiated through
 //!   `<use>` — which is what multiplies work without growing the file;
+//! - a draw-cost budget ([`MAX_RENDER_DRAW_COST`]) charged for every fill,
+//!   stroke, glyph and image by the device area it covers and the edges it
+//!   makes the rasterizer walk — which is what bounds the time of a render
+//!   whatever the size of the canvas;
+//! - the geometry of one `<clipPath>` is limited to
+//!   [`MAX_CLIP_PATH_POINTS`] points;
 //! - `<image>` data is decoded once per element and render, against a
-//!   budget of [`MAX_IMAGE_PIXELS`] decoded pixels;
+//!   budget of [`MAX_IMAGE_PIXELS`] decoded pixels (which also bounds the
+//!   memory the decoded pictures hold);
 //! - opacity layers are sized to their content where that is cheap to
 //!   bound (else to the clip) and charged by area against
 //!   [`MAX_LAYER_PIXELS`]; a group over budget is drawn without group
@@ -83,7 +90,80 @@ pub const MAX_RENDER_NODES: u32 = 1_000_000;
 /// Each element's data is decoded once (however often `<use>` instantiates
 /// it) and stays cached until the render ends; an image that does not fit
 /// the remaining budget is not drawn.
+///
+/// An image is charged what it actually decoded to — its pixel count, or a
+/// quarter of its size in bytes where that is more — whatever its header
+/// announced, so the decoded pictures of one render never hold more than
+/// `4 * MAX_IMAGE_PIXELS` bytes (256 MiB). An image whose header understates
+/// its size ends image decoding for the rest of the render.
 pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+
+/// Default draw-cost budget of one render (see
+/// [`SvgRenderOptions::draw_cost_budget`], which sets another).
+///
+/// Every fill, stroke, glyph and image is charged, before it is drawn, an
+/// estimate of the rasterization work it causes: one unit per device pixel
+/// of its bounding box inside the clip (more for gradient fills and
+/// images), a number of units per scanline each of its edges crosses inside
+/// the clip (a stroke has two edges per segment, plus joins and caps as wide
+/// as the stroke), and a number of units per path point (more for strokes).
+/// Geometry outside the clip costs next to nothing; each draw also has a
+/// small fixed cost that grows with the height of the canvas.
+///
+/// Clipping is charged too: an anti-aliased clip (a `clip-path`, or the
+/// viewport of a nested `<svg>`) is a coverage mask, charged by its area
+/// when it is built and again, at a small fraction, for every element
+/// rendered under it. Clips that need no mask are free: a rectangle that
+/// contains everything visible, or one whose edges lie on device pixel
+/// boundaries.
+///
+/// Once the budget is spent the render ends: the element that did not fit
+/// and everything after it in document order is not drawn, and the render
+/// reports it ([`SvgRenderOutcome::budget_exceeded`]). The budget does not
+/// depend on the canvas size; this default corresponds to filling a
+/// 4-megapixel canvas well over a hundred times, which takes on the order
+/// of ten seconds on a typical machine. That is generous for documents the
+/// caller trusts and too much for untrusted input: see
+/// [`SvgRenderOptions::with_draw_cost_budget`].
+pub const MAX_RENDER_DRAW_COST: u64 = 1 << 29;
+
+/// Maximum number of points in the combined geometry of one `<clipPath>`
+/// (after following `<use>` references, which can repeat a shape without
+/// growing the file).
+///
+/// A clip path over the limit clips everything: the elements referencing it
+/// are not drawn.
+pub const MAX_CLIP_PATH_POINTS: usize = 1 << 18;
+
+// The draw-cost unit is the time the rasterizer takes to blend one pixel
+// of a solid fill (measured at 16 to 28 ns, growing with the canvas); the
+// other costs are measured rasterization times in that unit, rounded up.
+
+/// Draw-cost units charged for any draw call, in addition to one unit for
+/// every [`ROWS_PER_UNIT`] rows of the canvas (a draw call has a set-up
+/// cost that grows with the height of the canvas).
+const DRAW_BASE_COST: u64 = 32;
+/// See [`DRAW_BASE_COST`].
+const ROWS_PER_UNIT: u64 = 2;
+/// Draw-cost units per point of a filled path.
+const FILL_POINT_COST: u64 = 24;
+/// Draw-cost units per point of a stroked path (the stroker's own work).
+const STROKE_POINT_COST: u64 = 160;
+/// Additional draw-cost units per point of a stroke with round joins or
+/// caps.
+const ROUND_STROKE_POINT_COST: u64 = 96;
+/// Draw-cost units per scanline crossed by one edge.
+const CROSSING_COST: f64 = 12.0;
+/// Draw-cost units per covered device pixel for a gradient paint.
+const GRADIENT_PIXEL_COST: f64 = 4.0;
+/// Draw-cost units per covered device pixel for an image.
+const IMAGE_PIXEL_COST: f64 = 2.0;
+/// Device pixels of a new anti-aliased clip mask per draw-cost unit charged
+/// for building it.
+const CLIP_PIXELS_PER_UNIT: f64 = 2.0;
+/// Device pixels of the clip mask in force per draw-cost unit charged for
+/// every element rendered under it.
+const MASK_PIXELS_PER_UNIT: u64 = 2048;
 
 /// Maximum total area, in device pixels, of the offscreen layers one render
 /// opens for group `opacity`.
@@ -314,7 +394,7 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
 ///     <text x="5" y="30" font-size="24">Hi</text></svg>"#;
 /// let surface = render_svg_string_with_options(svg, 100, 40, &options);
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SvgRenderOptions {
     /// Typeface used for `<text>` whose `font-family` is absent or matches
     /// nothing in [`font_mgr`](Self::font_mgr). `None`: such text is not
@@ -324,6 +404,34 @@ pub struct SvgRenderOptions {
     /// `font-family` list (with its `font-weight`), in order, before
     /// falling back to [`default_typeface`](Self::default_typeface).
     pub font_mgr: Option<Arc<dyn FontMgr>>,
+    /// Draw-cost budget of one render; [`MAX_RENDER_DRAW_COST`] by default.
+    /// See [`with_draw_cost_budget`](Self::with_draw_cost_budget).
+    pub draw_cost_budget: u64,
+}
+
+impl Default for SvgRenderOptions {
+    fn default() -> Self {
+        Self {
+            default_typeface: None,
+            font_mgr: None,
+            draw_cost_budget: MAX_RENDER_DRAW_COST,
+        }
+    }
+}
+
+/// What a render did, returned by [`render_svg_with_options`] and
+/// [`render_svg_to_surface_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SvgRenderOutcome {
+    /// `true` if the render was cut short: the draw-cost budget
+    /// ([`SvgRenderOptions::draw_cost_budget`]) or the node budget
+    /// ([`MAX_RENDER_NODES`]) ran out, so the element that did not fit and
+    /// everything after it in document order is missing from the output.
+    /// What was drawn before that is kept.
+    ///
+    /// Elements dropped individually by another limit (an oversized image,
+    /// layer, dash pattern or clip path) do not set this.
+    pub budget_exceeded: bool,
 }
 
 impl std::fmt::Debug for SvgRenderOptions {
@@ -334,6 +442,7 @@ impl std::fmt::Debug for SvgRenderOptions {
                 &self.default_typeface.as_ref().map(|t| t.family_name()),
             )
             .field("font_mgr", &self.font_mgr.as_ref().map(|_| "FontMgr"))
+            .field("draw_cost_budget", &self.draw_cost_budget)
             .finish()
     }
 }
@@ -356,6 +465,28 @@ impl SvgRenderOptions {
     #[must_use]
     pub fn with_font_mgr(mut self, font_mgr: Arc<dyn FontMgr>) -> Self {
         self.font_mgr = Some(font_mgr);
+        self
+    }
+
+    /// Set the draw-cost budget of one render (default
+    /// [`MAX_RENDER_DRAW_COST`], which documents what is charged).
+    ///
+    /// A unit is roughly one device pixel touched by a solid fill;
+    /// gradients, images, strokes and geometry with many points or edges
+    /// cost more per pixel. The default of 2^29 units is on the order of
+    /// ten seconds of rasterization on a typical machine, so the time bound
+    /// scales at roughly 20 ms per million units.
+    ///
+    /// Callers rendering untrusted input should lower it to what they are
+    /// willing to wait for: a few full-canvas repaints (say, 16 times the
+    /// canvas area in pixels) is plenty for ordinary icons and
+    /// illustrations. Callers with trusted, heavy documents may raise it;
+    /// the node budget ([`MAX_RENDER_NODES`]) still applies. A render that
+    /// runs out stops there and reports it in
+    /// [`SvgRenderOutcome::budget_exceeded`].
+    #[must_use]
+    pub const fn with_draw_cost_budget(mut self, units: u64) -> Self {
+        self.draw_cost_budget = units;
         self
     }
 
@@ -399,6 +530,13 @@ struct RenderContext<'a> {
     layer_pixels: Cell<u64>,
     /// Remaining dashes (see [`MAX_RENDER_DASHES`]).
     dashes: Cell<u64>,
+    /// Remaining draw cost (see [`SvgRenderOptions::draw_cost_budget`]).
+    draw_cost: Cell<u64>,
+    /// Whether the node or draw budget ran out, ending the render.
+    cut_short: Cell<bool>,
+    /// Device area of the anti-aliased clip mask currently in force (0 when
+    /// the clip is a plain rectangle).
+    mask_pixels: Cell<u64>,
     /// Nodes currently being rendered (the render call chain), used to
     /// reject `<use>` references that would re-enter one of them.
     active: RefCell<Vec<*const SvgNode>>,
@@ -425,6 +563,9 @@ impl<'a> RenderContext<'a> {
             image_pixels: Cell::new(MAX_IMAGE_PIXELS),
             layer_pixels: Cell::new(MAX_LAYER_PIXELS),
             dashes: Cell::new(MAX_RENDER_DASHES),
+            draw_cost: Cell::new(options.draw_cost_budget),
+            cut_short: Cell::new(false),
+            mask_pixels: Cell::new(0),
             active: RefCell::new(Vec::new()),
             layers: Cell::new(0),
             use_nesting: Cell::new(0),
@@ -442,6 +583,7 @@ impl<'a> RenderContext<'a> {
     fn spend(&self) -> bool {
         let left = self.budget.get();
         if left == 0 {
+            self.cut_short.set(true);
             return false;
         }
         self.budget.set(left - 1);
@@ -462,10 +604,37 @@ impl<'a> RenderContext<'a> {
         let left = self.budget.get();
         if cost > left {
             self.budget.set(0);
+            self.cut_short.set(true);
             return false;
         }
         self.budget.set(left - cost);
         true
+    }
+
+    /// Charge `cost` node-budget units unconditionally; `false` if the
+    /// budget does not cover it (the budget is then spent, ending the
+    /// render).
+    fn spend_units(&self, cost: usize) -> bool {
+        let left = self.budget.get();
+        let rest = u32::try_from(cost).ok().and_then(|c| left.checked_sub(c));
+        self.budget.set(rest.unwrap_or(0));
+        if rest.is_none() {
+            self.cut_short.set(true);
+        }
+        rest.is_some()
+    }
+
+    /// Charge the cost of one draw (see [`MAX_RENDER_DRAW_COST`]); `false`
+    /// if the budget does not cover it. The render then ends: the draw and
+    /// node budgets are both spent.
+    fn spend_draw(&self, cost: u64) -> bool {
+        if Self::take(&self.draw_cost, cost) {
+            return true;
+        }
+        self.draw_cost.set(0);
+        self.budget.set(0);
+        self.cut_short.set(true);
+        false
     }
 
     /// Take `amount` from a `u64` budget; `false` (leaving it untouched) if
@@ -494,9 +663,15 @@ impl<'a> RenderContext<'a> {
     }
 
     /// The decoded picture of an `<image>` element, decoded on first use
-    /// and then shared by every instantiation of the element. The header
-    /// is probed first so that the decoded size is charged to the pixel
-    /// budget *before* any pixel is decoded.
+    /// and then shared by every instantiation of the element.
+    ///
+    /// The header is probed first, so that an image announcing more pixels
+    /// than the budget has left is rejected *before* any pixel is decoded.
+    /// What is charged, though, is the size of the picture the decoder
+    /// actually produced: a header is attacker-controlled and need not
+    /// agree with the data behind it. An image that turns out larger than
+    /// the remaining budget is dropped and spends the budget, so at most
+    /// one such picture is ever decoded per render.
     fn image_for(&self, node: &SvgNode, img: &SvgImage) -> Option<Image> {
         let key = std::ptr::from_ref(node);
         if let Some(cached) = self.images.borrow().get(&key) {
@@ -504,13 +679,23 @@ impl<'a> RenderContext<'a> {
         }
         let decoded = decode_image_href(&img.href).and_then(|data| {
             let (width, height) = get_image_dimensions(&data).ok()?;
-            let pixels = u64::try_from(width)
+            let announced = u64::try_from(width)
                 .ok()?
                 .checked_mul(u64::try_from(height).ok()?)?;
-            if !Self::take(&self.image_pixels, pixels) {
+            if announced > self.image_pixels.get() {
                 return None;
             }
-            decode_image(&data).ok()
+            let image = decode_image(&data).ok()?;
+            let dimension = |v: i32| u64::try_from(v).unwrap_or(0);
+            let pixels = dimension(image.width()).saturating_mul(dimension(image.height()));
+            let bytes = u64::try_from(image.row_bytes())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(dimension(image.height()));
+            if !Self::take(&self.image_pixels, pixels.max(bytes.div_ceil(4))) {
+                self.image_pixels.set(0);
+                return None;
+            }
+            Some(image)
         });
         self.images.borrow_mut().insert(key, decoded.clone());
         decoded
@@ -539,14 +724,17 @@ pub fn render_svg_to_surface(dom: &SvgDom, surface: &mut Surface) {
 }
 
 /// Render an SVG DOM to a surface with the given [`SvgRenderOptions`]
-/// (fonts for `<text>`).
+/// (fonts for `<text>`, the draw-cost budget).
+///
+/// Returns whether the render was cut short by a budget; the result may be
+/// ignored.
 pub fn render_svg_to_surface_with_options(
     dom: &SvgDom,
     surface: &mut Surface,
     options: &SvgRenderOptions,
-) {
+) -> SvgRenderOutcome {
     let mut canvas = surface.canvas();
-    render_svg_with_options(dom, &mut canvas, options);
+    render_svg_with_options(dom, &mut canvas, options)
 }
 
 /// Clone `dom` and apply its stylesheet and inline styles onto the clone so
@@ -589,7 +777,14 @@ pub fn render_svg(dom: &SvgDom, canvas: &mut Canvas<'_>) {
 /// stroke, and the element's white-space handling (collapsed unless
 /// `xml:space="preserve"`). `<tspan>` positioning, `textPath` and bidi
 /// reordering are not implemented: the element's text is drawn as one run.
-pub fn render_svg_with_options(dom: &SvgDom, canvas: &mut Canvas<'_>, options: &SvgRenderOptions) {
+///
+/// Returns whether the render was cut short by a budget
+/// ([`SvgRenderOutcome::budget_exceeded`]); the result may be ignored.
+pub fn render_svg_with_options(
+    dom: &SvgDom,
+    canvas: &mut Canvas<'_>,
+    options: &SvgRenderOptions,
+) -> SvgRenderOutcome {
     let working = styled_working_copy(dom);
 
     // Map the viewBox into the device viewport honouring preserveAspectRatio
@@ -619,7 +814,7 @@ pub fn render_svg_with_options(dom: &SvgDom, canvas: &mut Canvas<'_>, options: &
         Rect::from_xywh(0.0, 0.0, width, height)
     });
 
-    render_dom_into_viewport(&working, canvas, viewport, view_box, None, options);
+    render_dom_into_viewport(&working, canvas, viewport, view_box, None, options)
 }
 
 /// Shared render prologue for [`render_svg`] and [`render_svg_in_container`]:
@@ -639,7 +834,7 @@ fn render_dom_into_viewport(
     view_box: Rect,
     only_id: Option<&str>,
     options: &SvgRenderOptions,
-) {
+) -> SvgRenderOutcome {
     let usable = |r: &Rect| {
         r.left.is_finite()
             && r.top.is_finite()
@@ -649,11 +844,14 @@ fn render_dom_into_viewport(
             && r.height() > 0.0
     };
     if !usable(&view_box) || !usable(&viewport) {
-        return;
+        return SvgRenderOutcome::default();
     }
 
     let ctx = RenderContext::new(working, options);
     walk_dom(working, canvas, viewport, view_box, only_id, &ctx);
+    SvgRenderOutcome {
+        budget_exceeded: ctx.cut_short.get(),
+    }
 }
 
 /// The render walk proper, under the budgets of `ctx`. `view_box` and
@@ -688,7 +886,7 @@ fn walk_dom(
                 canvas.concat(&ancestor.transform);
                 // A nested `<svg>` ancestor still establishes its viewport.
                 if level > 0 && matches!(ancestor.kind, SvgNodeKind::Svg) {
-                    match enter_viewport(ancestor, None, canvas, state.viewport, true) {
+                    match enter_viewport(ancestor, None, canvas, ctx, state.viewport, true) {
                         Some(size) => state.viewport = size,
                         None => displayed = false,
                     }
@@ -720,11 +918,13 @@ fn walk_dom(
 ///
 /// Returns the size of the new viewport in the element's content
 /// coordinates, or `None` if the element is not rendered at all (a zero or
-/// negative size, or a degenerate `viewBox`).
+/// negative size, a degenerate `viewBox`, or no draw budget left for its
+/// clip).
 fn enter_viewport(
     node: &SvgNode,
     user: Option<&SvgNode>,
     canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
     parent: (Scalar, Scalar),
     position: bool,
 ) -> Option<(Scalar, Scalar)> {
@@ -756,8 +956,8 @@ fn enter_viewport(
 
     // `overflow` defaults to hidden on elements that establish a viewport.
     let clips = !own("overflow").is_some_and(|v| matches!(v.trim(), "visible" | "auto"));
-    if clips {
-        canvas.clip_rect(&viewport, ClipOp::Intersect, true);
+    if clips && !clip_to_rect(&viewport, canvas, ctx) {
+        return None;
     }
 
     let Some(spec) = own("viewBox") else {
@@ -949,6 +1149,281 @@ fn shape_path(node: &SvgNode) -> Option<Path> {
     Some(b.build())
 }
 
+/// Run `f` on the outline of a basic shape or path element (see
+/// [`shape_path`]) without copying a `<path>`'s geometry.
+fn with_shape_path<R>(node: &SvgNode, f: impl FnOnce(&Path) -> R) -> Option<R> {
+    if let SvgNodeKind::Path(path) = &node.kind {
+        return Some(f(path));
+    }
+    shape_path(node).map(|path| f(&path))
+}
+
+/// What a path makes the rasterizer do, measured in device space.
+struct PathExtent {
+    /// Number of points.
+    points: u64,
+    /// Scanlines crossed inside the clip, summed over the legs of the
+    /// path's control polygon (each widened by the outset it was measured
+    /// with).
+    crossings: f64,
+    /// Length of the control polygon.
+    length: f64,
+    /// Bounding box of the points; `None` for an empty path.
+    bounds: Option<Rect>,
+}
+
+/// Measure `path` as drawn under `matrix` against the device `clip`.
+/// `outset` (device pixels) widens every leg vertically, as stroking does.
+/// Non-finite coordinates count as reaching the edge of the clip.
+fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> PathExtent {
+    let mut extent = PathExtent {
+        points: u64::try_from(path.point_count()).unwrap_or(u64::MAX),
+        crossings: 0.0,
+        length: 0.0,
+        bounds: None,
+    };
+    let mut current = Point::new(0.0, 0.0);
+    let mut start = current;
+    let leg = |from: Point, to: Point, extent: &mut PathExtent| {
+        // `f32::min`/`max` return the other operand for a NaN.
+        let top = (from.y.min(to.y) - outset).max(clip.top);
+        let bottom = (from.y.max(to.y) + outset).min(clip.bottom);
+        extent.crossings += f64::from((bottom - top).max(0.0));
+        let length = f64::from((to.x - from.x).hypot(to.y - from.y));
+        if length.is_finite() {
+            extent.length += length;
+        } else {
+            extent.length = f64::INFINITY;
+        }
+        let bounds = extent
+            .bounds
+            .get_or_insert_with(|| Rect::new(from.x, from.y, from.x, from.y));
+        for p in [from, to] {
+            bounds.left = bounds.left.min(p.x);
+            bounds.top = bounds.top.min(p.y);
+            bounds.right = bounds.right.max(p.x);
+            bounds.bottom = bounds.bottom.max(p.y);
+        }
+    };
+    for element in path {
+        match element {
+            PathElement::Move(p) => {
+                current = matrix.map_point(p);
+                start = current;
+            }
+            PathElement::Line(p) => {
+                let p = matrix.map_point(p);
+                leg(current, p, &mut extent);
+                current = p;
+            }
+            PathElement::Quad(c, p) | PathElement::Conic(c, p, _) => {
+                let (c, p) = (matrix.map_point(c), matrix.map_point(p));
+                leg(current, c, &mut extent);
+                leg(c, p, &mut extent);
+                current = p;
+            }
+            PathElement::Cubic(c1, c2, p) => {
+                let (c1, c2, p) = (
+                    matrix.map_point(c1),
+                    matrix.map_point(c2),
+                    matrix.map_point(p),
+                );
+                leg(current, c1, &mut extent);
+                leg(c1, c2, &mut extent);
+                leg(c2, p, &mut extent);
+                current = p;
+            }
+            PathElement::Close => {
+                leg(current, start, &mut extent);
+                current = start;
+            }
+        }
+    }
+    extent
+}
+
+/// Area, in device pixels, of `bounds` grown by `outset` inside `clip`.
+fn covered_area(bounds: Option<Rect>, clip: &Rect, outset: Scalar) -> f64 {
+    let Some(b) = bounds else {
+        return 0.0;
+    };
+    let width = (b.right + outset).min(clip.right) - (b.left - outset).max(clip.left);
+    let height = (b.bottom + outset).min(clip.bottom) - (b.top - outset).max(clip.top);
+    if width > 0.0 && height > 0.0 {
+        f64::from(width) * f64::from(height)
+    } else {
+        0.0
+    }
+}
+
+/// A non-negative cost estimate as budget units (saturating; a NaN counts
+/// as zero).
+const fn cost_units(cost: f64) -> u64 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float-to-int cast saturates and maps NaN to 0, which is what a budget charge wants"
+    )]
+    let units = cost.max(0.0).ceil() as u64;
+    units
+}
+
+/// Draw-cost units per covered device pixel for `paint`.
+fn pixel_cost(paint: &Paint) -> f64 {
+    if paint.shader().is_some() {
+        GRADIENT_PIXEL_COST
+    } else {
+        1.0
+    }
+}
+
+/// The largest factor by which `matrix` scales a length.
+fn max_scale(matrix: &Matrix) -> Scalar {
+    let x = matrix.scale_x().hypot(matrix.skew_y());
+    let y = matrix.skew_x().hypot(matrix.scale_y());
+    let scale = x.max(y);
+    if scale.is_finite() { scale } else { 0.0 }
+}
+
+/// The fixed part of the cost of one draw call on `canvas`.
+fn base_cost(canvas: &Canvas<'_>) -> u64 {
+    DRAW_BASE_COST + u64::try_from(canvas.height()).unwrap_or(0) / ROWS_PER_UNIT
+}
+
+/// Intersect the clip of `canvas` with `rect` (in user space), anti-aliased
+/// where that makes a difference. `false` if the draw budget does not cover
+/// it (nothing is clipped then, and the render has ended).
+///
+/// An anti-aliased clip is a coverage mask over the clipped area, which
+/// costs time to build and to carry along. Under a transform that keeps the
+/// rectangle axis-aligned, two common cases need none and cost nothing: a
+/// rectangle that contains the whole current clip (clipping to it changes
+/// nothing), and one whose device edges lie on pixel boundaries (where
+/// anti-aliasing changes nothing). Everything else is charged by the area
+/// of the mask.
+fn clip_to_rect(rect: &Rect, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -> bool {
+    let matrix = canvas.total_matrix();
+    let clip = canvas.clip_bounds();
+    let device = matrix.map_rect(rect);
+    #[allow(
+        clippy::float_cmp,
+        reason = "exactly zero skew is what keeps a rectangle axis-aligned"
+    )]
+    let axis_aligned = matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0;
+    if axis_aligned {
+        if device.left <= clip.left
+            && device.top <= clip.top
+            && device.right >= clip.right
+            && device.bottom >= clip.bottom
+        {
+            return true;
+        }
+        let on_pixel = |v: Scalar| (v - v.round()).abs() < 1.0 / 256.0;
+        if [device.left, device.top, device.right, device.bottom]
+            .into_iter()
+            .all(on_pixel)
+        {
+            canvas.clip_rect(rect, ClipOp::Intersect, false);
+            return true;
+        }
+    }
+    let area = covered_area(Some(device), &clip, 1.0);
+    if !ctx.spend_draw(base_cost(canvas).saturating_add(cost_units(area / CLIP_PIXELS_PER_UNIT))) {
+        return false;
+    }
+    ctx.mask_pixels.set(cost_units(area));
+    canvas.clip_rect(rect, ClipOp::Intersect, true);
+    true
+}
+
+/// Intersect the clip of `canvas` with `path` (the geometry of a
+/// `<clipPath>`). `false` if the draw budget does not cover it.
+///
+/// A clip path that is a plain rectangle goes through [`clip_to_rect`];
+/// any other is charged like filling it, plus the area of the mask it is
+/// rasterized into.
+fn clip_to_path(path: &Path, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -> bool {
+    if let Some(rect) = path.is_rect()
+        && !path.fill_type().is_inverse()
+    {
+        return clip_to_rect(&rect, canvas, ctx);
+    }
+    let clip = canvas.clip_bounds();
+    let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
+    let area = covered_area(extent.bounds, &clip, 1.0);
+    let cost = base_cost(canvas)
+        .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
+        .saturating_add(cost_units(
+            extent
+                .crossings
+                .mul_add(CROSSING_COST, area / CLIP_PIXELS_PER_UNIT),
+        ));
+    if !ctx.spend_draw(cost) {
+        return false;
+    }
+    ctx.mask_pixels.set(cost_units(area));
+    canvas.clip_path(path, ClipOp::Intersect, true);
+    true
+}
+
+/// Draw cost (see [`MAX_RENDER_DRAW_COST`]) of filling `path` with `paint`
+/// on `canvas`.
+fn fill_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
+    let clip = canvas.clip_bounds();
+    let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
+    let area = covered_area(extent.bounds, &clip, 0.0);
+    let crossings = if area > 0.0 { extent.crossings } else { 0.0 };
+    base_cost(canvas)
+        .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
+        .saturating_add(cost_units(
+            crossings.mul_add(CROSSING_COST, area * pixel_cost(paint)),
+        ))
+}
+
+/// Draw cost (see [`MAX_RENDER_DRAW_COST`]) of stroking `path` with `paint`
+/// on `canvas`.
+fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
+    let clip = canvas.clip_bounds();
+    let matrix = canvas.total_matrix();
+    // A hairline is one device pixel wide.
+    let width = (paint.stroke_width().abs() * max_scale(matrix)).max(1.0);
+    // Miter joins reach up to the miter limit times half the width.
+    let outset = width * 2.5;
+    let extent = path_extent(path, matrix, &clip, width / 2.0);
+    let box_area = covered_area(extent.bounds, &clip, outset);
+    if box_area <= 0.0 {
+        return base_cost(canvas).saturating_add(extent.points.saturating_mul(FILL_POINT_COST));
+    }
+    // Two outline edges per leg; round joins and caps add arcs of about
+    // the same height again, and dashing adds caps along the way.
+    let mut edges = 2.0;
+    let mut point_cost = STROKE_POINT_COST;
+    if paint.stroke_join() == StrokeJoin::Round || paint.stroke_cap() == StrokeCap::Round {
+        edges += 1.0;
+        point_cost += ROUND_STROKE_POINT_COST;
+    }
+    if paint.path_effect().is_some() {
+        edges += 1.0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "an estimate; point counts are far below 2^53"
+    )]
+    let points = extent.points as f64;
+    let width = f64::from(width);
+    // The stroke covers its length times its width (plus a join per
+    // point), but never more than its bounding box inside the clip.
+    let area = extent
+        .length
+        .mul_add(width, points * width * width)
+        .min(box_area);
+    base_cost(canvas)
+        .saturating_add(extent.points.saturating_mul(point_cost))
+        .saturating_add(cost_units(
+            (extent.crossings * edges).mul_add(CROSSING_COST, area * pixel_cost(paint)),
+        ))
+}
+
 /// Render a single SVG node under the inherited presentation `parent`.
 ///
 /// `depth` is the recursion depth of the walk (element nesting plus `<use>`
@@ -967,10 +1442,17 @@ fn render_node(
         return;
     }
 
+    // Rendering under a clip mask costs a little per element.
+    let mask = ctx.mask_pixels.get();
+    if mask > 0 && !ctx.spend_draw(mask / MASK_PIXELS_PER_UNIT) {
+        return;
+    }
+
     ctx.active.borrow_mut().push(std::ptr::from_ref(node));
     canvas.save();
     render_node_inner(node, canvas, ctx, parent, depth, via);
     canvas.restore();
+    ctx.mask_pixels.set(mask);
     ctx.active.borrow_mut().pop();
 }
 
@@ -1002,20 +1484,32 @@ fn render_node_inner(
             // A clip path with no geometry clips everything away.
             return;
         }
-        canvas.clip_path(&path, ClipOp::Intersect, true);
+        // Applying a clip path is rasterization work too.
+        if !clip_to_path(&path, canvas, ctx) {
+            return;
+        }
     }
 
     // A nested `<svg>` (anything but the document root, which the caller
     // has mapped already) and an instantiated `<symbol>` with a `viewBox`
     // establish a new viewport for their content.
     let new_viewport = match &node.kind {
+        // (A `<use>` referencing the `<svg>` directly sizes it with its own
+        // `width`/`height`, as it does a `<symbol>`.)
         SvgNodeKind::Svg if depth > 0 => {
-            Some(enter_viewport(node, None, canvas, state.viewport, true))
+            Some(enter_viewport(node, via, canvas, ctx, state.viewport, true))
         }
         SvgNodeKind::Unknown(tag)
             if tag == "symbol" && via.is_some() && node.attributes.contains_key("viewBox") =>
         {
-            Some(enter_viewport(node, via, canvas, state.viewport, false))
+            Some(enter_viewport(
+                node,
+                via,
+                canvas,
+                ctx,
+                state.viewport,
+                false,
+            ))
         }
         _ => None,
     };
@@ -1350,6 +1844,23 @@ fn draw_leaf(
         None
     };
 
+    // Every draw is charged by the rasterization work it causes (text is
+    // charged per glyph, where the outlines are known).
+    if !matches!(node.kind, SvgNodeKind::Text(_)) {
+        let cost = with_shape_path(node, |path| {
+            let fill = fill_paint
+                .as_ref()
+                .map_or(0, |paint| fill_cost(path, paint, canvas));
+            let stroke = stroke_paint
+                .as_ref()
+                .map_or(0, |paint| stroke_cost(path, paint, canvas));
+            fill.saturating_add(stroke)
+        });
+        if !ctx.spend_draw(cost.unwrap_or(0)) {
+            return;
+        }
+    }
+
     // The native rect/oval/circle/line draw calls do not run path effects,
     // so a dashed stroke is always drawn as a path.
     let dashed = stroke_paint
@@ -1611,10 +2122,27 @@ fn extract_url_id(s: &str) -> Option<&str> {
 /// child's `transform` (and any nested group transforms) and following
 /// `<use>` references, so the clip region matches how the shapes would
 /// render (`SkSVGClipPath`).
+///
+/// Geometry reached through `<use>` is charged to the node budget by its
+/// size, and the whole clip path is limited to [`MAX_CLIP_PATH_POINTS`]
+/// points: over the limit (or out of budget) the result is the empty path,
+/// which clips everything.
 fn build_clip_path(clip_node: &SvgNode, ctx: &RenderContext<'_>) -> Path {
     let mut builder = PathBuilder::new();
+    let mut points = Some(0);
     for child in &clip_node.children {
-        add_node_geometry(child, &mut builder, &Matrix::IDENTITY, ctx, 0, 0);
+        add_node_geometry(
+            child,
+            &mut builder,
+            &Matrix::IDENTITY,
+            ctx,
+            0,
+            0,
+            &mut points,
+        );
+    }
+    if points.is_none() {
+        return Path::new();
     }
     builder.build()
 }
@@ -1631,22 +2159,59 @@ fn add_node_geometry(
     ctx: &RenderContext<'_>,
     depth: usize,
     use_depth: usize,
+    points: &mut Option<usize>,
 ) {
-    if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() {
+    // `points` is the size of the clip path so far; `None` once it is over
+    // the limit (nothing more is added then).
+    let Some(so_far) = *points else {
+        return;
+    };
+    if !node.visible || depth > MAX_RENDER_DEPTH {
+        return;
+    }
+    if !ctx.spend() {
+        *points = None;
         return;
     }
     let m = parent.concat(&node.transform);
 
-    if let Some(path) = shape_path(node) {
+    let added = with_shape_path(node, |path| {
+        let total = so_far.saturating_add(path.point_count());
+        // A shape instantiated through `<use>` is charged by its size:
+        // references repeat it without growing the document.
+        if total > MAX_CLIP_PATH_POINTS || (use_depth > 0 && !ctx.spend_units(path.point_count())) {
+            return None;
+        }
         builder.add_path(&path.transformed(&m));
-        return;
+        Some(total)
+    });
+    match added {
+        Some(total @ Some(_)) => {
+            *points = total;
+            return;
+        }
+        // Over the limit: the clip path is abandoned.
+        Some(None) => {
+            *points = None;
+            return;
+        }
+        // Not a shape.
+        None => {}
     }
 
     if let SvgNodeKind::Use(href) = &node.kind {
         if use_depth < MAX_CLIP_USE_DEPTH
             && let Some(referenced) = ctx.lookup(href)
         {
-            add_node_geometry(referenced, builder, &m, ctx, depth + 1, use_depth + 1);
+            add_node_geometry(
+                referenced,
+                builder,
+                &m,
+                ctx,
+                depth + 1,
+                use_depth + 1,
+                points,
+            );
         }
         return;
     }
@@ -1654,7 +2219,7 @@ fn add_node_geometry(
     // Recurse so groups inside clipPath contribute their geometry under the
     // accumulated transform.
     for child in &node.children {
-        add_node_geometry(child, builder, &m, ctx, depth + 1, use_depth);
+        add_node_geometry(child, builder, &m, ctx, depth + 1, use_depth, points);
     }
 }
 
@@ -1678,7 +2243,11 @@ fn render_text(
     let Some(typeface) = ctx.options.typeface_for(text) else {
         return;
     };
-    let font = Font::new(typeface, text.font_size.max(1.0));
+    // A zero or negative `font-size` disables rendering of the element.
+    if !is_positive(text.font_size) {
+        return;
+    }
+    let font = Font::new(typeface, text.font_size);
 
     // (font, glyph, x, y) relative to the start of the line, y down.
     let mut glyphs: Vec<(Font, u16, Scalar, Scalar)> = Vec::new();
@@ -1718,6 +2287,14 @@ fn render_text(
     for (glyph_font, glyph, x, y) in glyphs {
         if let Some(glyph_path) = glyph_font.glyph_path(glyph) {
             let placed = glyph_path.transformed(&Matrix::translate(origin_x + x, text.y + y));
+            let cost = fill_paint
+                .map_or(0, |paint| fill_cost(&placed, paint, canvas))
+                .saturating_add(
+                    stroke_paint.map_or(0, |paint| stroke_cost(&placed, paint, canvas)),
+                );
+            if !ctx.spend_draw(cost) {
+                return;
+            }
             if let Some(paint) = fill_paint {
                 canvas.draw_path(&placed, paint);
             }
@@ -1735,7 +2312,9 @@ fn render_text(
 /// The picture is fitted into the element's rectangle according to its
 /// `preserveAspectRatio` (default `xMidYMid meet`): scaled uniformly and
 /// aligned, clipped to the rectangle for `slice`, or stretched for `none`.
-/// A missing (or non-positive) `width`/`height` takes the picture's own.
+/// With one of `width`/`height` missing (or non-positive) the other one
+/// follows from the picture's aspect ratio; with both missing the picture
+/// has its own size.
 fn render_image(
     node: &SvgNode,
     img: &SvgImage,
@@ -1752,15 +2331,13 @@ fn render_image(
         reason = "decoded image dimensions are pixel counts far below 2^24; exact in f32"
     )]
     let (natural_w, natural_h) = (image.width() as Scalar, image.height() as Scalar);
-    let target_w = if img.width > 0.0 {
-        img.width
-    } else {
-        natural_w
-    };
-    let target_h = if img.height > 0.0 {
-        img.height
-    } else {
-        natural_h
+    // A missing dimension follows from the other one and the picture's
+    // aspect ratio; with neither, the picture has its own size.
+    let (target_w, target_h) = match (img.width > 0.0, img.height > 0.0) {
+        (true, true) => (img.width, img.height),
+        (true, false) => (img.width, img.width * natural_h / natural_w),
+        (false, true) => (img.height * natural_w / natural_h, img.height),
+        (false, false) => (natural_w, natural_h),
     };
     let viewport = Rect::from_xywh(img.x, img.y, target_w, target_h);
     if !(is_positive(target_w) && is_positive(target_h) && img.x.is_finite() && img.y.is_finite()) {
@@ -1785,6 +2362,16 @@ fn render_image(
         }
     }
 
+    // Every image draw is charged by the device area it covers.
+    let covered = covered_area(
+        Some(canvas.total_matrix().map_rect(&viewport)),
+        &canvas.clip_bounds(),
+        0.0,
+    );
+    if !ctx.spend_draw(base_cost(canvas).saturating_add(cost_units(covered * IMAGE_PIXEL_COST))) {
+        return;
+    }
+
     let par = node
         .attributes
         .get("preserveAspectRatio")
@@ -1797,12 +2384,15 @@ fn render_image(
     paint.set_alpha(opacity);
     let slices = par.align.is_some() && par.meet_or_slice == MeetOrSlice::Slice;
     if slices {
+        let mask = ctx.mask_pixels.get();
         canvas.save();
-        canvas.clip_rect(&viewport, ClipOp::Intersect, true);
-    }
-    canvas.draw_image_rect(&image, None, &dst, Some(&paint));
-    if slices {
+        if clip_to_rect(&viewport, canvas, ctx) {
+            canvas.draw_image_rect(&image, None, &dst, Some(&paint));
+        }
         canvas.restore();
+        ctx.mask_pixels.set(mask);
+    } else {
+        canvas.draw_image_rect(&image, None, &dst, Some(&paint));
     }
 }
 
@@ -1868,6 +2458,20 @@ fn build_paint(
             // or zero-height bounding box is not applied (SVG 1.1 §7.11):
             // only an explicit fallback color paints.
             if fallback.is_none() && server.is_some_and(|r| gradient_needs_bbox(r, node_bounds)) {
+                return None;
+            }
+            // A gradient without any stop paints nothing, as if `none` had
+            // been specified (SVG 1.1 §13.2.4) — unless the paint names a
+            // fallback color, which is then used.
+            let is_gradient = |r: &SvgNode| {
+                matches!(
+                    r.kind,
+                    SvgNodeKind::LinearGradient(_) | SvgNodeKind::RadialGradient(_)
+                )
+            };
+            if fallback.is_none()
+                && server.is_some_and(|r| is_gradient(r) && gradient_stops(r, ctx).is_empty())
+            {
                 return None;
             }
             match server.and_then(|r| build_gradient_shader(r, node_bounds, ctx)) {
@@ -2182,6 +2786,8 @@ pub fn render_svg_string_with_options(
         canvas.clear(Color::WHITE);
     }
 
+    // Whether a budget cut the render short is not reported here: use
+    // `render_svg_to_surface_with_options` to learn that.
     render_svg_to_surface_with_options(&dom, &mut surface, options);
     Some(surface)
 }
@@ -4205,5 +4811,453 @@ mod tests {
         assert!(!exported.contains("display=\"none\""), "{exported}");
         let second = render(&crate::parse_svg(&exported).unwrap());
         assert_eq!(first.pixels(), second.pixels(), "{exported}");
+    }
+
+    // ---- Pass-2 review regressions ---------------------------------------
+
+    /// A zig-zag path of `points` points inside the 100x100 test canvas.
+    fn zig_zag(points: usize) -> String {
+        use std::fmt::Write;
+        let mut d = String::from("M0 0");
+        for i in 1..points {
+            write!(d, "L{} {}", (i * 37) % 100, (i * 91) % 100).unwrap();
+        }
+        d
+    }
+
+    /// Clip geometry reached through `<use>` is charged by its size and one
+    /// clip path is capped: 2^8 instantiations of a 10 000-point path would
+    /// be a 2.5-million-point clip (and 2^20 of them an 8 GB one).
+    #[test]
+    fn test_clip_path_use_fan_out_is_charged_and_capped() {
+        let big = zig_zag(10_000);
+        let svg = doc(&format!(
+            "<defs><path id=\"l0\" d=\"{big}\"/>{}</defs>\
+             <clipPath id=\"c\"><use href=\"#l8\"/></clipPath>\
+             <rect width=\"100\" height=\"100\" fill=\"red\" clip-path=\"url(#c)\"/>",
+            use_tree(8, 2)
+        ));
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                let clip = ctx.clip_path_for(ctx.lookup("c").unwrap());
+                assert!(clip.is_empty(), "over the limit: clips everything");
+                // What was collected before the limit was charged.
+                let spent = usize::try_from(MAX_RENDER_NODES - ctx.budget.get()).unwrap();
+                assert!(spent >= MAX_CLIP_PATH_POINTS - 10_000, "{spent}");
+                assert!(spent <= MAX_CLIP_PATH_POINTS + 1_000, "{spent}");
+            },
+        );
+        assert_eq!(ink(&surface).0, 0, "the clipped element is not drawn");
+
+        // Within the limit the fan-out still clips as before.
+        let svg = doc(&format!(
+            "<defs><rect id=\"l0\" width=\"50\" height=\"50\"/>{}</defs>\
+             <clipPath id=\"c\"><use href=\"#l3\"/></clipPath>\
+             <rect width=\"100\" height=\"100\" fill=\"red\" clip-path=\"url(#c)\"/>",
+            use_tree(3, 2)
+        ));
+        let surface = walk_with_context(&svg, 100, 100, |_| {}, |_, _| {});
+        assert!(is_red(pixel_at(&surface, 25, 25).unwrap()));
+        assert!(is_white(pixel_at(&surface, 75, 75).unwrap()));
+    }
+
+    /// An ICO wrapping `png` whose directory entry announces a 1x1 image.
+    fn lying_ico(png: &[u8]) -> Vec<u8> {
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&u32::try_from(png.len()).unwrap().to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(png);
+        ico
+    }
+
+    /// The image budget is charged with what was decoded, not with what a
+    /// header announced: an ICO directory may claim 1x1 for any picture.
+    #[test]
+    fn test_image_budget_is_charged_with_the_decoded_size() {
+        let png_uri = png_uri(64, 64, |_, _| [255, 0, 0]);
+        let png = STANDARD
+            .decode(png_uri.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let uri = format!(
+            "data:image/x-icon;base64,{}",
+            STANDARD.encode(lying_ico(&png))
+        );
+        let svg = doc(&format!(
+            "<image width=\"10\" height=\"10\" href=\"{uri}\"/>\
+             <image x=\"20\" width=\"10\" height=\"10\" href=\"{uri}\"/>"
+        ));
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                assert_eq!(MAX_IMAGE_PIXELS - ctx.image_pixels.get(), 2 * 64 * 64);
+            },
+        );
+        // With room for one such picture only, the second is not kept: the
+        // cache never holds more than the budget.
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |ctx| ctx.image_pixels.set(64 * 64 + 10),
+            |ctx, _| {
+                let kept: u64 = ctx
+                    .images
+                    .borrow()
+                    .values()
+                    .flatten()
+                    .map(|i| u64::try_from(i.width() * i.height()).unwrap())
+                    .sum();
+                assert_eq!(kept, 64 * 64);
+            },
+        );
+    }
+
+    /// Every draw is charged by the device area it covers, so a fan-out of
+    /// canvas-filling shapes ends at the draw budget instead of filling the
+    /// canvas 2^14 times; the cost does not depend on `<use>`.
+    #[test]
+    fn test_fills_are_charged_by_covered_area() {
+        let spent = |ctx: &RenderContext<'_>| MAX_RENDER_DRAW_COST - ctx.draw_cost.get();
+        let rect = "<rect width=\"100\" height=\"100\" fill=\"red\" fill-opacity=\"0.5\"/>";
+        // One canvas-filling rect: its 10 000 pixels, plus two edges of
+        // 100 rows at 12 units a row.
+        walk_with_context(
+            &doc(rect),
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!((12_000..13_000).contains(&spent(ctx)), "{}", spent(ctx)),
+        );
+        // The same rect on a canvas 4 times as large costs 4 times as much…
+        walk_with_context(
+            &doc(rect),
+            200,
+            200,
+            |_| {},
+            |ctx, _| assert!((44_000..46_000).contains(&spent(ctx)), "{}", spent(ctx)),
+        );
+        // …and off the canvas next to nothing.
+        walk_with_context(
+            &doc("<rect x=\"500\" width=\"100\" height=\"100\" fill=\"red\"/>"),
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!(spent(ctx) < 300, "{}", spent(ctx)),
+        );
+        // A gradient fill costs more per pixel.
+        walk_with_context(
+            &doc(
+                "<linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/>\
+                 <stop offset=\"1\" stop-color=\"blue\"/></linearGradient>\
+                 <rect width=\"100\" height=\"100\" fill=\"url(#g)\"/>",
+            ),
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!((42_000..43_000).contains(&spent(ctx)), "{}", spent(ctx)),
+        );
+
+        // A fan-out of full-canvas fills ends at the budget — here 2^10
+        // fills against a budget (lowered to keep the test quick) for
+        // about 160, where the real one stops 2^17 of them after some
+        // 40 000 — having drawn what the budget covered.
+        let fan = doc(&format!(
+            "<defs><g id=\"l0\">{rect}</g>{}</defs><use href=\"#l10\"/>",
+            use_tree(10, 2)
+        ));
+        let surface = walk_with_context(
+            &fan,
+            100,
+            100,
+            |ctx| ctx.draw_cost.set(2_000_000),
+            |ctx, _| {
+                assert_eq!(ctx.draw_cost.get(), 0);
+                assert_eq!(ctx.budget.get(), 0, "the render ended");
+            },
+        );
+        assert!(ink(&surface).0 > 0);
+        // (2^17 fills cost far more than the whole budget.)
+        const { assert!((1_u64 << 17) * 12_000 > MAX_RENDER_DRAW_COST) };
+
+        // Drawn directly (no `<use>`), fills are charged just the same.
+        let many = doc(&rect.repeat(3));
+        walk_with_context(
+            &many,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!((37_000..39_000).contains(&spent(ctx)), "{}", spent(ctx)),
+        );
+        walk_with_context(
+            &many,
+            100,
+            100,
+            |ctx| ctx.draw_cost.set(25_000),
+            |ctx, _| assert_eq!(ctx.draw_cost.get(), 0),
+        );
+    }
+
+    /// Paths are charged by the scanlines their edges cross, strokes more
+    /// than fills and wide round strokes more than thin ones, so a path of
+    /// many long segments cannot be drawn (or instantiated) for free.
+    #[test]
+    fn test_paths_are_charged_by_edge_crossings() {
+        let spent = |svg: &str| {
+            let mut cost = 0;
+            walk_with_context(
+                svg,
+                100,
+                100,
+                |_| {},
+                |ctx, _| cost = MAX_RENDER_DRAW_COST - ctx.draw_cost.get(),
+            );
+            cost
+        };
+        let d = zig_zag(1_000);
+        let fill = spent(&doc(&format!("<path d=\"{d}\" fill=\"red\"/>")));
+        let thin = spent(&doc(&format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"red\"/>"
+        )));
+        let wide = spent(&doc(&format!(
+            "<path d=\"{d}\" fill=\"none\" stroke=\"red\" stroke-width=\"8\" \
+             stroke-linejoin=\"round\"/>"
+        )));
+        // About 1000 legs of some 17 rows each, at 12 units per crossing, and
+        // 24 units per point.
+        assert!((180_000..280_000).contains(&fill), "{fill}");
+        assert!(thin > fill, "{thin} vs {fill}");
+        assert!(wide > thin + thin / 2, "{wide} vs {thin}");
+
+        // The same path far outside the canvas costs its points only.
+        let off = spent(&doc(&format!(
+            "<path d=\"{d}\" fill=\"red\" stroke=\"red\" transform=\"translate(0 500)\"/>"
+        )));
+        assert!(off < 60_000, "{off}");
+
+        // A path that costs more than the budget has left is not drawn, and
+        // the render ends.
+        let huge = zig_zag(20_000);
+        let svg = doc(&format!(
+            "<rect width=\"10\" height=\"10\" fill=\"red\"/>\
+             <path d=\"{huge}\" fill=\"none\" stroke=\"blue\" stroke-width=\"3\"/>\
+             <rect x=\"50\" width=\"10\" height=\"10\" fill=\"red\"/>"
+        ));
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |ctx| ctx.draw_cost.set(1_000_000),
+            |ctx, _| assert_eq!(ctx.draw_cost.get(), 0),
+        );
+        assert!(is_red(pixel_at(&surface, 5, 5).unwrap()), "drawn before");
+        assert!(is_white(pixel_at(&surface, 30, 30).unwrap()), "not stroked");
+        assert!(is_white(pixel_at(&surface, 55, 5).unwrap()), "render ended");
+    }
+
+    /// Glyph outlines are charged like any other path.
+    #[test]
+    fn test_text_is_charged_per_glyph() {
+        let options = SvgRenderOptions::new()
+            .with_default_typeface(Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()));
+        let svg = doc("<text x=\"5\" y=\"80\" font-size=\"80\">AB</text>");
+        let dom = crate::parse_svg(&svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let ctx = RenderContext::new(&working, &options);
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        let mut canvas = surface.canvas();
+        let viewport = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        walk_dom(&working, &mut canvas, viewport, viewport, None, &ctx);
+        let spent = MAX_RENDER_DRAW_COST - ctx.draw_cost.get();
+        assert!(spent > 1_000, "{spent}");
+
+        // Out of budget, no glyph is drawn.
+        let ctx = RenderContext::new(&working, &options);
+        ctx.draw_cost.set(10);
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        {
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::WHITE);
+            walk_dom(&working, &mut canvas, viewport, viewport, None, &ctx);
+        }
+        assert_eq!(ink(&surface).0, 0);
+    }
+
+    fn text_options() -> SvgRenderOptions {
+        SvgRenderOptions::new()
+            .with_default_typeface(Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()))
+    }
+
+    /// `font-size` zero or negative disables rendering of the text.
+    #[test]
+    fn test_non_positive_font_size_draws_nothing() {
+        for size in ["0", "-20"] {
+            let svg = doc(&format!(
+                "<text x=\"5\" y=\"80\" font-size=\"{size}\">AB</text>"
+            ));
+            let surface = render_svg_string_with_options(&svg, 100, 100, &text_options()).unwrap();
+            assert_eq!(ink(&surface).0, 0, "font-size {size}");
+        }
+        let svg = doc("<text x=\"5\" y=\"80\" font-size=\"60\">AB</text>");
+        let surface = render_svg_string_with_options(&svg, 100, 100, &text_options()).unwrap();
+        assert!(ink(&surface).0 > 0);
+    }
+
+    /// `<text>` takes its font properties from its ancestors, whether they
+    /// come from presentation attributes or from CSS.
+    #[test]
+    fn test_text_inherits_font_properties_when_rendered() {
+        let height_of = |svg: &str| {
+            let surface = render_svg_string_with_options(svg, 100, 100, &text_options()).unwrap();
+            let (count, (_, top, _, bottom)) = ink(&surface);
+            assert!(count > 0, "{svg}");
+            bottom - top
+        };
+        let own = height_of(&doc("<text x=\"5\" y=\"80\" font-size=\"60\">A</text>"));
+        let small = height_of(&doc("<text x=\"5\" y=\"80\">A</text>"));
+        let attribute = height_of(&doc(
+            "<g font-size=\"60\"><g><text x=\"5\" y=\"80\">A</text></g></g>",
+        ));
+        let css = height_of(&doc("<style>.big { font-size: 60px }</style>\
+             <g class=\"big\"><text x=\"5\" y=\"80\">A</text></g>"));
+        let inline = height_of(&doc(
+            "<g style=\"font-size: 60px\"><text x=\"5\" y=\"80\">A</text></g>",
+        ));
+        assert!(own > 2 * small, "{own} vs {small}");
+        assert_eq!(attribute, own);
+        assert_eq!(css, own);
+        assert_eq!(inline, own);
+    }
+
+    /// A gradient without stops paints nothing (as if `none`) — it used to
+    /// paint black — unless the paint names a fallback color.
+    #[test]
+    fn test_gradient_without_stops_paints_nothing() {
+        for gradient in [
+            "<linearGradient id=\"g\"/>",
+            "<radialGradient id=\"g\"/>",
+            "<linearGradient id=\"g\" href=\"#h\"/><linearGradient id=\"h\"/>",
+        ] {
+            let svg = doc(&format!(
+                "{gradient}<rect width=\"100\" height=\"100\" fill=\"url(#g)\" \
+                 stroke=\"url(#g)\" stroke-width=\"10\"/>"
+            ));
+            let surface = render_svg_string(&svg, 100, 100).unwrap();
+            assert_eq!(ink(&surface).0, 0, "{gradient}");
+        }
+        let svg = doc("<linearGradient id=\"g\"/>\
+             <rect width=\"100\" height=\"100\" fill=\"url(#g) red\"/>");
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&surface, 50, 50).unwrap()));
+        // A dangling reference without a fallback is still Skia's black.
+        let svg = doc("<rect width=\"100\" height=\"100\" fill=\"url(#nope)\"/>");
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(ink(&surface).0 > 0);
+    }
+
+    /// A `<use>` referencing an `<svg>` element sizes its viewport with its
+    /// own `width`/`height`.
+    #[test]
+    fn test_use_sizes_a_referenced_svg() {
+        let svg = doc(
+            "<defs><svg id=\"s\" width=\"10\" height=\"10\" viewBox=\"0 0 1 1\">\
+             <rect width=\"1\" height=\"1\" fill=\"red\"/></svg></defs>\
+             <use href=\"#s\" width=\"80\" height=\"80\"/>",
+        );
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&surface, 70, 70).unwrap()));
+        assert!(is_white(pixel_at(&surface, 90, 90).unwrap()));
+        // Without them the element's own size applies.
+        let svg = doc(
+            "<defs><svg id=\"s\" width=\"10\" height=\"10\" viewBox=\"0 0 1 1\">\
+             <rect width=\"1\" height=\"1\" fill=\"red\"/></svg></defs><use href=\"#s\"/>",
+        );
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&surface, 5, 5).unwrap()));
+        assert!(is_white(pixel_at(&surface, 70, 70).unwrap()));
+    }
+
+    /// An `<image>` given only one of `width`/`height` keeps the picture's
+    /// aspect ratio.
+    #[test]
+    fn test_image_with_one_dimension_keeps_its_aspect_ratio() {
+        // A 20x10 picture.
+        let uri = png_uri(20, 10, |_, _| [255, 0, 0]);
+        let svg = doc(&format!("<image width=\"80\" href=\"{uri}\"/>"));
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&surface, 75, 35).unwrap()));
+        assert!(is_white(pixel_at(&surface, 75, 45).unwrap()), "80 x 40");
+
+        let svg = doc(&format!("<image height=\"30\" href=\"{uri}\"/>"));
+        let surface = render_svg_string(&svg, 100, 100).unwrap();
+        assert!(is_red(pixel_at(&surface, 55, 25).unwrap()));
+        assert!(is_white(pixel_at(&surface, 65, 25).unwrap()), "60 x 30");
+    }
+
+    /// The draw-cost budget is the caller's to set: lowered, a heavy
+    /// document stops early and says so.
+    #[test]
+    fn test_lowered_draw_budget_stops_a_heavy_document_and_reports_it() {
+        const BLUE: Color = Color::from_argb(255, 0, 0, 255);
+        let rects = "<rect width=\"100\" height=\"100\" fill=\"#f00\"/>".repeat(50)
+            + "<rect width=\"100\" height=\"100\" fill=\"#00f\"/>";
+        let dom = crate::parse_svg(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">{rects}</svg>"
+        ))
+        .unwrap();
+        let render = |options: &SvgRenderOptions| {
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let outcome = render_svg_to_surface_with_options(&dom, &mut surface, options);
+            (outcome, pixel_at(&surface, 50, 50).unwrap())
+        };
+
+        // 51 fills of 100x100 are some 600 000 units: within the default.
+        let (outcome, pixel) = render(&SvgRenderOptions::new());
+        assert!(!outcome.budget_exceeded);
+        assert_eq!(pixel, BLUE, "the last (blue) rect was drawn");
+
+        // A budget for about ten of them: the red ones it covers are drawn,
+        // the blue one is not, and the outcome says the render was cut.
+        let (outcome, pixel) = render(&SvgRenderOptions::new().with_draw_cost_budget(125_000));
+        assert!(outcome.budget_exceeded);
+        assert_eq!(pixel, Color::from_argb(255, 255, 0, 0));
+
+        // Nothing at all fits a zero budget.
+        let (outcome, pixel) = render(&SvgRenderOptions::new().with_draw_cost_budget(0));
+        assert!(outcome.budget_exceeded);
+        assert_eq!(pixel.alpha(), 0);
+    }
+
+    /// Raised, the budget lets a document complete that the default cuts.
+    #[test]
+    fn test_raised_draw_budget_completes_what_the_default_cuts() {
+        // On a canvas 8000 rows tall every draw costs some 4000 units, so
+        // 150 000 rects are about 6e8 > 2^29. They lie outside the canvas,
+        // which keeps the test quick; a visible rect follows them.
+        let dom = crate::parse_svg(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"8000\">{}\
+             <rect width=\"1\" height=\"8000\" fill=\"#00f\"/></svg>",
+            "<rect x=\"-9\" width=\"2\" height=\"2\"/>".repeat(150_000),
+        ))
+        .unwrap();
+        let render = |options: &SvgRenderOptions| {
+            let mut surface = Surface::new_raster_n32_premul(1, 8000).unwrap();
+            let outcome = render_svg_to_surface_with_options(&dom, &mut surface, options);
+            (outcome, pixel_at(&surface, 0, 4000).unwrap())
+        };
+
+        let (outcome, pixel) = render(&SvgRenderOptions::new());
+        assert!(outcome.budget_exceeded);
+        assert_eq!(pixel.alpha(), 0, "the rect after the cut is not drawn");
+
+        let (outcome, pixel) = render(&SvgRenderOptions::new().with_draw_cost_budget(1 << 31));
+        assert!(!outcome.budget_exceeded);
+        assert_eq!(pixel, Color::from_argb(255, 0, 0, 255));
     }
 }

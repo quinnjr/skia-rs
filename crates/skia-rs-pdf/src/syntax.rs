@@ -35,15 +35,24 @@ pub fn escape_pdf_name(name: &str) -> String {
     out
 }
 
+/// Largest magnitude [`fmt_scalar`] writes: the largest `f32` below 2^31.
+///
+/// PDF readers are only required to handle numbers up to about 2^31
+/// (ISO 32000-1 Annex C; several report anything larger as "number out of
+/// range" and abandon the content stream), and nothing that far from the
+/// page — whose own size is limited to 14 400 units — is visible anyway.
+pub const MAX_PDF_NUMBER: Scalar = 2_147_483_520.0;
+
 /// Format a scalar as a PDF number.
 ///
 /// Rust's `Display` for `f32` never uses exponent notation, so every finite
-/// value is already a valid PDF real. Non-finite values are written as `0`;
-/// callers that can skip an operation entirely should check
-/// [`all_finite`] first and treat this as a last line of defence.
+/// value is already a valid PDF real. Values beyond ±[`MAX_PDF_NUMBER`] are
+/// clamped to it. Non-finite values are written as `0`; callers that can
+/// skip an operation entirely should check [`all_finite`] first and treat
+/// this as a last line of defence.
 pub fn fmt_scalar(value: Scalar) -> String {
     if value.is_finite() {
-        format!("{value}")
+        format!("{}", value.clamp(-MAX_PDF_NUMBER, MAX_PDF_NUMBER))
     } else {
         "0".to_string()
     }
@@ -91,6 +100,16 @@ mod tests {
         // No exponent notation for very small / very large values.
         assert!(!fmt_scalar(1.0e-10).contains('e'));
         assert!(!fmt_scalar(1.0e30).contains('e'));
+    }
+
+    #[test]
+    fn fmt_scalar_clamps_values_readers_reject() {
+        // Readers need only handle numbers up to about 2^31.
+        assert_eq!(fmt_scalar(1.0e30), "2147483500");
+        assert_eq!(fmt_scalar(-3.0e38), "-2147483500");
+        assert_eq!(fmt_scalar(Scalar::MAX), "2147483500");
+        assert_eq!(fmt_scalar(2_000_000_000.0), "2000000000");
+        assert_eq!(fmt_scalar(-12_345.5), "-12345.5");
     }
 
     #[test]

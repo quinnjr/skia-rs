@@ -65,8 +65,9 @@ pub const MAX_GLYPH_SVG_BYTES: usize = 16 * 1024 * 1024;
 ///   other than `<svg>`).
 ///
 /// The returned [`SvgDom`] can be fed straight into the regular SVG
-/// rendering pipeline (`skia_rs_svg::render_svg_to_canvas` or similar)
-/// to rasterise the glyph.
+/// rendering pipeline ([`render_svg`](crate::render_svg), or
+/// [`render_svg_in_container`](crate::render_svg_in_container) to map it
+/// onto an em box) to rasterise the glyph.
 #[must_use]
 pub fn glyph_svg_to_dom(raw: &[u8]) -> Option<SvgDom> {
     let decoded = decode_glyph_svg_bytes(raw)?;

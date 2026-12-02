@@ -671,16 +671,33 @@ impl ImageEncoder for PngEncoder {
             u32::try_from(source.width).map_err(|_| too_large())?,
             u32::try_from(source.height).map_err(|_| too_large())?,
         );
-        encoder.set_color(png::ColorType::Rgba);
+        // An opaque image is written without an alpha channel (as
+        // SkPngEncoder does), so that it decodes as opaque again.
+        let opaque = image.is_opaque() || !image.color_type().has_alpha();
+        encoder.set_color(if opaque {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        });
         encoder.set_depth(png::BitDepth::Eight);
 
         let mut png_writer = encoder
             .write_header()
             .map_err(|e| CodecError::EncodingError(e.to_string()))?;
 
-        png_writer
-            .write_image_data(&source.rgba)
-            .map_err(|e| CodecError::EncodingError(e.to_string()))?;
+        if opaque {
+            let rgb: Vec<u8> = source
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            png_writer.write_image_data(&rgb)
+        } else {
+            png_writer.write_image_data(&source.rgba)
+        }
+        .map_err(|e| CodecError::EncodingError(e.to_string()))?;
 
         Ok(())
     }
@@ -1683,9 +1700,12 @@ impl ImageDecoder for IcoDecoder {
     }
 }
 
-/// Decode an ICO image from bytes.
-/// Returns the largest image in the icon file.
-fn decode_ico(data: &[u8]) -> CodecResult<Image> {
+/// The data of the image an ICO file decodes to: the embedded image of the
+/// directory entry announcing the largest size (the first such entry).
+///
+/// Shared by [`decode_ico`] and the dimension probe so that both look at the
+/// same embedded image.
+fn ico_best_image(data: &[u8]) -> CodecResult<&[u8]> {
     if data.len() < 6 {
         return Err(CodecError::InvalidData("ICO too short".into()));
     }
@@ -1761,16 +1781,44 @@ fn decode_ico(data: &[u8]) -> CodecResult<Image> {
         return Err(CodecError::InvalidData("Invalid ICO image data".into()));
     }
 
-    let image_data = &data[image_offset..end];
+    Ok(&data[image_offset..end])
+}
 
-    // Check if it's PNG or BMP
-    if image_data.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        // PNG encoded
+/// Whether an image embedded in an ICO file is a PNG (else it is a BMP
+/// without its file header).
+fn ico_image_is_png(image_data: &[u8]) -> bool {
+    image_data.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+}
+
+/// Decode an ICO image from bytes.
+/// Returns the largest image in the icon file.
+fn decode_ico(data: &[u8]) -> CodecResult<Image> {
+    let image_data = ico_best_image(data)?;
+    if ico_image_is_png(image_data) {
         PngDecoder::new().decode_bytes(image_data)
     } else {
         // BMP encoded (without file header)
         decode_ico_bmp(image_data)
     }
+}
+
+/// Width and height declared by the header of a BMP embedded in an ICO file
+/// (no BITMAPFILEHEADER), validated as [`decode_ico_bmp`] validates them.
+/// The stored height counts both the color bitmap and the AND mask, so it
+/// is halved.
+fn ico_bmp_dimensions(data: &[u8]) -> CodecResult<(usize, usize)> {
+    if data.len() < 40 {
+        return Err(CodecError::InvalidData("ICO BMP too short".into()));
+    }
+    let width = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let height = i32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    if width <= 0 || height <= 0 {
+        return Err(CodecError::InvalidData("Invalid ICO BMP dimensions".into()));
+    }
+    Ok((
+        usize::try_from(width).unwrap_or(0),
+        usize::try_from(height).unwrap_or(0) / 2,
+    ))
 }
 
 /// Decode a BMP from ICO format (no BITMAPFILEHEADER).
@@ -1789,15 +1837,8 @@ fn decode_ico_bmp(data: &[u8]) -> CodecResult<Image> {
         return Err(CodecError::Unsupported("Invalid ICO BMP header".into()));
     }
 
-    let width = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let height = i32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-    // Reject non-positive / absurd dimensions before allocating. The stored
-    // height counts both the color bitmap and the AND mask, so it is halved.
-    if width <= 0 || height <= 0 {
-        return Err(CodecError::InvalidData("Invalid ICO BMP dimensions".into()));
-    }
-    let width = usize::try_from(width).unwrap_or(0);
-    let height = usize::try_from(height).unwrap_or(0) / 2; // Height includes the mask
+    // Reject non-positive / absurd dimensions before allocating.
+    let (width, height) = ico_bmp_dimensions(data)?;
     let rgba_size = check_decode_budget("ICO BMP", width, height)?;
     let bits_per_pixel = u16::from_le_bytes([data[14], data[15]]);
 
@@ -2469,14 +2510,24 @@ fn get_avif_coded_dimensions(data: &[u8]) -> CodecResult<(u32, u32)> {
 /// Get AVIF dimensions from the container headers, without decoding.
 ///
 /// Like the other format probes this reads header fields only — the `ispe`
-/// (image spatial extents) box — so it costs nothing however large an image
-/// the file declares; it performs no AV1 decode and allocates nothing sized
-/// from the file. The value is the container's claim: [`AvifDecoder`]
-/// applies the decode budget (to both `ispe` and the AV1 sequence header)
-/// when the image is actually decoded.
+/// (image spatial extents) box and the AV1 sequence header's maximum frame
+/// size — so it costs nothing however large an image the file declares; it
+/// performs no AV1 decode and allocates nothing sized from the declared
+/// dimensions. The value is the larger of the two claims per axis, an upper
+/// bound on what [`AvifDecoder`] produces; the decoder applies the decode
+/// budget to both when the image is actually decoded.
 #[cfg(feature = "avif")]
 fn get_avif_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
-    let (width, height) = get_avif_header_dimensions(data)?;
+    let (mut width, mut height) = get_avif_header_dimensions(data)?;
+    // The decoder produces frames of the size the AV1 sequence header
+    // declares, which the container's `ispe` need not agree with: report
+    // the larger of the two, so that the probe never understates what a
+    // decode yields. (A file whose sequence header cannot be read does not
+    // decode at all; the container's claim is reported for it.)
+    if let Ok((coded_width, coded_height)) = get_avif_coded_dimensions(data) {
+        width = width.max(coded_width);
+        height = height.max(coded_height);
+    }
     Ok((
         i32::try_from(width).unwrap_or(i32::MAX),
         i32::try_from(height).unwrap_or(i32::MAX),
@@ -3223,43 +3274,19 @@ fn get_bmp_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
 }
 
 fn get_ico_dimensions(data: &[u8]) -> CodecResult<(i32, i32)> {
-    if data.len() < 22 {
-        return Err(CodecError::InvalidData("ICO too short".into()));
+    // The directory's one-byte width/height fields are only a hint (and
+    // cannot express more than 256): what the decoder produces is the
+    // embedded image, so its own header is what is read here. The directory
+    // may announce any size for an embedded image of any other size.
+    let image_data = ico_best_image(data)?;
+    if ico_image_is_png(image_data) {
+        return get_png_dimensions(image_data);
     }
-
-    let image_count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    if image_count == 0 {
-        return Err(CodecError::InvalidData("ICO has no images".into()));
-    }
-
-    // Return the largest image dimensions
-    let mut best_width = 0i32;
-    let mut best_height = 0i32;
-
-    for i in 0..image_count {
-        let entry_offset = 6 + i * 16;
-        if entry_offset + 8 > data.len() {
-            break;
-        }
-
-        let width = if data[entry_offset] == 0 {
-            256
-        } else {
-            i32::from(data[entry_offset])
-        };
-        let height = if data[entry_offset + 1] == 0 {
-            256
-        } else {
-            i32::from(data[entry_offset + 1])
-        };
-
-        if width * height > best_width * best_height {
-            best_width = width;
-            best_height = height;
-        }
-    }
-
-    Ok((best_width, best_height))
+    let (width, height) = ico_bmp_dimensions(image_data)?;
+    let dimension = |v: usize| {
+        i32::try_from(v).map_err(|_| CodecError::InvalidData("Invalid ICO BMP dimensions".into()))
+    };
+    Ok((dimension(width)?, dimension(height)?))
 }
 
 #[cfg(test)]
@@ -4921,5 +4948,92 @@ mod tests {
         );
         assert_eq!(detect_bayer_pattern(&xtrans), None);
         assert_eq!(bayer(""), None, "monochrome");
+    }
+
+    /// An ICO wrapping `image` whose directory entry announces `w` x `h`.
+    #[cfg(feature = "png")]
+    fn ico_announcing(w: u8, h: u8, image: &[u8]) -> Vec<u8> {
+        let mut ico = vec![0, 0, 1, 0, 1, 0, w, h, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&u32::try_from(image.len()).unwrap().to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(image);
+        ico
+    }
+
+    /// The ICO dimension probe reads the embedded image's own header: the
+    /// directory's size bytes are only a hint, and a file announcing 1x1
+    /// used to probe as 1x1 while decoding to any size (which let callers
+    /// that budget by the probe decode without bound).
+    #[cfg(feature = "png")]
+    #[test]
+    fn test_ico_dimension_probe_agrees_with_decode() {
+        let png = PngEncoder::new()
+            .encode_bytes(&test_checkerboard(300, 20))
+            .unwrap();
+        let ico = ico_announcing(1, 1, &png);
+        assert_eq!(ImageFormat::from_magic(&ico), ImageFormat::Ico);
+        let decoded = decode_image(&ico).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (300, 20));
+        assert_eq!(get_image_dimensions(&ico).unwrap(), (300, 20));
+
+        // An embedded BMP: 3x2, stored with the doubled height.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&3i32.to_le_bytes());
+        bmp.extend_from_slice(&4i32.to_le_bytes());
+        bmp.extend_from_slice(&[1, 0, 32, 0]);
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&[0x80; 3 * 2 * 4]);
+        bmp.extend_from_slice(&[0; 8]);
+        let ico = ico_announcing(200, 100, &bmp);
+        let decoded = decode_image(&ico).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3, 2));
+        assert_eq!(get_image_dimensions(&ico).unwrap(), (3, 2));
+
+        // What does not decode does not probe either.
+        assert!(get_image_dimensions(&ico_announcing(1, 1, &bmp[..20])).is_err());
+        assert!(get_image_dimensions(&ico[..30]).is_err());
+    }
+
+    /// An opaque image is written as an RGB PNG and so decodes as opaque
+    /// again (it used to come back `Unpremul`); one with alpha keeps it.
+    #[cfg(feature = "png")]
+    #[test]
+    fn test_png_round_trip_keeps_opaqueness() {
+        let pixels = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let opaque = rgba_image(2, 1, pixels.clone(), skia_rs_core::AlphaType::Opaque);
+        let png = PngEncoder::new().encode_bytes(&opaque).unwrap();
+        let decoded = decode_image(&png).unwrap();
+        assert_eq!(decoded.alpha_type(), skia_rs_core::AlphaType::Opaque);
+        assert!(decoded.is_opaque());
+        assert_eq!(decoded.peek_pixels().unwrap(), pixels.as_slice());
+
+        let translucent = vec![10, 20, 30, 128, 40, 50, 60, 255];
+        let image = rgba_image(2, 1, translucent.clone(), skia_rs_core::AlphaType::Unpremul);
+        let png = PngEncoder::new().encode_bytes(&image).unwrap();
+        let decoded = decode_image(&png).unwrap();
+        assert_eq!(decoded.alpha_type(), skia_rs_core::AlphaType::Unpremul);
+        assert_eq!(decoded.peek_pixels().unwrap(), translucent.as_slice());
+    }
+
+    /// The AVIF probe never reports less than the AV1 sequence header
+    /// declares, which is what a decode produces.
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_dimension_probe_covers_the_coded_size() {
+        let mut avif = AvifEncoder::new()
+            .with_speed(10)
+            .encode_bytes(&test_checkerboard(16, 8))
+            .unwrap();
+        // Shrink the container's claim (`ispe`) to 1x1; the coded frames
+        // are still 16x8.
+        let pos = avif.windows(4).position(|w| w == b"ispe").unwrap();
+        avif[pos + 8..pos + 12].copy_from_slice(&1u32.to_be_bytes());
+        avif[pos + 12..pos + 16].copy_from_slice(&1u32.to_be_bytes());
+        let (width, height) = get_image_dimensions(&avif).unwrap();
+        assert!(width >= 16 && height >= 8, "{width}x{height}");
+        if let Ok(decoded) = decode_image(&avif) {
+            assert!(decoded.width() <= width && decoded.height() <= height);
+        }
     }
 }

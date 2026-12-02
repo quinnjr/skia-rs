@@ -260,24 +260,46 @@ impl SvgNode {
         self.children.push(child);
     }
 
-    /// Find a node by ID.
+    /// Find a node by ID: the first match in document order, searching this
+    /// node and all of its descendants.
+    ///
+    /// The search is iterative, so it is safe on arbitrarily deep
+    /// (programmatically built) trees.
     #[must_use]
     pub fn find_by_id(&self, id: &str) -> Option<&Self> {
-        if self.id.as_deref() == Some(id) {
-            return Some(self);
-        }
-        for child in &self.children {
-            if let Some(found) = child.find_by_id(id) {
-                return Some(found);
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.id.as_deref() == Some(id) {
+                return Some(node);
             }
+            // Reversed so that children are visited in document order.
+            stack.extend(node.children.iter().rev());
         }
         None
     }
 
-    /// Get the bounds of this node.
+    /// Get the bounds of this node: its own geometry for a shape, path or
+    /// text, otherwise the union of its descendants' geometry.
+    ///
+    /// The walk is iterative, so it is safe on arbitrarily deep
+    /// (programmatically built) trees.
     #[must_use]
     pub fn bounds(&self) -> Rect {
-        match &self.kind {
+        let mut bounds = Rect::EMPTY;
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node.own_bounds() {
+                Some(own) => bounds = bounds.join(&own),
+                None => stack.extend(node.children.iter().rev()),
+            }
+        }
+        bounds
+    }
+
+    /// Bounds of a graphics element's own geometry; `None` for containers
+    /// (whose bounds are those of their children).
+    fn own_bounds(&self) -> Option<Rect> {
+        Some(match &self.kind {
             SvgNodeKind::Rect(r) => Rect::from_xywh(r.x, r.y, r.width, r.height),
             SvgNodeKind::Circle(c) => Rect::from_xywh(c.cx - c.r, c.cy - c.r, c.r * 2.0, c.r * 2.0),
             SvgNodeKind::Ellipse(e) => {
@@ -292,16 +314,8 @@ impl SvgNode {
             SvgNodeKind::Path(p) => p.bounds(),
             SvgNodeKind::Polyline(points) | SvgNodeKind::Polygon(points) => points_bounds(points),
             SvgNodeKind::Text(t) => text_bounds(t),
-            _ => {
-                // Calculate from children
-                let mut bounds = Rect::EMPTY;
-                for child in &self.children {
-                    let child_bounds = child.bounds();
-                    bounds = bounds.join(&child_bounds);
-                }
-                bounds
-            }
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -619,5 +633,56 @@ mod tests {
             assert_eq!(dom.view_box, None);
             assert_eq!(dom.preserve_aspect_ratio, PreserveAspectRatio::default());
         }
+    }
+
+    /// `find_by_id` and `bounds` do not recurse, so a very deep
+    /// programmatically built tree cannot overflow the stack.
+    #[test]
+    fn find_by_id_and_bounds_handle_very_deep_trees() {
+        let mut node = SvgNode::new(SvgNodeKind::Rect(SvgRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            rx: 0.0,
+            ry: 0.0,
+        }));
+        node.id = Some("leaf".into());
+        for _ in 0..200_000 {
+            let mut parent = SvgNode::new(SvgNodeKind::Group);
+            parent.add_child(node);
+            node = parent;
+        }
+        assert!(node.find_by_id("leaf").is_some());
+        assert!(node.find_by_id("missing").is_none());
+        let bounds = node.bounds();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (1.0, 2.0, 4.0, 6.0)
+        );
+        // Dropping a tree this deep recursively would overflow the stack
+        // too: take it apart from the top.
+        let mut next = Some(node);
+        while let Some(mut current) = next {
+            next = current.children.pop();
+        }
+    }
+
+    /// Document order is kept: the first of several matches wins.
+    #[test]
+    fn find_by_id_returns_the_first_match_in_document_order() {
+        let mut root = SvgNode::new(SvgNodeKind::Group);
+        let mut first = SvgNode::new(SvgNodeKind::Group);
+        let mut nested = SvgNode::new(SvgNodeKind::Rect(SvgRect::default()));
+        nested.id = Some("x".into());
+        first.add_child(nested);
+        let mut second = SvgNode::new(SvgNodeKind::Circle(SvgCircle::default()));
+        second.id = Some("x".into());
+        root.add_child(first);
+        root.add_child(second);
+        assert!(matches!(
+            root.find_by_id("x").unwrap().kind,
+            SvgNodeKind::Rect(_)
+        ));
     }
 }

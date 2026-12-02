@@ -220,10 +220,13 @@ fn parse_document(svg: &str) -> Result<SvgDom, SvgError> {
     }
 
     for child in root.children() {
-        if let Some(node) = build_node(child, &mut dom.stylesheet, lctx, 1)? {
+        if let Some(node) = build_node(child, &mut dom.stylesheet, lctx, 1, false)? {
             root_node.add_child(node);
         }
     }
+
+    // `<text>` inherits its font properties from its ancestors.
+    crate::css::resolve_text_properties(&mut root_node);
 
     dom.root = root_node;
     Ok(dom)
@@ -777,6 +780,16 @@ fn collect_rendered_text(node: roxmltree::Node) -> String {
     out
 }
 
+/// Whether `xml:space="preserve"` is in effect for `node`: the attribute is
+/// inherited, so the nearest element specifying it (the node itself or an
+/// ancestor) decides.
+fn preserves_space(node: roxmltree::Node) -> bool {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    node.ancestors()
+        .find_map(|n| n.attribute((XML_NS, "space")))
+        .is_some_and(|v| v == "preserve")
+}
+
 /// Build an `SvgNode` from a roxmltree element. Returns `None` for text or
 /// non-element nodes at the position being iterated. Stop elements are
 /// handled by their parent gradient builder and are skipped here.
@@ -793,6 +806,7 @@ fn build_node(
     stylesheet: &mut Stylesheet,
     lctx: LengthContext,
     depth: usize,
+    in_text: bool,
 ) -> Result<Option<SvgNode>, SvgError> {
     if !xml_node.is_element() {
         return Ok(None);
@@ -900,8 +914,18 @@ fn build_node(
             // to single spaces and trim, unless `xml:space="preserve"`.
             // Only XML whitespace collapses: a no-break space (U+00A0) is
             // content.
-            let raw = collect_rendered_text(xml_node);
-            let content = if attrs.get("xml:space").is_some_and(|v| v == "preserve") {
+            //
+            // A `<text>` nested in another `<text>` is not valid SVG and is
+            // never drawn on its own (its characters are already part of the
+            // outer element's content), so it gets no content of its own:
+            // copying it at every level would multiply the document's size
+            // by the nesting depth.
+            let raw = if in_text {
+                String::new()
+            } else {
+                collect_rendered_text(xml_node)
+            };
+            let content = if preserves_space(xml_node) {
                 raw
             } else {
                 raw.split([' ', '\t', '\n', '\r'])
@@ -1062,7 +1086,10 @@ fn build_node(
 
     // Recurse into children.
     for child in xml_node.children() {
-        if let Some(child_node) = build_node(child, stylesheet, child_lctx, depth + 1)? {
+        let child_in_text = in_text || tag == "text";
+        if let Some(child_node) =
+            build_node(child, stylesheet, child_lctx, depth + 1, child_in_text)?
+        {
             node.add_child(child_node);
         }
     }
@@ -1144,6 +1171,13 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         "fill-rule",
         "clip-path",
         "visibility",
+        // Inherited by descendant `<text>` (see
+        // `css::resolve_text_properties`) and written back by the exporter.
+        "font-family",
+        "font-size",
+        "font-weight",
+        "text-anchor",
+        "xml:space",
     ] {
         if let Some(v) = attrs.get(key) {
             node.attributes.insert(key.to_string(), v.clone());
@@ -2501,5 +2535,55 @@ mod tests {
         assert_eq!(rect_size(&kids[2]), (2.0, 4.0));
         // A rect elsewhere keeps no such attributes.
         assert_eq!(attr(&kids[0].children[0], "width"), None);
+    }
+
+    fn count_text_bytes(node: &SvgNode) -> usize {
+        let own = match &node.kind {
+            SvgNodeKind::Text(text) => text.content.len(),
+            _ => 0,
+        };
+        own + node.children.iter().map(count_text_bytes).sum::<usize>()
+    }
+
+    /// `<text>` nested in `<text>` does not copy the shared character data
+    /// at every level (an 8 MB document used to build a 2 GB DOM).
+    #[test]
+    fn test_nested_text_does_not_multiply_its_content() {
+        let content = "x".repeat(100_000);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'>{}{content}{}</svg>",
+            "<text>".repeat(200),
+            "</text>".repeat(200)
+        );
+        let dom = parse_svg(&svg).unwrap();
+        assert_eq!(count_text_bytes(&dom.root), content.len());
+        // The outermost element has the text.
+        let SvgNodeKind::Text(outer) = &dom.root.children[0].kind else {
+            panic!("expected text");
+        };
+        assert_eq!(outer.content.len(), content.len());
+    }
+
+    /// `xml:space` is inherited from ancestors and kept on the element.
+    #[test]
+    fn test_xml_space_is_inherited_and_kept() {
+        let dom = parse_svg(
+            "<svg xmlns='http://www.w3.org/2000/svg'><g xml:space='preserve'>\
+             <text>  a   b </text><text xml:space='default'>  c   d </text></g>\
+             <text>  e   f </text></svg>",
+        )
+        .unwrap();
+        let content = |node: &SvgNode| match &node.kind {
+            SvgNodeKind::Text(text) => text.content.clone(),
+            _ => panic!("expected text"),
+        };
+        let group = &dom.root.children[0];
+        assert_eq!(
+            group.attributes.get("xml:space").map(String::as_str),
+            Some("preserve")
+        );
+        assert_eq!(content(&group.children[0]), "  a   b ");
+        assert_eq!(content(&group.children[1]), "c d");
+        assert_eq!(content(&dom.root.children[1]), "e f");
     }
 }

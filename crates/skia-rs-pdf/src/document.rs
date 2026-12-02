@@ -345,6 +345,10 @@ impl PdfDocument {
     ///    plus a trailer `/ID` entry derived from the document UUID.
     /// 7. The xref table and trailer.
     ///
+    /// A document without pages is written with one blank US Letter page
+    /// (612 × 792 points), because a PDF whose page tree is empty is
+    /// rejected by readers; [`page_count`](Self::page_count) stays 0.
+    ///
     /// Validates PDF/A conformance (when configured) before writing and
     /// returns a [`PdfError::Validation`] if validation fails. I/O errors
     /// are returned as [`PdfError::Io`].
@@ -362,9 +366,29 @@ impl PdfDocument {
             return Err(PdfError::Validation(msgs));
         }
 
+        // A page tree without any page is not a usable PDF: readers reject
+        // the file ("document has no pages"). A document that was given no
+        // page is therefore written with a single blank US Letter page; the
+        // document itself is left without pages.
+        let blank = self.pages.is_empty();
+        if blank {
+            self.pages.push(PdfPage {
+                width: 612.0,
+                height: 792.0,
+                content: Vec::new(),
+                object_id: 0,
+                used_fonts: Vec::new(),
+                used_images: Vec::new(),
+                used_ext_gstates: Vec::new(),
+            });
+        }
+
         // Now do the actual emission using a dry-run offset tracker.
-        let mut ctx = WriteCtx::new(self);
-        ctx.emit(writer)?;
+        let result = WriteCtx::new(self).emit(writer);
+        if blank {
+            self.pages.clear();
+        }
+        result?;
         Ok(())
     }
 
@@ -1407,5 +1431,36 @@ mod tests {
                 panic!("expected validation error, got unsupported error: {msg}")
             }
         }
+    }
+
+    /// A document that was given no page is written with one blank page: a
+    /// page tree with `/Count 0` is rejected by readers.
+    #[test]
+    fn test_document_without_pages_is_written_with_a_blank_page() {
+        let mut doc = PdfDocument::new();
+        let bytes = doc.to_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("/Type /Pages /Kids [3 0 R] /Count 1"),
+            "{text}"
+        );
+        assert!(text.contains("/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"));
+        assert!(text.contains("/Length 0"));
+        // The document itself is unchanged, and writing it again gives the
+        // same single page.
+        assert_eq!(doc.page_count(), 0);
+        let again = doc.to_bytes().unwrap();
+        assert_eq!(again.len(), bytes.len());
+        assert!(String::from_utf8_lossy(&again).contains("/Count 1"));
+
+        // A document with a page gets no extra one.
+        let mut doc = PdfDocument::new();
+        let canvas = doc.begin_page(100.0, 50.0);
+        let page = canvas.finish();
+        doc.end_page(page);
+        let text = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
+        assert!(text.contains("/Count 1"), "{text}");
+        assert!(text.contains("/MediaBox [0 0 100 50]"));
+        assert!(!text.contains("612"));
     }
 }
