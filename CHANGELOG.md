@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-text`: `Typeface::from_data_with_index` and
   `Typeface::face_index`, for a face other than the first in a font
   collection (`.ttc`/`.otc`).
+- `skia-rs-text`: `Typeface::from_shared_data` and `FontBytes`, for a
+  typeface that reads font data shared with its supplier (a memory map, an
+  embedder's font cache) instead of a copy.
 - `skia-rs-canvas`: `Surface::into_pixels`, which returns the pixel buffer
   without copying it.
 

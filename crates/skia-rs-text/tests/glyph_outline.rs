@@ -987,3 +987,11 @@ fn typeface_reads_the_requested_face_of_a_collection() {
     assert!(Typeface::from_data_with_index(collection, 2).is_none());
     assert!(Typeface::from_data_with_index(DEMO_TTF.to_vec(), 1).is_none());
 }
+
+#[test]
+fn typeface_shares_font_data_instead_of_copying_it() {
+    let tf = Typeface::from_shared_data(Arc::new(DEMO_TTF), 0).expect("parse demo.ttf");
+    assert!(std::ptr::eq(tf.font_data().expect("data"), DEMO_TTF));
+    assert_eq!(tf.char_to_glyph('A'), 1);
+    assert!(Typeface::from_shared_data(Arc::new(DEMO_TTF), 1).is_none());
+}

@@ -225,7 +225,7 @@ pub struct Typeface {
     /// Unique ID.
     id: u32,
     /// Font data (if loaded from bytes).
-    data: Option<Arc<Vec<u8>>>,
+    data: Option<SharedFontData>,
     /// Index of the face within `data` when it is a font collection (`.ttc`/`.otc`).
     face_index: u32,
     /// Units per EM.
@@ -234,6 +234,20 @@ pub struct Typeface {
     glyph_count: u16,
     /// Cached parsed metadata (initialized on first access).
     parsed: OnceLock<Option<ParsedTypeface>>,
+}
+
+/// Font file bytes shared with whoever supplied them, such as a memory map
+/// or an embedder's font cache, so that a typeface does not copy them.
+pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// [`FontBytes`] held by a typeface.
+#[derive(Clone)]
+struct SharedFontData(FontBytes);
+
+impl std::fmt::Debug for SharedFontData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedFontData({} bytes)", (*self.0).as_ref().len())
+    }
 }
 
 /// Source of [`Typeface::unique_id`] values, shared by every constructor so
@@ -424,11 +438,19 @@ impl Typeface {
     /// font or has no face at `index`.
     #[must_use]
     pub fn from_data_with_index(data: Vec<u8>, index: u32) -> Option<Self> {
-        if data.len() < 12 {
+        Self::from_shared_data(Arc::new(data), index)
+    }
+
+    /// Create a typeface from the face at `index` in font data it shares
+    /// rather than copies. Like [`Self::from_data_with_index`] otherwise.
+    #[must_use]
+    pub fn from_shared_data(data: FontBytes, index: u32) -> Option<Self> {
+        let bytes = (*data).as_ref();
+        if bytes.len() < 12 {
             return None;
         }
 
-        let face = ttf_parser::Face::parse(&data, index).ok()?;
+        let face = ttf_parser::Face::parse(bytes, index).ok()?;
         let units_per_em = face.units_per_em();
         let glyph_count = face.number_of_glyphs();
 
@@ -458,7 +480,7 @@ impl Typeface {
                 slant,
             },
             id: next_typeface_id(),
-            data: Some(Arc::new(data)),
+            data: Some(SharedFontData(data)),
             units_per_em,
             glyph_count,
             face_index: index,
@@ -587,7 +609,7 @@ impl Typeface {
     /// For a font collection this is the whole collection; parse it at
     /// [`Self::face_index`].
     pub fn font_data(&self) -> Option<&[u8]> {
-        self.data.as_ref().map(|d| d.as_slice())
+        self.data.as_ref().map(|d| (*d.0).as_ref())
     }
 
     /// Index of this typeface's face within [`Self::font_data`]. It is 0
