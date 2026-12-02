@@ -25,8 +25,8 @@ pipelines). See per-gap `**Status:**` lines below.
   outline path only when the glyph has no color data.
 * **P6A-FOLLOWUP-SVG-GLYPH** — `skia_rs_svg::glyph_svg_to_dom` added;
   auto-detects gzip magic and decompresses before parsing, returning
-  an `SvgDom` ready for rendering via the existing `render_svg_to_canvas`
-  pipeline. A higher-level `skia_rs_svg::draw_glyph_svg(canvas, font,
+  an `SvgDom` ready for rendering via `skia_rs_svg::render_svg`
+  (`render_svg(&dom, &mut canvas)`). A higher-level `skia_rs_svg::draw_glyph_svg(canvas, font,
   glyph, origin)` convenience ties the font-table lookup, decode, and
   render-to-canvas pipeline together. Lives in `skia-rs-svg` (not
   `skia-rs-text`, and not invoked directly from `skia-rs-canvas`) to
@@ -45,6 +45,22 @@ newline handling, `max_intrinsic_width` (plus new `longest_line`),
 `get_bounds` for .notdef, `Hyphenator` and `LineBreaker` edge cases.
 Still unimplemented: `ParagraphStyle::ellipsis`, `strut_enabled`,
 `height_override`, and `TextAlign::Justify`.
+
+**Second review pass (2026-12-02):** fake bold (`Font::set_embolden`) now
+strokes through `skia_rs_path::stroke_to_fill_bounded`, so the stroke stops
+at what the work budget pays for (at most 2^20 segments per glyph) and the
+work done is charged even when the glyph is refused; the outline's contours
+are reversed one by one (not as a whole) so that parts wound against the
+rest of the glyph stay solid; `Font::plain_glyph_path[_with_budget]` returns
+the outline without emboldening. `Typeface::set_trusted` is per handle and
+its clones: every `Typeface::system_default()` call returns an untrusted
+handle. `Paragraph::layout` applies UAX #9 rule L1 to segment and paragraph
+separators (TAB, U+001C to U+001F) and the whitespace before them.
+`glyph_intercepts` flattens curves to within 1/32 px (was up to 0.25 px).
+Known limits: a glyph whose contour crosses itself, with lobes wound
+against each other, can still lose the border of one lobe when emboldened;
+the emboldened outline is flattened for the font's size, so scaling the
+path afterwards shows its chords.
 
 ## Summary
 
@@ -179,7 +195,7 @@ Verified by `glyph_is_color_returns_false_for_outline_only_font`, `glyph_image_r
 ### N-5: `Font::glyph_intercepts` returns rectangular-bbox approximation, not real outline intercepts
 **File:** `font.rs` (lines 531-561)
 **Severity:** Nice-to-have
-**Status:** RESOLVED — same commit as C-5. `glyph_intercepts` now flattens each glyph's Path into line segments (recursive de Casteljau for quad/cubic, conics approximated as quads at tolerance max(band/32, 0.25 px)), clips each segment to the y-band, and returns sorted enter/exit x-pairs. Dataless typeface falls back to the bbox test. Verified by `glyph_intercepts_band_spans_whole_glyph`, `glyph_intercepts_empty_for_band_above_glyph`, and `glyph_intercepts_fallback_for_dataless_typeface`.
+**Status:** RESOLVED — same commit as C-5. `glyph_intercepts` now flattens each glyph's Path into line segments (recursive de Casteljau for quad/cubic, conics approximated as quads; flat to within 1/32 px since the 2026-12-02 pass, before that at tolerance max(band/32, 0.25 px)), clips each segment to the y-band, and returns sorted enter/exit x-pairs. Dataless typeface falls back to the bbox test. Verified by `glyph_intercepts_band_spans_whole_glyph`, `glyph_intercepts_empty_for_band_above_glyph`, and `glyph_intercepts_fallback_for_dataless_typeface`.
 **Description:** Documented as "Placeholder — returns approximated intercepts" using bbox tests. Real implementation intersects the glyph outline with the horizontal band `[top, bottom]`. Used for underline gap rendering (to avoid drawing through descenders like g/y/p). Current placeholder produces a continuous underline with no gaps.
 **Effort:** Medium (walk the `Path` contour, intersect with horizontal lines, return crossing x-values).
 
@@ -208,19 +224,19 @@ Verified by `glyph_is_color_returns_false_for_outline_only_font`, `glyph_image_r
 ## Implementation Notes
 
 ### Architecture
-Clean layering: `Typeface` (font file) → `Font` (typeface + size/edging/hinting) → `Shaper` (rustybuzz integration) → `Paragraph` (line breaking + alignment) → `TextBlob` (positioned glyph runs). The wiring between `Shaper` and `Paragraph` is the critical gap (C-3).
+Clean layering: `Typeface` (font file) → `Font` (typeface + size/edging/hinting) → `Shaper` (rustybuzz integration) → `Paragraph` (line breaking + alignment) → `TextBlob` (positioned glyph runs). The wiring between `Shaper` and `Paragraph` was the critical gap (C-3, resolved: `Paragraph::layout` shapes every run through the shaper).
 
 ### Phase 5 quality
 The ttf-parser integration in `typeface.rs`/`font.rs` is real and correct: glyph outlines use `ttf_parser::OutlineBuilder` with proper y-flip and `size/upem` scale; cmap lookups via `glyph_index`; hmtx via `glyph_hor_advance`. The glyph path code is the strongest part of the crate.
 
 ### rustybuzz integration
-`Shaper::shape` is a genuine rustybuzz pipeline — buffer setup, direction, script, language, `rustybuzz::shape()`, and output conversion. The only issue is that `Paragraph::layout` does not use it (C-3). Once `Paragraph` calls the shaper, the crate gets real OpenType shaping for free.
+`Shaper::shape` is a genuine rustybuzz pipeline — buffer setup, direction, script, language, `rustybuzz::shape()`, and output conversion. At the time of the audit `Paragraph::layout` did not use it (C-3); it does now, so paragraphs get real OpenType shaping.
 
 ### Font manager is a registry, not a system-font enumerator
 `DefaultFontMgr` is an in-memory font registry, not a platform font enumerator. There is no integration with fontconfig (Linux), DirectWrite (Windows), or CoreText (macOS). The `fontdb` crate is already depended on via shaper.rs but not used by `DefaultFontMgr`. System-font enumeration is not currently in-scope; it would be a separate backend module.
 
 ### `glyph_is_color` heuristic vs. detection
-The "glyph > 0x1000" heuristic is wrong for most fonts (many regular fonts have glyph counts exceeding 4096) and underreaches for small emoji-only fonts. Real detection requires checking whether the font has COLR/CBDT/sbix/SVG tables (`ttf_parser::Face::tables().colr`, etc.).
+Resolved with C-5. The audit found a "glyph > 0x1000" heuristic (wrong for most fonts: many regular fonts have more than 4096 glyphs, and small emoji-only fonts have fewer). `Font::glyph_is_color` now asks the font's COLR / CBDT / sbix / SVG tables through `ttf_parser`.
 
 ## Recommendations
 

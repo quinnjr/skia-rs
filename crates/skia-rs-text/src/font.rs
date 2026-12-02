@@ -164,11 +164,10 @@ const FAKE_BOLD_SIZES: (Scalar, Scalar) = (9.0, 36.0);
 /// sizes of [`FAKE_BOLD_SIZES`] (`kStdFakeBoldInterpValues`).
 const FAKE_BOLD_FACTORS: (Scalar, Scalar) = (1.0 / 24.0, 1.0 / 32.0);
 
-/// Segments of the emboldened path charged, per segment of the plain
-/// outline, before the outline is stroked; what the stroke turns out to
-/// have beyond that is charged afterwards. Also how many times the usual
-/// per-glyph allowance a text-level call on an emboldened font gets
-/// ([`Font::work_budget_for`]).
+/// How many times the usual per-glyph allowance a text-level call on an
+/// emboldened font gets ([`Font::work_budget_for`]): about the number of
+/// segments an emboldened outline has per segment of the plain one at
+/// text sizes.
 const EMBOLDEN_WORK_FACTOR: u64 = 16;
 
 /// A work budget shared by the glyphs of one text-level operation.
@@ -493,11 +492,30 @@ impl Font {
     ///
     /// Colour glyph data ([`Self::glyph_color_layers`],
     /// [`Self::glyph_image`], [`Self::glyph_svg`]) is returned unchanged:
-    /// Skia emboldens outlines only. The stroking is charged to the
-    /// call's [`GlyphWorkBudget`] like any other outline work
-    /// ([`OUTLINE_SEGMENT_WORK`] per segment of the emboldened path,
-    /// which typically has twenty to forty times the segments of the plain
-    /// one).
+    /// Skia emboldens outlines only. [`Self::plain_glyph_path`] is the
+    /// outline without the emboldening, for a renderer that applies fake
+    /// bold itself.
+    ///
+    /// The stroking is charged to the call's [`GlyphWorkBudget`] like any
+    /// other outline work: [`OUTLINE_SEGMENT_WORK`] per segment of the
+    /// emboldened path. Curves are stroked as chords a quarter of a pixel
+    /// from them, so that path has more segments the larger the glyph is
+    /// drawn: measured on `DejaVu` Sans, about 11 times those of the plain
+    /// outline at 12 px, 14 times at 36 px and 27 times at 200 px. The
+    /// stroker stops at the number of segments the budget still covers —
+    /// at most 2^20 for one glyph — and the glyph then has no path (and
+    /// the budget is charged for the work done), exactly as a glyph whose
+    /// plain outline the budget does not cover.
+    ///
+    /// Two limits follow from how the path is built. The chords are
+    /// chosen for the font's size, so a caller that scales the path up
+    /// afterwards sees them (set the size instead). And the union needs
+    /// every part of the outline to wind the same way: contours that wind
+    /// against the rest are reversed (parts that cross each other while
+    /// winding in opposite directions then also fill the area they
+    /// share), but a single contour that crosses itself can lose the
+    /// border of one of its lobes.
+    ///
     /// Emboldening has no effect on a typeface without font data.
     #[inline]
     pub const fn set_embolden(&mut self, embolden: bool) -> &mut Self {
@@ -1055,6 +1073,13 @@ impl Font {
     ///   [`Typeface::is_glyph_outline_bounded`]) or its outline exceeds
     ///   the hard cap of 2^20 path segments
     ///
+    /// - the font is [emboldened](Self::set_embolden) and the emboldened
+    ///   outline would exceed that cap or the call's work budget
+    ///
+    /// For an [emboldened](Self::set_embolden) font this is the
+    /// emboldened outline (the outline united with its fake-bold stroke);
+    /// [`Self::plain_glyph_path`] returns the outline without it.
+    ///
     /// The outline is expanded by the font parser once per typeface and
     /// glyph and memoised in font units; later calls only scale it.
     #[must_use]
@@ -1066,10 +1091,49 @@ impl Font {
     /// ([`Typeface::glyph_outline_cost`]) the first time the typeface
     /// expands it, and [`OUTLINE_SEGMENT_WORK`] per segment of the path
     /// returned. `None` also when the budget does not cover the glyph.
+    ///
+    /// With [emboldening](Self::set_embolden) on this is the emboldened
+    /// outline; [`Self::plain_glyph_path_with_budget`] is the outline
+    /// without it.
     #[must_use]
     pub fn glyph_path_with_budget(
         &self,
         glyph: u16,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<skia_rs_path::Path> {
+        self.outline_path(glyph, self.embolden_extra(), budget)
+    }
+
+    /// The outline of a glyph as the font file has it, without
+    /// [fake bold](Self::set_embolden) even when the font is emboldened —
+    /// otherwise exactly [`Self::glyph_path`].
+    ///
+    /// For callers that apply fake bold themselves (a renderer that
+    /// strokes the outline in device space, as the canvas does) and for
+    /// the layers of a colour glyph, which Skia does not embolden.
+    #[must_use]
+    pub fn plain_glyph_path(&self, glyph: u16) -> Option<skia_rs_path::Path> {
+        self.plain_glyph_path_with_budget(glyph, &mut GlyphWorkBudget::new())
+    }
+
+    /// [`Self::plain_glyph_path`], charging `budget` as
+    /// [`Self::glyph_path_with_budget`] does for a font that is not
+    /// emboldened.
+    #[must_use]
+    pub fn plain_glyph_path_with_budget(
+        &self,
+        glyph: u16,
+        budget: &mut GlyphWorkBudget,
+    ) -> Option<skia_rs_path::Path> {
+        self.outline_path(glyph, 0.0, budget)
+    }
+
+    /// The outline of `glyph`, emboldened by a stroke `extra` wide when
+    /// that is positive.
+    fn outline_path(
+        &self,
+        glyph: u16,
+        extra: Scalar,
         budget: &mut GlyphWorkBudget,
     ) -> Option<skia_rs_path::Path> {
         // Glyph 0 (.notdef) has a real outline (the tofu box) in a
@@ -1093,7 +1157,6 @@ impl Font {
 
         // An emboldened outline is stroked before `scale_x` and `skew_x`
         // apply, so it is first built without them.
-        let extra = self.embolden_extra();
         let (scale_x, skew_x) = if extra > 0.0 {
             (1.0, 0.0)
         } else {
@@ -1126,7 +1189,7 @@ impl Font {
         }
         let path = builder.builder.build();
         if extra > 0.0 {
-            return self.emboldened(path, extra, segments, budget);
+            return self.emboldened(&path, extra, segments, budget);
         }
         Some(path)
     }
@@ -1137,46 +1200,60 @@ impl Font {
     /// under the non-zero fill rule, of the outline and the pieces of
     /// its stroke. `None` when `budget` does not cover the emboldened
     /// path or it would exceed [`MAX_OUTLINE_OPS`] segments.
+    ///
+    /// The stroker is given the number of segments the budget can still
+    /// pay for (at most [`MAX_OUTLINE_OPS`]) and stops there, so a refused
+    /// glyph costs no more than was charged for it, however many chords
+    /// its curves flatten into at this size.
     fn emboldened(
         &self,
-        mut outline: skia_rs_path::Path,
+        outline: &skia_rs_path::Path,
         extra: Scalar,
         segments: u64,
         budget: &mut GlyphWorkBudget,
     ) -> Option<skia_rs_path::Path> {
-        let estimate = segments.saturating_mul(EMBOLDEN_WORK_FACTOR);
-        if !budget.charge(estimate.saturating_mul(OUTLINE_SEGMENT_WORK)) {
-            return None;
-        }
+        // The outline wound so that all of its interior has a positive
+        // winding number, as every piece of the stroke has: only then is
+        // the non-zero fill of both their union.
+        let outline = positively_wound(outline, segments, budget)?;
+        let allowance = (budget.remaining() / OUTLINE_SEGMENT_WORK).min(u64::from(MAX_OUTLINE_OPS));
         let params =
             skia_rs_path::StrokeParams::new(extra).with_join(skia_rs_path::StrokeJoin::Round);
-        // A stroke that cannot be made (a degenerate outline) leaves the
-        // plain outline.
-        let combined = match skia_rs_path::stroke_to_fill(&outline, &params) {
-            Some(stroke) => {
+        let combined = match skia_rs_path::stroke_to_fill_bounded(
+            &outline,
+            &params,
+            1.0,
+            usize::try_from(allowance).unwrap_or(usize::MAX),
+        ) {
+            Ok(stroke) => {
                 let pieces = u64::try_from(stroke.verb_count()).unwrap_or(u64::MAX);
                 if pieces > u64::from(MAX_OUTLINE_OPS)
-                    || !budget.charge(
-                        pieces
-                            .saturating_sub(estimate)
-                            .saturating_mul(OUTLINE_SEGMENT_WORK),
-                    )
+                    || !budget.charge(pieces.saturating_mul(OUTLINE_SEGMENT_WORK))
                 {
                     return None;
-                }
-                // The pieces of the stroke all wind one way. Under the
-                // non-zero rule they only unite with the outline's
-                // interior when that winds the same way; the sign of a
-                // glyph's area is that of its outer contours.
-                if path_signed_area(&stroke) * path_signed_area(&outline) < 0.0 {
-                    outline.reverse();
                 }
                 let mut builder = skia_rs_path::PathBuilder::new();
                 builder.add_path(&outline);
                 builder.add_path(&stroke);
                 builder.build()
             }
-            None => outline,
+            // A stroke that cannot be made (a degenerate outline) leaves
+            // the plain outline.
+            Err(skia_rs_path::StrokeError::NothingToStroke) => outline,
+            Err(skia_rs_path::StrokeError::LimitExceeded) => {
+                // The stroker worked through the whole allowance before
+                // it gave up: that is paid for although nothing is drawn.
+                // An allowance the budget set (rather than the per-glyph
+                // cap) means the glyph did not fit in what was left, which
+                // uses the budget up like any other charge that fails.
+                let work = if allowance < u64::from(MAX_OUTLINE_OPS) {
+                    u64::MAX
+                } else {
+                    allowance.saturating_mul(OUTLINE_SEGMENT_WORK)
+                };
+                let _ = budget.charge(work);
+                return None;
+            }
         };
         let map = |p: skia_rs_core::Point| (self.scale_x.mul_add(p.x, self.skew_x * p.y), p.y);
         let mut builder = skia_rs_path::PathBuilder::new();
@@ -1689,47 +1766,280 @@ impl Font {
     }
 }
 
-/// The signed area of the polygon through every point of `path`
-/// (control points included), contour by contour: its sign tells which
-/// way the path winds.
-fn path_signed_area(path: &skia_rs_path::Path) -> f64 {
-    use skia_rs_path::PathElement;
-    let mut area = 0.0f64;
-    let mut start = skia_rs_core::Point::zero();
-    let mut current = start;
-    let mut edge = |from: skia_rs_core::Point, to: skia_rs_core::Point| {
-        area += f64::from(from.x).mul_add(f64::from(to.y), -f64::from(to.x) * f64::from(from.y));
-    };
-    for element in path {
+/// Chords each curve of an outline is cut into to tell which way its
+/// contours wind ([`positively_wound`]).
+const WINDING_CURVE_CHORDS: u8 = 8;
+
+/// Places along each contour at which [`positively_wound`] looks at the
+/// interior next to it. Odd, so that they cannot tie.
+const WINDING_SAMPLES: u8 = 5;
+
+/// A point of an outline in the precision its winding is computed in.
+type WindingPoint = (f64, f64);
+
+/// One contour of an outline: as a path of its own and as a closed
+/// polygon (curves cut into [`WINDING_CURVE_CHORDS`] chords).
+type OutlineContour = (skia_rs_path::PathBuilder, Vec<WindingPoint>);
+
+/// The contours of `outline`.
+fn outline_contours(outline: &skia_rs_path::Path) -> Vec<OutlineContour> {
+    use skia_rs_path::{PathBuilder, PathElement};
+    type P = WindingPoint;
+    let at = |p: skia_rs_core::Point| (f64::from(p.x), f64::from(p.y));
+    let lerp = |a: P, b: P, t: f64| ((b.0 - a.0).mul_add(t, a.0), (b.1 - a.1).mul_add(t, a.1));
+
+    // Every contour as its own path and as a closed polygon.
+    let mut contours: Vec<OutlineContour> = Vec::new();
+    let mut current = (0.0, 0.0);
+    for element in outline {
+        if !matches!(element, PathElement::Move(_)) && contours.is_empty() {
+            contours.push((PathBuilder::new(), vec![current]));
+        }
+        if let PathElement::Move(p) = element {
+            let mut builder = PathBuilder::new();
+            builder.move_to(p.x, p.y);
+            current = at(p);
+            contours.push((builder, vec![current]));
+            continue;
+        }
+        let Some((builder, polygon)) = contours.last_mut() else {
+            continue;
+        };
+        let steps = f64::from(WINDING_CURVE_CHORDS);
         match element {
-            PathElement::Move(p) => {
-                edge(current, start);
-                start = p;
-                current = p;
-            }
+            PathElement::Move(_) => {}
             PathElement::Line(p) => {
-                edge(current, p);
-                current = p;
+                builder.line_to(p.x, p.y);
+                current = at(p);
+                polygon.push(current);
             }
             PathElement::Quad(c, p) | PathElement::Conic(c, p, _) => {
-                edge(current, c);
-                edge(c, p);
-                current = p;
+                if let PathElement::Conic(_, _, weight) = element {
+                    builder.conic_to(c.x, c.y, p.x, p.y, weight);
+                } else {
+                    builder.quad_to(c.x, c.y, p.x, p.y);
+                }
+                let (start, control, end) = (current, at(c), at(p));
+                for step in 1..=WINDING_CURVE_CHORDS {
+                    let t = f64::from(step) / steps;
+                    polygon.push(lerp(lerp(start, control, t), lerp(control, end, t), t));
+                }
+                current = end;
             }
             PathElement::Cubic(c1, c2, p) => {
-                edge(current, c1);
-                edge(c1, c2);
-                edge(c2, p);
-                current = p;
+                builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+                let (start, first, second, end) = (current, at(c1), at(c2), at(p));
+                for step in 1..=WINDING_CURVE_CHORDS {
+                    let t = f64::from(step) / steps;
+                    let (ab, bc, cd) = (
+                        lerp(start, first, t),
+                        lerp(first, second, t),
+                        lerp(second, end, t),
+                    );
+                    polygon.push(lerp(lerp(ab, bc, t), lerp(bc, cd, t), t));
+                }
+                current = end;
             }
             PathElement::Close => {
-                edge(current, start);
-                current = start;
+                builder.close();
+                if let Some(&start) = polygon.first() {
+                    current = start;
+                }
             }
         }
     }
-    edge(current, start);
-    area / 2.0
+    contours
+}
+
+/// The winding numbers around `point` of all the polygons of `contours`
+/// and of the polygon `own` alone. `extents` holds every polygon's
+/// vertical extent; the edges tested are added to `tested`.
+fn winding_around(
+    contours: &[OutlineContour],
+    extents: &[(f64, f64)],
+    point: WindingPoint,
+    own: usize,
+    tested: &std::cell::Cell<u64>,
+) -> (i32, i32) {
+    let mut winding = 0i32;
+    let mut own_winding = 0i32;
+    for (index, ((_, polygon), &(low, high))) in contours.iter().zip(extents).enumerate() {
+        // (Written so that a NaN extent is tested, not skipped.)
+        if point.1 < low || point.1 > high {
+            continue;
+        }
+        tested.set(
+            tested
+                .get()
+                .saturating_add(u64::try_from(polygon.len()).unwrap_or(u64::MAX)),
+        );
+        let mut around = 0i32;
+        let mut from = polygon.last().copied().unwrap_or(point);
+        for &to in polygon {
+            let side =
+                (to.0 - from.0).mul_add(point.1 - from.1, -(point.0 - from.0) * (to.1 - from.1));
+            if from.1 <= point.1 {
+                if to.1 > point.1 && side > 0.0 {
+                    around += 1;
+                }
+            } else if to.1 <= point.1 && side < 0.0 {
+                around -= 1;
+            }
+            from = to;
+        }
+        winding += around;
+        if index == own {
+            own_winding = around;
+        }
+    }
+    (winding, own_winding)
+}
+
+/// Whether the contour `polygon` bounds negatively wound interior (see
+/// [`positively_wound`]). `winding` gives the winding numbers around a
+/// point of the whole outline and of this contour alone.
+fn winds_negatively(
+    polygon: &[WindingPoint],
+    winding: &dyn Fn(WindingPoint) -> (i32, i32),
+) -> bool {
+    let edge_length = |from: WindingPoint, to: WindingPoint| {
+        let length = (to.0 - from.0).hypot(to.1 - from.1);
+        if length.is_finite() { length } else { 0.0 }
+    };
+    let mut perimeter = 0.0;
+    let mut from = polygon.last().copied().unwrap_or_default();
+    for &to in polygon {
+        perimeter += edge_length(from, to);
+        from = to;
+    }
+    if perimeter.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !perimeter.is_finite() {
+        return false;
+    }
+    // Just off the contour at evenly spaced distances along it.
+    let (mut interior, mut hole) = (0i32, 0i32);
+    let mut sample = 0u8;
+    let mut walked = 0.0;
+    let mut from = polygon.last().copied().unwrap_or_default();
+    for &to in polygon {
+        let length = edge_length(from, to);
+        while sample < WINDING_SAMPLES && length > 0.0 {
+            let target = perimeter * (f64::from(sample) + 0.5) / f64::from(WINDING_SAMPLES);
+            if target > walked + length {
+                break;
+            }
+            sample += 1;
+            let along = ((target - walked) / length).clamp(0.0, 1.0);
+            let on = (
+                (to.0 - from.0).mul_add(along, from.0),
+                (to.1 - from.1).mul_add(along, from.1),
+            );
+            let reach = length * 1e-3;
+            let offset = (
+                -(to.1 - from.1) / length * reach,
+                (to.0 - from.0) / length * reach,
+            );
+            let (left, own_left) = winding((on.0 + offset.0, on.1 + offset.1));
+            let (right, _) = winding((on.0 - offset.0, on.1 - offset.1));
+            let (inside, outside) = if own_left == 0 {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            if inside == 0 {
+                hole += outside.signum();
+            } else {
+                interior += inside.signum();
+            }
+        }
+        walked += length;
+        from = to;
+    }
+    if interior == 0 {
+        hole < 0
+    } else {
+        interior < 0
+    }
+}
+
+/// `outline` with every contour that bounds negatively wound interior
+/// reversed, so that the whole interior has a positive winding number.
+///
+/// The pieces of a stroke all wind positively
+/// ([`skia_rs_path::stroke_to_fill`]); under the non-zero rule they unite
+/// with the outline's interior only where that winds positively too. A
+/// glyph may wind either way (TrueType and `CFF` differ), and its parts
+/// need not agree with each other: the dots of a diaeresis can wind
+/// against the letter below them. Each contour is therefore judged by the
+/// winding number of the whole outline just inside its edge, and
+/// reversed when that is negative. Where that is zero the contour cuts a
+/// hole, which has the sign of the shape it is cut from — the winding
+/// number just outside the edge — and is reversed with it.
+///
+/// The edge is looked at in [`WINDING_SAMPLES`] places spread evenly
+/// along the contour. Interior that winds decides before a hole does,
+/// and the majority within either kind. The places disagree only where
+/// contours that wind against each other *cross* (or one crosses
+/// itself): there no choice of directions keeps the shape. Preferring
+/// the interior keeps it filled at the price of also filling the part
+/// two such contours share, which the non-zero rule left empty; a
+/// contour that crosses itself can still lose the border of one of its
+/// lobes.
+///
+/// The test costs at most the contours times the edges of the outline
+/// (curves counted as [`WINDING_CURVE_CHORDS`] chords) times twice the
+/// samples. `None` when `budget` does not cover that much; the edges
+/// actually tested are charged.
+fn positively_wound(
+    outline: &skia_rs_path::Path,
+    segments: u64,
+    budget: &mut GlyphWorkBudget,
+) -> Option<skia_rs_path::Path> {
+    let contours = outline_contours(outline);
+    let count = u64::try_from(contours.len()).unwrap_or(u64::MAX);
+    let edges = segments.saturating_mul(u64::from(WINDING_CURVE_CHORDS));
+    let worst = count
+        .saturating_mul(edges)
+        .saturating_mul(2 * u64::from(WINDING_SAMPLES));
+    if budget.remaining() < worst {
+        let _ = budget.charge(u64::MAX);
+        return None;
+    }
+
+    // The vertical extent of every polygon: a point outside it is not
+    // wound by the polygon, whose edges then need no test.
+    let extents: Vec<(f64, f64)> = contours
+        .iter()
+        .map(|(_, polygon)| {
+            polygon
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| {
+                    (low.min(p.1), high.max(p.1))
+                })
+        })
+        .collect();
+    let tested = std::cell::Cell::new(0u64);
+    let reversed: Vec<bool> = contours
+        .iter()
+        .enumerate()
+        .map(|(index, (_, polygon))| {
+            winds_negatively(polygon, &|point| {
+                winding_around(&contours, &extents, point, index, &tested)
+            })
+        })
+        .collect();
+    if !budget.charge(tested.get().max(1)) {
+        return None;
+    }
+
+    let mut builder = skia_rs_path::PathBuilder::new();
+    for ((contour, _), reverse) in contours.into_iter().zip(reversed) {
+        let mut contour = contour.build();
+        if reverse {
+            contour.reverse();
+        }
+        builder.add_path(&contour);
+    }
+    Some(builder.build())
 }
 
 /// `rect` with every coordinate made finite: NaN becomes 0 and an
@@ -1785,6 +2095,12 @@ fn merge_intervals(mut intervals: Vec<(Scalar, Scalar)>, slack: Scalar) -> Vec<S
 /// how large (or degenerate) its coordinates are.
 const MAX_FLATTEN_DEPTH: u32 = 10;
 
+/// How far (in pixels) the control point of a curve may be from the
+/// middle of its chord for the curve to count as flat when glyph
+/// intercepts are computed: the chord is then within half of this of the
+/// curve.
+const INTERCEPT_FLATNESS: Scalar = 1.0 / 16.0;
+
 #[inline]
 const fn point_is_finite(p: skia_rs_core::Point) -> bool {
     p.x.is_finite() && p.y.is_finite()
@@ -1802,13 +2118,13 @@ const fn point_is_finite(p: skia_rs_core::Point) -> bool {
 /// filled interior between two edges of a stem — not just the edges.
 ///
 /// The quad/cubic/conic segments are approximated by adaptive subdivision
-/// until the chord-to-curve error drops below a flatness tolerance
-/// proportional to the band height (1/32 of band height, or 0.25 px
-/// whichever is larger). For typical font sizes this produces 4-16
-/// segments per curve, which is plenty for decoration gap rendering
-/// without being wasteful. Subdivision is capped at
-/// [`MAX_FLATTEN_DEPTH`] and non-finite geometry is ignored, so the work
-/// is bounded for any input.
+/// until the chords are within 1/32 px of the curve
+/// ([`INTERCEPT_FLATNESS`]), whatever the height of the band: where the
+/// outline meets an edge of the band at a shallow angle, an error across
+/// the band becomes a several times larger error along it, so a coarser
+/// tolerance (0.25 px was used) reported extents up to 2 px short.
+/// Subdivision is capped at [`MAX_FLATTEN_DEPTH`] and non-finite geometry
+/// is ignored, so the work is bounded for any input.
 ///
 /// Every chord the outline is flattened into is charged to `budget`
 /// ([`OUTLINE_SEGMENT_WORK`] each); an outline the budget does not cover
@@ -1826,8 +2142,7 @@ fn path_band_intercepts_with_budget(
         return Vec::new();
     }
 
-    let band_height = y_bottom - y_top;
-    let tolerance = (band_height / 32.0).max(0.25);
+    let tolerance = INTERCEPT_FLATNESS;
 
     let mut segments: Vec<(Point, Point)> = Vec::new();
     let mut current = Point::zero();
@@ -2866,6 +3181,24 @@ mod tests {
     }
 
     #[test]
+    fn band_intercepts_follow_a_curve_that_meets_the_band_at_a_shallow_angle() {
+        // An arch 200 px wide and 2 px high; the band starts 0.1 px below
+        // its top. y(t) = 8t(1 - t) >= 1.9 for t in [0.388, 0.612]: x from
+        // 77.6 to 122.4.
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0).quad_to(100.0, 4.0, 200.0, 0.0);
+        let extents = path_band_intercepts(&b.build(), 1.9, 5.0);
+        let [(left, right)] = extents[..] else {
+            panic!("one extent: {extents:?}");
+        };
+        // Regression: at the former flatness of 0.25 px the arch was four
+        // chords, and the extent came out as 90..110, 12 px short on
+        // either side.
+        assert!((left - 77.6).abs() < 3.0, "{left}");
+        assert!((right - 122.4).abs() < 3.0, "{right}");
+    }
+
+    #[test]
     fn band_intercepts_keep_disjoint_intervals_separate() {
         let mut b = skia_rs_path::PathBuilder::new();
         b.move_to(0.0, 0.0).line_to(1.0, 10.0);
@@ -3810,6 +4143,217 @@ mod tests {
         dataless.set_embolden(true);
         assert_eq!(dataless.embolden_extra(), 0.0, "no outlines to embolden");
         assert_eq!(dataless.glyph_advance(65), 10.0);
+    }
+
+    /// A simple `glyf` glyph of the given contours; `true` marks an
+    /// on-curve point.
+    fn simple_glyph(contours: &[Vec<(i16, i16, bool)>]) -> Vec<u8> {
+        let points: Vec<(i16, i16, bool)> = contours.iter().flatten().copied().collect();
+        let mut glyph = Vec::new();
+        let push = |glyph: &mut Vec<u8>, v: i16| glyph.extend_from_slice(&v.to_be_bytes());
+        push(&mut glyph, i16::try_from(contours.len()).expect("contours"));
+        let xs = points.iter().map(|p| p.0);
+        let ys = points.iter().map(|p| p.1);
+        for v in [
+            xs.clone().min().unwrap_or(0),
+            ys.clone().min().unwrap_or(0),
+            xs.max().unwrap_or(0),
+            ys.max().unwrap_or(0),
+        ] {
+            push(&mut glyph, v);
+        }
+        let mut end = 0usize;
+        for contour in contours {
+            end += contour.len();
+            glyph.extend_from_slice(&u16::try_from(end - 1).expect("points").to_be_bytes());
+        }
+        glyph.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+        glyph.extend(points.iter().map(|p| u8::from(p.2)));
+        for axis in [0, 1] {
+            let mut previous = 0i16;
+            for p in &points {
+                let v = if axis == 0 { p.0 } else { p.1 };
+                push(&mut glyph, v - previous);
+                previous = v;
+            }
+        }
+        glyph
+    }
+
+    fn font_of_glyph(glyph: Vec<u8>, size: Scalar) -> Font {
+        use crate::test_fonts::{metrics_font, triangle_outline};
+        let data = metrics_font(
+            &[triangle_outline(), glyph],
+            &[500, 500],
+            &[(u32::from('A'), 1)],
+        );
+        Font::new(Arc::new(Typeface::from_data(data).expect("font")), size)
+    }
+
+    #[test]
+    fn emboldening_keeps_parts_that_wind_against_the_rest_of_the_glyph_solid() {
+        // A large square and, beside it, a small one wound the other way
+        // (as the dots of a diaeresis are in some fonts), plus a hole in
+        // the large square. Size = upem: the stroke is 31.25 wide.
+        let square = |x: i16, y: i16, side: i16, reverse: bool| {
+            let mut points = vec![
+                (x, y, true),
+                (x + side, y, true),
+                (x + side, y + side, true),
+                (x, y + side, true),
+            ];
+            if reverse {
+                points.reverse();
+            }
+            points
+        };
+        for flip in [false, true] {
+            let glyph = simple_glyph(&[
+                square(0, 0, 400, flip),
+                square(100, 100, 200, !flip),
+                square(600, 0, 100, !flip),
+            ]);
+            let plain_font = font_of_glyph(glyph, 1000.0);
+            let bold_font = emboldened(&plain_font);
+            let plain = plain_font.glyph_path(1).expect("plain");
+            let bold = bold_font.glyph_path(1).expect("bold");
+            let point = skia_rs_core::Point::new;
+            // Regression: the outline was reversed as a whole by the sign
+            // of its total area, so the small square's interior wound
+            // against the stroke and a ring just inside its edge (here
+            // 15.6 px of a 100 px square) cancelled to nothing.
+            for ix in 0u8..=140 {
+                for iy in 0u8..=90 {
+                    let p = point(
+                        Scalar::from(ix).mul_add(5.0, 1.5),
+                        Scalar::from(iy).mul_add(-5.0, -1.5),
+                    );
+                    assert!(
+                        !plain.contains(p) || bold.contains(p),
+                        "{p:?} is in the plain outline but not the bold one (flip {flip})"
+                    );
+                }
+            }
+            assert!(
+                bold.contains(point(605.0, -50.0)),
+                "inside the small square"
+            );
+            assert!(bold.contains(point(590.0, -50.0)), "its border");
+            // The hole stays open where the stroke does not reach.
+            assert!(!plain.contains(point(200.0, -200.0)));
+            assert!(!bold.contains(point(200.0, -200.0)), "middle of the hole");
+            assert!(bold.contains(point(110.0, -200.0)), "the hole's border");
+        }
+    }
+
+    #[test]
+    fn emboldening_keeps_crossing_parts_that_wind_against_each_other_solid() {
+        // Two squares that overlap by a quarter of their width and wind
+        // in opposite directions (seen in composite Myanmar glyphs). The
+        // part they share is empty under the non-zero rule; everything
+        // else of both must survive the emboldening.
+        let square = |x: i16, reverse: bool| {
+            let mut points = vec![
+                (x, 0, true),
+                (x + 400, 0, true),
+                (x + 400, 400, true),
+                (x, 400, true),
+            ];
+            if reverse {
+                points.reverse();
+            }
+            points
+        };
+        for flip in [false, true] {
+            let glyph = simple_glyph(&[square(0, flip), square(300, !flip)]);
+            let plain_font = font_of_glyph(glyph, 1000.0);
+            let bold_font = emboldened(&plain_font);
+            let plain = plain_font.glyph_path(1).expect("plain");
+            let bold = bold_font.glyph_path(1).expect("bold");
+            let point = skia_rs_core::Point::new;
+            assert!(plain.contains(point(100.0, -200.0)));
+            assert!(plain.contains(point(600.0, -200.0)));
+            assert!(!plain.contains(point(350.0, -200.0)), "the shared part");
+            for ix in 0u8..=140 {
+                for iy in 0u8..=80 {
+                    let p = point(
+                        Scalar::from(ix).mul_add(5.0, 1.5),
+                        Scalar::from(iy).mul_add(-5.0, -1.5),
+                    );
+                    assert!(
+                        !plain.contains(p) || bold.contains(p),
+                        "{p:?} is in the plain outline but not the bold one (flip {flip})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_emboldened_glyph_whose_stroke_is_too_large_is_refused_and_paid_for() {
+        // 480 hairpin curves across the whole coordinate range: 483
+        // segments, well within every per-glyph budget, but at this size
+        // each curve flattens into thousands of chords.
+        let half = 16_000i16;
+        let step = 2 * half / 480;
+        let mut zigzag = Vec::new();
+        for i in 0..480i16 {
+            zigzag.push((-half, -half + step * i, true));
+            zigzag.push((half, -half + step * i + step / 2, false));
+        }
+        zigzag.push((-half, half, true));
+        let plain_font = font_of_glyph(simple_glyph(&[zigzag]), 20_000.0);
+        let bold_font = emboldened(&plain_font);
+        let plain_verbs = plain_font.glyph_path(1).expect("plain").verb_count();
+        assert!(plain_verbs < 500, "{plain_verbs}");
+
+        // Regression: the whole stroke (millions of segments) was built
+        // before anything but 16 segments per plain segment had been
+        // charged, then thrown away uncharged for being too large — tens
+        // of milliseconds per glyph that no budget ever saw.
+        let cap = u64::from(MAX_OUTLINE_OPS) * OUTLINE_SEGMENT_WORK;
+        let mut budget = GlyphWorkBudget::with_limit(4 * cap);
+        assert!(bold_font.glyph_path_with_budget(1, &mut budget).is_none());
+        let charged = 4 * cap - budget.remaining();
+        assert!(charged >= cap, "the stroker's whole allowance: {charged}");
+
+        // A budget smaller than the per-glyph cap bounds the stroker
+        // itself, and is used up by the refusal.
+        let mut small = GlyphWorkBudget::with_limit(cap / 64);
+        assert!(bold_font.glyph_path_with_budget(1, &mut small).is_none());
+        assert!(small.is_exhausted());
+        // The plain outline is still available.
+        assert!(bold_font.plain_glyph_path(1).is_some());
+
+        // A text of such glyphs stops once its budget is spent instead of
+        // stroking every one of them.
+        let text = "A".repeat(2000);
+        let mut budget = bold_font.work_budget_for(&text);
+        let path = bold_font.text_path_with_budget(&text, &mut budget);
+        assert!(path.is_empty());
+        assert!(budget.is_exhausted(), "the refused strokes were charged");
+    }
+
+    #[test]
+    fn the_plain_glyph_path_is_never_emboldened() {
+        let plain_font = bold_test_font(1000.0);
+        let bold_font = emboldened(&plain_font);
+        let plain = plain_font.glyph_path(2).expect("plain");
+        assert_eq!(
+            bold_font.plain_glyph_path(2).expect("plain").points(),
+            plain.points()
+        );
+        assert_eq!(
+            plain_font.plain_glyph_path(2).expect("plain").points(),
+            plain.points()
+        );
+        assert!(bold_font.glyph_path(2).expect("bold").verb_count() > plain.verb_count());
+        let mut budget = GlyphWorkBudget::with_limit(0);
+        assert!(
+            bold_font
+                .plain_glyph_path_with_budget(2, &mut budget)
+                .is_none()
+        );
     }
 
     #[test]

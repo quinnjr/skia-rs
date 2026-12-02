@@ -270,8 +270,12 @@ pub struct TextLine {
 struct Cluster {
     /// Shaped glyphs in this cluster, in visual order.
     glyphs: Vec<ShapedGlyph>,
-    /// Total advance (sum of `x_advance` + `letter_spacing` adjustments).
+    /// Total advance (sum of `x_advance` + `letter_spacing` adjustments,
+    /// plus `word_spacing`).
     advance: Scalar,
+    /// Word spacing added after the cluster: the style's for the
+    /// whitespace cluster that ends a stretch of whitespace, otherwise 0.
+    word_spacing: Scalar,
     /// Style applied to this cluster.
     style: TextStyle,
     /// Whether this cluster is a whitespace (or hard line break) cluster.
@@ -284,6 +288,26 @@ struct Cluster {
     run: usize,
     start: usize,
     end: usize,
+}
+
+/// Remove the word spacing from every whitespace cluster of `clusters`
+/// (those of one `TextRun`) that another whitespace cluster directly
+/// follows.
+///
+/// A stretch of whitespace is several clusters where its bidi level
+/// changes (rule L1 puts a TAB at the paragraph's level, whatever the
+/// whitespace after it resolves to). Word spacing is added once per
+/// stretch: only its last cluster keeps it.
+fn keep_one_word_spacing_per_stretch(clusters: &mut [Cluster]) {
+    let mut following_space: Option<usize> = None;
+    for cluster in clusters.iter_mut().rev() {
+        let is_space = cluster.kind == ClusterKind::Space;
+        if is_space && following_space == Some(cluster.end) {
+            cluster.advance -= cluster.word_spacing;
+            cluster.word_spacing = 0.0;
+        }
+        following_space = is_space.then_some(cluster.start);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,6 +361,51 @@ fn visual_order(levels: &[u8]) -> Vec<usize> {
     order
 }
 
+/// The resolved embedding level of every byte of the text of `bidi`, with
+/// the part of UAX #9 rule L1 applied that does not depend on where lines
+/// end: a segment separator (TAB, U+001F, VERTICAL TAB) or paragraph
+/// separator (bidi class `B`, which includes U+001C to U+001E) is at the
+/// paragraph level `base`, and so is the whitespace (and isolate
+/// formatting characters) directly before one.
+///
+/// Without this a TAB between right-to-left text and what follows took the
+/// direction of its neighbours like a SPACE, so the two columns it
+/// separates swapped places. (The rest of L1 — whitespace at the end of a
+/// line — is covered by dropping that whitespace from the line.)
+fn levels_with_separators_reset(bidi: &BidiInfo<'_>, base: Level) -> Vec<Level> {
+    use unicode_bidi::BidiClass;
+    let mut levels = bidi.levels.clone();
+    // Start of the whitespace sequence the current character continues.
+    let mut whitespace_from: Option<usize> = None;
+    for (at, ch) in bidi.text.char_indices() {
+        let end = at + ch.len_utf8();
+        match bidi.original_classes.get(at) {
+            Some(BidiClass::B | BidiClass::S) => {
+                let from = whitespace_from.take().unwrap_or(at);
+                if let Some(reset) = levels.get_mut(from..end) {
+                    reset.fill(base);
+                }
+            }
+            Some(
+                BidiClass::WS | BidiClass::FSI | BidiClass::LRI | BidiClass::RLI | BidiClass::PDI,
+            ) => {
+                whitespace_from.get_or_insert(at);
+            }
+            // Characters rule X9 removes do not interrupt the sequence.
+            Some(
+                BidiClass::BN
+                | BidiClass::LRE
+                | BidiClass::RLE
+                | BidiClass::LRO
+                | BidiClass::RLO
+                | BidiClass::PDF,
+            ) => {}
+            _ => whitespace_from = None,
+        }
+    }
+    levels
+}
+
 /// Width of the widest hard line (text between `\n`s) with no soft
 /// wrapping, ignoring whitespace at the end of each hard line.
 fn unwrapped_width(clusters: &[Cluster]) -> Scalar {
@@ -370,7 +439,11 @@ impl Paragraph {
     /// `TextRun` is then split into clusters of uniform kind (visible /
     /// whitespace / newline) and bidi level, every cluster is shaped in
     /// its resolved direction, and after line breaking each line's
-    /// clusters are reordered into visual order (rule L2). The resulting
+    /// clusters are reordered into visual order (rule L2). Rule L1 holds
+    /// as well: a TAB (or another segment or paragraph separator) and the
+    /// whitespace before it are at the paragraph's level, so a TAB keeps
+    /// the columns it separates in the paragraph's order whatever their
+    /// direction, and whitespace at the end of a line is dropped. The resulting
     /// lines preserve the original per-span [`TextStyle`] so that
     /// [`Self::to_text_blob`] can emit one glyph run per style.
     ///
@@ -439,12 +512,13 @@ impl Paragraph {
             TextDirection::Rtl => Level::rtl(),
         };
         let bidi = BidiInfo::new(&full_text, Some(base_level));
+        let bidi_levels = levels_with_separators_reset(&bidi, base_level);
 
         // Shape every run, flattening into a stream of styled clusters.
         let mut offset = 0usize;
         for (index, run) in self.runs.iter().enumerate() {
             let end = offset + run.text.len();
-            let levels = bidi.levels.get(offset..end).unwrap_or(&[]);
+            let levels = bidi_levels.get(offset..end).unwrap_or(&[]);
             // The character after the run: a run ending in CR may be
             // followed by the LF of the same break.
             let following = self
@@ -507,6 +581,7 @@ impl Paragraph {
         budgets: &mut (ShapeBudget, GlyphWorkBudget),
         out: &mut Vec<Cluster>,
     ) {
+        let first_cluster = out.len();
         let mut emit = |start: usize, end: usize, kind: ClusterKind, level: Level| {
             if start >= end {
                 return;
@@ -515,6 +590,7 @@ impl Paragraph {
                 out.push(Cluster {
                     glyphs: Vec::new(),
                     advance: 0.0,
+                    word_spacing: 0.0,
                     style: run.style.clone(),
                     kind,
                     level: level.number(),
@@ -554,10 +630,16 @@ impl Paragraph {
                 );
 
             let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
+            let word_spacing = if kind == ClusterKind::Space {
+                run.style.word_spacing
+            } else {
+                0.0
+            };
             let advance = if kind == ClusterKind::Space {
-                // word_spacing is applied once per whitespace cluster;
-                // letter_spacing is not applied inside whitespace.
-                base + run.style.word_spacing
+                // word_spacing is applied once per stretch of whitespace
+                // (see below); letter_spacing is not applied inside
+                // whitespace.
+                base + word_spacing
             } else {
                 // Cluster advance includes letter_spacing after every
                 // glyph. This is what the line-break loop compares
@@ -571,6 +653,7 @@ impl Paragraph {
             out.push(Cluster {
                 glyphs,
                 advance,
+                word_spacing,
                 style: run.style.clone(),
                 kind,
                 level: level.number(),
@@ -612,6 +695,8 @@ impl Paragraph {
         if let Some((kind, level)) = current {
             emit(segment_start, run.text.len(), kind, level);
         }
+
+        keep_one_word_spacing_per_stretch(out.get_mut(first_cluster..).unwrap_or(&mut []));
     }
 
     /// The pieces a visible cluster may be broken into when its word is
@@ -668,6 +753,7 @@ impl Paragraph {
                 );
                 Cluster {
                     advance: style.letter_spacing.mul_add(count, base),
+                    word_spacing: 0.0,
                     glyphs,
                     style: style.clone(),
                     kind,
@@ -974,10 +1060,10 @@ impl Paragraph {
                 last.width += sg.x_advance + letter_spacing;
             }
 
-            // word_spacing is added after every whitespace cluster.
+            // word_spacing is added after every stretch of whitespace.
             if is_space {
-                cursor_x += cluster.style.word_spacing;
-                last.width += cluster.style.word_spacing;
+                cursor_x += cluster.word_spacing;
+                last.width += cluster.word_spacing;
             }
         }
 
@@ -1458,6 +1544,76 @@ mod tests {
         assert_eq!(offsets(&clusters[0]), vec![0, 2, 4, 6, 8, 10]);
         // Hebrew: visual order is reversed.
         assert_eq!(offsets(&clusters[1]), vec![6, 4, 2, 0]);
+    }
+
+    #[test]
+    fn a_tab_keeps_right_to_left_columns_in_paragraph_order() {
+        let order = |separator: &str, direction: TextDirection| {
+            let style = ParagraphStyle {
+                text_direction: direction,
+                ..ParagraphStyle::default()
+            };
+            let mut p = paragraph(
+                style,
+                &[
+                    ("אב", colored(RED)),
+                    (separator, colored(GREEN)),
+                    ("גד", colored(BLUE)),
+                ],
+            );
+            p.layout(1000.0);
+            line_colors(&p.lines()[0])
+        };
+        // A space between two Hebrew words is part of the right-to-left
+        // run: the second word is on the left.
+        assert_eq!(order(" ", TextDirection::Ltr), vec![BLUE, GREEN, RED]);
+        // Regression: a TAB (a segment separator, UAX #9 rule L1) was
+        // treated the same, so the columns of a left-to-right paragraph
+        // came out in reverse order.
+        assert_eq!(order("\t", TextDirection::Ltr), vec![RED, GREEN, BLUE]);
+        // So are U+001F (segment separator) and U+001C (paragraph
+        // separator), and whitespace before a separator belongs to it.
+        assert_eq!(order("\u{1F}", TextDirection::Ltr), vec![RED, GREEN, BLUE]);
+        assert_eq!(order("\u{1C}", TextDirection::Ltr), vec![RED, GREEN, BLUE]);
+        assert_eq!(order("  \t", TextDirection::Ltr), vec![RED, GREEN, BLUE]);
+        // In a right-to-left paragraph the order is the paragraph's, too.
+        assert_eq!(order("\t", TextDirection::Rtl), vec![BLUE, GREEN, RED]);
+
+        // Whitespace *after* the separator keeps its resolved level.
+        let text = "אב\t גד";
+        let bidi = BidiInfo::new(text, Some(Level::ltr()));
+        let levels = levels_with_separators_reset(&bidi, Level::ltr());
+        let numbers: Vec<u8> = text
+            .char_indices()
+            .map(|(at, _)| levels[at].number())
+            .collect();
+        assert_eq!(numbers, vec![1, 1, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn word_spacing_is_added_once_to_whitespace_a_tab_splits_by_level() {
+        // In a right-to-left paragraph the TAB of "x\t e" is at level 1
+        // and the SPACE after it at level 2 (between TAB and "e" it
+        // resolves with the Latin): two clusters of one stretch.
+        let width = |text: &str, word_spacing: Scalar| {
+            let style = ParagraphStyle {
+                text_direction: TextDirection::Rtl,
+                ..ParagraphStyle::default()
+            };
+            let text_style = TextStyle {
+                word_spacing,
+                ..colored(RED)
+            };
+            let mut p = paragraph(style, &[(text, text_style)]);
+            p.layout(1000.0);
+            assert_eq!(p.line_count(), 1);
+            p.lines()[0].width
+        };
+        let plain = width("x\t e", 0.0);
+        assert!((width("x\t e", 7.0) - plain - 7.0).abs() < 1e-4);
+        // As for whitespace that is one cluster.
+        assert!((width("x  e", 7.0) - width("x  e", 0.0) - 7.0).abs() < 1e-4);
+        assert!((width("x\t e", 0.0) - width("x  e", 0.0)).abs() < 1e-4);
     }
 
     #[test]

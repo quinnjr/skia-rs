@@ -237,6 +237,10 @@ pub struct Typeface {
     /// shared by every clone of the typeface. `None` for the dataless
     /// default typeface.
     shared: Option<Arc<FaceShared>>,
+    /// The caller vouches for the font ([`Typeface::set_trusted`]).
+    /// Shared by the clones of this handle, not by every typeface made
+    /// from the same parsed data (see [`Typeface::system_default`]).
+    trusted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One `cmap` subtable this crate maps characters through.
@@ -459,8 +463,6 @@ struct FaceShared {
     /// Cached layout-table budget (see [`Typeface::layout_budget`]) and
     /// what the per-plan cost model keeps of the tables.
     layout_budget: OnceLock<(LayoutBudget, LayoutModel)>,
-    /// The caller vouches for the font ([`Typeface::set_trusted`]).
-    trusted: std::sync::atomic::AtomicBool,
     /// Memoised per-plan shaping costs ([`Typeface::shape_cost`]).
     shape_costs: Mutex<HashMap<PlanKey, PlanCost>>,
     /// The `cmap` subtable the shaper maps characters through
@@ -896,6 +898,7 @@ impl Typeface {
             glyph_count: 256,
             face_index: 0,
             shared: None,
+            trusted: Arc::default(),
         }
     }
 
@@ -924,13 +927,28 @@ impl Typeface {
     /// with a clearly transient error (too many open files, an interrupted,
     /// timed-out or busy read, or on Windows a file briefly held by another
     /// process: a sharing or lock violation): the next call tries again.
+    ///
+    /// The typeface is untrusted, like every other, and each call returns
+    /// a handle whose [trust flag](Self::set_trusted) is its own: font
+    /// bytes, parsed tables, caches and [`unique_id`](Self::unique_id)
+    /// are shared, `set_trusted(true)` on one returned typeface affects
+    /// that typeface and its clones only.
     #[must_use]
     pub fn system_default() -> Option<Self> {
         // A hit, or a definite miss, is cached; every call shares it.
         static TYPEFACE: OnceLock<Option<Typeface>> = OnceLock::new();
 
+        // Every caller gets a handle with a trust flag of its own (and
+        // untrusted, like any new typeface): `set_trusted` on one must not
+        // lift the budgets of everyone else's default typeface.
+        let own_handle = |cached: &Option<Self>| {
+            cached.as_ref().map(|typeface| Self {
+                trusted: Arc::default(),
+                ..typeface.clone()
+            })
+        };
         if let Some(cached) = TYPEFACE.get() {
-            return cached.clone();
+            return own_handle(cached);
         }
         let mut transient_error = false;
         let found =
@@ -953,7 +971,7 @@ impl Typeface {
             let _ = typeface.parsed();
         }
         // If two threads look up concurrently, the first result is kept.
-        TYPEFACE.get_or_init(|| found).clone()
+        own_handle(TYPEFACE.get_or_init(|| found))
     }
 
     /// Create a typeface from font data.
@@ -1051,7 +1069,6 @@ impl Typeface {
                 costly_metric_variations: OnceLock::new(),
                 svg_index: OnceLock::new(),
                 layout_budget: OnceLock::new(),
-                trusted: std::sync::atomic::AtomicBool::new(false),
                 shape_costs: Mutex::new(HashMap::new()),
                 shaping_cmap: OnceLock::new(),
                 shape_plans: Mutex::new(HashMap::new()),
@@ -1059,6 +1076,7 @@ impl Typeface {
                 outlines: Mutex::new(OutlineCache::default()),
                 varied_advances: Mutex::new(HashMap::new()),
             })),
+            trusted: Arc::default(),
         })
     }
 
@@ -1514,11 +1532,13 @@ impl Typeface {
     /// chunks text is shaped in.
     ///
     /// The flag is shared by every clone of the typeface. It has no
-    /// effect on a typeface without font data.
+    /// effect on a typeface without font data. Every typeface
+    /// [`Self::system_default`] returns is a handle of its own in this
+    /// respect: trusting one does not trust the process-wide default that
+    /// other callers get.
     pub fn set_trusted(&self, trusted: bool) {
-        if let Some(shared) = self.shared.as_deref() {
-            shared
-                .trusted
+        if self.shared.is_some() {
+            self.trusted
                 .store(trusted, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1526,9 +1546,7 @@ impl Typeface {
     /// Whether the font was declared trusted ([`Self::set_trusted`]).
     #[must_use]
     pub fn is_trusted(&self) -> bool {
-        self.shared
-            .as_deref()
-            .is_some_and(|shared| shared.trusted.load(std::sync::atomic::Ordering::Relaxed))
+        self.shared.is_some() && self.trusted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Most glyphs the glyph `glyph` can have become once the
@@ -2110,6 +2128,25 @@ mod tests {
         assert_eq!(guard_parser(|| None::<u8>), None);
         let caught: Option<u8> = guard_parser(|| panic!("parser assertion"));
         assert_eq!(caught, None);
+    }
+
+    #[test]
+    fn trusting_one_system_default_handle_does_not_trust_the_others() {
+        let Some(first) = Typeface::system_default() else {
+            return;
+        };
+        assert!(!first.is_trusted());
+        first.set_trusted(true);
+        // Regression: the flag lived in the state every handle of the
+        // cached typeface shares, so this lifted the budgets process-wide.
+        let second = Typeface::system_default().expect("cached");
+        assert!(!second.is_trusted(), "a later caller's handle");
+        assert!(first.is_trusted());
+        let clone = first.clone();
+        assert!(clone.is_trusted(), "clones share the flag");
+        assert_eq!(first.unique_id(), second.unique_id());
+        first.set_trusted(false);
+        assert!(!clone.is_trusted());
     }
 
     #[test]
