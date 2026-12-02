@@ -1508,7 +1508,8 @@ fn apply_trim(paths: Vec<Path>, trim: &TrimPathShape, frame: Scalar) -> Vec<Path
 /// `inverted`, the *complement* interval (`[0,start] U [stop,1]`) is kept
 /// instead (`SkTrimPathEffect::Mode::kInverted`).
 fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
-    if !inverted && start <= 0.0 && stop >= 1.0 {
+    // No effect (SkTrimPathEffect::Make returns null): the source as is.
+    if (!inverted && start <= 0.0 && stop >= 1.0) || (inverted && start >= stop) {
         return path.clone();
     }
     if !inverted && start >= stop {
@@ -1518,57 +1519,18 @@ fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
     let measure = PathMeasure::new(path);
     let len = measure.length();
     if len <= 0.0 {
-        return path.clone();
+        // SkTrimPathEffect adds nothing for a zero-length source (not even a
+        // capped dot), as TrimEffect does.
+        return Path::default();
     }
 
     if inverted {
-        let head = if start > 0.0 {
-            measure.get_segment(0.0, start * len)
-        } else {
-            None
-        };
-        let tail = if stop < 1.0 {
-            measure.get_segment(stop * len, len)
-        } else {
-            None
-        };
-        let mut builder = skia_rs_path::PathBuilder::new();
-        match (tail, head) {
-            // On a closed contour the kept interval wraps through the start
-            // point: emit it as ONE contour (tail, then head continuing
-            // from the tail's end) so a stroke has no cap/seam there, as
-            // `SkTrimPathEffect` does for closed contours.
-            (Some(tail), Some(head)) if path.is_closed() && path.contour_count() == 1 => {
-                builder.add_path(&tail);
-                for element in &head {
-                    match element {
-                        // The head starts where the tail ended.
-                        skia_rs_path::PathElement::Move(_) | skia_rs_path::PathElement::Close => {}
-                        skia_rs_path::PathElement::Line(p) => {
-                            builder.line_to(p.x, p.y);
-                        }
-                        skia_rs_path::PathElement::Quad(c, p) => {
-                            builder.quad_to(c.x, c.y, p.x, p.y);
-                        }
-                        skia_rs_path::PathElement::Conic(c, p, w) => {
-                            builder.conic_to(c.x, c.y, p.x, p.y, w);
-                        }
-                        skia_rs_path::PathElement::Cubic(c1, c2, p) => {
-                            builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
-                        }
-                    }
-                }
-            }
-            (tail, head) => {
-                if let Some(head) = head {
-                    builder.add_path(&head);
-                }
-                if let Some(tail) = tail {
-                    builder.add_path(&tail);
-                }
-            }
-        }
-        builder.build()
+        // SkTrimPathEffect's inverted mode (tail first, closed contours kept
+        // continuous), as Skottie uses it.
+        use skia_rs_path::PathEffect;
+        skia_rs_path::TrimEffect::new(start, stop, skia_rs_path::TrimMode::Inverted)
+            .and_then(|trim| trim.apply(path))
+            .unwrap_or_else(|| path.clone())
     } else {
         measure
             .get_segment(start * len, stop * len)
@@ -1599,7 +1561,13 @@ fn apply_dash(path: &Path, intervals: Option<&[Scalar]>, phase: Scalar) -> Path 
         0.0
     };
 
-    skia_rs_path::DashEffect::new(intervals.to_vec(), phase).map_or_else(
+    // Lottie allows an odd dash count; Skottie repeats it to an even one
+    // before SkDashPathEffect::Make, which rejects odd counts.
+    let mut intervals = intervals.to_vec();
+    if intervals.len() % 2 == 1 {
+        intervals.extend_from_within(..);
+    }
+    skia_rs_path::DashEffect::new(intervals, phase).map_or_else(
         || path.clone(),
         |dash| {
             use skia_rs_path::PathEffect;
@@ -1773,6 +1741,18 @@ impl Canvas for SkiaCanvas<'_, '_> {
     reason = "tests assert exact keyframe/interpolation output values, not tolerances"
 )]
 mod tests {
+    #[test]
+    fn trimming_a_zero_length_shape_draws_nothing() {
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(5.0, 5.0).line_to(5.0, 5.0);
+        let dot = b.build();
+        assert!(super::trim_path(&dot, 0.25, 0.75, false).is_empty());
+        assert!(super::trim_path(&dot, 0.25, 0.75, true).is_empty());
+        // A no-op trim keeps it (its cap still draws a dot).
+        assert!(!super::trim_path(&dot, 0.0, 1.0, false).is_empty());
+        assert!(!super::trim_path(&dot, 0.75, 0.25, true).is_empty());
+    }
+
     use super::*;
     use crate::animation::Animation;
     use skia_rs_canvas::Canvas as RasterCanvas;

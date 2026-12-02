@@ -25,6 +25,7 @@ const MAX_ARC_SEGMENTS: i32 = 256;
 
 /// Stroke cap style for stroke-to-fill conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum StrokeCap {
     /// Flat cap - no extension beyond the endpoint.
@@ -38,6 +39,7 @@ pub enum StrokeCap {
 
 /// Stroke join style for stroke-to-fill conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum StrokeJoin {
     /// Miter join - sharp corners.
@@ -255,13 +257,13 @@ fn seg_direction(a: Point, b: Point) -> Option<Point> {
 /// Left-hand normal of a unit direction (the direction turned by +90
 /// degrees).
 #[inline]
-fn left_normal(d: Point) -> Point {
+const fn left_normal(d: Point) -> Point {
     Point::new(-d.y, d.x)
 }
 
 /// `center + v * scale`.
 #[inline]
-fn offset_point(center: Point, v: Point, scale: Scalar) -> Point {
+const fn offset_point(center: Point, v: Point, scale: Scalar) -> Point {
     Point::new(v.x.mul_add(scale, center.x), v.y.mul_add(scale, center.y))
 }
 

@@ -4,6 +4,15 @@
 //! adaptive tolerance based on chord-midpoint deviation. Used by `PathMeasure`,
 //! `DashEffect`, `stroke_to_fill`, and boolean ops.
 
+#![allow(
+    clippy::suboptimal_flops,
+    reason = "faithful port of Skia's fma-free reference arithmetic; mul_add's fused rounding diverges from Skia"
+)]
+#![allow(
+    clippy::manual_midpoint,
+    reason = "hot flattening/tessellation loops port Skia's SkScalarAve, (a + b) * 0.5, which stays in f32; f32::midpoint widens to f64 and gives the same result unless a + b overflows f32 (|coords| > ~1.7e38)"
+)]
+
 use skia_rs_core::{Point, Rect, Scalar};
 
 const MAX_SUBDIVISION_DEPTH: u32 = 12;
@@ -33,7 +42,7 @@ fn flatten_quad_recursive(
     let chord_mid = Point::new(f32::midpoint(start.x, end.x), f32::midpoint(start.y, end.y));
     let dx = ctrl.x - chord_mid.x;
     let dy = ctrl.y - chord_mid.y;
-    let dev_sq = dx.mul_add(dx, dy * dy);
+    let dev_sq = dy.mul_add(dy, dx * dx);
     let tol_sq = tolerance * tolerance;
 
     if depth >= MAX_SUBDIVISION_DEPTH || dev_sq < tol_sq * 4.0 {
@@ -207,7 +216,7 @@ fn flatten_conic_recursive(
     let chord_mid = Point::new(f32::midpoint(p0.x, p1.x), f32::midpoint(p0.y, p1.y));
     let dx = pm.x - chord_mid.x;
     let dy = pm.y - chord_mid.y;
-    let dev_sq = dx.mul_add(dx, dy * dy);
+    let dev_sq = dy.mul_add(dy, dx * dx);
     let tol_sq = tolerance * tolerance;
 
     if depth >= MAX_SUBDIVISION_DEPTH || dev_sq < tol_sq {
@@ -580,7 +589,8 @@ mod tests {
             Point::new(100.0, 0.0),
             0.5,
         );
-        assert_eq!(output.last(), Some(&Point::new(100.0, 0.0)));
+        assert_ne!(output, [] as [skia_rs_core::Point; 0]);
+        assert_eq!(*output.last().unwrap(), Point::new(100.0, 0.0));
     }
 
     #[test]

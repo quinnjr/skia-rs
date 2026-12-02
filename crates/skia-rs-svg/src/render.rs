@@ -884,7 +884,8 @@ fn is_positive(v: Scalar) -> bool {
 }
 
 /// Effective corner radii of a rect: each clamped to half the corresponding
-/// dimension (SVG 1.1 §9.2). Both are zero unless both are positive.
+/// dimension (SVG 1.1 §9.2). Both are zero unless both are positive
+/// (`SkRRect::MakeRectXY`: a radius <= 0 gives square corners).
 fn rect_radii(rect: &SvgRect) -> (Scalar, Scalar) {
     let rx = rect.rx.min(rect.width / 2.0);
     let ry = rect.ry.min(rect.height / 2.0);
@@ -937,7 +938,9 @@ fn shape_path(node: &SvgNode) -> Option<Path> {
         SvgNodeKind::Polyline(points) if points.len() >= 2 => {
             b.add_polygon(points, false);
         }
-        SvgNodeKind::Polygon(points) if points.len() >= 3 => {
+        // Two points still make a closed polygon (SkSVGPoly strokes it
+        // out and back); its fill covers no area.
+        SvgNodeKind::Polygon(points) if points.len() >= 2 => {
             b.add_polygon(points, true);
         }
         SvgNodeKind::Path(p) => return Some((**p).clone()),
@@ -1534,7 +1537,13 @@ fn build_dash_effect(
         return None;
     }
 
-    let dash = DashEffect::new(intervals.clone(), state.dash_offset)?;
+    // SVG repeats an odd stroke-dasharray to make it even (as SkSVG does
+    // before SkDashPathEffect::Make, which rejects odd counts).
+    let mut intervals = intervals.clone();
+    if intervals.len() % 2 == 1 {
+        intervals.extend_from_within(..);
+    }
+    let dash = DashEffect::new(intervals, state.dash_offset)?;
     Some(Arc::new(dash) as PathEffectRef)
 }
 
@@ -2199,6 +2208,131 @@ mod tests {
             pixels[off + 1],
             pixels[off + 2],
         ))
+    }
+
+    #[test]
+    fn rect_with_only_rx_rounds_both_radii() {
+        // ry missing is "auto": it takes rx, so the corner is rounded and
+        // the corner pixel keeps the white background.
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="80" height="80" rx="20" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = |x: i32, y: i32| pixel_at(&surface, x, y).map_or(0, |c| c.green());
+        assert!(green(11, 11) > 200, "rounded corner left unfilled");
+        assert!(green(50, 50) < 50, "interior filled");
+    }
+
+    #[test]
+    fn rect_radius_auto_keyword_counts_as_missing() {
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="80" height="80" rx="auto" ry="20" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 11, 11).map_or(0, |c| c.green());
+        assert!(green > 200, "rx=auto takes ry: the corner is rounded");
+    }
+
+    #[test]
+    fn rect_radius_with_a_spaced_unit_counts_as_missing() {
+        // "5 px" is not a length (it would read as 0): rx takes ry.
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="80" height="80" rx="5 px" ry="20" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 11, 11).map_or(0, |c| c.green());
+        assert!(green > 200, "the corner is rounded");
+    }
+
+    #[test]
+    fn rect_radius_with_a_spaced_percent_is_a_length() {
+        // "5 %" reads as 5% (as width="50 %" does), so rx is given: 5% of
+        // 100 = 5 against ry 20, a corner much less round than auto (20).
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="80" height="80" rx="5 %" ry="20" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 13, 13).map_or(0, |c| c.green());
+        assert!(green < 50, "rx = 5: (13, 13) is inside the shallow corner");
+    }
+
+    #[test]
+    fn auto_radius_takes_the_other_resolved_radius() {
+        // SkSVGRect's ResolveOptionalRadii: rx="10%" in a 200x100 viewport
+        // resolves on the width (20), and the auto ry takes that value.
+        let svg = r#"<svg width="200" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect width="150" height="80" rx="10%"/>
+        </svg>"#;
+        let doc = crate::parser::parse_svg(svg).unwrap();
+        let rect = doc
+            .root
+            .children
+            .iter()
+            .find_map(|n| match &n.kind {
+                crate::dom::SvgNodeKind::Rect(r) => Some(*r),
+                _ => None,
+            })
+            .expect("a rect");
+        assert_eq!((rect.rx, rect.ry), (20.0, 20.0));
+    }
+
+    #[test]
+    fn a_negative_rect_radius_gives_square_corners() {
+        // A given negative ry is kept, not auto: SkRRect::MakeRectXY then
+        // draws square corners, so the corner pixel is filled.
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="80" height="80" rx="10" ry="-5" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 11, 11).map_or(255, |c| c.green());
+        assert!(green < 50, "square corner: (11, 11) is filled");
+    }
+
+    #[test]
+    fn rects_with_negative_size_are_not_drawn() {
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="50" y="10" width="-40" height="40" rx="5" fill="red"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 30, 30).map_or(0, |c| c.green());
+        assert!(green > 200, "nothing drawn");
+    }
+
+    #[test]
+    fn rounded_clip_rects_clip_with_their_corners() {
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <clipPath id="c"><rect width="100" height="100" rx="50"/></clipPath>
+            <rect width="100" height="100" fill="red" clip-path="url(#c)"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = |x: i32, y: i32| pixel_at(&surface, x, y).map_or(0, |c| c.green());
+        assert!(green(3, 3) > 200, "the corner is clipped away");
+        assert!(green(50, 50) < 50, "the middle is drawn");
+    }
+
+    #[test]
+    fn two_point_polygons_are_stroked() {
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <polygon points="10,10 90,90" fill="none" stroke="red" stroke-width="6"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        let green = pixel_at(&surface, 50, 50).map_or(255, |c| c.green());
+        assert!(green < 50, "the diagonal is stroked");
+    }
+
+    #[test]
+    fn odd_stroke_dasharray_repeats_like_svg() {
+        // stroke-dasharray="10" is [10, 10] in SVG: dash 0..10, gap 10..20.
+        let svg = r#"<svg width="100" height="100" xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="50" x2="100" y2="50" stroke="red" stroke-width="4"
+                  stroke-dasharray="10"/>
+        </svg>"#;
+        let surface = render_svg_string(svg, 100, 100).expect("renders");
+        // The background is white: a red dash has no green, a gap keeps it.
+        let green = |x: i32| pixel_at(&surface, x, 50).map_or(0, |c| c.green());
+        assert!(green(5) < 50, "dash at x = 5");
+        assert!(green(15) > 200, "gap at x = 15");
+        assert!(green(25) < 50, "dash at x = 25");
     }
 
     #[test]

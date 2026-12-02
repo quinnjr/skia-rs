@@ -88,9 +88,5 @@ path = "../../examples/basic_drawing.rs"
 name = "animation"
 path = "../../examples/animation.rs"
 
-[[example]]
-name = "conformance_gen"
-path = "../../examples/conformance_gen.rs"
-
 [lints]
 workspace = true

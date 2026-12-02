@@ -207,7 +207,9 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
             )
             .unwrap();
 
-            if rect.rx > 0.0 {
+            // Write both radii when either is set: a missing one reads back as
+            // "auto" (copying the other), which would round square corners.
+            if rect.rx != 0.0 || rect.ry != 0.0 {
                 write!(
                     output,
                     " rx=\"{}\"",
@@ -215,7 +217,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                 )
                 .unwrap();
             }
-            if rect.ry > 0.0 {
+            if rect.rx != 0.0 || rect.ry != 0.0 {
                 write!(
                     output,
                     " ry=\"{}\"",
@@ -503,8 +505,8 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
 
             // `<style>` nodes carry their CSS source in the
             // `__text_content` attribute (populated by the parser).
-            // Emit it as escaped character data (a CDATA section could be
-            // terminated early by a `]]>` in the content) so a re-parse
+            // Emit it inside CDATA (with any `]]>` split across two
+            // sections so it cannot end the block early) so a re-parse
             // yields the same CSS we originally parsed.
             let text_content = node.attributes.get("__text_content");
 
@@ -520,7 +522,10 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                     if options.pretty_print {
                         output.push_str(&options.indent.repeat(depth + 1));
                     }
-                    output.push_str(&escape_xml(css));
+                    // A "]]>" inside the CSS would end the CDATA section:
+                    // split it across two sections.
+                    let css = css.replace("]]>", "]]]]><![CDATA[>");
+                    write!(output, "<![CDATA[{css}]]>").unwrap();
                     output.push_str(newline);
                 }
 
@@ -1263,6 +1268,50 @@ mod tests {
                     .contains(" transform="),
             "linearGradient element must not use `transform=`, got:\n{svg}"
         );
+    }
+
+    #[test]
+    fn test_export_keeps_an_explicit_zero_radius() {
+        // rx="10" ry="0" draws square corners; exporting only rx would read
+        // back with ry "auto" = 10, rounding them.
+        use crate::parser::parse_svg;
+
+        let svg_in = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+          <rect width="80" height="80" rx="10" ry="0"/>
+        </svg>"#;
+        let exported = export_svg(&parse_svg(svg_in).unwrap());
+        let reparsed = parse_svg(&exported).unwrap();
+        let rect = reparsed
+            .root
+            .children
+            .iter()
+            .find_map(|n| match &n.kind {
+                crate::dom::SvgNodeKind::Rect(r) => Some(*r),
+                _ => None,
+            })
+            .expect("a rect");
+        assert_eq!((rect.rx, rect.ry), (10.0, 0.0), "{exported}");
+    }
+
+    #[test]
+    fn test_export_style_cdata_escapes_its_terminator() {
+        // "]]>" in the CSS must not end the CDATA section early: the export
+        // must re-parse with the rule intact.
+        use crate::parser::parse_svg;
+
+        let svg_in = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+          <style>rect { fill: red; } /* ]]&gt; */</style>
+          <rect x="0" y="0" width="10" height="10"/>
+        </svg>"#;
+        let dom = parse_svg(svg_in).unwrap();
+        let exported = export_svg(&dom);
+        let reparsed = parse_svg(&exported);
+        assert!(
+            reparsed.is_ok(),
+            "export must stay well-formed:
+{exported}"
+        );
+        assert_eq!(reparsed.unwrap().stylesheet.rules.len(), 1);
     }
 
     #[test]

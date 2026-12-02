@@ -328,9 +328,15 @@ void sk_surface_ref(sk_surface_t *surface);
 void sk_surface_unref(sk_surface_t *surface);
 
 // Get the reference count of a surface.
+//
+// A canvas locked with [`sk_surface_lock_canvas`] holds one reference
+// until [`sk_canvas_release`].
 uint32_t sk_surface_get_refcnt(const sk_surface_t *surface);
 
 // Check if the surface has only one reference.
+//
+// A locked canvas holds a reference, so this is false while one is
+// locked.
 bool sk_surface_is_unique(const sk_surface_t *surface);
 
 // Get the width of a surface.
@@ -706,10 +712,9 @@ void sk_surface_draw_line(sk_surface_t *surface,
 // rejected (no-op) to avoid two independent mutable views of the same
 // pixel buffer.
 //
-// # Panics
-// Panics (caught by `catch_panic`, see the crate-level docs) if the
-// internal locked-surfaces mutex is poisoned by another thread panicking
-// while holding it.
+// # Safety
+// `surface` must be null or a live surface handle. The returned canvas must
+// be released exactly once with [`sk_canvas_release`] and not used after.
 struct sk_canvas_t *sk_surface_lock_canvas(sk_surface_t *surface);
 
 // Release a canvas acquired via [`sk_surface_lock_canvas`].
@@ -746,62 +751,39 @@ int32_t sk_canvas_get_height(const struct sk_canvas_t *canvas);
 // `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 int32_t sk_canvas_save(struct sk_canvas_t *canvas);
 
-// Save the current matrix and clip and open an offscreen layer.
+// Save a layer, like `SkCanvas::saveLayer`.
 //
-// Until the matching [`sk_canvas_restore`], every draw on this canvas goes
-// into a transparent offscreen buffer instead of the surface. The matching
-// restore composites that buffer onto whatever was being drawn to before
-// (the surface, or an enclosing layer), through the clip in effect before
-// this call, applying `paint`'s **alpha, blend mode and color filter** to
-// the layer as a whole. This is what gives group opacity: overlapping draws
-// inside the layer do not blend with each other at the layer alpha.
+// Later draws go into an offscreen layer until the matching
+// [`sk_canvas_restore`] (or [`sk_canvas_release`]), which composites it
+// through the clip in effect here using `paint`'s alpha, blend mode, color
+// filter and image filter. `bounds` (local coordinates), if given, clips
+// what is drawn into the layer, as in Skia; the image filter's result may
+// still spread past it, up to the clip. Both may be null. Inside the layer
+// only clips set after this call (and `bounds`) apply, as in Skia.
 //
-// Inside the layer the clip restarts at the layer's bounds: clips set
-// before this call are applied once, when the layer is composited, and
-// clips set inside the layer limit the draws into it (and are popped by the
-// restore).
-//
-// - `bounds` (optional, may be null): a hint, in the current local
-//   coordinate system, of the area the layer needs to cover. The layer is
-//   limited to its device-space bounding box, so draws outside it are
-//   dropped. Null means the whole surface.
-// - `paint` (optional, may be null): null composites the layer as plain
-//   opaque source-over. Only the paint's alpha, blend mode and color filter
-//   are used; an image filter or mask filter on it is ignored. The paint is
-//   copied — later changes to it do not affect the open layer.
-//
-// Layers nest. A layer left open when the canvas is released is composited
-// by [`sk_canvas_release`].
-//
-// Like upstream `SkCanvas::saveLayer`, this cannot fail on a valid canvas:
-// a save is **always** pushed, so the matching [`sk_canvas_restore`] must
-// always be issued. If the layer's pixel buffer cannot be allocated (or the
-// layer is empty because `bounds` misses the surface), the layer simply has
-// no pixels: draws made until the matching restore are dropped and that
-// restore composites nothing, but matrix and clip are saved and restored as
-// usual.
-//
-// Returns the save count **before** the save, like [`sk_canvas_save`]
-// (note: as `uint32_t`, whereas [`sk_canvas_save`] returns `int32_t`); it
-// is always at least 1 for a valid canvas. Returns 0 only if `canvas` is
-// null, in which case nothing is saved.
+// Returns the same value as `SkCanvas::saveLayer()` (and
+// [`sk_canvas_save`]): the save count *before* this call in Skia's
+// 1-based counting (1 for the first save, 2 for a nested one, ...).
+// Returns 0 if `canvas` is null.
 //
 // # Safety
-// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
-// `bounds` must be null or point to a readable [`sk_rect_t`]; `paint` must
-// be null or a live paint handle.
-uint32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
-                              const struct sk_rect_t *bounds,
-                              const sk_paint_t *paint);
+// `canvas` must be null or a live locked canvas; `bounds` must be null or
+// point to a valid `sk_rect_t`; `paint` must be null or a live paint
+// handle. The paint is copied, so it may be released afterwards.
+int32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
+                             const struct sk_rect_t *bounds,
+                             const sk_paint_t *paint);
 
-// Restore the most recently saved matrix and clip.
+// Restore the most recently saved matrix and clip, like `SkCanvas::restore`.
 //
-// If the save being undone was a [`sk_canvas_save_layer`], its offscreen
-// layer is composited onto the target below using the layer's paint. A
-// restore with no matching save is a no-op.
+// If that save was a [`sk_canvas_save_layer`], its
+// offscreen layer is composited into the layer or surface below, through
+// the outer clip, with the layer paint's alpha, blend mode, color filter
+// and image filter. Does nothing when there is no save to restore.
 //
 // # Safety
-// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
+// `canvas` must be null or a canvas from [`sk_surface_lock_canvas`] that
+// has not been released.
 void sk_canvas_restore(struct sk_canvas_t *canvas);
 
 // Get the canvas's save count, exactly like upstream `SkCanvas::getSaveCount`.
@@ -895,15 +877,14 @@ bool sk_canvas_clip_path(struct sk_canvas_t *canvas,
 
 // Fill `out` with the device-space integer clip bounds of this canvas.
 //
-// Returns true on success, false if `canvas` or `out` is null. A canvas
-// with no clips reports `[0, 0, width, height]`; an empty clip (nothing can
-// be drawn) reports an empty rectangle (`right <= left` or
-// `bottom <= top`). The answer does not depend on whether an offscreen
-// layer is currently open.
+// Returns true on success. With no clips `out` is the device bounds
+// `[0, 0, width, height]` (inside a layer, the layer's content bounds:
+// its `bounds` hint, if one was given); an empty clip gives
+// `[0, 0, 0, 0]`, as `SkCanvas::getDeviceClipBounds`.
 //
 // # Safety
-// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
-// `out` must be null or point to a writable [`sk_irect_t`].
+// `canvas` must be null or a live canvas handle, and `out` must be null or
+// point to writable memory for one `sk_irect_t`.
 bool sk_canvas_get_clip_ibounds(struct sk_canvas_t *canvas,
                                 struct sk_irect_t *out);
 
@@ -1202,13 +1183,17 @@ sk_picture_t *sk_picture_recorder_finish_recording(struct sk_picture_recorder_t 
 
 // Push a save onto the recording canvas's state.
 //
-// Returns the save count **before** the save, like [`sk_canvas_save`] and
-// upstream `SkCanvas::save` (1 for the first save of a recording), or 0 if
-// `canvas` is null or its recorder is gone or no longer recording.
+// Returns the same value as `SkCanvas::save()`: the save count *before*
+// this call in Skia's 1-based counting (1 for the first save). Returns 0
+// if the handle is null or its recorder was deleted.
+//
+// Like `SkPicture`, the recording stores the save and later transform ops
+// as commands and keeps geometry in local coordinates, so playback composes
+// with the target canvas's own matrix and path effects see local geometry.
 //
 // # Safety
-// `canvas` must be null or a live handle from
-// [`sk_picture_recorder_begin_recording`].
+// `canvas` must be null or a recording canvas handle from
+// `sk_picture_recorder_begin_recording`.
 int32_t sk_recording_canvas_save(struct sk_recording_canvas_t *canvas);
 
 // Pop a save on the recording canvas's state.
@@ -1219,9 +1204,9 @@ void sk_recording_canvas_translate(struct sk_recording_canvas_t *canvas,
                                    float dx,
                                    float dy);
 
-// Draw a rect into the recording canvas. The rect is captured in the
-// caller-space coordinates (post-transform) so playback can place it on
-// any target canvas.
+// Draw a rect into the recording canvas. The rect is recorded in local
+// coordinates; the transform ops recorded before it are replayed on top of
+// the playback canvas's matrix, as with `SkPicture`.
 void sk_recording_canvas_draw_rect(struct sk_recording_canvas_t *canvas,
                                    const struct sk_rect_t *rect,
                                    const sk_paint_t *paint);
@@ -1285,8 +1270,9 @@ void sk_region_unref(sk_region_t *region);
 
 // Create a dash path effect.
 //
-// `intervals` must be non-null with `count` positive entries; the pattern
-// is duplicated internally if `count` is odd, matching Skia's semantics.
+// `intervals` must be non-null with an even `count` of at least 2
+// non-negative entries; like `SkDashPathEffect::Make`, an odd `count`
+// returns null.
 // `phase` shifts where the pattern starts. Returns null if the intervals
 // are invalid (empty, negative, or sum to 0).
 sk_patheffect_t *sk_patheffect_new_dash(const float *intervals,

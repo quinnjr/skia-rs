@@ -79,9 +79,11 @@ are expected once comparisons exist:
 
 ## What Works Today
 
-- `cargo run --example conformance_gen -- --output-dir conformance_output`
-  renders a fixed set of raster test images as PNGs for before/after
-  comparison; see `conformance/README.md`.
+- `cargo test -p skia-rs-safe --test conformance` compares the raster
+  backend's output with the reference images in `conformance/reference/`
+  (rendered by skia-rs itself, not by Skia), and
+  `cargo run -p skia-rs-safe --example conformance_gen -- --output-dir conformance_output`
+  writes the same cases as PNGs; see `conformance/README.md`.
 - `skia_rs_bench::dm` provides a DM-style runner whose `ComparisonSink`
   compares rendered output against a directory of reference PNGs and fails
   on a missing or mismatching reference.

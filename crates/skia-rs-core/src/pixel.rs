@@ -55,6 +55,11 @@ pub enum PixelError {
 ///
 /// Equivalent to Skia's `SkImageInfo`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "ImageInfoData")
+)]
 pub struct ImageInfo {
     /// Image dimensions.
     pub dimensions: ISize,
@@ -64,6 +69,53 @@ pub struct ImageInfo {
     pub alpha_type: AlphaType,
     /// Color space (optional).
     pub color_space: Option<ColorSpace>,
+}
+
+/// The serialized fields of an [`ImageInfo`], validated through
+/// [`ImageInfo::new`] when deserializing (negative dimensions are rejected).
+///
+/// Deserializing is stricter than `ImageInfo::new` (which, like
+/// `SkImageInfo::Make`, does not bound sizes): it also enforces
+/// `SkImageInfo`'s `kMaxDimension` and a byte size that fits `isize`, so
+/// untrusted data cannot overflow the size computations. An info built
+/// past those limits serializes but does not load back.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct ImageInfoData {
+    dimensions: ISize,
+    color_type: ColorType,
+    alpha_type: AlphaType,
+    color_space: Option<ColorSpace>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<ImageInfoData> for ImageInfo {
+    type Error = PixelError;
+
+    fn try_from(data: ImageInfoData) -> Result<Self, Self::Error> {
+        // SkImageInfo's validity limit (kMaxDimension = SK_MaxS32 >> 2), and
+        // a byte size that fits, so min_row_bytes / compute_byte_size
+        // cannot overflow on untrusted input.
+        const MAX_DIMENSION: i32 = i32::MAX >> 2;
+        let (width, height) = (data.dimensions.width, data.dimensions.height);
+        let bpp = data.color_type.bytes_per_pixel();
+        let bytes = usize::try_from(width.max(0))
+            .ok()
+            .and_then(|w| w.checked_mul(bpp))
+            .and_then(|row| row.checked_mul(usize::try_from(height.max(0)).ok()?))
+            .filter(|&total| isize::try_from(total).is_ok());
+        if width > MAX_DIMENSION || height > MAX_DIMENSION || bytes.is_none() {
+            return Err(PixelError::InvalidDimensions { width, height });
+        }
+        let mut info = Self::new(
+            data.dimensions.width,
+            data.dimensions.height,
+            data.color_type,
+            data.alpha_type,
+        )?;
+        info.color_space = data.color_space;
+        Ok(info)
+    }
 }
 
 impl ImageInfo {
@@ -658,6 +710,7 @@ impl Default for Bitmap {
 bitflags! {
     /// Surface properties flags.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     pub struct SurfacePropsFlags: u32 {
         /// Use device-independent fonts.
         const USE_DEVICE_INDEPENDENT_FONTS = 1 << 0;
@@ -666,6 +719,7 @@ bitflags! {
 
 /// Pixel geometry for LCD text rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum PixelGeometry {
     /// Unknown pixel geometry.
@@ -683,6 +737,7 @@ pub enum PixelGeometry {
 
 /// Properties of a surface (for text rendering hints).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SurfaceProps {
     /// Flags.
     pub flags: SurfacePropsFlags,

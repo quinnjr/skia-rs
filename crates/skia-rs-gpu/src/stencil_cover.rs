@@ -3,6 +3,11 @@
 //! This module implements the stencil-then-cover technique for GPU rendering
 //! of complex paths with correct winding rule handling.
 
+#![allow(
+    clippy::suboptimal_flops,
+    reason = "faithful port of Skia's fma-free reference arithmetic; mul_add's fused rounding diverges from Skia"
+)]
+
 use crate::cast_util::scalar_from_u32;
 use crate::tessellation::{PathTessellator, TessIndex, TessMesh, TessVertex, curve_segment_count};
 use skia_rs_core::{Point, Rect, Scalar};

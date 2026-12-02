@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/skia-rs-safe"
 authors.workspace = true
 rust-version.workspace = true
@@ -77,8 +76,8 @@ bitflags = { workspace = true }
 proptest = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "console"] }
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Document", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "console"] }
 
 # Examples that use optional crates declare them here so builds without those
 # features (e.g. `cargo test --no-default-features`) skip them instead of

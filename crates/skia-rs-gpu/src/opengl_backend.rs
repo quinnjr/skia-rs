@@ -169,7 +169,7 @@ impl Default for OpenGLContextConfig {
 #[derive(Debug, Clone, Default)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "capability flags mirror the driver's independent feature bits; public fields"
+    reason = "each bool mirrors an independent OpenGL feature/extension flag; a bitflags or enum encoding would obscure the 1:1 mapping to GL queries"
 )]
 pub struct OpenGLCaps {
     /// Base GPU capabilities.
@@ -652,11 +652,11 @@ impl OpenGLContext {
     /// (see the [type-level contract](OpenGLContext#safety-contract)).
     ///
     /// # Errors
-    /// Returns [`GpuError::DeviceCreation`] if the version string cannot be parsed
-    /// or the context does not meet `config.min_version`.
+    /// Returns [`GpuError::DeviceCreation`] if the `GL_VERSION` string cannot
+    /// be parsed or the context is older than `config.min_version`.
     #[allow(
         clippy::needless_pass_by_value,
-        reason = "public signature; the config is small and conceptually consumed"
+        reason = "public constructor takes the config by value (builder-style, like Skia's GrContextOptions); changing to a reference would break callers"
     )]
     pub unsafe fn from_glow_with_config(
         gl: glow::Context,
@@ -834,7 +834,7 @@ impl OpenGLContext {
     /// Query OpenGL capabilities.
     #[allow(
         clippy::too_many_lines,
-        reason = "one flat table of capability queries; splitting it would only scatter them"
+        reason = "a flat, linear sequence of independent glGet queries; splitting it would only scatter the field-by-field mapping"
     )]
     unsafe fn query_caps(
         gl: &glow::Context,
@@ -1593,6 +1593,7 @@ impl GpuContext for OpenGLContext {
 /// `glDrawElements` control should skip this and use [`OpenGLContext::gl`]
 /// with hand-rolled GL code. See the module-level docs for the rationale.
 ///
+/// # Errors
 /// Returns `Err(GpuError::DeviceCreation)` if the host has no GL driver that
 /// wgpu can enumerate. This is expected on headless CI without GPU access;
 /// callers should degrade gracefully.

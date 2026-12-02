@@ -74,13 +74,15 @@ fn validate_surface_props(props: &GpuSurfaceProps, max_dimension: u32) -> GpuRes
 
 /// Number of bytes a caller-provided pixel buffer must hold for `height`
 /// rows of `row_len` bytes laid out `stride` bytes apart, or `None` if the
-/// layout is invalid (`stride < row_len`, or the size overflows).
+/// layout is invalid (`stride < row_len` with more than one row, or the size
+/// overflows).
 fn required_pixel_bytes(row_len: usize, height: usize, stride: usize) -> Option<usize> {
-    if stride < row_len {
-        return None;
-    }
     if height == 0 || row_len == 0 {
         return Some(0);
+    }
+    // A single row never advances by the stride, so any stride is fine.
+    if stride < row_len && height > 1 {
+        return None;
     }
     (height - 1).checked_mul(stride)?.checked_add(row_len)
 }
@@ -138,6 +140,7 @@ impl WgpuContext {
     /// or `Backends::METAL` to force a single-backend instance. The adapter
     /// and device selection logic is otherwise identical to [`Self::new`].
     ///
+    /// # Errors
     /// Returns an error if no adapter is available for the requested mask —
     /// callers should treat `DeviceCreation` as "this backend is not
     /// available in this environment" rather than a hard failure, and fall
@@ -347,6 +350,49 @@ pub struct WgpuSurface {
 }
 
 impl WgpuSurface {
+    /// Resolve this multisampled surface into a one-shot single-sample
+    /// texture (recorded on `encoder`) so it can be copied to a buffer.
+    // Only the (non-wasm) synchronous read-back path needs this.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_msaa(&self, encoder: &mut wgpu::CommandEncoder) -> wgpu::Texture {
+        let resolve_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("skia-rs msaa resolve"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.texture.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // A Load-op render pass with resolve_target copies the MSAA
+        // contents down to the single-sample texture.
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("skia-rs msaa resolve pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    resolve_target: Some(&resolve_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+
+        resolve_texture
+    }
+
     /// Create a new wgpu surface.
     ///
     /// # Errors
@@ -456,11 +502,16 @@ impl WgpuSurface {
         // Validate the destination *before* any GPU work. Previously rows
         // that did not fit were silently skipped (and a too-small stride made
         // rows overwrite each other) while the call still returned `true`.
-        let needed = required_pixel_bytes(row_bytes, height, dst_row_bytes)
+        required_pixel_bytes(row_bytes, height, dst_row_bytes)
             .ok_or_else(|| fail("dst_row_bytes is smaller than one row of pixels"))?;
-        if dst.len() < needed {
-            return Err(fail("dst buffer is too small for the surface"));
-        }
+        readback_row_bytes(
+            self.width as usize,
+            height,
+            bytes_per_pixel as usize,
+            dst.len(),
+            dst_row_bytes,
+        )
+        .ok_or_else(|| fail("dst buffer is too small for the surface"))?;
 
         let aligned_bytes_per_row =
             padded_row_bytes(row_bytes_u32).ok_or_else(|| fail("row size overflows"))?;
@@ -490,43 +541,7 @@ impl WgpuSurface {
             // duration of this read.
             let resolve_texture_holder;
             let copy_texture_ref: &wgpu::Texture = if self.sample_count > 1 {
-                let resolve_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("skia-rs msaa resolve"),
-                    size: wgpu::Extent3d {
-                        width: self.width,
-                        height: self.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.texture.format(),
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let resolve_view =
-                    resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-                // A Load-op render pass with resolve_target copies the MSAA
-                // contents down to the single-sample texture.
-                {
-                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("skia-rs msaa resolve pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.view,
-                            resolve_target: Some(&resolve_view),
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                }
-
-                resolve_texture_holder = resolve_texture;
+                resolve_texture_holder = self.resolve_msaa(&mut encoder);
                 &resolve_texture_holder
             } else {
                 &self.texture
@@ -788,7 +803,7 @@ fn convert_write_mask(mask: ColorWriteMask) -> wgpu::ColorWrites {
 
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "kept fallible so a TextureFormat without a wgpu equivalent becomes an error, not a silent substitution"
+    reason = "fallible by design: callers reject unmapped formats, so adding a TextureFormat wgpu cannot represent only needs a `None` arm here"
 )]
 const fn convert_texture_format(format: TextureFormat) -> Option<wgpu::TextureFormat> {
     match format {
@@ -825,6 +840,10 @@ const fn convert_index_format(f: CrateIndexFormat) -> wgpu::IndexFormat {
 /// wrong entry-point name, a layout mismatch or any other validation error
 /// comes back as [`GpuError::OperationFailed`] rather than reaching wgpu's
 /// panicking uncaptured-error handler.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a single field-by-field translation of RenderPipelineDescriptor into wgpu's descriptor; splitting it would scatter the 1:1 mapping"
+)]
 fn build_wgpu_pipeline(
     device: &wgpu::Device,
     desc: &RenderPipelineDescriptor,
@@ -1034,7 +1053,7 @@ const fn format_is_srgb(format: TextureFormat) -> bool {
 /// otherwise the visible result is too bright. Non-sRGB targets pass through.
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "color components are in [0, 1]; f32 precision is ample for the sRGB transfer function"
+    reason = "clear-colour components are normalized [0, 1] values; f32 precision is ample for the sRGB→linear conversion"
 )]
 fn clear_color_for_format(r: f64, g: f64, b: f64, a: f64, format: TextureFormat) -> wgpu::Color {
     if format_is_srgb(format) {
@@ -1839,6 +1858,23 @@ fn checked_slice(
 // is actually consumed by the GPU.
 // ---------------------------------------------------------------------------
 
+/// The tightly packed row size of a `width x height` readback with
+/// `bytes_per_pixel`, if a `dst_len`-byte destination with `dst_row_bytes`
+/// stride can hold every row; `None` if any row would not fit.
+// Only the (non-wasm) synchronous read-back path needs this.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn readback_row_bytes(
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    dst_len: usize,
+    dst_row_bytes: usize,
+) -> Option<usize> {
+    let row_bytes = width.checked_mul(bytes_per_pixel)?;
+    let needed = required_pixel_bytes(row_bytes, height, dst_row_bytes)?;
+    (needed <= dst_len).then_some(row_bytes)
+}
+
 /// Surface-side stencil buffer attached to a `WgpuSurface` for stencil-cover
 /// rendering.
 pub struct WgpuStencilSurface {
@@ -1943,7 +1979,7 @@ impl WgpuGpuImageBackend {
 
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "kept fallible so a codec format without a wgpu equivalent becomes UnsupportedFormat, not a silent substitution"
+    reason = "fallible by design: GpuImageError::UnsupportedFormat is the slot for codec formats wgpu cannot represent"
 )]
 const fn codec_format_to_wgpu(
     format: CodecGpuTextureFormat,
@@ -2863,6 +2899,29 @@ mod tests {
                 .read_back(&handle, &info, format, &mut out, 8)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn readback_row_bytes_rejects_destinations_that_cannot_hold_every_row() {
+        // 4x3 RGBA: rows of 16 bytes.
+        assert_eq!(readback_row_bytes(4, 3, 4, 48, 16), Some(16));
+        // Padded stride: the last row only needs 16 bytes past 2 * 20.
+        assert_eq!(readback_row_bytes(4, 3, 4, 56, 20), Some(16));
+        // One row short / one byte short.
+        assert_eq!(readback_row_bytes(4, 3, 4, 32, 16), None);
+        assert_eq!(readback_row_bytes(4, 3, 4, 47, 16), None);
+        // Stride smaller than a row would overlap rows.
+        assert_eq!(readback_row_bytes(4, 3, 4, 1000, 8), None);
+        // Overflow is rejected, not wrapped.
+        assert_eq!(readback_row_bytes(usize::MAX, 2, 4, usize::MAX, 4), None);
+        // Empty images need no space.
+        assert_eq!(readback_row_bytes(4, 0, 4, 0, 16), Some(16));
+    }
+
+    #[test]
+    fn test_format_conversion() {
+        use crate::TextureFormat;
+        assert_eq!(TextureFormat::Rgba8Unorm.bytes_per_pixel(), 4);
     }
 
     #[test]

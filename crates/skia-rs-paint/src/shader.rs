@@ -90,6 +90,7 @@ fn serialize_child_shader(buf: &mut Vec<u8>, shader: &ShaderRef) -> Option<()> {
 }
 
 /// Serialize common gradient data (colors, positions, `tile_mode`, flags, `local_matrix`).
+/// `None` if the color count does not fit the format's u32 prefix.
 fn serialize_gradient_common(
     buf: &mut Vec<u8>,
     colors: &[Color4f],
@@ -97,7 +98,7 @@ fn serialize_gradient_common(
     tile_mode: TileMode,
     flags: GradientFlags,
     local_matrix: Option<&Matrix>,
-) {
+) -> Option<()> {
     // Tile mode (1 byte)
     buf.push(tile_mode as u8);
 
@@ -105,7 +106,8 @@ fn serialize_gradient_common(
     buf.extend_from_slice(&flags.bits().to_le_bytes());
 
     // Colors count (4 bytes)
-    let colors_len = u32::try_from(colors.len()).unwrap_or(u32::MAX);
+    // A count that does not fit the u32 prefix cannot be written.
+    let colors_len = u32::try_from(colors.len()).ok()?;
     buf.extend_from_slice(&colors_len.to_le_bytes());
     for color in colors {
         buf.extend_from_slice(&color.r.to_le_bytes());
@@ -129,12 +131,13 @@ fn serialize_gradient_common(
     // Local matrix (1 byte present flag + 36 bytes if present)
     if let Some(matrix) = local_matrix {
         buf.push(1);
-        for i in 0..9 {
-            buf.extend_from_slice(&matrix.values[i].to_le_bytes());
+        for v in &matrix.values {
+            buf.extend_from_slice(&v.to_le_bytes());
         }
     } else {
         buf.push(0);
     }
+    Some(())
 }
 
 // =============================================================================
@@ -316,10 +319,11 @@ fn apply_image_tile(coord: Scalar, size: Scalar, mode: TileMode) -> Scalar {
     }
 }
 
-/// Read a single RGBA8 pixel at integer coordinates.
+/// Read one texel at integer coordinates as a `Color4f`.
 ///
-/// Returns premultiplied Color4f in [0, 1]. For non-RGBA8 color types,
-/// the read is simplified (baseline support).
+/// Returns the texel as stored (premultiplied or not, per `info`'s alpha
+/// type) as a Color4f in [0, 1]; see `premultiply_sampled`. For non-RGBA8
+/// color types, the read is simplified (baseline support).
 #[allow(
     clippy::many_single_char_names,
     reason = "r/g/b/a are the conventional names for color channel components"
@@ -349,32 +353,22 @@ fn read_pixel_rgba8(
         return Color4f::new(0.0, 0.0, 0.0, 0.0);
     };
 
-    // Straight-alpha sources are premultiplied on read so the result honors
-    // the premultiplied `Shader::sample` contract.
-    let finish = |c: Color4f| {
-        if info.alpha_type == skia_rs_core::color::AlphaType::Unpremul {
-            c.premul()
-        } else {
-            c
-        }
-    };
-
     match info.color_type {
         ColorType::Rgba8888 => {
             let r = f32::from(pixels[offset]) / 255.0;
             let g = f32::from(pixels[offset + 1]) / 255.0;
             let b = f32::from(pixels[offset + 2]) / 255.0;
             let a = f32::from(pixels[offset + 3]) / 255.0;
-            finish(Color4f::new(r, g, b, a))
+            Color4f::new(r, g, b, a)
         }
         ColorType::Bgra8888 => {
             let b = f32::from(pixels[offset]) / 255.0;
             let g = f32::from(pixels[offset + 1]) / 255.0;
             let r = f32::from(pixels[offset + 2]) / 255.0;
             let a = f32::from(pixels[offset + 3]) / 255.0;
-            finish(Color4f::new(r, g, b, a))
+            Color4f::new(r, g, b, a)
         }
-        ColorType::Rgb888x => {
+        ColorType::Rgb888x | ColorType::Rgb888 => {
             let r = f32::from(pixels[offset]) / 255.0;
             let g = f32::from(pixels[offset + 1]) / 255.0;
             let b = f32::from(pixels[offset + 2]) / 255.0;
@@ -394,10 +388,27 @@ fn read_pixel_rgba8(
     }
 }
 
+/// `color` premultiplied if `info` stores unpremultiplied texels: as
+/// `SkImageShader`, filtering mixes the stored values and the result is
+/// premultiplied after, since `Shader::sample` returns premultiplied color.
+fn premultiply_sampled(info: &skia_rs_core::pixel::ImageInfo, color: Color4f) -> Color4f {
+    if info.alpha_type == skia_rs_core::color::AlphaType::Unpremul {
+        Color4f::new(
+            color.r * color.a,
+            color.g * color.a,
+            color.b * color.a,
+            color.a,
+        )
+    } else {
+        color
+    }
+}
+
 /// Tile mode for shaders.
 ///
 /// Determines how a shader handles coordinates outside its bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum TileMode {
     /// Clamp to edge color.
@@ -517,6 +528,7 @@ pub fn sample_with_local_matrix(shader: &dyn Shader, x: Scalar, y: Scalar) -> Co
 
 /// Kind of shader (for debugging/inspection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ShaderKind {
     /// Solid color shader.
     Color,
@@ -767,7 +779,7 @@ impl Shader for LinearGradient {
             self.tile_mode,
             self.flags,
             self.local_matrix.as_ref(),
-        );
+        )?;
 
         Some(buf)
     }
@@ -935,7 +947,7 @@ impl Shader for RadialGradient {
             self.tile_mode,
             self.flags,
             self.local_matrix.as_ref(),
-        );
+        )?;
 
         Some(buf)
     }
@@ -1129,7 +1141,7 @@ impl Shader for SweepGradient {
             self.tile_mode,
             self.flags,
             self.local_matrix.as_ref(),
-        );
+        )?;
 
         Some(buf)
     }
@@ -1383,7 +1395,7 @@ impl Shader for TwoPointConicalGradient {
             self.tile_mode,
             self.flags,
             self.local_matrix.as_ref(),
-        );
+        )?;
 
         Some(buf)
     }
@@ -1404,7 +1416,8 @@ pub struct ImageShader {
     sampling: SamplingOptions,
     /// Local matrix.
     local_matrix: Option<Matrix>,
-    /// Owned pixel data (RGBA8 premultiplied, row-major).
+    /// Owned pixel data, tightly packed rows in `image_info`'s color type
+    /// (see [`ImageShader::with_pixels`]).
     /// None if the shader was created without pixels (metadata-only).
     pixels: Option<Arc<Vec<u8>>>,
     /// Image info describing pixel layout.
@@ -1413,6 +1426,7 @@ pub struct ImageShader {
 
 /// Sampling options for image shaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SamplingOptions {
     /// Filter mode.
     pub filter: FilterMode,
@@ -1422,6 +1436,7 @@ pub struct SamplingOptions {
 
 /// Filter mode for image sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum FilterMode {
     /// Nearest neighbor sampling.
@@ -1433,6 +1448,7 @@ pub enum FilterMode {
 
 /// Mipmap mode for image sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum MipmapMode {
     /// No mipmapping.
@@ -1496,9 +1512,12 @@ impl ImageShader {
 
     /// Create an `ImageShader` with owned pixel data.
     ///
-    /// Pixels are treated as premultiplied RGBA8 in the sRGB color space.
-    /// The `image_info` should describe the width, height, color type, and
-    /// row bytes of the pixel buffer.
+    /// Pixels are read in the sRGB color space as `image_info`'s color type
+    /// (`Rgba8888`, `Bgra8888`, `Rgb888x`, `Rgb888`, `Alpha8` and `Gray8`
+    /// are decoded; other color types sample as transparent), premultiplied
+    /// (texels of an `Unpremul` image are premultiplied when sampled).
+    /// Rows must be tightly packed: row `y` starts at
+    /// `y * width * bytes_per_pixel` (`ImageInfo` has no row stride).
     #[must_use]
     pub const fn with_pixels(
         pixels: Arc<Vec<u8>>,
@@ -1622,7 +1641,7 @@ impl Shader for ImageShader {
                 let ix = floor_to_i32(sx).clamp(0, width - 1);
                 let iy = floor_to_i32(sy).clamp(0, height - 1);
 
-                read_pixel_rgba8(pixels, info, ix, iy)
+                premultiply_sampled(info, read_pixel_rgba8(pixels, info, ix, iy))
             }
             FilterMode::Linear => {
                 // Bilinear filtering: texel centers sit at integer + 0.5, so
@@ -1656,12 +1675,13 @@ impl Shader for ImageShader {
                 let bilerp = |c00: f32, c10: f32, c01: f32, c11: f32| {
                     lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy)
                 };
-                Color4f::new(
+                let mixed = Color4f::new(
                     bilerp(c00.r, c10.r, c01.r, c11.r),
                     bilerp(c00.g, c10.g, c01.g, c11.g),
                     bilerp(c00.b, c10.b, c01.b, c11.b),
                     bilerp(c00.a, c10.a, c01.a, c11.a),
-                )
+                );
+                premultiply_sampled(info, mixed)
             }
         }
     }
@@ -1701,8 +1721,8 @@ impl Shader for ImageShader {
         // Local matrix (1 byte present flag + 36 bytes if present)
         if let Some(matrix) = &self.local_matrix {
             buf.push(1);
-            for i in 0..9 {
-                buf.extend_from_slice(&matrix.values[i].to_le_bytes());
+            for v in &matrix.values {
+                buf.extend_from_slice(&v.to_le_bytes());
             }
         } else {
             buf.push(0);
@@ -1721,7 +1741,9 @@ impl Shader for ImageShader {
             buf.push(info.alpha_type as u8);
 
             // Pixel data length + data
-            let pixels_len = u32::try_from(pixels.len()).unwrap_or(u32::MAX);
+            // The format's length prefix is a u32: a larger buffer cannot be
+            // written faithfully.
+            let pixels_len = u32::try_from(pixels.len()).ok()?;
             buf.extend_from_slice(&pixels_len.to_le_bytes());
             buf.extend_from_slice(pixels);
         } else {
@@ -1875,15 +1897,27 @@ impl PerlinNoiseGenerator {
 
     /// Evaluate classic 2D Perlin noise at (x, y). Returns approximately [-1, 1].
     fn noise_2d(&self, x: f32, y: f32) -> f32 {
-        // The lattice is periodic with period 256 (indices are masked with
-        // 255 below), so wrap first. This keeps the integer conversion from
-        // saturating — and the fractional part meaningful — for large inputs.
-        let x = x.rem_euclid(256.0);
-        let y = y.rem_euclid(256.0);
-        let xi = floor_to_i32(x);
-        let yi = floor_to_i32(y);
-        let xf = x - scalar_from_i32(xi);
-        let yf = y - scalar_from_i32(yi);
+        if !(x.is_finite() && y.is_finite()) {
+            return 0.0;
+        }
+        // The fraction comes from the coordinate itself; only the integer
+        // cell is reduced mod 256 (the lattice repeats every 256 cells).
+        // Results are unchanged for coordinates within i32 range, and the
+        // cell index (and cell + 1) stays small beyond it, where a saturated
+        // cast used to give garbage.
+        let (cell_x, cell_y) = (x.floor(), y.floor());
+        let xf = x - cell_x;
+        let yf = y - cell_y;
+        // Within i32 range the integer mask is exact and cheaper; beyond it
+        // reduce in floating point first.
+        let wrap = |cell: f32| {
+            if cell.abs() < 2_147_483_520.0 {
+                floor_to_i32(cell) & 255
+            } else {
+                floor_to_i32(cell.rem_euclid(256.0))
+            }
+        };
+        let (xi, yi) = (wrap(cell_x), wrap(cell_y));
 
         let u = fade(xf);
         let v = fade(yf);
@@ -1997,6 +2031,7 @@ pub struct PerlinNoiseShader {
 
 /// Type of Perlin noise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NoiseType {
     /// Fractal noise (smoother).
     FractalNoise,
@@ -2004,8 +2039,21 @@ pub enum NoiseType {
     Turbulence,
 }
 
+/// An octave count kept to 0..=255 (`SkPerlinNoiseShader`'s `kMaxOctaves`),
+/// which bounds the noise work per pixel.
+const fn clamp_octaves(num_octaves: i32) -> i32 {
+    if num_octaves < 0 {
+        0
+    } else if num_octaves > 255 {
+        255
+    } else {
+        num_octaves
+    }
+}
+
 impl PerlinNoiseShader {
-    /// Create a fractal noise shader.
+    /// Create a fractal noise shader. `num_octaves` is kept to 0..=255
+    /// (`SkPerlinNoiseShader`'s `kMaxOctaves`).
     #[must_use]
     pub const fn fractal_noise(
         base_frequency_x: Scalar,
@@ -2017,14 +2065,15 @@ impl PerlinNoiseShader {
             noise_type: NoiseType::FractalNoise,
             base_frequency_x,
             base_frequency_y,
-            num_octaves,
+            num_octaves: clamp_octaves(num_octaves),
             seed,
             tile_size: None,
             generator: std::sync::OnceLock::new(),
         }
     }
 
-    /// Create a turbulence shader.
+    /// Create a turbulence shader. `num_octaves` is kept to 0..=255
+    /// (`SkPerlinNoiseShader`'s `kMaxOctaves`).
     #[must_use]
     pub const fn turbulence(
         base_frequency_x: Scalar,
@@ -2036,14 +2085,17 @@ impl PerlinNoiseShader {
             noise_type: NoiseType::Turbulence,
             base_frequency_x,
             base_frequency_y,
-            num_octaves,
+            num_octaves: clamp_octaves(num_octaves),
             seed,
             tile_size: None,
             generator: std::sync::OnceLock::new(),
         }
     }
 
-    /// Set the tile size for seamless tiling.
+    /// Set the tile size for seamless tiling (Skia's `stitchTiles`).
+    ///
+    /// The size is stored and serialized, but stitching is not implemented:
+    /// noise is drawn unstitched, so tiles can show seams.
     #[must_use]
     pub const fn with_tile_size(mut self, width: i32, height: i32) -> Self {
         self.tile_size = Some((width, height));
@@ -2093,7 +2145,10 @@ impl Shader for PerlinNoiseShader {
     }
 
     fn is_opaque(&self) -> bool {
-        true
+        // As SkPerlinNoiseShader, never: Skia's noise has an alpha channel
+        // (the grayscale baseline here does not, but callers must not treat
+        // src-over as src for it), and with no octaves it is transparent.
+        false
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -2110,6 +2165,17 @@ impl Shader for PerlinNoiseShader {
         reason = "seed is only used to deterministically initialize the noise LCG; the float bit pattern is saturated into u32, no core cast helper covers f32->u32 and the exact numeric value carries no meaning beyond reproducibility"
     )]
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
+        // SkPerlinNoiseShader::MakeFractalNoise / MakeTurbulence with no
+        // octaves: fractal noise collapses to transparent gray, turbulence
+        // to transparent.
+        if self.num_octaves <= 0 {
+            return match self.noise_type {
+                // kTransparentGray (0.5, 0.5, 0.5, 0.5) unpremultiplied;
+                // sample returns premultiplied color.
+                NoiseType::FractalNoise => Color4f::new(0.25, 0.25, 0.25, 0.5),
+                NoiseType::Turbulence => Color4f::new(0.0, 0.0, 0.0, 0.0),
+            };
+        }
         let generator = self
             .generator
             .get_or_init(|| PerlinNoiseGenerator::new(self.seed as u32));
@@ -2232,8 +2298,8 @@ impl Shader for LocalMatrixShader {
         buf.push(SHADER_KIND_LOCAL_MATRIX);
 
         // Matrix (36 bytes)
-        for i in 0..9 {
-            buf.extend_from_slice(&self.matrix.values[i].to_le_bytes());
+        for v in &self.matrix.values {
+            buf.extend_from_slice(&v.to_le_bytes());
         }
 
         // Inner shader (recursive)
@@ -2455,16 +2521,23 @@ fn color_type_from_tag(tag: u8) -> Option<skia_rs_core::color::ColorType> {
 
 /// Deserialize a shader from bytes.
 ///
-/// Returns `None` if the data is invalid or the shader type is unsupported.
+/// Returns `None` if the data is invalid, the shader type is unsupported,
+/// or child shaders nest deeper than `MAX_SHADER_DEPTH`.
 pub(crate) fn deserialize_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRef> {
     deserialize_shader_at_depth(bytes, offset, 0)
 }
 
-/// Maximum nesting of serialized shaders/filters accepted on read.
+/// The longest chain of nested shaders [`deserialize_shader`] reads; longer
+/// input is rejected rather than risking stack overflow.
+const MAX_SHADER_DEPTH: usize = 64;
+
+/// Maximum nesting of serialized shaders/filters accepted on read: the
+/// levels below the outermost object of a [`MAX_SHADER_DEPTH`]-long chain.
 ///
 /// Decoding is recursive, so untrusted input must not be able to choose the
-/// recursion depth.
-pub(crate) const MAX_DESERIALIZE_DEPTH: usize = 32;
+/// recursion depth. `serialize` refuses anything nested deeper (see
+/// [`serialize_nested`]), so what is written can always be read back.
+pub(crate) const MAX_DESERIALIZE_DEPTH: usize = MAX_SHADER_DEPTH - 1;
 
 /// Overflow-safe check that `len` bytes are available at `offset`.
 #[inline]
@@ -2503,7 +2576,7 @@ fn deserialize_shader_at_depth(
     }
 }
 
-/// Helper to read a child shader (recursively).
+/// Helper to read a child shader (recursively), one level below `depth`.
 fn deserialize_child_shader(bytes: &[u8], offset: &mut usize, depth: usize) -> Option<ShaderRef> {
     if *offset >= bytes.len() {
         return None;
@@ -2511,7 +2584,8 @@ fn deserialize_child_shader(bytes: &[u8], offset: &mut usize, depth: usize) -> O
     let present = bytes[*offset];
     *offset += 1;
 
-    if present == 0 {
+    // 0 is absent; anything but 1 is malformed (not a present child).
+    if present != 1 {
         return None;
     }
 
@@ -2634,6 +2708,9 @@ fn deserialize_gradient_common(bytes: &[u8], offset: &mut usize) -> Option<Gradi
     }
     let positions_present = bytes[*offset];
     *offset += 1;
+    if positions_present > 1 {
+        return None;
+    }
     let positions = if positions_present == 1 {
         if !color_count
             .checked_mul(4)
@@ -2663,13 +2740,16 @@ fn deserialize_gradient_common(bytes: &[u8], offset: &mut usize) -> Option<Gradi
     }
     let matrix_present = bytes[*offset];
     *offset += 1;
+    if matrix_present > 1 {
+        return None;
+    }
     let local_matrix = if matrix_present == 1 {
         if *offset + 36 > bytes.len() {
             return None;
         }
         let mut m = Matrix::identity();
-        for i in 0..9 {
-            m.values[i] = f32::from_le_bytes([
+        for v in &mut m.values {
+            *v = f32::from_le_bytes([
                 bytes[*offset],
                 bytes[*offset + 1],
                 bytes[*offset + 2],
@@ -3032,13 +3112,16 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     }
     let matrix_present = bytes[*offset];
     *offset += 1;
+    if matrix_present > 1 {
+        return None;
+    }
     let local_matrix = if matrix_present == 1 {
         if *offset + 36 > bytes.len() {
             return None;
         }
         let mut m = Matrix::identity();
-        for i in 0..9 {
-            m.values[i] = f32::from_le_bytes([
+        for v in &mut m.values {
+            *v = f32::from_le_bytes([
                 bytes[*offset],
                 bytes[*offset + 1],
                 bytes[*offset + 2],
@@ -3057,6 +3140,10 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     }
     let image_present = bytes[*offset];
     *offset += 1;
+
+    if image_present > 1 {
+        return None;
+    }
 
     let (pixels, image_info) = if image_present == 1 {
         // ImageInfo fields: width (4) + height (4) + color type (1) +
@@ -3106,7 +3193,6 @@ fn deserialize_image_shader(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
 
         let info =
             skia_rs_core::pixel::ImageInfo::new(width, height, color_type, alpha_type).ok()?;
-
         (Some(Arc::new(pixel_data)), Some(info))
     } else {
         (None, None)
@@ -3164,6 +3250,9 @@ fn deserialize_perlin_noise(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
         bytes[*offset + 3],
     ]);
     *offset += 4;
+    // Bounded to SkPerlinNoiseShader's 0..=kMaxOctaves (255), as drawing
+    // clamps it, so a crafted count cannot run unbounded work.
+    let num_octaves = clamp_octaves(num_octaves);
 
     // Seed (4 bytes)
     if *offset + 4 > bytes.len() {
@@ -3183,6 +3272,9 @@ fn deserialize_perlin_noise(bytes: &[u8], offset: &mut usize) -> Option<ShaderRe
     }
     let tile_present = bytes[*offset];
     *offset += 1;
+    if tile_present > 1 {
+        return None;
+    }
     let tile_size = if tile_present == 1 {
         if *offset + 8 > bytes.len() {
             return None;
@@ -3249,8 +3341,8 @@ fn deserialize_local_matrix_shader(
         return None;
     }
     let mut matrix = Matrix::identity();
-    for i in 0..9 {
-        matrix.values[i] = f32::from_le_bytes([
+    for v in &mut matrix.values {
+        *v = f32::from_le_bytes([
             bytes[*offset],
             bytes[*offset + 1],
             bytes[*offset + 2],
@@ -3427,6 +3519,145 @@ pub mod shaders {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_pixel_reads_never_overflow() {
+        // Huge dimensions, a tiny buffer and negative coordinates read as
+        // transparent instead of overflowing.
+        // i32::MAX squared times 4 bytes overflows usize on 32-bit targets
+        // and runs past the buffer everywhere.
+        let info = skia_rs_core::pixel::ImageInfo::new(
+            i32::MAX,
+            i32::MAX,
+            skia_rs_core::color::ColorType::Rgba8888,
+            skia_rs_core::color::AlphaType::Premul,
+        )
+        .unwrap();
+        let clear = Color4f::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            read_pixel_rgba8(&[0; 16], &info, i32::MAX - 1, i32::MAX - 1),
+            clear
+        );
+        assert_eq!(read_pixel_rgba8(&[0; 16], &info, -1, 0), clear);
+        // An in-bounds read still lands on the right texel: (1, 0) of a
+        // 2-wide image is bytes 4..8.
+        let small = skia_rs_core::pixel::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::color::ColorType::Rgba8888,
+            skia_rs_core::color::AlphaType::Premul,
+        )
+        .unwrap();
+        let texel = read_pixel_rgba8(&[0, 0, 0, 0, 255, 0, 0, 255], &small, 1, 0);
+        assert_eq!(texel, Color4f::new(1.0, 0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn rgb888_texels_are_read() {
+        let info = skia_rs_core::pixel::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::color::ColorType::Rgb888,
+            skia_rs_core::color::AlphaType::Opaque,
+        )
+        .unwrap();
+        // Three bytes per pixel: the second pixel starts at byte 3.
+        let c = read_pixel_rgba8(&[0, 0, 0, 255, 0, 0], &info, 1, 0);
+        assert_eq!(c, Color4f::new(1.0, 0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn unpremultiplied_image_texels_are_premultiplied() {
+        let info = skia_rs_core::pixel::ImageInfo::new(
+            1,
+            1,
+            skia_rs_core::color::ColorType::Rgba8888,
+            skia_rs_core::color::AlphaType::Unpremul,
+        )
+        .unwrap();
+        let c = premultiply_sampled(&info, read_pixel_rgba8(&[255, 0, 0, 128], &info, 0, 0));
+        let half = 128.0 / 255.0;
+        assert!(
+            (c.r - half).abs() < 1e-6 && c.g == 0.0 && (c.a - half).abs() < 1e-6,
+            "{c:?}"
+        );
+        // Linear filtering mixes the stored texels, then premultiplies (as
+        // SkImageShader): transparent red and opaque blue halfway give
+        // (0.5, 0, 0.5, 0.5) premultiplied to (0.25, 0, 0.25, 0.5).
+        let info = skia_rs_core::pixel::ImageInfo::new(
+            2,
+            1,
+            skia_rs_core::color::ColorType::Rgba8888,
+            skia_rs_core::color::AlphaType::Unpremul,
+        )
+        .unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![255, 0, 0, 0, 0, 0, 255, 255]),
+            info,
+            TileMode::Clamp,
+            TileMode::Clamp,
+            SamplingOptions::LINEAR,
+        );
+        let c = shader.sample(1.0, 0.5);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(
+            close(c.r, 0.25) && c.g == 0.0 && close(c.b, 0.25) && close(c.a, 0.5),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn perlin_noise_with_many_octaves_stays_finite() {
+        let noise = PerlinNoiseShader::fractal_noise(0.05, 0.05, 255, 0.0);
+        let c = noise.sample(100.0, 100.0);
+        assert!(c.r.is_finite() && (0.0..=1.0).contains(&c.r), "{c:?}");
+        assert!(!noise.is_opaque());
+        assert!(!PerlinNoiseShader::turbulence(0.05, 0.05, 0, 0.0).is_opaque());
+        // The constructors keep the count as a round trip does.
+        assert_eq!(
+            PerlinNoiseShader::turbulence(0.05, 0.05, 300, 0.0).num_octaves(),
+            255
+        );
+        assert_eq!(
+            PerlinNoiseShader::fractal_noise(0.05, 0.05, -1, 0.0).num_octaves(),
+            0
+        );
+    }
+
+    #[test]
+    fn perlin_noise_without_octaves_collapses_like_skia() {
+        let fractal = PerlinNoiseShader::fractal_noise(0.05, 0.05, 0, 0.0);
+        assert_eq!(
+            fractal.sample(3.0, 4.0),
+            Color4f::new(0.25, 0.25, 0.25, 0.5)
+        );
+        let turbulence = PerlinNoiseShader::turbulence(0.05, 0.05, 0, 0.0);
+        assert_eq!(
+            turbulence.sample(3.0, 4.0),
+            Color4f::new(0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn shader_deserialization_bounds_nesting() {
+        let nest = |depth: usize| {
+            let mut shader: ShaderRef = Arc::new(EmptyShader::new());
+            for _ in 0..depth {
+                shader = Arc::new(LocalMatrixShader::new(shader, Matrix::identity()));
+            }
+            shader.serialize()
+        };
+        let mut offset = 0;
+        assert!(deserialize_shader(&nest(5).expect("serializes"), &mut offset).is_some());
+        // The longest chain the reader accepts is written and read back.
+        let mut offset = 0;
+        let longest = nest(MAX_SHADER_DEPTH - 1).expect("serializes");
+        assert!(deserialize_shader(&longest, &mut offset).is_some());
+        // A longer one is not written at all (the reader would reject it;
+        // see `test_deserialize_shader_limits_nesting_depth` for the bytes).
+        assert!(nest(MAX_SHADER_DEPTH).is_none());
+        assert!(nest(MAX_SHADER_DEPTH + 5).is_none());
+    }
 
     #[test]
     fn test_color_shader() {

@@ -639,6 +639,14 @@ impl ClipStack {
         }
     }
 
+    /// Replace the current clip with a plain rectangle (non-anti-aliased),
+    /// discarding any mask. Used for a new layer, whose device starts with a
+    /// wide-open clip in Skia (`SkCanvas::internalSaveLayer`); the saved
+    /// state comes back on [`restore`](Self::restore).
+    pub fn reset_to_rect(&mut self, rect: &Rect) {
+        self.current = ClipState::Rect(*rect);
+    }
+
     /// Get the current save count.
     #[must_use]
     pub const fn save_count(&self) -> usize {
@@ -727,14 +735,6 @@ impl ClipStack {
             return empty;
         }
         bounds
-    }
-
-    /// Replace the current clip with a plain rectangle, keeping the save
-    /// stack. Used by `Canvas::save_layer`: inside a layer the clip restarts
-    /// at the layer bounds, and the enclosing clip is applied once, when the
-    /// layer is composited on restore.
-    pub(crate) fn replace_current_with_rect(&mut self, rect: &Rect) {
-        self.current = ClipState::Rect(*rect);
     }
 
     /// Intersect the current clip with a rectangle (anti-aliased).
@@ -945,6 +945,21 @@ impl ClipStack {
         }
         // (An inverse fill that cannot be scanned leaves the clip as is,
         // which is likewise a superset of the exact result.)
+    }
+
+    /// Intersect the current clip with a rounded rectangle.
+    pub fn clip_round_rect(
+        &mut self,
+        rect: &Rect,
+        rx: skia_rs_core::Scalar,
+        ry: skia_rs_core::Scalar,
+        device_bounds: &IRect,
+        anti_alias: bool,
+    ) {
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_round_rect(rect, rx, ry);
+        let path = builder.build();
+        self.clip_path(&path, device_bounds, anti_alias);
     }
 
     /// Apply a clip operation with a path, optionally anti-aliased.

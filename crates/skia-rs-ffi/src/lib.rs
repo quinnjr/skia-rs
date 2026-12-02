@@ -836,17 +836,27 @@ pub unsafe extern "C" fn sk_surface_ref(surface: *mut sk_surface_t) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_unref(surface: *mut sk_surface_t) {
     catch_panic_void(|| {
-        RefCounted::unref_ptr(surface);
+        if RefCounted::unref_ptr(surface) {
+            // The surface was freed — drop any stale lock entry so its
+            // address can be safely reused by a future allocation.
+            locked_surface_set().remove(&(surface as usize));
+        }
     });
 }
 
 /// Get the reference count of a surface.
+///
+/// A canvas locked with [`sk_surface_lock_canvas`] holds one reference
+/// until [`sk_canvas_release`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_get_refcnt(surface: *const sk_surface_t) -> u32 {
     catch_panic(|| RefCounted::get_count(surface))
 }
 
 /// Check if the surface has only one reference.
+///
+/// A locked canvas holds a reference, so this is false while one is
+/// locked.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_is_unique(surface: *const sk_surface_t) -> bool {
     catch_panic(|| RefCounted::is_unique(surface))
@@ -1806,11 +1816,21 @@ pub const unsafe extern "C" fn sk_is_available() -> bool {
 // Surface drawing helpers (simplified path; prefer sk_canvas_* for parity)
 // =============================================================================
 
+/// The [`locked_surfaces`] set, usable even if another thread panicked
+/// while holding its mutex (the set stays consistent: every update is a
+/// single insert or remove), so a stale entry can never outlive its surface.
+fn locked_surface_set() -> std::sync::MutexGuard<'static, std::collections::HashSet<usize>> {
+    locked_surfaces()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Global set of surface pointer addresses currently locked via
 /// [`sk_surface_lock_canvas`]. Backs the documented lock contract: only one
 /// canvas may be held per surface at a time, and the `sk_surface_draw_*` /
 /// [`sk_surface_clear`] convenience helpers (which draw directly on the
 /// surface, bypassing the locked canvas) are rejected while a lock is held.
+/// Access it through [`locked_surface_set`].
 fn locked_surfaces() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
     static LOCKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
         std::sync::OnceLock::new();
@@ -1820,11 +1840,7 @@ fn locked_surfaces() -> &'static std::sync::Mutex<std::collections::HashSet<usiz
 /// Returns true if `surface` currently has an outstanding lock from
 /// [`sk_surface_lock_canvas`].
 unsafe fn is_surface_locked(surface: *const sk_surface_t) -> bool {
-    !surface.is_null()
-        && locked_surfaces()
-            .lock()
-            .unwrap()
-            .contains(&(surface as usize))
+    !surface.is_null() && locked_surface_set().contains(&(surface as usize))
 }
 
 /// Clear a surface with a color. No-op while the surface is locked (see
@@ -1985,44 +2001,44 @@ enum ClipEntry {
     },
 }
 
-/// An offscreen layer opened by [`sk_canvas_save_layer`].
-///
-/// While its save frame is on the stack every draw is redirected into
-/// `buffer`; the matching restore composites `buffer` onto the target below
-/// (the next open layer, or the surface) using `paint`.
-struct LayerFrame {
-    /// Offscreen pixels (premultiplied RGBA), initially transparent.
-    buffer: PixelBuffer,
-    /// Device-space position of `buffer`'s pixel (0, 0).
+/// An offscreen layer pushed by [`sk_canvas_save_layer`]: draws go into its
+/// pixels until the matching restore composites them onto `parent`.
+struct FfiLayer {
+    /// The layer's premultiplied pixels (owned; from `Box::into_raw`, null
+    /// once taken).
+    pixels: *mut PixelBuffer,
+    /// The layer's top-left in device space.
     origin: (i32, i32),
-    /// Paint whose alpha, blend mode and color filter are applied when the
-    /// layer is composited back. `None` means plain opaque source-over.
+    /// The area draws into the layer may cover, in device space (the
+    /// `bounds` hint limits content, not the filtered result).
+    content: skia_rs_core::IRect,
+    /// The draw target to return to on restore.
+    parent: *mut PixelBuffer,
+    /// The layer paint (alpha, blend mode, color and image filters).
     paint: Option<Paint>,
 }
 
-/// Where draws currently land; see [`sk_canvas_t::target`].
-struct DrawTarget<'a> {
-    /// The pixels being drawn into.
-    buffer: &'a mut PixelBuffer,
-    /// Device-space position of `buffer`'s pixel (0, 0).
-    origin: (i32, i32),
-    /// Index into [`CanvasState::clips`] of the first clip that belongs to
-    /// this target, i.e. that was set after it became the draw target.
-    /// Earlier clips belong to the targets below and are applied when this
-    /// target is composited onto them, so applying them to draws into this
-    /// target as well would apply them twice (visibly so for anti-aliased
-    /// clip edges, whose coverage would be squared).
-    clip_start: usize,
+impl FfiLayer {
+    /// Takes ownership of the layer's pixels.
+    fn take_pixels(&mut self) -> Option<PixelBuffer> {
+        let pixels = std::mem::replace(&mut self.pixels, ptr::null_mut());
+        // SAFETY: `pixels` came from `Box::into_raw` and is taken only once.
+        (!pixels.is_null()).then(|| *unsafe { Box::from_raw(pixels) })
+    }
+}
+
+impl Drop for FfiLayer {
+    fn drop(&mut self) {
+        drop(self.take_pixels());
+    }
 }
 
 /// Snapshot of a [`CanvasState`] pushed by [`sk_canvas_save`] or
-/// [`sk_canvas_save_layer`].
+/// [`sk_canvas_save_layer`] (which also carries the layer).
 struct CanvasSaveFrame {
     matrix: Matrix,
     clip_len: usize,
-    /// The offscreen layer this frame opened (`sk_canvas_save_layer`), or
-    /// `None` for a plain save.
-    layer: Option<LayerFrame>,
+    layer: Option<FfiLayer>,
 }
 
 struct CanvasState {
@@ -2060,7 +2076,7 @@ impl CanvasState {
     /// return the save count **before** the push (upstream `SkCanvas::save`),
     /// i.e. the value that restores this save when handed to a
     /// restore-to-count.
-    fn push_frame(&mut self, layer: Option<LayerFrame>) -> usize {
+    fn push_frame(&mut self, layer: Option<FfiLayer>) -> usize {
         let count = self.save_count();
         self.stack.push(CanvasSaveFrame {
             matrix: self.matrix,
@@ -2080,13 +2096,6 @@ impl CanvasState {
         self.clips.truncate(frame.clip_len);
         Some(frame)
     }
-}
-
-/// The matrix that maps device space into a draw target whose pixel (0, 0)
-/// sits at device position `origin`.
-fn device_to_target(origin: (i32, i32)) -> Matrix {
-    use skia_rs_core::cast::scalar_from_i32;
-    Matrix::translate(-scalar_from_i32(origin.0), -scalar_from_i32(origin.1))
 }
 
 #[cfg(test)]
@@ -2125,10 +2134,7 @@ impl Drop for SurfaceLockGuard {
         }
         // Never panic here (this may run during unwinding): a poisoned
         // registry is still a perfectly usable set.
-        locked_surfaces()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(self.0 as usize));
+        locked_surface_set().remove(&(self.0 as usize));
         // SAFETY: a guard is only built from the surface pointer of a live
         // locked canvas, which owns one reference on that surface.
         unsafe {
@@ -2138,30 +2144,15 @@ impl Drop for SurfaceLockGuard {
 }
 
 impl sk_canvas_t {
-    /// The current draw target: the innermost open layer, or the surface's
-    /// own buffer at device origin (0, 0).
+    /// A transient raster canvas over the current draw target's pixels (the
+    /// innermost open layer's, or the surface's), with no state applied.
     ///
     /// # Safety
-    /// `self.buffer` must point to the live pixel buffer of the locked
-    /// surface, and no other reference to it may be live.
-    unsafe fn target(&mut self) -> DrawTarget<'_> {
-        let base = self.buffer;
-        let top_layer = self.state.stack.iter_mut().rev().find_map(|frame| {
-            let clip_start = frame.clip_len;
-            frame.layer.as_mut().map(|layer| (layer, clip_start))
-        });
-        match top_layer {
-            Some((layer, clip_start)) => DrawTarget {
-                buffer: &mut layer.buffer,
-                origin: layer.origin,
-                clip_start,
-            },
-            None => DrawTarget {
-                buffer: &mut *base,
-                origin: (0, 0),
-                clip_start: 0,
-            },
-        }
+    /// `self.buffer` must point to a live pixel buffer (the locked surface's
+    /// or an open layer's) with no other live reference to it.
+    unsafe fn canvas(&mut self) -> skia_rs_canvas::Canvas<'_> {
+        let buf = &mut *self.buffer;
+        skia_rs_canvas::Canvas::new_raster(buf)
     }
 
     /// Build a fresh [`Canvas<'_>`] over the current draw target with the
@@ -2169,34 +2160,50 @@ impl sk_canvas_t {
     /// go through this to ensure the transient canvas sees the same
     /// clip/matrix the caller has configured.
     ///
-    /// The clip list is cloned because the transient `Canvas<'_>` returned
-    /// borrows `self` exclusively. Clip-rect entries are cheap; clip-path
-    /// entries clone the `Path` (which holds `Vec<Verb>` + `Vec<Point>`) —
-    /// usually small.
-    ///
     /// Each clip is replayed under the transform that was current when it
     /// was set (stored in its [`ClipEntry`]); only afterwards is the canvas
-    /// left at the caller's current transform for the draw itself. When the
-    /// target is an offscreen layer, every matrix is additionally shifted by
-    /// the layer's device origin so device coordinates land on the right
-    /// layer pixels.
+    /// left at the caller's current transform for the draw itself.
     ///
-    /// Only the clips that belong to the target are replayed
-    /// ([`DrawTarget::clip_start`]): inside a layer the clip restarts at the
-    /// layer bounds (upstream `SkCanvas::saveLayer`), and the clips set
-    /// before the layer was opened are applied once, when the layer is
-    /// composited ([`composite_layer`](Self::composite_layer)).
+    /// The clip list is cloned because `self.canvas()` takes `&mut self`
+    /// and the transient `Canvas<'_>` returned borrows the pixel buffer
+    /// exclusively. Clip-rect entries are cheap; clip-path entries clone
+    /// the `Path` (which holds `Vec<Verb>` + `Vec<Point>`) — usually small.
+    ///
+    /// Inside a layer only the clips set since the layer was pushed apply
+    /// (Skia's layer device starts wide open; the outer clip applies when
+    /// the layer is composited), and device coordinates are shifted to the
+    /// layer's origin.
     ///
     /// # Safety
-    /// Same contract as [`target`](Self::target).
+    /// Same contract as [`canvas`](Self::canvas).
     unsafe fn canvas_with_state(&mut self) -> skia_rs_canvas::Canvas<'_> {
-        let transform = self.state.matrix;
-        let clips = self.state.clips.clone();
-        let target = self.target();
-        let to_target = device_to_target(target.origin);
-        let own_clips = clips.get(target.clip_start..).unwrap_or(&[]);
-        let mut c = skia_rs_canvas::Canvas::new_raster(target.buffer);
-        for entry in own_clips {
+        use skia_rs_core::cast::scalar_from_i32;
+
+        let (clip_base, (ox, oy)) = self.target();
+        let base = Matrix::translate(-scalar_from_i32(ox), -scalar_from_i32(oy));
+        let transform = base.concat(&self.state.matrix);
+        let clips = self.state.clips[clip_base.min(self.state.clips.len())..].to_vec();
+        let content = self
+            .state
+            .stack
+            .iter()
+            .rev()
+            .find_map(|f| f.layer.as_ref().map(|l| l.content));
+        let mut c = self.canvas();
+        if let Some(content) = content {
+            c.set_matrix(&base);
+            c.clip_rect(
+                &Rect::new(
+                    scalar_from_i32(content.left),
+                    scalar_from_i32(content.top),
+                    scalar_from_i32(content.right),
+                    scalar_from_i32(content.bottom),
+                ),
+                ClipOp::Intersect,
+                false,
+            );
+        }
+        for entry in &clips {
             match entry {
                 ClipEntry::Rect {
                     rect,
@@ -2204,7 +2211,7 @@ impl sk_canvas_t {
                     op,
                     anti_alias,
                 } => {
-                    c.set_matrix(&to_target.concat(matrix));
+                    c.set_matrix(&base.concat(matrix));
                     c.clip_rect(rect, *op, *anti_alias);
                 }
                 ClipEntry::Path {
@@ -2213,214 +2220,50 @@ impl sk_canvas_t {
                     op,
                     anti_alias,
                 } => {
-                    c.set_matrix(&to_target.concat(matrix));
+                    c.set_matrix(&base.concat(matrix));
                     c.clip_path(path.as_ref(), *op, *anti_alias);
                 }
             }
         }
-        c.set_matrix(&to_target.concat(&transform));
+        c.set_matrix(&transform);
         c
     }
 
-    /// The clip entries from index `first` onwards as a device-space
-    /// [`ClipStack`] (starting from the whole surface), rebuilt exactly the
-    /// way [`Canvas::clip_rect`](skia_rs_canvas::Canvas::clip_rect) /
-    /// [`Canvas::clip_path`](skia_rs_canvas::Canvas::clip_path) apply them.
-    ///
-    /// `first == 0` gives the canvas's complete current clip; a draw
-    /// target's [`DrawTarget::clip_start`] gives only the clips that belong
-    /// to that target.
-    fn device_clip(&self, first: usize) -> skia_rs_canvas::ClipStack {
-        use skia_rs_core::cast::scalar_from_i32;
-
-        let device = IRect::new(0, 0, self.width, self.height);
-        let mut clip = skia_rs_canvas::ClipStack::new(&Rect::from_xywh(
-            0.0,
-            0.0,
-            scalar_from_i32(self.width),
-            scalar_from_i32(self.height),
-        ));
-        for entry in self.state.clips.get(first..).unwrap_or(&[]) {
-            match entry {
-                ClipEntry::Rect {
-                    rect,
-                    matrix,
-                    op,
-                    anti_alias,
-                } => {
-                    if matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 {
-                        clip.clip_rect_with_op(&matrix.map_rect(rect), *op, &device, *anti_alias);
-                    } else {
-                        let mut builder = PathBuilder::new();
-                        builder.add_rect(rect);
-                        let mut quad = builder.build();
-                        quad.transform(matrix);
-                        clip.clip_path_with_op(&quad, &device, *op, *anti_alias);
-                    }
-                }
-                ClipEntry::Path {
-                    path,
-                    matrix,
-                    op,
-                    anti_alias,
-                } => {
-                    let mut transformed = path.as_ref().clone();
-                    transformed.transform(matrix);
-                    clip.clip_path_with_op(&transformed, &device, *op, *anti_alias);
-                }
-            }
-        }
-        clip
+    /// The current draw target: the index of the first clip that applies
+    /// to it, and its origin in device space (the innermost layer's, or
+    /// the surface's).
+    fn target(&self) -> (usize, (i32, i32)) {
+        self.state
+            .stack
+            .iter()
+            .rev()
+            .find_map(|f| f.layer.as_ref().map(|l| (f.clip_len, l.origin)))
+            .unwrap_or((0, (0, 0)))
     }
 
-    /// Open an offscreen layer: allocate its buffer and push a save frame
-    /// that redirects draws into it. Returns the save count before the push
-    /// (see [`CanvasState::push_frame`]).
-    ///
-    /// `bounds` is in the current local coordinate system; the layer covers
-    /// its device-space bounding box intersected with the surface. Without
-    /// bounds the layer covers the whole surface.
-    ///
-    /// A frame is **always** pushed, so the matching restore always
-    /// balances (upstream `SkCanvas::saveLayer` cannot fail either). If the
-    /// layer is empty (bounds entirely off-surface, or degenerate) or its
-    /// buffer cannot be allocated, the frame carries a `0 x 0` buffer: every
-    /// draw into it is dropped and nothing is composited back, which is what
-    /// upstream does when it cannot create the layer's device.
-    fn push_layer(&mut self, bounds: Option<Rect>, paint: Option<Paint>) -> usize {
-        use skia_rs_core::cast::{ceil_to_i32, floor_to_i32};
-
-        let (left, top, right, bottom) = bounds.map_or((0, 0, self.width, self.height), |b| {
-            let device = self.state.matrix.map_rect(&b);
-            (
-                floor_to_i32(device.left).max(0),
-                floor_to_i32(device.top).max(0),
-                ceil_to_i32(device.right).min(self.width),
-                ceil_to_i32(device.bottom).min(self.height),
-            )
-        });
-        let allocated = if right > left && bottom > top {
-            try_new_layer_buffer(right - left, bottom - top).map(|buffer| (buffer, (left, top)))
-        } else {
-            None
-        };
-        // `Vec::new` does not allocate, so this fallback cannot fail.
-        let (buffer, origin) = allocated.unwrap_or_else(|| {
-            let empty = PixelBuffer {
-                width: 0,
-                height: 0,
-                pixels: Vec::new(),
-                stride: 0,
-            };
-            (empty, (0, 0))
-        });
-        self.state.push_frame(Some(LayerFrame {
-            buffer,
-            origin,
-            paint,
-        }))
-    }
-
-    /// Pop the top save frame; if it had opened a layer, composite that
-    /// layer onto the target below. Returns false if there was no frame.
+    /// Pops one save; a layer is composited onto its parent through the
+    /// parent's clip, like `SkCanvas::internalRestore`. Returns false if
+    /// there was no save to pop.
     ///
     /// # Safety
-    /// Same contract as [`target`](Self::target).
+    /// Same contract as [`canvas`](Self::canvas).
     unsafe fn pop_and_composite(&mut self) -> bool {
-        let Some(frame) = self.state.pop_frame() else {
+        let Some(mut frame) = self.state.pop_frame() else {
             return false;
         };
-        if let Some(layer) = frame.layer {
-            self.composite_layer(&layer);
+        if let Some(mut layer) = frame.layer.take() {
+            // Back to the parent target before anything else, so the canvas
+            // never keeps pointing at the layer's pixels once they are taken.
+            self.buffer = layer.parent;
+            let Some(pixels) = layer.take_pixels() else {
+                return true;
+            };
+            let (_, (px, py)) = self.target();
+            let origin = (layer.origin.0 - px, layer.origin.1 - py);
+            self.canvas_with_state()
+                .composite_layer_pixels(pixels, origin, layer.paint.as_ref());
         }
         true
-    }
-
-    /// Composite a popped layer onto the current draw target (the next open
-    /// layer below it, or the surface).
-    ///
-    /// Mirrors the raster canvas's own layer composite: each premultiplied
-    /// layer pixel is run through the layer paint's color filter, scaled by
-    /// the paint's alpha, and blended with the paint's blend mode **through
-    /// the clips that belong to the destination** (per-pixel coverage): the
-    /// clips set since the destination became the draw target and before
-    /// this layer was opened. Clips older than that belong to the targets
-    /// further down and are applied when the destination is itself
-    /// composited, so every clip is applied to the layer's content exactly
-    /// once. An image filter on the layer paint is not applied.
-    ///
-    /// Must be called after the layer's frame has been popped, so that
-    /// [`target`](Self::target) is the destination and the clip stack has
-    /// been truncated back to the clips in effect before the layer.
-    ///
-    /// # Safety
-    /// Same contract as [`target`](Self::target).
-    unsafe fn composite_layer(&mut self, layer: &LayerFrame) {
-        let default_paint = Paint::default();
-        let paint = layer.paint.as_ref().unwrap_or(&default_paint);
-        let blend_mode = paint.blend_mode();
-        let layer_alpha = paint.alpha().clamp(0.0, 1.0);
-        let color_filter = paint.color_filter().cloned();
-        let skip_transparent =
-            color_filter.is_none() && matches!(blend_mode, BlendMode::SrcOver | BlendMode::DstOver);
-        let destination_clip_start = self.target().clip_start;
-        let clip = self.device_clip(destination_clip_start);
-        let (origin_x, origin_y) = layer.origin;
-        let scale = |v: u8| skia_rs_core::cast::f32_to_u8_sat(f32::from(v) * layer_alpha);
-
-        let src = &layer.buffer;
-        let DrawTarget {
-            buffer: target,
-            origin: (target_x, target_y),
-            ..
-        } = self.target();
-        let row_len = usize::try_from(src.width).unwrap_or(0) * 4;
-        if row_len == 0 || src.stride < row_len {
-            return;
-        }
-        for (y, row) in (0..src.height).zip(src.pixels.chunks_exact(src.stride)) {
-            let device_y = origin_y + y;
-            for (x, px) in (0..src.width).zip(row[..row_len].as_chunks::<4>().0) {
-                if px[3] == 0 && skip_transparent {
-                    // Fully transparent pixels contribute nothing under
-                    // over-style blends.
-                    continue;
-                }
-                let device_x = origin_x + x;
-                let coverage = clip.get_coverage(device_x, device_y);
-                if coverage == 0 {
-                    continue;
-                }
-                // Layer pixels are premultiplied RGBA.
-                let mut color = Color::from_argb(px[3], px[0], px[1], px[2]);
-                // Color filters operate on unpremultiplied color.
-                if let Some(filter) = &color_filter {
-                    let unpremul = skia_rs_core::unpremultiply_color(color);
-                    let filtered = filter.filter_color(Color4f::from_color(unpremul));
-                    let clamped = Color4f::new(
-                        filtered.r.clamp(0.0, 1.0),
-                        filtered.g.clamp(0.0, 1.0),
-                        filtered.b.clamp(0.0, 1.0),
-                        filtered.a.clamp(0.0, 1.0),
-                    );
-                    color = skia_rs_core::premultiply_color(clamped.to_color());
-                }
-                // Paint alpha scales all four premultiplied channels.
-                let color = Color::from_argb(
-                    scale(color.alpha()),
-                    scale(color.red()),
-                    scale(color.green()),
-                    scale(color.blue()),
-                );
-                target.blend_pixel_cov(
-                    device_x - target_x,
-                    device_y - target_y,
-                    color,
-                    coverage,
-                    blend_mode,
-                );
-            }
-        }
     }
 }
 
@@ -2437,10 +2280,9 @@ impl sk_canvas_t {
 /// rejected (no-op) to avoid two independent mutable views of the same
 /// pixel buffer.
 ///
-/// # Panics
-/// Panics (caught by `catch_panic`, see the crate-level docs) if the
-/// internal locked-surfaces mutex is poisoned by another thread panicking
-/// while holding it.
+/// # Safety
+/// `surface` must be null or a live surface handle. The returned canvas must
+/// be released exactly once with [`sk_canvas_release`] and not used after.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_surface_lock_canvas(surface: *mut sk_surface_t) -> *mut sk_canvas_t {
     catch_panic(|| {
@@ -2448,12 +2290,12 @@ pub unsafe extern "C" fn sk_surface_lock_canvas(surface: *mut sk_surface_t) -> *
             return ptr::null_mut();
         }
         let key = surface as usize;
-        if !locked_surfaces().lock().unwrap().insert(key) {
+        if !locked_surface_set().insert(key) {
             // Already locked.
             return ptr::null_mut();
         }
         let Some(s) = RefCounted::get_mut(surface) else {
-            locked_surfaces().lock().unwrap().remove(&key);
+            locked_surface_set().remove(&key);
             return ptr::null_mut();
         };
         let width = s.width();
@@ -2494,9 +2336,11 @@ pub unsafe extern "C" fn sk_canvas_release(canvas: *mut sk_canvas_t) {
             return;
         }
         // Declared before the canvas box so it is dropped after it, on the
-        // normal path and during unwinding alike.
+        // normal path and during unwinding alike: the canvas (whose open
+        // layers composite into the surface's pixels) goes first.
         let _surface_lock = SurfaceLockGuard((*canvas).surface);
         let mut c = Box::from_raw(canvas);
+        // Like ~SkCanvas: unwind open saves, compositing open layers.
         while c.pop_and_composite() {}
     });
 }
@@ -2532,74 +2376,95 @@ pub unsafe extern "C" fn sk_canvas_save(canvas: *mut sk_canvas_t) -> i32 {
     })
 }
 
-/// Save the current matrix and clip and open an offscreen layer.
+/// Save a layer, like `SkCanvas::saveLayer`.
 ///
-/// Until the matching [`sk_canvas_restore`], every draw on this canvas goes
-/// into a transparent offscreen buffer instead of the surface. The matching
-/// restore composites that buffer onto whatever was being drawn to before
-/// (the surface, or an enclosing layer), through the clip in effect before
-/// this call, applying `paint`'s **alpha, blend mode and color filter** to
-/// the layer as a whole. This is what gives group opacity: overlapping draws
-/// inside the layer do not blend with each other at the layer alpha.
+/// Later draws go into an offscreen layer until the matching
+/// [`sk_canvas_restore`] (or [`sk_canvas_release`]), which composites it
+/// through the clip in effect here using `paint`'s alpha, blend mode, color
+/// filter and image filter. `bounds` (local coordinates), if given, clips
+/// what is drawn into the layer, as in Skia; the image filter's result may
+/// still spread past it, up to the clip. Both may be null. Inside the layer
+/// only clips set after this call (and `bounds`) apply, as in Skia.
 ///
-/// Inside the layer the clip restarts at the layer's bounds: clips set
-/// before this call are applied once, when the layer is composited, and
-/// clips set inside the layer limit the draws into it (and are popped by the
-/// restore).
-///
-/// - `bounds` (optional, may be null): a hint, in the current local
-///   coordinate system, of the area the layer needs to cover. The layer is
-///   limited to its device-space bounding box, so draws outside it are
-///   dropped. Null means the whole surface.
-/// - `paint` (optional, may be null): null composites the layer as plain
-///   opaque source-over. Only the paint's alpha, blend mode and color filter
-///   are used; an image filter or mask filter on it is ignored. The paint is
-///   copied — later changes to it do not affect the open layer.
-///
-/// Layers nest. A layer left open when the canvas is released is composited
-/// by [`sk_canvas_release`].
-///
-/// Like upstream `SkCanvas::saveLayer`, this cannot fail on a valid canvas:
-/// a save is **always** pushed, so the matching [`sk_canvas_restore`] must
-/// always be issued. If the layer's pixel buffer cannot be allocated (or the
-/// layer is empty because `bounds` misses the surface), the layer simply has
-/// no pixels: draws made until the matching restore are dropped and that
-/// restore composites nothing, but matrix and clip are saved and restored as
-/// usual.
-///
-/// Returns the save count **before** the save, like [`sk_canvas_save`]
-/// (note: as `uint32_t`, whereas [`sk_canvas_save`] returns `int32_t`); it
-/// is always at least 1 for a valid canvas. Returns 0 only if `canvas` is
-/// null, in which case nothing is saved.
+/// Returns the same value as `SkCanvas::saveLayer()` (and
+/// [`sk_canvas_save`]): the save count *before* this call in Skia's
+/// 1-based counting (1 for the first save, 2 for a nested one, ...).
+/// Returns 0 if `canvas` is null.
 ///
 /// # Safety
-/// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
-/// `bounds` must be null or point to a readable [`sk_rect_t`]; `paint` must
-/// be null or a live paint handle.
+/// `canvas` must be null or a live locked canvas; `bounds` must be null or
+/// point to a valid `sk_rect_t`; `paint` must be null or a live paint
+/// handle. The paint is copied, so it may be released afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_save_layer(
     canvas: *mut sk_canvas_t,
     bounds: *const sk_rect_t,
     paint: *const sk_paint_t,
-) -> u32 {
+) -> i32 {
     catch_panic(|| {
+        use skia_rs_core::cast::scalar_from_i32;
+
         let Some(c) = canvas.as_mut() else {
             return 0;
         };
         let bounds = bounds.as_ref().map(|b| Rect::from(*b));
         let paint = RefCounted::get_ref(paint).cloned();
-        u32::try_from(c.push_layer(bounds, paint)).unwrap_or(u32::MAX)
+        let (_, (ox, oy)) = c.target();
+        // The surface, in the coordinates of the current target's pixels:
+        // bounds nested filtered layers by the real device, not the parent
+        // layer.
+        let device = Rect::new(
+            scalar_from_i32(-ox),
+            scalar_from_i32(-oy),
+            scalar_from_i32(c.width - ox),
+            scalar_from_i32(c.height - oy),
+        );
+        let (rect, content, paint) = {
+            let inner = c.canvas_with_state();
+            let rec = skia_rs_canvas::SaveLayerRec {
+                bounds: bounds.as_ref(),
+                paint: paint.as_ref(),
+                flags: skia_rs_canvas::SaveLayerFlags::NONE,
+            };
+            let (rect, content) = inner.layer_bounds_and_content_within(&rec, &device);
+            let paint = inner.layer_paint(paint.as_ref(), &rect);
+            (rect, content, paint)
+        };
+        let (w, h) = (rect.width().max(0), rect.height().max(0));
+        // A save is always pushed (`SkCanvas::saveLayer` cannot fail), so the
+        // matching restore always balances. If the layer's pixels cannot be
+        // allocated the layer is empty instead: draws into it are dropped and
+        // the restore composites nothing.
+        let buffer = try_new_layer_buffer(w, h).unwrap_or_else(|| PixelBuffer::new(0, 0));
+        let pixels = Box::into_raw(Box::new(buffer));
+        let layer = FfiLayer {
+            pixels,
+            origin: (rect.left + ox, rect.top + oy),
+            content: skia_rs_core::IRect::new(
+                content.left + ox,
+                content.top + oy,
+                content.right + ox,
+                content.bottom + oy,
+            ),
+            parent: c.buffer,
+            paint,
+        };
+        let count = c.state.push_frame(Some(layer));
+        c.buffer = pixels;
+        i32::try_from(count).unwrap_or(i32::MAX)
     })
 }
 
-/// Restore the most recently saved matrix and clip.
+/// Restore the most recently saved matrix and clip, like `SkCanvas::restore`.
 ///
-/// If the save being undone was a [`sk_canvas_save_layer`], its offscreen
-/// layer is composited onto the target below using the layer's paint. A
-/// restore with no matching save is a no-op.
+/// If that save was a [`sk_canvas_save_layer`], its
+/// offscreen layer is composited into the layer or surface below, through
+/// the outer clip, with the layer paint's alpha, blend mode, color filter
+/// and image filter. Does nothing when there is no save to restore.
 ///
 /// # Safety
-/// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
+/// `canvas` must be null or a canvas from [`sk_surface_lock_canvas`] that
+/// has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_restore(canvas: *mut sk_canvas_t) {
     catch_panic_void(|| {
@@ -2826,15 +2691,14 @@ pub unsafe extern "C" fn sk_canvas_clip_path(
 
 /// Fill `out` with the device-space integer clip bounds of this canvas.
 ///
-/// Returns true on success, false if `canvas` or `out` is null. A canvas
-/// with no clips reports `[0, 0, width, height]`; an empty clip (nothing can
-/// be drawn) reports an empty rectangle (`right <= left` or
-/// `bottom <= top`). The answer does not depend on whether an offscreen
-/// layer is currently open.
+/// Returns true on success. With no clips `out` is the device bounds
+/// `[0, 0, width, height]` (inside a layer, the layer's content bounds:
+/// its `bounds` hint, if one was given); an empty clip gives
+/// `[0, 0, 0, 0]`, as `SkCanvas::getDeviceClipBounds`.
 ///
 /// # Safety
-/// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`];
-/// `out` must be null or point to a writable [`sk_irect_t`].
+/// `canvas` must be null or a live canvas handle, and `out` must be null or
+/// point to writable memory for one `sk_irect_t`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_canvas_get_clip_ibounds(
     canvas: *mut sk_canvas_t,
@@ -2847,14 +2711,27 @@ pub unsafe extern "C" fn sk_canvas_get_clip_ibounds(
         let Some(dst) = out.as_mut() else {
             return false;
         };
-        // Queried from the device-space clip so the answer does not depend
-        // on whether (or where) an offscreen layer is currently open.
-        let bounds = c.device_clip(0).bounds();
-        *dst = sk_irect_t {
-            left: skia_rs_core::cast::floor_to_i32(bounds.left),
-            top: skia_rs_core::cast::floor_to_i32(bounds.top),
-            right: skia_rs_core::cast::ceil_to_i32(bounds.right),
-            bottom: skia_rs_core::cast::ceil_to_i32(bounds.bottom),
+        // Inside a layer the transient canvas is in the layer's pixels:
+        // shift back to device space, as getDeviceClipBounds reports.
+        let (_, (ox, oy)) = c.target();
+        let inner = c.canvas_with_state();
+        let bounds = inner.clip_bounds();
+        // An empty clip is (0, 0, 0, 0), as getDeviceClipBounds reports it,
+        // not a zero-size rect at the layer origin.
+        *dst = if bounds.is_empty() {
+            sk_irect_t {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        } else {
+            sk_irect_t {
+                left: skia_rs_core::cast::floor_to_i32(bounds.left) + ox,
+                top: skia_rs_core::cast::floor_to_i32(bounds.top) + oy,
+                right: skia_rs_core::cast::ceil_to_i32(bounds.right) + ox,
+                bottom: skia_rs_core::cast::ceil_to_i32(bounds.bottom) + oy,
+            }
         };
         true
     })
@@ -3690,7 +3567,10 @@ pub struct sk_picture_recorder_t {
     commands: Vec<skia_rs_canvas::DrawCommand>,
     /// Cull rect recorded by `begin_recording`.
     cull_rect: Rect,
-    /// State of the borrowed recording canvas (if any).
+    /// State of the borrowed recording canvas (if any). Only the save stack
+    /// is used (to drop unbalanced restores): transforms are recorded as
+    /// commands and geometry stays local, so playback applies them; never
+    /// bake the matrix or clips here into recorded geometry.
     state: Option<CanvasState>,
     recording: bool,
     /// Liveness flag shared with every [`sk_recording_canvas_t`] handed out
@@ -3852,19 +3732,24 @@ pub unsafe extern "C" fn sk_picture_recorder_finish_recording(
 
 /// Push a save onto the recording canvas's state.
 ///
-/// Returns the save count **before** the save, like [`sk_canvas_save`] and
-/// upstream `SkCanvas::save` (1 for the first save of a recording), or 0 if
-/// `canvas` is null or its recorder is gone or no longer recording.
+/// Returns the same value as `SkCanvas::save()`: the save count *before*
+/// this call in Skia's 1-based counting (1 for the first save). Returns 0
+/// if the handle is null or its recorder was deleted.
+///
+/// Like `SkPicture`, the recording stores the save and later transform ops
+/// as commands and keeps geometry in local coordinates, so playback composes
+/// with the target canvas's own matrix and path effects see local geometry.
 ///
 /// # Safety
-/// `canvas` must be null or a live handle from
-/// [`sk_picture_recorder_begin_recording`].
+/// `canvas` must be null or a recording canvas handle from
+/// `sk_picture_recorder_begin_recording`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_recording_canvas_save(canvas: *mut sk_recording_canvas_t) -> i32 {
     catch_panic(|| {
-        let Some((_, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
             return 0;
         };
+        commands.push(skia_rs_canvas::DrawCommand::Save);
         i32::try_from(state.push_frame(None)).unwrap_or(i32::MAX)
     })
 }
@@ -3873,12 +3758,14 @@ pub unsafe extern "C" fn sk_recording_canvas_save(canvas: *mut sk_recording_canv
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_recording_canvas_restore(canvas: *mut sk_recording_canvas_t) {
     catch_panic_void(|| {
-        let Some((_, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
             return;
         };
         // The recording canvas never opens layers, so the popped frame has
         // nothing to composite.
-        let _ = state.pop_frame();
+        if state.pop_frame().is_some() {
+            commands.push(skia_rs_canvas::DrawCommand::Restore);
+        }
     });
 }
 
@@ -3890,16 +3777,16 @@ pub unsafe extern "C" fn sk_recording_canvas_translate(
     dy: f32,
 ) {
     catch_panic_void(|| {
-        let Some((_, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, _)) = resolve_recording_canvas(canvas) else {
             return;
         };
-        state.matrix = state.matrix.concat(&Matrix::translate(dx, dy));
+        commands.push(skia_rs_canvas::DrawCommand::Translate { dx, dy });
     });
 }
 
-/// Draw a rect into the recording canvas. The rect is captured in the
-/// caller-space coordinates (post-transform) so playback can place it on
-/// any target canvas.
+/// Draw a rect into the recording canvas. The rect is recorded in local
+/// coordinates; the transform ops recorded before it are replayed on top of
+/// the playback canvas's matrix, as with `SkPicture`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sk_recording_canvas_draw_rect(
     canvas: *mut sk_recording_canvas_t,
@@ -3907,16 +3794,15 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_rect(
     paint: *const sk_paint_t,
 ) {
     catch_panic_void(|| {
-        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, _)) = resolve_recording_canvas(canvas) else {
             return;
         };
         let Some(r) = rect.as_ref() else { return };
         let Some(p) = RefCounted::get_ref(paint).cloned() else {
             return;
         };
-        let transformed = state.matrix.map_rect(&Rect::from(*r));
         commands.push(skia_rs_canvas::DrawCommand::DrawRect {
-            rect: transformed,
+            rect: Rect::from(*r),
             paint: p,
         });
     });
@@ -3930,7 +3816,7 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_path(
     paint: *const sk_paint_t,
 ) {
     catch_panic_void(|| {
-        let Some((commands, state)) = resolve_recording_canvas(canvas) else {
+        let Some((commands, _)) = resolve_recording_canvas(canvas) else {
             return;
         };
         let Some(path_ref) = RefCounted::get_ref(path).cloned() else {
@@ -3939,9 +3825,8 @@ pub unsafe extern "C" fn sk_recording_canvas_draw_path(
         let Some(p) = RefCounted::get_ref(paint).cloned() else {
             return;
         };
-        let transformed = path_ref.transformed(&state.matrix);
         commands.push(skia_rs_canvas::DrawCommand::DrawPath {
-            path: transformed,
+            path: path_ref,
             paint: p,
         });
     });
@@ -4119,8 +4004,9 @@ pub type sk_patheffect_t = RefCounted<PathEffectRef>;
 
 /// Create a dash path effect.
 ///
-/// `intervals` must be non-null with `count` positive entries; the pattern
-/// is duplicated internally if `count` is odd, matching Skia's semantics.
+/// `intervals` must be non-null with an even `count` of at least 2
+/// non-negative entries; like `SkDashPathEffect::Make`, an odd `count`
+/// returns null.
 /// `phase` shifts where the pattern starts. Returns null if the intervals
 /// are invalid (empty, negative, or sum to 0).
 #[unsafe(no_mangle)]
@@ -5010,7 +4896,7 @@ mod tests {
             let canvas = sk_surface_lock_canvas(surface);
             let n0 = sk_canvas_save(canvas);
             let n1 = sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
-            assert_eq!(i32::try_from(n1).unwrap(), n0 + 1);
+            assert_eq!(n1, n0 + 1);
             sk_canvas_restore(canvas);
             sk_canvas_restore(canvas);
             sk_canvas_release(canvas);
@@ -5190,6 +5076,73 @@ mod tests {
             sk_font_unref(font);
             sk_typeface_unref(tf);
             assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_recording_canvas_records_transforms_and_local_geometry() {
+        // Like SkPicture: transform ops are recorded as commands and geometry
+        // stays local, so path effects see local coordinates at playback.
+        unsafe {
+            let rec = sk_picture_recorder_new();
+            let cull = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 32.0,
+                bottom: 32.0,
+            };
+            let rcanvas = sk_picture_recorder_begin_recording(rec, &raw const cull);
+            let paint = sk_paint_new();
+            let r = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 4.0,
+                bottom: 4.0,
+            };
+            sk_recording_canvas_save(rcanvas);
+            sk_recording_canvas_translate(rcanvas, 8.0, 0.0);
+            sk_recording_canvas_draw_rect(rcanvas, &raw const r, paint);
+            sk_recording_canvas_restore(rcanvas);
+
+            let commands = &(*rec).commands;
+            assert!(matches!(commands[0], skia_rs_canvas::DrawCommand::Save));
+            match commands[1] {
+                skia_rs_canvas::DrawCommand::Translate { dx, dy } => {
+                    assert!((dx - 8.0).abs() < f32::EPSILON && dy.abs() < f32::EPSILON);
+                }
+                ref other => panic!("expected Translate, got {other:?}"),
+            }
+            match &commands[2] {
+                skia_rs_canvas::DrawCommand::DrawRect { rect, .. } => {
+                    assert_eq!(
+                        *rect,
+                        Rect::from_xywh(0.0, 0.0, 4.0, 4.0),
+                        "rect stays local"
+                    );
+                }
+                other => panic!("expected DrawRect, got {other:?}"),
+            }
+            assert!(matches!(commands[3], skia_rs_canvas::DrawCommand::Restore));
+
+            sk_paint_unref(paint);
+            sk_recording_canvas_release(rcanvas);
+
+            // Playback still lands the rect at x = 8..12.
+            let picture = sk_picture_recorder_finish_recording(rec);
+            let surface = sk_surface_new_raster(32, 32);
+            let canvas = sk_surface_lock_canvas(surface);
+            sk_canvas_clear(canvas, 0xFFFF_FFFF);
+            assert!(sk_picture_playback(picture, canvas));
+            sk_canvas_release(canvas);
+            let mut buf = vec![0u8; 32 * 32 * 4];
+            sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len());
+            let px = |x: usize, y: usize| buf[(y * 32 + x) * 4];
+            assert!(px(10, 2) < 100, "rect drawn at its translated position");
+            assert!(px(2, 2) > 200, "nothing drawn at the untranslated position");
+
+            sk_surface_unref(surface);
+            sk_picture_unref(picture);
+            sk_picture_recorder_delete(rec);
         }
     }
 
@@ -5564,6 +5517,223 @@ mod tests {
             assert!(!c3.is_null());
             sk_canvas_release(c3);
 
+            sk_surface_unref(surface);
+        }
+    }
+
+    /// Alpha of pixel (x, y) of a 20x20 surface.
+    unsafe fn surface_alpha(surface: *mut sk_surface_t, x: usize, y: usize) -> u8 {
+        let mut buf = vec![0u8; 20 * 20 * 4];
+        unsafe { sk_surface_read_pixels(surface, buf.as_mut_ptr(), buf.len()) };
+        buf[(y * 20 + x) * 4 + 3]
+    }
+
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> sk_rect_t {
+        sk_rect_t {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn test_canvas_clips_keep_the_matrix_they_were_set_under() {
+        // SkCanvas fixes a clip in device space when it is set; a later
+        // translate must not move it.
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let r = rect(0.0, 0.0, 5.0, 5.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const r, 1, false));
+            sk_canvas_translate(canvas, 10.0, 10.0);
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            let all = rect(-10.0, -10.0, 10.0, 10.0);
+            sk_canvas_draw_rect(canvas, &raw const all, paint);
+            sk_paint_unref(paint);
+            sk_canvas_release(canvas);
+            assert_eq!(surface_alpha(surface, 2, 2), 255, "inside the clip");
+            assert_eq!(surface_alpha(surface, 12, 12), 0, "the clip did not move");
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_canvas_save_layer_composites_with_the_layer_paint() {
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let layer_paint = sk_paint_new();
+            sk_paint_set_color(layer_paint, 0x80FF_FFFF);
+            sk_canvas_save_layer(canvas, ptr::null(), layer_paint);
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            let r = rect(0.0, 0.0, 20.0, 20.0);
+            sk_canvas_draw_rect(canvas, &raw const r, paint);
+            sk_canvas_restore(canvas);
+            sk_paint_unref(paint);
+            sk_paint_unref(layer_paint);
+            sk_canvas_release(canvas);
+            let a = surface_alpha(surface, 5, 5);
+            assert!((126..=130).contains(&a), "half-alpha layer: {a}");
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_canvas_release_composites_open_layers() {
+        // Like ~SkCanvas, releasing with a layer still open composites it
+        // instead of dropping its content.
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let layer_paint = sk_paint_new();
+            sk_paint_set_color(layer_paint, 0x80FF_FFFF);
+            sk_canvas_save_layer(canvas, ptr::null(), layer_paint);
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            let r = rect(0.0, 0.0, 20.0, 20.0);
+            sk_canvas_draw_rect(canvas, &raw const r, paint);
+            sk_paint_unref(paint);
+            sk_paint_unref(layer_paint);
+            sk_canvas_release(canvas);
+            let a = surface_alpha(surface, 5, 5);
+            assert!(
+                (126..=130).contains(&a),
+                "the open layer was composited: {a}"
+            );
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_canvas_clip_ibounds_are_in_device_space_inside_a_layer() {
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let r = rect(2.0, 3.0, 10.0, 12.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const r, 1, false));
+            sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
+            let mut out = sk_irect_t {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            assert!(sk_canvas_get_clip_ibounds(canvas, &raw mut out));
+            assert_eq!((out.left, out.top, out.right, out.bottom), (2, 3, 10, 12));
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_locked_canvas_keeps_its_surface_alive() {
+        // The lock holds a reference, so unreffing the surface while it is
+        // locked cannot free the buffer release composites into.
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            assert_eq!(sk_surface_get_refcnt(surface), 2);
+            sk_canvas_release(canvas);
+            assert_eq!(sk_surface_get_refcnt(surface), 1);
+            // Relocking works: the lock entry was removed.
+            let again = sk_surface_lock_canvas(surface);
+            assert!(!again.is_null());
+            sk_canvas_release(again);
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_nested_filtered_layers_stay_bounded_by_the_surface() {
+        // Like Skia, each filtered layer covers its parent plus its own
+        // filter's reach (here capped at the surface size, 20): growth is
+        // linear in depth (-60..80 after three), not geometric as when the
+        // cap was taken from the parent layer (27x after three).
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let blur = sk_imagefilter_new_blur(1000.0, 1000.0, 0);
+            let paint = sk_paint_new();
+            sk_paint_set_image_filter(paint, blur);
+            for _ in 0..3 {
+                sk_canvas_save_layer(canvas, ptr::null(), paint);
+            }
+            let mut out = sk_irect_t {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            assert!(sk_canvas_get_clip_ibounds(canvas, &raw mut out));
+            assert!(
+                out.left >= -60 && out.top >= -60 && out.right <= 80 && out.bottom <= 80,
+                "layer bounds {:?}",
+                (out.left, out.top, out.right, out.bottom)
+            );
+            sk_canvas_release(canvas);
+            sk_paint_unref(paint);
+            sk_imagefilter_unref(blur);
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_canvas_empty_clip_inside_a_layer_is_all_zero() {
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let outer = rect(5.0, 5.0, 15.0, 15.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const outer, 1, false));
+            sk_canvas_save_layer(canvas, ptr::null(), ptr::null());
+            let miss = rect(100.0, 100.0, 110.0, 110.0);
+            assert!(sk_canvas_clip_rect(canvas, &raw const miss, 1, false));
+            let mut out = sk_irect_t {
+                left: 1,
+                top: 1,
+                right: 1,
+                bottom: 1,
+            };
+            sk_canvas_get_clip_ibounds(canvas, &raw mut out);
+            assert_eq!((out.left, out.top, out.right, out.bottom), (0, 0, 0, 0));
+            sk_canvas_release(canvas);
+            sk_surface_unref(surface);
+        }
+    }
+
+    #[test]
+    fn test_canvas_save_layer_hint_limits_content_not_the_filter_output() {
+        // Skia's bounds hint clips what is drawn into the layer, but a blur
+        // still spreads its result past the hint.
+        unsafe {
+            let surface = sk_surface_new_raster(20, 20);
+            let canvas = sk_surface_lock_canvas(surface);
+            let blur = sk_imagefilter_new_blur(1.5, 1.5, 0);
+            let layer_paint = sk_paint_new();
+            sk_paint_set_image_filter(layer_paint, blur);
+            let hint = rect(8.0, 8.0, 12.0, 12.0);
+            sk_canvas_save_layer(canvas, &raw const hint, layer_paint);
+            let paint = sk_paint_new();
+            sk_paint_set_color(paint, 0xFFFF_FFFF);
+            sk_canvas_draw_rect(canvas, &raw const hint, paint);
+            let outside = rect(0.0, 0.0, 3.0, 3.0);
+            sk_canvas_draw_rect(canvas, &raw const outside, paint);
+            sk_canvas_restore(canvas);
+            sk_paint_unref(paint);
+            sk_paint_unref(layer_paint);
+            sk_imagefilter_unref(blur);
+            sk_canvas_release(canvas);
+            assert!(
+                surface_alpha(surface, 6, 10) > 0,
+                "the blur spreads past the hint"
+            );
+            assert_eq!(
+                surface_alpha(surface, 1, 1),
+                0,
+                "content outside the hint is dropped"
+            );
             sk_surface_unref(surface);
         }
     }
@@ -6076,7 +6246,9 @@ mod tests {
             sk_recording_canvas_release(rc);
 
             let picture = sk_picture_recorder_finish_recording(rec);
-            assert_eq!(sk_picture_approximate_op_count(picture), 2);
+            // Like `SkPicture`, the save, restore and both translates are
+            // recorded as ops alongside the two draws (geometry stays local).
+            assert_eq!(sk_picture_approximate_op_count(picture), 6);
 
             let surface = sk_surface_new_raster(20, 20);
             let canvas = sk_surface_lock_canvas(surface);
@@ -6500,7 +6672,7 @@ mod tests {
     }
 
     #[test]
-    fn test_canvas_release_composites_open_layers() {
+    fn test_canvas_release_flushes_nested_open_layers() {
         unsafe {
             let surface = sk_surface_new_raster(10, 10);
             let canvas = sk_surface_lock_canvas(surface);

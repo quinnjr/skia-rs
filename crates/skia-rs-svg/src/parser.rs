@@ -842,23 +842,18 @@ fn build_node(
         "svg" => SvgNode::new(SvgNodeKind::Svg),
         "g" => SvgNode::new(SvgNodeKind::Group),
         "rect" => {
-            // `rx`/`ry` auto-resolution (SVG 1.1 §9.2): when only one is
-            // specified the other takes the same value. Negative values are
-            // an error and treated as unspecified.
-            let radius = |k: &str, t: LengthType| {
-                attrs
-                    .get(k)
-                    .filter(|v| v.trim() != "auto")
-                    .map(|v| lctx.resolve(v, t))
-                    .filter(|v| *v >= 0.0)
-            };
-            let (rx, ry) = match (
-                radius("rx", LengthType::Horizontal),
-                radius("ry", LengthType::Vertical),
-            ) {
-                (Some(rx), None) => (rx, rx),
-                (None, Some(ry)) => (ry, ry),
-                (rx, ry) => (rx.unwrap_or(0.0), ry.unwrap_or(0.0)),
+            // SkSVGRect's ResolveOptionalRadii (SVG 2): a missing rx/ry is
+            // "auto" (as is `auto` or any value that is not a length); a
+            // given one resolves on its own axis, and an auto one takes the
+            // other's resolved value. A given negative radius is kept: it
+            // draws square corners (SkRRect::MakeRectXY).
+            let given = |k: &str| attrs.get(k).is_some_and(|v| is_length(v));
+            let rx = given("rx").then(|| hlen("rx", "0"));
+            let ry = given("ry").then(|| vlen("ry", "0"));
+            let (rx, ry) = match (rx, ry) {
+                (Some(rx), Some(ry)) => (rx, ry),
+                (Some(r), None) | (None, Some(r)) => (r, r),
+                (None, None) => (0.0, 0.0),
             };
             SvgNode::new(SvgNodeKind::Rect(SvgRect {
                 x: hlen("x", "0"),
@@ -1253,6 +1248,13 @@ pub fn parse_length(s: &str) -> Scalar {
     try_parse_length(s).unwrap_or(0.0)
 }
 
+/// Whether `s` is a length as `LengthContext::resolve` reads it (a number
+/// with an optional unit, or a percentage), as opposed to a keyword such as
+/// `auto` or junk that would read as 0.
+fn is_length(s: &str) -> bool {
+    try_parse_length(s).is_some()
+}
+
 /// Fallible form of [`parse_length`]: `None` for empty, unparseable or
 /// non-finite input (Rust's float parser accepts `NaN`/`inf`, which are not
 /// SVG numbers).
@@ -1278,7 +1280,9 @@ pub(crate) fn try_parse_length(s: &str) -> Option<Scalar> {
 
     for unit in UNITS {
         if let Some(num) = s.strip_suffix(unit) {
-            let n: Scalar = num.trim().parse().ok()?;
+            // The unit must follow the number directly: `5 px` is not a
+            // length.
+            let n: Scalar = num.parse().ok()?;
             return finite(match *unit {
                 "pt" => n * 96.0 / 72.0,
                 "pc" | "em" | "rem" => n * 16.0, // 1pc = 12pt = 16px

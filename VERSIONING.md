@@ -61,7 +61,7 @@ All crates in the workspace share the same version:
 
 ```toml
 [workspace.package]
-version = "0.4.0"
+version = "0.5.1"
 ```
 
 Member crates inherit it with `version.workspace = true`, and the internal
@@ -122,9 +122,9 @@ releases are prepared on a `release/x.y.z` branch and tagged on `main`.
 ### Git Tags
 
 ```
-v0.4.0          # Release (tagged on main)
-v0.5.0-alpha.1  # Pre-release
-v0.5.0-rc.1     # Release candidate
+v0.5.1          # Release (tagged on main)
+v0.6.0-alpha.1  # Pre-release
+v0.6.0-rc.1     # Release candidate
 ```
 
 A tag containing `-` is published as a GitHub pre-release; it may be placed
@@ -186,28 +186,33 @@ experimental (the GPU backends today) may change in any release.
 
 ## MSRV (Minimum Supported Rust Version)
 
-- Current MSRV: **1.88**
+- Current MSRV: **1.94**
 - MSRV bumps are considered **minor** version changes
 - MSRV is specified in `Cargo.toml`:
 
 ```toml
 [workspace.package]
-rust-version = "1.88"
+rust-version = "1.94"
 ```
 
 ## Version Compatibility Matrix
 
-| skia-rs | Rust MSRV | wgpu |
-|---------|-----------|------|
-| 0.1.x | 1.85 | 23.x |
-| 0.2.x | 1.85 | 23.x |
-| 0.3.x | 1.85 | 23.x |
-| 0.4.x | 1.85 | 23.x |
-| unreleased (`develop`) | 1.88 | 23.x |
-| 1.0.x | TBD | TBD |
+| skia-rs | Rust MSRV | Skia API | wgpu |
+|---------|-----------|----------|------|
+| 0.1.x | 1.85 | m128 | 23.x |
+| 0.2.x | 1.85 | m130 | 23.x |
+| 0.3.x | 1.85 | — | 23.x |
+| 0.4.x | 1.88¹ | — | 23.x |
+| 0.5.x | 1.94 | — | 23.x |
+| 1.0.x | TBD | m135+ | TBD |
 
 (MSRV and wgpu versions are those in the root `Cargo.toml` at each release
 tag.)
+
+"—": the targeted Skia milestone is not tracked for these releases.
+
+¹ 0.4.x declared 1.85, but its dependencies (`geo` 0.33, `napi-build`
+2.3) already required 1.88, so 1.88 is its real minimum.
 
 ---
 

@@ -880,7 +880,7 @@ mod tests {
         let before_b = *atlas.lookup(id_b).unwrap();
 
         let result = atlas.compact();
-        assert_eq!(result.removed.len(), 0);
+        assert_eq!(result.removed, []);
 
         // Both entries still resolve (possibly with the same regions,
         // possibly remapped).

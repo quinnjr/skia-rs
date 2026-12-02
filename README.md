@@ -6,7 +6,7 @@
 [![Documentation](https://docs.rs/skia-rs-safe/badge.svg)](https://docs.rs/skia-rs-safe)
 [![License](https://img.shields.io/crates/l/skia-rs-safe.svg)](https://github.com/quinnjr/skia-rs#license)
 [![Build Status](https://github.com/quinnjr/skia-rs/workflows/CI/badge.svg)](https://github.com/quinnjr/skia-rs/actions)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue.svg)](https://releases.rs/docs/1.94.0/)
 
 **A 100% Rust implementation of the Skia 2D graphics library**
 
@@ -38,10 +38,10 @@ Add the crates you need to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-skia-rs-core = "0.4"    # Core types: Point, Rect, Matrix, Color
-skia-rs-path = "0.4"    # Path geometry and operations
-skia-rs-paint = "0.4"   # Paint, shaders, filters
-skia-rs-canvas = "0.4"  # Canvas and surface
+skia-rs-core = "0.5"    # Core types: Point, Rect, Matrix, Color
+skia-rs-path = "0.5"    # Path geometry and operations
+skia-rs-paint = "0.5"   # Paint, shaders, filters
+skia-rs-canvas = "0.5"  # Canvas and surface
 ```
 
 Or depend on `skia-rs-safe`, which re-exports them as modules
@@ -50,7 +50,7 @@ Or depend on `skia-rs-safe`, which re-exports them as modules
 
 ```toml
 [dependencies]
-skia-rs-safe = "0.4"
+skia-rs-safe = "0.5"
 ```
 
 ### Quick Example
@@ -165,10 +165,10 @@ The `skia-rs-safe` crate supports feature flags:
 
 ```toml
 # Defaults plus WebP, PDF and the wgpu backend
-skia-rs-safe = { version = "0.4", features = ["codec-webp", "pdf", "wgpu-backend"] }
+skia-rs-safe = { version = "0.5", features = ["codec-webp", "pdf", "wgpu-backend"] }
 
 # Minimal (no codecs or extras)
-skia-rs-safe = { version = "0.4", default-features = false }
+skia-rs-safe = { version = "0.5", default-features = false }
 ```
 
 ## Performance
@@ -382,7 +382,7 @@ cargo +nightly fuzz run -O fuzz_path
 
 See [TODO.md](TODO.md) for the complete development roadmap.
 
-**Available** (current release line: 0.4):
+**Available** (current release line: 0.5):
 - Core types and geometry ✅
 - Path system with boolean operations ✅
 - Full paint/shader/filter stack ✅

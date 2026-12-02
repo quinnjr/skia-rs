@@ -20,9 +20,12 @@ use skia_rs_core::Point;
 use skia_rs_text::{Font, TextBlobBuilder, Typeface};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load a font
-    let data = std::fs::read("font.ttf")?;
-    let typeface = Typeface::from_data(data).ok_or("not a usable font")?;
+    // Load the platform's default sans-serif font (Segoe UI, Helvetica,
+    // DejaVu Sans, ...). `Typeface::default_typeface()` is a data-less
+    // placeholder that can measure text but draws no glyphs, so it is only
+    // a fallback for systems without fonts. `Typeface::from_data` loads any
+    // TTF/OTF file you ship yourself (`None` when it is not a usable font).
+    let typeface = Typeface::system_default().unwrap_or_else(Typeface::default_typeface);
     let font = Font::new(Arc::new(typeface), 24.0);
 
     // Map text to glyphs and measure it

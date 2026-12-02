@@ -279,7 +279,7 @@ pub struct VulkanPhysicalDeviceInfo {
 #[derive(Debug, Clone)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "capability flags mirror the driver's independent feature bits; public fields"
+    reason = "each bool mirrors an independent Vulkan capability/flag bit; keeping them as named fields preserves the 1:1 mapping to the Vulkan structs"
 )]
 pub struct VulkanQueueFamilyInfo {
     /// Queue family index.
@@ -300,7 +300,7 @@ pub struct VulkanQueueFamilyInfo {
 #[derive(Debug, Clone)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "capability flags mirror the driver's independent feature bits; public fields"
+    reason = "each bool mirrors an independent Vulkan capability/flag bit; keeping them as named fields preserves the 1:1 mapping to the Vulkan structs"
 )]
 pub struct VulkanMemoryTypeInfo {
     /// Memory type index.
@@ -334,7 +334,7 @@ pub struct VulkanMemoryHeapInfo {
 #[derive(Debug, Clone, Default)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "capability flags mirror the driver's independent feature bits; public fields"
+    reason = "each bool mirrors an independent Vulkan capability/flag bit; keeping them as named fields preserves the 1:1 mapping to the Vulkan structs"
 )]
 pub struct VulkanCaps {
     /// Base GPU capabilities.
@@ -407,7 +407,7 @@ pub struct VulkanCaps {
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "capability flags mirror the driver's independent feature bits; public fields"
+    reason = "each bool mirrors an independent Vulkan capability/flag bit; keeping them as named fields preserves the 1:1 mapping to the Vulkan structs"
 )]
 pub struct VulkanFormatFeatures {
     /// Can be sampled.
@@ -598,10 +598,6 @@ impl VulkanContext {
     /// (and the selected device) report them; extensions listed explicitly
     /// in `config` are mandatory. On any failure every Vulkan object created
     /// so far is destroyed before the error is returned.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "linear Vulkan bring-up sequence; each step depends on the handles created before it"
-    )]
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceCreation`] if the Vulkan loader, a mandatory
@@ -610,7 +606,11 @@ impl VulkanContext {
     /// be created.
     #[allow(
         clippy::needless_pass_by_value,
-        reason = "public signature; the config is conceptually consumed"
+        reason = "public constructor takes the config by value (builder-style, like Skia's GrContextOptions); changing to a reference would break callers"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Vulkan bring-up is one linear sequence (loader, instance, debug messenger, physical device, queues, device); splitting it would thread many intermediate handles through helpers"
     )]
     pub fn with_config(config: VulkanContextConfig) -> GpuResult<Self> {
         unsafe {
@@ -784,22 +784,20 @@ impl VulkanContext {
             let mut transfer_family = None;
             let mut compute_family = None;
 
-            for (i, family) in queue_families.iter().enumerate() {
-                let Ok(index) = u32::try_from(i) else {
-                    break;
-                };
+            // Vulkan reports queue family counts as u32, so indices always fit.
+            for (i, family) in (0u32..).zip(queue_families.iter()) {
                 if family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-                    graphics_family = Some(index);
+                    graphics_family = Some(i);
                 }
                 if family.queue_flags.contains(vk::QueueFlags::TRANSFER)
                     && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
                 {
-                    transfer_family = Some(index);
+                    transfer_family = Some(i);
                 }
                 if family.queue_flags.contains(vk::QueueFlags::COMPUTE)
                     && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
                 {
-                    compute_family = Some(index);
+                    compute_family = Some(i);
                 }
             }
 
@@ -1028,7 +1026,8 @@ impl VulkanContext {
             return -1; // Not suitable
         }
 
-        // Bonus for higher max texture size
+        // Bonus for higher max texture size. u32::MAX / 1024 always fits in
+        // an i32, but saturate anyway so the score can never overflow.
         score = score.saturating_add(
             i32::try_from(props.limits.max_image_dimension2_d / 1024).unwrap_or(i32::MAX),
         );
@@ -1213,6 +1212,7 @@ impl GpuContext for VulkanContext {
 /// side-by-side; use ash for driver-direct work, use the returned context
 /// for the command-buffer / pipeline-descriptor replay path.
 ///
+/// # Errors
 /// Returns `Err(GpuError::DeviceCreation)` on systems without a usable
 /// Vulkan loader (missing ICD, no physical device, etc.).
 #[cfg(all(feature = "vulkan", feature = "wgpu-backend"))]

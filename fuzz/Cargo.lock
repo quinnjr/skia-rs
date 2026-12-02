@@ -185,9 +185,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-epoch"
-version = "0.9.21"
+version = "0.9.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -393,12 +393,6 @@ dependencies = [
  "color_quant",
  "weezl",
 ]
-
-[[package]]
-name = "glam"
-version = "0.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
 
 [[package]]
 name = "glob"
@@ -695,18 +689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdf-writer"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5df03c7d216de06f93f398ef06f1385a60f2c597bb96f8195c8d98e08a26b1d5"
-dependencies = [
- "bitflags 2.10.0",
- "itoa",
- "memchr",
- "ryu",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -865,12 +847,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -945,7 +921,7 @@ checksum = "e320a6c5ad31d271ad523dcf3ad13e2767ad8b1cb8f047f75a8aeaf8da139da2"
 
 [[package]]
 name = "skia-rs-canvas"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "skia-rs-codec",
  "skia-rs-core",
@@ -958,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-codec"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "gif",
  "jpeg-decoder",
@@ -973,13 +949,11 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-core"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "bitflags 2.10.0",
  "bytemuck",
  "getrandom 0.2.17",
- "glam",
- "smallvec",
  "thiserror 2.0.20",
 ]
 
@@ -1002,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-paint"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "bitflags 2.10.0",
  "naga",
@@ -1013,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-path"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "geo",
  "skia-rs-core",
@@ -1022,11 +996,9 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-pdf"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
- "pdf-writer",
- "skia-rs-canvas",
  "skia-rs-core",
  "skia-rs-paint",
  "skia-rs-path",
@@ -1036,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-skottie"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1049,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-svg"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "flate2",
@@ -1065,13 +1037,12 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-text"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fontdb",
  "rustybuzz",
  "self_cell",
  "skia-rs-core",
- "skia-rs-paint",
  "skia-rs-path",
  "thiserror 2.0.20",
  "ttf-parser",

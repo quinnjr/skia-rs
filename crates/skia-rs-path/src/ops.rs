@@ -25,6 +25,7 @@ const OPS_FLATTEN_TOLERANCE: Scalar = 0.5;
 
 /// Operation type for path boolean operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum PathOp {
     /// Subtract the second path from the first.

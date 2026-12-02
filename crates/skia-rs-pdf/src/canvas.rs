@@ -1279,7 +1279,7 @@ mod tests {
             canvas.finish()
         };
 
-        assert_ne!(page.used_ext_gstates.len(), 0);
+        assert_ne!(page.used_ext_gstates, [] as [usize; 0]);
         let content = String::from_utf8(page.content).unwrap();
         assert!(
             content.contains("/GS1 gs"),

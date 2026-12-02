@@ -2847,6 +2847,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn band_intercepts_merge_overlapping_intervals_without_false_gaps() {
+        // Two edges crossing the band [0, 10]: one spans x in [0, 10], the
+        // other x in [2, 3] (contained). Sorting the flat endpoint list used
+        // to re-pair them as (0, 2) and (3, 10), opening a false gap at 2..3.
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0).line_to(10.0, 10.0);
+        b.move_to(2.0, 0.0).line_to(3.0, 10.0);
+        let path = b.build();
+
+        // One glyph outline contributes one `(min, max)` extent.
+        assert_eq!(path_band_intercepts(&path, 0.0, 10.0), vec![(0.0, 10.0)]);
+        // Across glyphs the intervals are merged as pairs, too.
+        assert_eq!(
+            merge_intervals(vec![(2.0, 3.0), (0.0, 10.0)], 0.0),
+            vec![0.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn band_intercepts_keep_disjoint_intervals_separate() {
+        let mut b = skia_rs_path::PathBuilder::new();
+        b.move_to(0.0, 0.0).line_to(1.0, 10.0);
+        b.move_to(5.0, 0.0).line_to(6.0, 10.0);
+        let path = b.build();
+
+        // Within one outline the two edges bound one extent (the filled
+        // interior between them belongs to the glyph, as in Skia's
+        // `SkGlyph::ensureIntercepts`); the intervals of different glyphs
+        // that do not overlap stay separate.
+        assert_eq!(path_band_intercepts(&path, 0.0, 10.0), vec![(0.0, 6.0)]);
+        assert_eq!(
+            merge_intervals(vec![(5.0, 6.0), (0.0, 1.0)], 0.0),
+            vec![0.0, 1.0, 5.0, 6.0]
+        );
+    }
+
+    #[test]
     fn test_font_default() {
         let font = Font::default();
         assert_eq!(font.size(), 12.0);

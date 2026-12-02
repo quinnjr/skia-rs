@@ -255,12 +255,12 @@ descriptions say what was missing at the time, not what is missing now. The
 notes below describe the crate as it stands.
 
 ### Architecture
-The crate follows a trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. Built-in shaders and filters serialize; runtime (SkSL) shaders do not, and neither does anything nested deeper than the reader accepts (32 levels).
+The crate follows a trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. Built-in shaders and filters serialize; runtime (SkSL) shaders do not, and neither does anything nested deeper than the reader accepts (a chain of 64 shaders or filters).
 
 ### Shaders and filters
 Every built-in shader samples (solid color, the four gradients, image, Perlin noise, blend, compose, local matrix) and every blend mode is implemented. Image and mask filters apply to pixel buffers. Known simplifications:
 
-- `MergeImageFilter`, `BlendImageFilter` and `ArithmeticImageFilter` need several input buffers; their single-buffer `apply()` is a documented no-op.
+- `MergeImageFilter`, `BlendImageFilter` and `ArithmeticImageFilter` combine their inputs' images, each computed from the one source buffer (`None` is the source itself).
 - `LightingImageFilter` modulates by the light color and surface scale; it does not derive normals from the alpha channel.
 - `PerlinNoiseShader` produces grayscale noise and ignores its tile size (no stitching).
 - `MatrixConvolutionImageFilter` applies kernels of at most 256 taps; larger (and otherwise invalid) kernels are a no-op.
