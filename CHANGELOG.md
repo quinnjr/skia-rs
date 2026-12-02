@@ -50,10 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   natural size instead of being treated as missing, and a size derived from
   an extreme `viewBox` ratio is never infinite.
 - `skia-rs-svg`: a mask or pattern used inside its own content is a
-  reference cycle, and the element using it is not drawn. Rendering stops
-  drawing masks, patterns, filters and group opacity once one document has
-  used 2^26 offscreen pixels, and a `<filter>` with more than 64 primitives
-  is ignored.
+  reference cycle, and the element using it is not drawn. Rendering one
+  document does at most `SvgRenderOptions::max_pixel_work` pixels of work
+  (by default 2^28: each shape's bounds within the clip, each layer, filter
+  pass and pattern tile) and skips what no longer fits, and a `<filter>`
+  with more than 16 primitives is ignored.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered

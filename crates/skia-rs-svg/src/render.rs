@@ -52,17 +52,14 @@ const MAX_RESOURCE_DEPTH: u32 = 8;
 /// exponentially from a tiny document; past this budget the rest is skipped.
 const MAX_RENDERED_NODES: u32 = 1_000_000;
 
-/// Maximum number of offscreen pixels for one document: pattern tiles, the
-/// layers that masks, filters and group opacity render through, and the
-/// area of each shape drawn inside mask or pattern content. Masks and
-/// patterns whose content uses further masks and patterns multiply this work
-/// exponentially; past the budget, such elements are not drawn.
-const MAX_OFFSCREEN_PIXELS: u64 = 1 << 26;
+/// Default for [`SvgRenderOptions::max_pixel_work`]: a few seconds of
+/// rendering in an optimized build.
+const DEFAULT_MAX_PIXEL_WORK: u64 = 1 << 28;
 
 /// Maximum number of primitives in a `<filter>`. Each one wraps the chain
 /// built so far, and applying or dropping the chain recurses through every
 /// level. A longer filter is ignored.
-const MAX_FILTER_PRIMITIVES: usize = 64;
+const MAX_FILTER_PRIMITIVES: usize = 16;
 
 /// Largest side, in pixels, of the offscreen tile a `<pattern>` is rendered
 /// into. A pattern drawn at a larger device size is sampled up from this.
@@ -97,12 +94,22 @@ pub trait SvgFontProvider: Send + Sync {
 pub struct SvgRenderOptions<'a> {
     /// Where `<text>` elements get their typefaces from.
     pub font_provider: Option<&'a dyn SvgFontProvider>,
+    /// The most pixel work rendering one document may do, counted as the
+    /// device pixels each operation touches: every shape drawn (its bounds
+    /// within the clip), every layer that group opacity, masks and filters
+    /// render through (the clip), each filter pass, and each pattern tile.
+    /// `<use>`, masks and patterns that reuse content can multiply this work
+    /// exponentially from a tiny document. Work that no longer fits is
+    /// skipped: a shape or masked element is not drawn, a filter is not
+    /// applied. `None` is 2^28 pixels.
+    pub max_pixel_work: Option<u64>,
 }
 
 impl std::fmt::Debug for SvgRenderOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SvgRenderOptions")
             .field("font_provider", &self.font_provider.is_some())
+            .field("max_pixel_work", &self.max_pixel_work)
             .finish()
     }
 }
@@ -247,8 +254,9 @@ struct RenderContext<'a> {
     resource_depth: Cell<u32>,
     /// How many more nodes may be rendered (see [`MAX_RENDERED_NODES`]).
     budget: Cell<u32>,
-    /// How many more offscreen pixels may be used (see [`MAX_OFFSCREEN_PIXELS`]).
-    offscreen_budget: Cell<u64>,
+    /// How much more pixel work may be done (see
+    /// [`SvgRenderOptions::max_pixel_work`]).
+    pixel_work: Cell<u64>,
     /// The masks and patterns whose content is being rendered. A mask or
     /// pattern used inside its own content is a reference cycle, and the
     /// element using it is not drawn.
@@ -265,20 +273,19 @@ impl<'a> RenderContext<'a> {
             recursion: Cell::new(0),
             resource_depth: Cell::new(0),
             budget: Cell::new(MAX_RENDERED_NODES),
-            offscreen_budget: Cell::new(MAX_OFFSCREEN_PIXELS),
+            pixel_work: Cell::new(options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK)),
             active_resources: RefCell::new(Vec::new()),
         }
     }
 
-    /// Spend `pixels` of the offscreen budget, or return `false` when not
-    /// enough is left.
-    fn spend_offscreen(&self, pixels: u64) -> bool {
-        let left = self.offscreen_budget.get();
+    /// Spend `pixels` of pixel work, or return `false` (spending nothing)
+    /// when not enough is left; the caller then skips that work.
+    fn spend_pixels(&self, pixels: u64) -> bool {
+        let left = self.pixel_work.get();
         if pixels > left {
-            self.offscreen_budget.set(0);
             return false;
         }
-        self.offscreen_budget.set(left - pixels);
+        self.pixel_work.set(left - pixels);
         true
     }
 
@@ -511,7 +518,7 @@ fn render_node(
         return;
     }
     let (recursion, budget) = (ctx.recursion.get(), ctx.budget.get());
-    if recursion >= MAX_RENDER_RECURSION || budget == 0 {
+    if recursion >= MAX_RENDER_RECURSION || budget == 0 || ctx.pixel_work.get() == 0 {
         return;
     }
     ctx.budget.set(budget - 1);
@@ -547,10 +554,7 @@ fn render_node(
                 }
             }
         }
-        // Inside mask and pattern content, drawing is charged to the
-        // offscreen budget too: that content can be drawn many times over.
-        _ if ctx.resource_depth.get() > 0
-            && !ctx.spend_offscreen(device_pixels(canvas, scope.node_bounds)) => {}
+        _ if !ctx.spend_pixels(draw_cost(canvas, &scope)) => {}
         _ => draw_shape(node, canvas, ctx, &scope, depth),
     }
 
@@ -645,7 +649,7 @@ fn enter_node<'dom>(
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
-    if use_layer && !ctx.spend_offscreen(layer_pixels(canvas)) {
+    if use_layer && !ctx.spend_pixels(layer_pixels(canvas)) {
         canvas.restore();
         return None;
     }
@@ -682,10 +686,12 @@ fn enter_node<'dom>(
     }
 
     // A filter applies to the element as a unit, before clipping and masking.
+    // Its layer, plus each primitive's passes over it.
     let filter = ctx
         .lookup_unknown(node, "filter", "filter")
         .and_then(build_filter)
-        .filter(|_| ctx.spend_offscreen(layer_pixels(canvas)));
+        .filter(|(_, passes)| ctx.spend_pixels((1 + passes) * layer_pixels(canvas)))
+        .map(|(filter, _)| filter);
     let filter_open = filter.is_some();
     if let Some(filter) = &filter {
         let mut filter_paint = Paint::new();
@@ -711,7 +717,7 @@ fn enter_node<'dom>(
 /// The mask `node` is drawn through, if any. Masks nested deeper than
 /// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
 /// drawn: its mask is used inside its own content (a reference cycle), or
-/// the offscreen budget cannot afford the element and mask layers.
+/// the pixel work budget cannot afford the element and mask layers.
 fn node_mask<'dom>(
     node: &SvgNode,
     canvas: &Canvas<'_>,
@@ -723,7 +729,7 @@ fn node_mask<'dom>(
     let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
         return Ok(None);
     };
-    if ctx.is_active(mask) || !ctx.spend_offscreen(2 * layer_pixels(canvas)) {
+    if ctx.is_active(mask) || !ctx.spend_pixels(2 * layer_pixels(canvas)) {
         return Err(());
     }
     Ok(Some(mask))
@@ -1035,23 +1041,62 @@ impl ColorFilter for LuminanceMask {
     }
 }
 
-/// The number of pixels `bounds` (in local coordinates) covers on `canvas`,
-/// at most the whole canvas. Stroke width is not included.
-fn device_pixels(canvas: &Canvas<'_>, bounds: Rect) -> u64 {
-    let device = canvas.total_matrix().map_rect(&bounds);
+/// The device rectangle drawing on `canvas` can reach: the clip, within
+/// the canvas.
+fn drawable_rect(canvas: &Canvas<'_>) -> Rect {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "canvas dimensions are pixel counts far below 2^24; exact in f32"
+    )]
+    let surface = Rect::from_xywh(
+        0.0,
+        0.0,
+        canvas.width() as Scalar,
+        canvas.height() as Scalar,
+    );
+    surface
+        .intersect(&canvas.clip_bounds())
+        .unwrap_or(Rect::EMPTY)
+}
+
+/// The number of whole pixels `rect` covers, at least 1.
+fn pixel_count(rect: Rect) -> u64 {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped to the canvas area, which fits in u64; NaN saturates to 0"
+        reason = "rect lies within the canvas, whose area fits in u64; NaN saturates to 0"
     )]
-    let area = (device.width().max(1.0) * device.height().max(1.0)).ceil() as u64;
-    area.min(layer_pixels(canvas))
+    let area = (rect.width().max(1.0) * rect.height().max(1.0)).ceil() as u64;
+    area.max(1)
 }
 
-/// The number of pixels a layer opened on `canvas` can cover.
+/// The number of pixels `bounds` (in local coordinates) covers within the
+/// clip on `canvas`. Stroke width is not included.
+fn device_pixels(canvas: &Canvas<'_>, bounds: Rect) -> u64 {
+    let device = canvas.total_matrix().map_rect(&bounds);
+    pixel_count(
+        device
+            .intersect(&drawable_rect(canvas))
+            .unwrap_or(Rect::EMPTY),
+    )
+}
+
+/// The pixel work of drawing a shape: the pixels it covers, four times over
+/// for each fill or stroke painted with a gradient or pattern, which costs
+/// several times a solid color per pixel.
+fn draw_cost(canvas: &Canvas<'_>, scope: &NodeScope<'_>) -> u64 {
+    let weight = |paint: &SvgPaint| match paint {
+        SvgPaint::None => 0,
+        SvgPaint::Url(..) => 4,
+        SvgPaint::Color(_) | SvgPaint::CurrentColor => 1,
+    };
+    let weight = (weight(&scope.state.fill) + weight(&scope.state.stroke)).max(1);
+    weight * device_pixels(canvas, scope.node_bounds)
+}
+
+/// The number of pixels a layer opened on `canvas` covers: the clip.
 fn layer_pixels(canvas: &Canvas<'_>) -> u64 {
-    let side = |length: i32| u64::from(length.unsigned_abs());
-    side(canvas.width()) * side(canvas.height())
+    pixel_count(drawable_rect(canvas))
 }
 
 /// Draw `mask`'s content and multiply the element layer beneath (opened by
@@ -1103,7 +1148,9 @@ fn composite_mask(
 /// `None` (the element is then drawn unfiltered) when the filter is empty or
 /// uses any other primitive, since a partial result would be wrong, or has
 /// more than [`MAX_FILTER_PRIMITIVES`] primitives.
-fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
+///
+/// Also returns roughly how many passes over the layer the filter makes.
+fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
     let number = |node: &SvgNode, key: &str| {
         node.attributes
             .get(key)
@@ -1127,9 +1174,17 @@ fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
         return None;
     }
     let mut chain: Option<ImageFilterRef> = None;
+    let mut passes = 0;
     for primitive in &filter.children {
         let SvgNodeKind::Unknown(tag) = &primitive.kind else {
             return None;
+        };
+        // A blur is three box passes on each axis; a drop shadow adds a
+        // composite.
+        passes += match tag.as_str() {
+            "feGaussianBlur" => 6,
+            "feDropShadow" => 7,
+            _ => 1,
         };
         let next: ImageFilterRef = match tag.as_str() {
             "feGaussianBlur" => {
@@ -1182,7 +1237,7 @@ fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
             None => next,
         });
     }
-    chain
+    chain.map(|chain| (chain, passes))
 }
 
 /// Build the tiling shader for a `<pattern>` filling an element
@@ -1227,7 +1282,7 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
     let (int_w, int_h) = (px_w as i32, px_h as i32);
     if !env
         .ctx
-        .spend_offscreen(u64::from(int_w.unsigned_abs()) * u64::from(int_h.unsigned_abs()))
+        .spend_pixels(u64::from(int_w.unsigned_abs()) * u64::from(int_h.unsigned_abs()))
     {
         return None;
     }

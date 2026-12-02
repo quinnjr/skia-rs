@@ -30,6 +30,25 @@ fn pixel(surface: &Surface, x: usize, y: usize) -> [u8; 4] {
         .expect("pixel")
 }
 
+/// Render `svg` like [`render`], allowing only `max_pixel_work` pixels of work.
+fn render_with_pixel_work(svg: &str, width: i32, height: i32, max_pixel_work: u64) -> Surface {
+    let dom = parse_svg(svg).expect("parses");
+    let mut surface = Surface::new_raster_n32_premul(width, height).expect("surface");
+    render_svg_with_options(
+        &dom,
+        &mut surface.canvas(),
+        &SvgRenderOptions {
+            max_pixel_work: Some(max_pixel_work),
+            ..SvgRenderOptions::default()
+        },
+    );
+    surface
+}
+
+/// Pixel work for the tests that only check rendering stops: small enough
+/// to exhaust quickly in an unoptimized build.
+const SMALL_PIXEL_WORK: u64 = 1 << 24;
+
 fn natural_size(svg: &str) -> (f32, f32) {
     parse_svg(svg).expect("parses").intrinsic_size()
 }
@@ -337,6 +356,7 @@ fn font_provider_is_asked_for_each_text_element() {
         &mut surface.canvas(),
         &SvgRenderOptions {
             font_provider: Some(&fonts),
+            ..SvgRenderOptions::default()
         },
     );
     assert_eq!(
@@ -456,7 +476,9 @@ fn self_referencing_pattern_fan_out_finishes() {
             <rect width="100" height="100" fill="url(#p)"/>
         </svg>"#
     );
-    let _ = finishes_within(SECONDS_30, move || render(&svg, 100, 100));
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 100, 100, SMALL_PIXEL_WORK)
+    });
 }
 
 #[test]
@@ -479,7 +501,9 @@ fn chained_pattern_fan_out_finishes() {
         r#"<svg {NS} width="100" height="100">{patterns}
             <rect width="100" height="100" fill="url(#p0)"/></svg>"#
     );
-    let _ = finishes_within(SECONDS_30, move || render(&svg, 100, 100));
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 100, 100, SMALL_PIXEL_WORK)
+    });
 }
 
 #[test]
@@ -491,7 +515,9 @@ fn self_referencing_mask_fan_out_finishes() {
             <rect width="200" height="200" fill="red" mask="url(#m)"/>
         </svg>"#
     );
-    let _ = finishes_within(SECONDS_30, move || render(&svg, 200, 200));
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 200, 200, SMALL_PIXEL_WORK)
+    });
 }
 
 #[test]
@@ -513,7 +539,9 @@ fn chained_mask_fan_out_finishes() {
         r#"<svg {NS} width="200" height="200">{masks}
             <rect width="200" height="200" fill="red" mask="url(#m0)"/></svg>"#
     );
-    let _ = finishes_within(SECONDS_30, move || render(&svg, 200, 200));
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 200, 200, SMALL_PIXEL_WORK)
+    });
 }
 
 #[test]
@@ -526,4 +554,84 @@ fn natural_size_derived_from_an_extreme_view_box_is_finite() {
         r#"<svg {NS} height="1e30" viewBox="0 0 1e30 1e-30"/>"#
     ));
     assert!(width.is_finite() && height.is_finite());
+}
+
+#[test]
+fn many_opacity_groups_and_masks_all_draw() {
+    // Like a drawing exported from an editor: hundreds of small translucent
+    // groups and masked shapes on a large canvas.
+    let mut body = String::from(
+        r#"<mask id="m" maskUnits="userSpaceOnUse" width="600" height="600"><rect width="600" height="600" fill="white"/></mask>"#,
+    );
+    for n in 0..144 {
+        let (x, y) = ((n % 12) * 50, (n / 12) * 50);
+        write!(
+            body,
+            r#"<g opacity="0.5"><rect x="{x}" y="{y}" width="20" height="20" fill="red"/><rect x="{x}" y="{y}" width="10" height="10" fill="red"/></g>"#
+        )
+        .expect("write to a string");
+        let y = y + 25;
+        write!(
+            body,
+            r#"<rect x="{x}" y="{y}" width="20" height="20" fill="blue" mask="url(#m)"/>"#
+        )
+        .expect("write to a string");
+    }
+    let svg = format!(r#"<svg {NS} width="600" height="600">{body}</svg>"#);
+    let surface = finishes_within(SECONDS_30, move || render(&svg, 600, 600));
+    // The last group and the last masked rect are drawn.
+    let (x, y) = ((143 % 12) * 50, (143 / 12) * 50);
+    assert!(pixel(&surface, x + 15, y + 15)[3] > 0, "last opacity group");
+    assert_eq!(pixel(&surface, x + 10, y + 35), BLUE, "last masked rect");
+}
+
+#[test]
+fn many_heavily_filtered_elements_finish() {
+    let blurs = r#"<feGaussianBlur stdDeviation="5"/>"#.repeat(16);
+    let rects = r#"<rect width="1" height="1" filter="url(#f)"/>"#.repeat(200);
+    let svg = format!(
+        r#"<svg {NS} width="1000" height="1000"><filter id="f">{blurs}</filter>{rects}</svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 1000, 1000, SMALL_PIXEL_WORK)
+    });
+}
+
+#[test]
+fn exponential_use_fan_out_of_large_shapes_finishes() {
+    // Each level instantiates the previous one ten times; every rect covers
+    // the whole canvas.
+    let mut svg = format!(
+        r#"<svg {NS} width="500" height="500"><defs><rect id="l0" width="500" height="500" fill="red"/>"#
+    );
+    for level in 1..=8 {
+        let uses = format!(r##"<use href="#l{}"/>"##, level - 1).repeat(10);
+        write!(svg, r#"<g id="l{level}">{uses}</g>"#).expect("write to a string");
+    }
+    svg.push_str(r##"</defs><use href="#l8"/></svg>"##);
+    let _ = finishes_within(SECONDS_30, move || {
+        render_with_pixel_work(&svg, 500, 500, SMALL_PIXEL_WORK)
+    });
+}
+
+#[test]
+fn work_that_no_longer_fits_is_skipped() {
+    // Each large rect covers the 100x100 canvas: 10_000 pixels of work. The
+    // small one covers 100.
+    let svg = format!(
+        r#"<svg {NS} width="100" height="100">
+            <rect width="100" height="100" fill="red"/>
+            <rect width="100" height="100" fill="blue"/>
+            <rect width="10" height="10" fill="blue"/>
+        </svg>"#
+    );
+    let surface = render_with_pixel_work(&svg, 100, 100, 15_000);
+    assert_eq!(
+        pixel(&surface, 50, 50),
+        RED,
+        "the second large rect is skipped"
+    );
+    assert_eq!(pixel(&surface, 5, 5), BLUE, "the small rect still fits");
+    let surface = render_with_pixel_work(&svg, 100, 100, 25_000);
+    assert_eq!(pixel(&surface, 50, 50), BLUE);
 }
