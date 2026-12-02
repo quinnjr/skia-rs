@@ -17,6 +17,7 @@ default = ["std"]
 std = ["skia-rs-core/std", "skia-rs-path/std"]
 serde = ["dep:serde", "skia-rs-core/serde", "skia-rs-path/serde"]
 runtime-effects = []  # Enable SkSL runtime effects
+spirv = ["dep:naga"]  # RuntimeEffect::compile_to_spirv (pulls in the naga shader compiler)
 
 [dependencies]
 skia-rs-core = { workspace = true }
@@ -24,7 +25,7 @@ skia-rs-path = { workspace = true }
 bitflags = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
-naga = { version = "23", features = ["wgsl-in", "spv-out"] }
+naga = { version = "23", features = ["wgsl-in", "spv-out"], optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -1,0 +1,404 @@
+//! Rendering and sizing of SVG as it is written for the web: documents with
+//! a DOCTYPE, sizes left to the viewBox, masks, patterns, filters, nested
+//! viewports and embedder-supplied fonts.
+
+use skia_rs_canvas::Surface;
+use skia_rs_svg::{
+    SvgFontProvider, SvgFontQuery, SvgRenderOptions, parse_svg, render_svg_to_surface,
+    render_svg_with_options,
+};
+use skia_rs_text::TypefaceRef;
+use std::fmt::Write;
+use std::sync::Mutex;
+
+const NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
+
+/// Render `svg` onto a transparent `width`×`height` surface.
+fn render(svg: &str, width: i32, height: i32) -> Surface {
+    let dom = parse_svg(svg).expect("parses");
+    let mut surface = Surface::new_raster_n32_premul(width, height).expect("surface");
+    render_svg_to_surface(&dom, &mut surface);
+    surface
+}
+
+/// The premultiplied RGBA pixel at (`x`, `y`).
+fn pixel(surface: &Surface, x: usize, y: usize) -> [u8; 4] {
+    let width = usize::try_from(surface.width()).expect("width");
+    let offset = (y * width + x) * 4;
+    surface.pixels()[offset..offset + 4]
+        .try_into()
+        .expect("pixel")
+}
+
+fn natural_size(svg: &str) -> (f32, f32) {
+    parse_svg(svg).expect("parses").intrinsic_size()
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+#[test]
+fn document_with_doctype_parses() {
+    let svg = format!(
+        r#"<?xml version="1.0"?>
+        <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+        <svg {NS} width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), RED);
+}
+
+#[test]
+fn internal_entities_are_expanded() {
+    let svg = format!(
+        r#"<?xml version="1.0"?>
+        <!DOCTYPE svg [<!ENTITY paint "blue">]>
+        <svg {NS} width="10" height="10"><rect width="10" height="10" fill="&paint;"/></svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), BLUE);
+}
+
+#[test]
+fn entity_reference_loop_is_an_error() {
+    let svg = format!(
+        r#"<!DOCTYPE svg [<!ENTITY a "&b;"><!ENTITY b "&a;">]>
+        <svg {NS}><text>&a;</text></svg>"#
+    );
+    assert!(parse_svg(&svg).is_err());
+}
+
+#[test]
+fn natural_size_uses_absolute_width_and_height() {
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="40" height="1in"/>"#)),
+        (40.0, 96.0)
+    );
+}
+
+#[test]
+fn natural_size_falls_back_to_view_box() {
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} viewBox="0 0 200 50"/>"#)),
+        (200.0, 50.0)
+    );
+}
+
+#[test]
+fn natural_size_keeps_view_box_ratio_for_one_given_dimension() {
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="100" viewBox="0 0 200 50"/>"#)),
+        (100.0, 25.0)
+    );
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} height="100" viewBox="0 0 200 50"/>"#)),
+        (400.0, 100.0)
+    );
+}
+
+#[test]
+fn natural_size_defaults_to_300_by_150() {
+    assert_eq!(natural_size(&format!("<svg {NS}/>")), (300.0, 150.0));
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="20"/>"#)),
+        (20.0, 150.0)
+    );
+}
+
+#[test]
+fn natural_size_ignores_percentages_and_junk() {
+    assert_eq!(
+        natural_size(&format!(
+            r#"<svg {NS} width="100%" height="auto" viewBox="0 0 80 40"/>"#
+        )),
+        (80.0, 40.0)
+    );
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="-5" height="0"/>"#)),
+        (300.0, 150.0)
+    );
+}
+
+#[test]
+fn luminance_mask_hides_where_mask_is_black_or_absent() {
+    // White left half shows, black middle hides, and the right quarter is
+    // outside any mask content.
+    let svg = format!(
+        r#"<svg {NS} width="40" height="10">
+            <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+                <rect width="20" height="10" fill="white"/>
+                <rect x="20" width="10" height="10" fill="black"/>
+            </mask>
+            <rect width="40" height="10" fill="red" mask="url(#m)"/>
+        </svg>"#
+    );
+    let surface = render(&svg, 40, 10);
+    assert_eq!(pixel(&surface, 10, 5), RED);
+    assert_eq!(pixel(&surface, 25, 5), CLEAR);
+    assert_eq!(pixel(&surface, 35, 5), CLEAR);
+}
+
+#[test]
+fn mask_content_is_not_drawn_itself() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10">
+            <mask id="m"><rect width="10" height="10" fill="white"/></mask>
+        </svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), CLEAR);
+}
+
+#[test]
+fn self_referencing_mask_terminates() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10">
+            <mask id="m"><rect width="10" height="10" fill="white" mask="url(#m)"/></mask>
+            <rect width="10" height="10" fill="red" mask="url(#m)"/>
+        </svg>"#
+    );
+    let _ = render(&svg, 10, 10);
+}
+
+#[test]
+fn pattern_fill_tiles() {
+    let svg = format!(
+        r#"<svg {NS} width="40" height="40">
+            <pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">
+                <rect width="10" height="10" fill="blue"/>
+            </pattern>
+            <rect width="40" height="40" fill="url(#p)"/>
+        </svg>"#
+    );
+    let surface = render(&svg, 40, 40);
+    for (x, y) in [(5, 5), (25, 5), (5, 25), (25, 25)] {
+        assert_eq!(pixel(&surface, x, y), BLUE, "tile at ({x}, {y})");
+    }
+    for (x, y) in [(15, 5), (5, 15), (35, 35)] {
+        assert_eq!(pixel(&surface, x, y), CLEAR, "gap at ({x}, {y})");
+    }
+}
+
+#[test]
+fn pattern_tile_follows_the_canvas_scale() {
+    // Drawn at 4x, the tile edge must stay sharp instead of being a scaled-up
+    // 20-pixel tile.
+    let svg = format!(
+        r#"<svg {NS} width="20" height="20">
+            <pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">
+                <rect width="10" height="20" fill="blue"/>
+            </pattern>
+            <rect width="20" height="20" fill="url(#p)"/>
+        </svg>"#
+    );
+    let surface = render(&svg, 80, 80);
+    assert_eq!(pixel(&surface, 37, 40), BLUE);
+    assert_eq!(pixel(&surface, 42, 40), CLEAR);
+}
+
+#[test]
+fn pattern_with_empty_tile_paints_nothing() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10">
+            <pattern id="p"><rect width="10" height="10" fill="blue"/></pattern>
+            <rect width="10" height="10" fill="url(#p) red"/>
+        </svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), CLEAR);
+}
+
+#[test]
+fn gaussian_blur_spreads_past_the_shape() {
+    let svg = format!(
+        r#"<svg {NS} width="60" height="60">
+            <filter id="f"><feGaussianBlur stdDeviation="4"/></filter>
+            <rect x="20" y="20" width="20" height="20" fill="red" filter="url(#f)"/>
+        </svg>"#
+    );
+    let surface = render(&svg, 60, 60);
+    let outside = pixel(&surface, 16, 30);
+    assert!(
+        outside[3] > 0 && outside[3] < 255,
+        "expected a partly covered pixel beside the shape, got {outside:?}"
+    );
+    assert!(pixel(&surface, 30, 30)[3] > 200);
+    assert_eq!(pixel(&surface, 2, 2), CLEAR);
+}
+
+#[test]
+fn offset_filter_moves_the_shape() {
+    let svg = format!(
+        r#"<svg {NS} width="40" height="20">
+            <filter id="f"><feOffset dx="20"/></filter>
+            <rect width="10" height="20" fill="red" filter="url(#f)"/>
+        </svg>"#
+    );
+    let surface = render(&svg, 40, 20);
+    assert_eq!(pixel(&surface, 5, 10), CLEAR);
+    assert_eq!(pixel(&surface, 25, 10), RED);
+}
+
+#[test]
+fn unsupported_filter_primitive_leaves_the_shape_unfiltered() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10">
+            <filter id="f"><feTurbulence baseFrequency="0.1"/></filter>
+            <rect width="10" height="10" fill="red" filter="url(#f)"/>
+        </svg>"#
+    );
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), RED);
+}
+
+#[test]
+fn nested_svg_maps_its_view_box_into_its_viewport() {
+    let svg = format!(
+        r#"<svg {NS} width="40" height="40">
+            <svg x="20" y="20" width="20" height="20" viewBox="0 0 10 10">
+                <rect width="10" height="10" fill="red"/>
+            </svg>
+        </svg>"#
+    );
+    let surface = render(&svg, 40, 40);
+    assert_eq!(pixel(&surface, 30, 30), RED);
+    assert_eq!(pixel(&surface, 38, 38), RED);
+    assert_eq!(pixel(&surface, 10, 10), CLEAR);
+}
+
+#[test]
+fn nested_svg_clips_to_its_viewport() {
+    let svg = format!(
+        r#"<svg {NS} width="40" height="40">
+            <svg x="10" y="10" width="10" height="10">
+                <rect width="100" height="100" fill="red"/>
+            </svg>
+        </svg>"#
+    );
+    let surface = render(&svg, 40, 40);
+    assert_eq!(pixel(&surface, 15, 15), RED);
+    assert_eq!(pixel(&surface, 30, 30), CLEAR);
+}
+
+#[test]
+fn symbol_renders_only_through_use() {
+    let svg = format!(
+        r##"<svg {NS} width="40" height="20">
+            <symbol id="s"><rect width="10" height="10" fill="red"/></symbol>
+            <use href="#s" x="20"/>
+        </svg>"##
+    );
+    let surface = render(&svg, 40, 20);
+    assert_eq!(pixel(&surface, 5, 5), CLEAR);
+    assert_eq!(pixel(&surface, 25, 5), RED);
+}
+
+/// Records the queries it gets and resolves none of them.
+#[derive(Default)]
+struct RecordingFonts(Mutex<Vec<SvgFontQuery>>);
+
+impl SvgFontProvider for RecordingFonts {
+    fn typeface(&self, query: &SvgFontQuery) -> Option<TypefaceRef> {
+        self.0.lock().expect("lock").push(query.clone());
+        None
+    }
+}
+
+#[test]
+fn font_provider_is_asked_for_each_text_element() {
+    let svg = format!(
+        r#"<svg {NS} width="100" height="40">
+            <text y="20" font-family="'Fira Sans', Arial, sans-serif" font-weight="bold"
+                  font-style="italic">a</text>
+            <text y="40">b</text>
+        </svg>"#
+    );
+    let dom = parse_svg(&svg).expect("parses");
+    let fonts = RecordingFonts::default();
+    let mut surface = Surface::new_raster_n32_premul(100, 40).expect("surface");
+    render_svg_with_options(
+        &dom,
+        &mut surface.canvas(),
+        &SvgRenderOptions {
+            font_provider: Some(&fonts),
+        },
+    );
+    assert_eq!(
+        *fonts.0.lock().expect("lock"),
+        [
+            SvgFontQuery {
+                families: vec!["Fira Sans".into(), "Arial".into(), "sans-serif".into()],
+                weight: 700,
+                italic: true,
+            },
+            SvgFontQuery {
+                families: vec![],
+                weight: 400,
+                italic: false,
+            },
+        ]
+    );
+}
+
+/// Run `f` on a thread with a 1 MiB stack, smaller than an embedder's worker
+/// thread typically has, so that deep recursion fails the test instead of
+/// passing on a large main-thread stack.
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("no panic")
+}
+
+#[test]
+fn deeply_nested_document_is_rejected_instead_of_overflowing_the_stack() {
+    let svg = format!(
+        "<svg {NS}>{}{}</svg>",
+        "<g>".repeat(100_000),
+        "</g>".repeat(100_000)
+    );
+    assert!(on_small_stack(move || parse_svg(&svg).is_err()));
+}
+
+#[test]
+fn moderately_nested_document_renders() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10">{}<rect width="10" height="10" fill="red"/>{}</svg>"#,
+        "<g>".repeat(120),
+        "</g>".repeat(120)
+    );
+    let surface = on_small_stack(move || render(&svg, 10, 10));
+    assert_eq!(pixel(&surface, 5, 5), RED);
+}
+
+#[test]
+fn use_chain_through_deep_subtrees_does_not_overflow_the_stack() {
+    // 60 levels of <use>, each reached through 100 nested groups: 6 000
+    // nested elements if followed all the way down.
+    let mut svg = format!(
+        r#"<svg {NS} width="10" height="10"><defs><rect id="l0" width="10" height="10" fill="red"/>"#
+    );
+    for level in 1..=60 {
+        write!(
+            svg,
+            r##"<g id="l{level}">{}<use href="#l{}"/>{}</g>"##,
+            "<g>".repeat(100),
+            level - 1,
+            "</g>".repeat(100)
+        )
+        .expect("write to a string");
+    }
+    svg.push_str(r##"</defs><use href="#l60"/></svg>"##);
+    let _ = on_small_stack(move || render(&svg, 10, 10));
+}
+
+#[test]
+fn exponential_use_fan_out_finishes() {
+    // Each level instantiates the previous one ten times: 10^30 rects.
+    let mut svg =
+        format!(r#"<svg {NS} width="10" height="10"><defs><rect id="l0" width="1" height="1"/>"#);
+    for level in 1..=30 {
+        let uses = format!(r##"<use href="#l{}"/>"##, level - 1).repeat(10);
+        write!(svg, r#"<g id="l{level}">{uses}</g>"#).expect("write to a string");
+    }
+    svg.push_str(r##"</defs><use href="#l30"/></svg>"##);
+    let _ = render(&svg, 10, 10);
+}

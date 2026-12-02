@@ -2,8 +2,11 @@
 //!
 //! Text shaping converts a string of characters into positioned glyphs.
 
-use crate::{Font, Typeface};
+use crate::Font;
+#[cfg(feature = "shaping")]
+use crate::Typeface;
 use skia_rs_core::Scalar;
+#[cfg(feature = "system-fonts")]
 use std::sync::Arc;
 
 /// A glyph ID.
@@ -154,9 +157,14 @@ impl Features {
     }
 }
 
-/// Text shaper using rustybuzz.
+/// Text shaper.
+///
+/// Shapes with rustybuzz when the `shaping` feature is on (the default).
+/// Without it, each character maps to its glyph and advances by that
+/// glyph's width: no ligatures, kerning or mark positioning.
 pub struct Shaper {
     /// Font database for font fallback.
+    #[cfg(feature = "system-fonts")]
     font_db: Option<Arc<fontdb::Database>>,
 }
 
@@ -170,10 +178,14 @@ impl Shaper {
     /// Create a new shaper.
     #[must_use]
     pub const fn new() -> Self {
-        Self { font_db: None }
+        Self {
+            #[cfg(feature = "system-fonts")]
+            font_db: None,
+        }
     }
 
     /// Create a shaper with a font database for fallback.
+    #[cfg(feature = "system-fonts")]
     #[must_use]
     pub const fn with_font_db(font_db: Arc<fontdb::Database>) -> Self {
         Self {
@@ -182,13 +194,57 @@ impl Shaper {
     }
 
     /// Get the font database used for fallback, if any.
+    #[cfg(feature = "system-fonts")]
     #[inline]
     #[must_use]
     pub const fn font_db(&self) -> Option<&Arc<fontdb::Database>> {
         self.font_db.as_ref()
     }
 
+    /// Shape text with the given font, one glyph per character.
+    #[cfg(not(feature = "shaping"))]
+    #[must_use]
+    pub fn shape(
+        &self,
+        text: &str,
+        font: &Font,
+        direction: TextDirection,
+        _script: Script,
+        _language: Option<&Language>,
+    ) -> Option<Vec<ShapedRun>> {
+        font.typeface()?;
+
+        let mut glyphs: Vec<ShapedGlyph> = text
+            .char_indices()
+            .map(|(offset, ch)| {
+                let glyph = font.char_to_glyph(ch);
+                ShapedGlyph {
+                    glyph_id: GlyphId(glyph),
+                    cluster: u32::try_from(offset).unwrap_or(u32::MAX),
+                    x_advance: font.glyph_advance(glyph),
+                    y_advance: 0.0,
+                    x_offset: 0.0,
+                    y_offset: 0.0,
+                }
+            })
+            .collect();
+        // Glyphs are in visual order, as a shaper returns them.
+        if direction == TextDirection::Rtl {
+            glyphs.reverse();
+        }
+        let width = glyphs.iter().map(|g| g.x_advance).sum();
+
+        Some(vec![ShapedRun {
+            glyphs,
+            font: font.clone(),
+            start: 0,
+            end: text.len(),
+            width,
+        }])
+    }
+
     /// Shape text with the given font.
+    #[cfg(feature = "shaping")]
     #[must_use]
     pub fn shape(
         &self,
@@ -274,6 +330,7 @@ impl Shaper {
     }
 
     /// Create a rustybuzz Face from a typeface.
+    #[cfg(feature = "shaping")]
     fn create_face(typeface: &Typeface) -> Option<rustybuzz::Face<'_>> {
         // Try to get font data
         let data = typeface.font_data()?;
@@ -309,6 +366,7 @@ const fn is_strong_ltr_char(ch: char) -> bool {
 }
 
 /// Convert our Script to rustybuzz Script.
+#[cfg(feature = "shaping")]
 fn script_to_rustybuzz(script: Script) -> Option<rustybuzz::Script> {
     // rustybuzz uses unicode Script enum
     let tag = ttf_parser::Tag::from_bytes(&script.0);

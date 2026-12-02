@@ -523,7 +523,7 @@ impl Typeface {
                     line_gap: face.line_gap(),
                     cap_height: face.capital_height(),
                     x_height: face.x_height(),
-                    italic_angle: face.italic_angle().unwrap_or(0.0),
+                    italic_angle: face.italic_angle(),
                     is_monospaced: face.is_monospaced(),
                     bbox: {
                         let r = face.global_bounding_box();

@@ -206,6 +206,7 @@ pub struct RuntimeEffect {
     /// Compiled MSL (cached).
     msl_cache: OnceLock<String>,
     /// Compiled SPIR-V words (cached).
+    #[cfg(feature = "spirv")]
     spv_cache: OnceLock<Vec<u32>>,
 }
 
@@ -318,6 +319,7 @@ impl RuntimeEffect {
             glsl_cache: OnceLock::new(),
             wgsl_cache: OnceLock::new(),
             msl_cache: OnceLock::new(),
+            #[cfg(feature = "spirv")]
             spv_cache: OnceLock::new(),
         })
     }
@@ -414,7 +416,26 @@ impl RuntimeEffect {
     /// # Errors
     ///
     /// Returns an error if the WGSL lowering, `naga` parse/validation, or
+    /// SPIR-V emission step fails, or if this crate was built without the
+    /// `spirv` feature.
+    #[cfg(not(feature = "spirv"))]
+    pub fn compile_to_spirv(&self) -> Result<Vec<u32>, RuntimeEffectError> {
+        Err(RuntimeEffectError::CompileError(
+            "SPIR-V output needs the `spirv` feature of skia-rs-paint".to_string(),
+        ))
+    }
+
+    /// Compile to SPIR-V binary.
+    ///
+    /// Returns the native SPIR-V word array. The implementation lowers
+    /// the effect to WGSL using the existing backend, then runs it
+    /// through `naga` (parse -> validate -> SPIR-V emit).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the WGSL lowering, `naga` parse/validation, or
     /// SPIR-V emission step fails.
+    #[cfg(feature = "spirv")]
     pub fn compile_to_spirv(&self) -> Result<Vec<u32>, RuntimeEffectError> {
         if let Some(cached) = self.spv_cache.get() {
             return Ok(cached.clone());
@@ -766,6 +787,7 @@ impl RuntimeEffect {
     /// 3. Child-shader uniforms (`texture_2d` bindings) are skipped from
     ///    the uniform struct — they require separate texture/sampler
     ///    bindings that the WGSL backend does not currently emit.
+    #[cfg(feature = "spirv")]
     fn to_wgsl_for_naga(&self) -> String {
         let mut output = String::new();
 
@@ -1543,6 +1565,7 @@ enum EffectKind {
 /// we downgrade the precision to f32. This is a lossy transform but
 /// avoids requiring an extension that Vulkan implementations may not
 /// expose. Matches whole-token `f16` occurrences only.
+#[cfg(feature = "spirv")]
 fn rewrite_f16_to_f32(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
@@ -1565,6 +1588,7 @@ fn rewrite_f16_to_f32(src: &str) -> String {
     out
 }
 
+#[cfg(feature = "spirv")]
 const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -2272,6 +2296,7 @@ mod tests {
         assert_eq!(a, b, "Cached MSL should be identical");
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_produces_words() {
         let src = "vec4 main(vec2 p) { return vec4(1.0, 0.0, 0.0, 1.0); }";
@@ -2288,6 +2313,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_via_target() {
         let src = "vec4 main(vec2 p) { return vec4(0.5, 0.5, 0.5, 1.0); }";
@@ -2304,6 +2330,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_runtime_effect_caches_spirv() {
         let src = "vec4 main(vec2 p) { return vec4(1.0, 0.0, 0.0, 1.0); }";
@@ -2313,6 +2340,7 @@ mod tests {
         assert_eq!(a, b, "Cached SPIR-V should be identical");
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_with_uniforms() {
         let src = r"
@@ -2449,6 +2477,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_wgsl_output_parses_via_naga() {
         // If naga is available, use it to validate the WGSL output

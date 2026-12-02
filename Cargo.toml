@@ -62,9 +62,9 @@ skia-rs-core = { version = "0.5.1", path = "crates/skia-rs-core" }
 skia-rs-path = { version = "0.5.1", path = "crates/skia-rs-path" }
 skia-rs-paint = { version = "0.5.1", path = "crates/skia-rs-paint" }
 skia-rs-canvas = { version = "0.5.1", path = "crates/skia-rs-canvas" }
-skia-rs-text = { version = "0.5.1", path = "crates/skia-rs-text" }
+skia-rs-text = { version = "0.5.1", path = "crates/skia-rs-text", default-features = false }
 skia-rs-gpu = { version = "0.5.1", path = "crates/skia-rs-gpu" }
-skia-rs-codec = { version = "0.5.1", path = "crates/skia-rs-codec" }
+skia-rs-codec = { version = "0.5.1", path = "crates/skia-rs-codec", default-features = false }
 skia-rs-svg = { version = "0.5.1", path = "crates/skia-rs-svg" }
 skia-rs-pdf = { version = "0.5.1", path = "crates/skia-rs-pdf" }
 skia-rs-ffi = { version = "0.5.1", path = "crates/skia-rs-ffi" }
@@ -86,15 +86,15 @@ metal = "0.29"
 pollster = "0.4"
 
 # Text and fonts
-rustybuzz = "0.18"
-fontdb = "0.21"
-ttf-parser = "0.24"
+rustybuzz = "0.20"
+fontdb = "0.23"
+ttf-parser = "0.25"
 
 # Image codecs
-png = "0.17"
+png = "0.18"
 jpeg-decoder = "0.3"
 jpeg-encoder = "0.6"
-gif = "0.13"
+gif = "0.14"
 webp = "0.3"
 # ravif: default features pull rav1e with nasm-requiring asm optimisations.
 # Disable them so --all-features builds without a system assembler. The
@@ -105,7 +105,7 @@ avif-decode = "1.0"
 rawloader = "0.37"
 
 # SVG
-roxmltree = "0.20"
+roxmltree = "0.21"
 
 # PDF
 flate2 = "1.0"

@@ -88,8 +88,8 @@ skia-rs-canvas = { workspace = true }
 skia-rs-safe = { workspace = true }
 
 # Optional crates
-skia-rs-text = { workspace = true, optional = true }
-skia-rs-codec = { workspace = true, optional = true }
+skia-rs-text = { workspace = true, optional = true, features = ["shaping", "system-fonts"] }
+skia-rs-codec = { workspace = true, optional = true, features = ["png", "jpeg", "gif"] }
 skia-rs-svg = { workspace = true, optional = true }
 skia-rs-pdf = { workspace = true, optional = true }
 skia-rs-gpu = { workspace = true, optional = true }

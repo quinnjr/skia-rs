@@ -1881,7 +1881,8 @@ pub(crate) fn path_coverage_aa(path: &Path, clip_bounds: &IRect) -> Vec<u8> {
                     coverage[index] = (r - l).max(0.0).mul_add(0.25, coverage[index]);
                 }
             }
-            aet.step_all();
+            // The samples are a quarter of a scanline apart.
+            aet.step_all_by(0.25);
         }
 
         for (x, &cov) in coverage.iter().enumerate() {
@@ -2096,6 +2097,13 @@ impl ActiveEdgeTable {
     fn step_all(&mut self) {
         for edge in &mut self.edges {
             edge.step();
+        }
+    }
+
+    /// Step all edges down by `dy` scanlines, for sampling within one.
+    fn step_all_by(&mut self, dy: f32) {
+        for edge in &mut self.edges {
+            edge.x = edge.inv_slope.mul_add(dy, edge.x);
         }
     }
 

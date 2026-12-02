@@ -15,13 +15,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
 use skia_rs_codec::decode_image;
-use skia_rs_core::{Color, Color4f, Matrix, Point, Rect, Scalar};
+use skia_rs_core::{AlphaType, Color, Color4f, ColorType, ImageInfo, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{
-    LinearGradient as PaintLinearGradient, Paint, RadialGradient as PaintRadialGradient, ShaderRef,
-    StrokeCap, StrokeJoin, Style, TileMode,
+    BlendMode, BlurImageFilter, ColorFilter, ComposeImageFilter, DropShadowImageFilter,
+    ImageFilterRef, ImageShader, LinearGradient as PaintLinearGradient, OffsetImageFilter, Paint,
+    RadialGradient as PaintRadialGradient, SamplingOptions, ShaderRef, StrokeCap, StrokeJoin,
+    Style, TileMode,
 };
 use skia_rs_path::{DashEffect, FillType, Path, PathBuilder, PathEffectRef};
-use skia_rs_text::Font;
+use skia_rs_text::{Font, TypefaceRef};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +33,67 @@ use std::sync::Arc;
 /// would otherwise recurse until the stack overflows). SVG has no legal use
 /// for nesting this deep.
 const MAX_USE_DEPTH: u32 = 64;
+
+/// Maximum `render_node` recursion. Each `<use>`, mask and pattern reference
+/// can add a whole subtree's depth to the walk, so references chained
+/// through deep subtrees would otherwise overflow the stack. This is the
+/// deepest a document can nest (`MAX_ELEMENT_DEPTH`) plus room for
+/// references.
+const MAX_RENDER_RECURSION: u32 = 192;
+
+/// How deep masks and pattern tiles may nest inside one another (a mask
+/// whose content is filled with a pattern whose content is masked, …). Each
+/// level renders through a large stack frame and an offscreen buffer; real
+/// documents nest one or two.
+const MAX_RESOURCE_DEPTH: u32 = 8;
+
+/// Maximum number of nodes rendered for one document. `<use>` elements that
+/// each instantiate the previous one several times multiply the work
+/// exponentially from a tiny document; past this budget the rest is skipped.
+const MAX_RENDERED_NODES: u32 = 1_000_000;
+
+/// Largest side, in pixels, of the offscreen tile a `<pattern>` is rendered
+/// into. A pattern drawn at a larger device size is sampled up from this.
+const MAX_PATTERN_TILE_DIMENSION: Scalar = 2048.0;
+
+/// What a `<text>` element asks of a font, for an [`SvgFontProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgFontQuery {
+    /// The `font-family` list in priority order, without quotes. Generic
+    /// families (`serif`, `sans-serif`, `monospace`…) are passed through as
+    /// written. Empty when the element names no family.
+    pub families: Vec<String>,
+    /// The `font-weight` (400 is normal, 700 is bold).
+    pub weight: u16,
+    /// Whether `font-style` is `italic` or `oblique`.
+    pub italic: bool,
+}
+
+/// Supplies the typefaces `<text>` elements are drawn with.
+///
+/// Without a provider (or when it returns `None`) text is drawn with
+/// [`Typeface::default_typeface`](skia_rs_text::Typeface::default_typeface).
+/// An embedder with its own font collection implements this so SVG text
+/// uses the same fonts as the rest of its content.
+pub trait SvgFontProvider: Send + Sync {
+    /// The typeface that best matches `query`, or `None` to use the default.
+    fn typeface(&self, query: &SvgFontQuery) -> Option<TypefaceRef>;
+}
+
+/// Options for [`render_svg_with_options`].
+#[derive(Clone, Copy, Default)]
+pub struct SvgRenderOptions<'a> {
+    /// Where `<text>` elements get their typefaces from.
+    pub font_provider: Option<&'a dyn SvgFontProvider>,
+}
+
+impl std::fmt::Debug for SvgRenderOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SvgRenderOptions")
+            .field("font_provider", &self.font_provider.is_some())
+            .finish()
+    }
+}
 
 /// Resolved, inheritable presentation state threaded down the render walk.
 ///
@@ -163,13 +227,35 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
 struct RenderContext<'a> {
     /// id -> `SvgNode` for all nodes in the DOM that carry an id.
     defs: HashMap<String, &'a SvgNode>,
+    /// Where `<text>` typefaces come from.
+    fonts: Option<&'a dyn SvgFontProvider>,
+    /// How many `render_node` calls are on the stack.
+    recursion: Cell<u32>,
+    /// How many masks and pattern tiles are being rendered inside one another.
+    resource_depth: Cell<u32>,
+    /// How many more nodes may be rendered (see [`MAX_RENDERED_NODES`]).
+    budget: Cell<u32>,
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(dom: &'a SvgDom) -> Self {
+    fn new(dom: &'a SvgDom, options: &SvgRenderOptions<'a>) -> Self {
         let mut defs = HashMap::new();
         collect_defs(&dom.root, &mut defs);
-        Self { defs }
+        Self {
+            defs,
+            fonts: options.font_provider,
+            recursion: Cell::new(0),
+            resource_depth: Cell::new(0),
+            budget: Cell::new(MAX_RENDERED_NODES),
+        }
+    }
+
+    /// The node an `url(#id)` attribute value refers to, when it is an
+    /// element named `tag` that has no typed node kind.
+    fn lookup_unknown(&self, node: &SvgNode, attribute: &str, tag: &str) -> Option<&'a SvgNode> {
+        let href = node.attributes.get(attribute)?;
+        let referenced = self.lookup(extract_url_id(href)?)?;
+        is_unknown(referenced, tag).then_some(referenced)
     }
 
     fn lookup(&self, href: &str) -> Option<&'a SvgNode> {
@@ -199,6 +285,17 @@ pub fn render_svg_to_surface(dom: &SvgDom, surface: &mut Surface) {
 /// before walking so that CSS-styled attributes (fill/stroke/opacity/etc.)
 /// take effect without mutating the caller's DOM.
 pub fn render_svg(dom: &SvgDom, canvas: &mut Canvas<'_>) {
+    render_svg_with_options(dom, canvas, &SvgRenderOptions::default());
+}
+
+/// Render an SVG DOM to a raster canvas with `options`.
+///
+/// Like [`render_svg`], with control over where text gets its fonts.
+pub fn render_svg_with_options(
+    dom: &SvgDom,
+    canvas: &mut Canvas<'_>,
+    options: &SvgRenderOptions<'_>,
+) {
     // Apply stylesheet onto a cloned DOM so the caller's is untouched.
     let mut working = dom.clone();
     let sheet = working.stylesheet.clone();
@@ -226,7 +323,7 @@ pub fn render_svg(dom: &SvgDom, canvas: &mut Canvas<'_>) {
         canvas.height() as Scalar,
     );
 
-    render_dom_into_viewport(&working, canvas, viewport, view_box);
+    render_dom_into_viewport(&working, canvas, viewport, view_box, options);
 }
 
 /// Shared render prologue for [`render_svg`] and [`render_svg_in_container`]:
@@ -240,12 +337,13 @@ fn render_dom_into_viewport(
     canvas: &mut Canvas<'_>,
     viewport: Rect,
     view_box: Rect,
+    options: &SvgRenderOptions<'_>,
 ) {
     if view_box.width() <= 0.0 || view_box.height() <= 0.0 {
         return;
     }
 
-    let ctx = RenderContext::new(working);
+    let ctx = RenderContext::new(working, options);
     let content_matrix =
         compute_viewbox_matrix(&view_box, &viewport, working.preserve_aspect_ratio);
 
@@ -345,10 +443,12 @@ const fn is_leaf_shape(node: &SvgNode) -> bool {
 ///
 /// `depth` bounds `<use>` recursion so cyclic references cannot overflow the
 /// stack.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one match arm per SVG element kind; splitting would scatter closely related rendering logic and harm readability"
-)]
+///
+/// This function is the recursive part of the render walk, and it recurses
+/// once per nesting level in builds that may not be optimized, so it is kept
+/// small on purpose: the work that needs large stack frames is done by
+/// [`enter_node`], [`draw_shape`] and [`leave_node`], which have returned
+/// before the walk goes deeper.
 fn render_node(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
@@ -359,12 +459,113 @@ fn render_node(
     if !node.visible {
         return;
     }
+    let (recursion, budget) = (ctx.recursion.get(), ctx.budget.get());
+    if recursion >= MAX_RENDER_RECURSION || budget == 0 {
+        return;
+    }
+    ctx.budget.set(budget - 1);
+    let Some(scope) = enter_node(node, canvas, ctx, parent) else {
+        return;
+    };
+    ctx.recursion.set(recursion + 1);
 
+    match &node.kind {
+        SvgNodeKind::Use(href) => {
+            if depth < MAX_USE_DEPTH
+                && let Some(referenced) = ctx.lookup(href)
+            {
+                if is_unknown(referenced, "symbol") {
+                    render_symbol(referenced, canvas, ctx, &scope.state, depth + 1);
+                } else {
+                    render_node(referenced, canvas, ctx, &scope.state, depth + 1);
+                }
+            }
+        }
+        SvgNodeKind::Group | SvgNodeKind::Svg => {
+            for child in &node.children {
+                render_node(child, canvas, ctx, &scope.state, depth);
+            }
+        }
+        SvgNodeKind::Unknown(tag) => {
+            // Render children so that unknown wrappers (e.g. <switch>,
+            // <a>) don't hide their contents, except for elements that are
+            // only ever rendered by reference or not at all.
+            if !is_never_rendered_directly(tag) {
+                for child in &node.children {
+                    render_node(child, canvas, ctx, &scope.state, depth);
+                }
+            }
+        }
+        _ => draw_shape(node, canvas, ctx, &scope, depth),
+    }
+
+    ctx.recursion.set(recursion);
+    leave_node(&scope, canvas, ctx, depth);
+}
+
+/// What [`enter_node`] set up for a node, for its content and for
+/// [`leave_node`] to undo.
+struct NodeScope<'dom> {
+    /// The node's resolved presentation state.
+    state: PresentationState,
+    /// The node's bounding box.
+    node_bounds: Rect,
+    /// The node's `opacity`, clamped.
+    opacity: Scalar,
+    /// The part of `opacity` left to fold into the paints (1 when a layer
+    /// applies it, or when there is none).
+    deferred: Scalar,
+    /// Whether an opacity layer is open.
+    layer_open: bool,
+    /// The mask to composite into the mask layer that is open, if any.
+    mask: Option<&'dom SvgNode>,
+    /// Whether a filter layer is open.
+    filter_open: bool,
+}
+
+/// Start rendering `node`: save the canvas and apply the node's transform,
+/// viewport, clip path, and opacity, mask and filter layers. Returns `None`
+/// (with the canvas restored) when the node renders nothing.
+#[inline(never)]
+fn enter_node<'dom>(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'dom>,
+    parent: &PresentationState,
+) -> Option<NodeScope<'dom>> {
     // Resolve this element's presentation state against the inherited one.
     let state = parent.resolve(node);
 
     canvas.save();
     canvas.concat(&node.transform);
+
+    // A nested <svg> establishes a viewport: clip to it and map the viewBox
+    // (or just the origin) into it. An empty viewport renders nothing.
+    if let Some(viewport) = nested_viewport(node) {
+        if viewport.width() <= 0.0 || viewport.height() <= 0.0 {
+            canvas.restore();
+            return None;
+        }
+        if node.attributes.get("overflow").map(|v| v.trim()) != Some("visible") {
+            canvas.clip_rect(&viewport, ClipOp::Intersect, true);
+        }
+        let view_box = node
+            .attributes
+            .get("viewBox")
+            .and_then(|vb| crate::parser::parse_viewbox(vb));
+        let matrix = view_box.map_or_else(
+            || Matrix::translate(viewport.left, viewport.top),
+            |vb| {
+                let par = node
+                    .attributes
+                    .get("preserveAspectRatio")
+                    .map(|par| crate::parser::parse_preserve_aspect_ratio(par))
+                    .unwrap_or_default();
+                compute_viewbox_matrix(&vb, &viewport, par)
+            },
+        );
+        canvas.concat(&matrix);
+    }
 
     // clip-path reference applied before drawing the node contents.
     let clip_ref = node.attributes.get("clip-path").cloned();
@@ -402,18 +603,111 @@ fn render_node(
         false
     };
 
-    let node_bounds_for_gradient = node.bounds();
+    let node_bounds = node.bounds();
+
+    // A mask multiplies the element (as a unit) by the mask's coverage, so
+    // the element is drawn into a layer the mask is then composited into.
+    // Masks nested deeper than MAX_RESOURCE_DEPTH (such as a mask that masks
+    // its own content) are ignored.
+    let mask = (ctx.resource_depth.get() < MAX_RESOURCE_DEPTH)
+        .then(|| ctx.lookup_unknown(node, "mask", "mask"))
+        .flatten();
+    if mask.is_some() {
+        canvas.save_layer(&SaveLayerRec {
+            bounds: None,
+            paint: None,
+            flags: SaveLayerFlags::default(),
+        });
+    }
+
+    // A filter applies to the element as a unit, before clipping and masking.
+    let filter = ctx
+        .lookup_unknown(node, "filter", "filter")
+        .and_then(build_filter);
+    let filter_open = filter.is_some();
+    if let Some(filter) = &filter {
+        let mut filter_paint = Paint::new();
+        filter_paint.set_image_filter(Some(filter.clone()));
+        canvas.save_layer(&SaveLayerRec {
+            bounds: None,
+            paint: Some(&filter_paint),
+            flags: SaveLayerFlags::default(),
+        });
+    }
+
+    Some(NodeScope {
+        state,
+        node_bounds,
+        opacity,
+        deferred,
+        layer_open,
+        mask,
+        filter_open,
+    })
+}
+
+/// Finish rendering a node: close the layers [`enter_node`] opened,
+/// compositing the mask, and restore the canvas.
+#[inline(never)]
+fn leave_node(scope: &NodeScope<'_>, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>, depth: u32) {
+    if scope.filter_open {
+        canvas.restore();
+    }
+    if let Some(mask) = scope.mask {
+        composite_mask(mask, scope.node_bounds, canvas, ctx, depth);
+        canvas.restore();
+    }
+    if scope.layer_open {
+        canvas.restore();
+    }
+    canvas.restore();
+}
+
+/// Render the content of the `<symbol>` a `<use>` refers to. A `<symbol>`
+/// only renders when instantiated this way.
+#[inline(never)]
+fn render_symbol(
+    symbol: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    parent: &PresentationState,
+    depth: u32,
+) {
+    let state = parent.resolve(symbol);
+    for child in &symbol.children {
+        render_node(child, canvas, ctx, &state, depth);
+    }
+}
+
+/// Draw a node that is a shape, text or an image, inside the scope
+/// [`enter_node`] set up. Nodes of any other kind draw nothing themselves.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per SVG element kind; splitting would scatter closely related rendering logic and harm readability"
+)]
+#[inline(never)]
+fn draw_shape(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    scope: &NodeScope<'_>,
+    depth: u32,
+) {
+    let state = &scope.state;
+    let (node_bounds, opacity, deferred) = (scope.node_bounds, scope.opacity, scope.deferred);
+    let has_fill = !matches!(state.fill, SvgPaint::None);
+    let has_stroke = !matches!(state.stroke, SvgPaint::None);
+
+    let env = PaintEnv {
+        state,
+        ctx,
+        node_bounds,
+        ctm: *canvas.total_matrix(),
+        depth,
+    };
 
     let fill_paint = if has_fill {
-        build_paint(
-            &state.fill,
-            Style::Fill,
-            state.fill_opacity,
-            deferred,
-            &state,
-            ctx,
-            node_bounds_for_gradient,
-        )
+        build_paint(&state.fill, Style::Fill, state.fill_opacity, deferred, &env)
     } else {
         None
     };
@@ -424,15 +718,13 @@ fn render_node(
             Style::Stroke,
             state.stroke_opacity,
             deferred,
-            &state,
-            ctx,
-            node_bounds_for_gradient,
+            &env,
         )
         .map(|mut paint| {
             paint.set_stroke_width(state.stroke_width);
             paint.set_stroke_cap(state.stroke_cap);
             paint.set_stroke_join(state.stroke_join);
-            if let Some(effect) = build_dash_effect(&state) {
+            if let Some(effect) = build_dash_effect(state) {
                 paint.set_path_effect(Some(effect));
             }
             paint
@@ -554,45 +846,318 @@ fn render_node(
             }
         }
         SvgNodeKind::Text(text) => {
-            render_text(text, canvas, fill_paint.as_ref(), stroke_paint.as_ref());
+            let italic = node
+                .attributes
+                .get("font-style")
+                .is_some_and(|v| matches!(v.trim(), "italic" | "oblique"));
+            let font = text_font(text, italic, ctx);
+            render_text(
+                text,
+                &font,
+                canvas,
+                fill_paint.as_ref(),
+                stroke_paint.as_ref(),
+            );
         }
         SvgNodeKind::Image(img) => {
             render_image(img, canvas, opacity);
         }
-        SvgNodeKind::Use(href) => {
-            if depth < MAX_USE_DEPTH
-                && let Some(referenced) = ctx.lookup(href)
-            {
-                render_node(referenced, canvas, ctx, &state, depth + 1);
-            }
-        }
-        SvgNodeKind::Group | SvgNodeKind::Svg => {
-            for child in &node.children {
-                render_node(child, canvas, ctx, &state, depth);
-            }
-        }
-        // (A rect reaching here has a non-positive size: nothing to draw.)
-        SvgNodeKind::Rect(_)
-        | SvgNodeKind::Defs
-        | SvgNodeKind::ClipPath(_)
-        | SvgNodeKind::LinearGradient(_)
-        | SvgNodeKind::RadialGradient(_) => {
-            // Definition-only elements — not part of the rendered tree.
-        }
-        SvgNodeKind::Unknown(_) => {
-            // Render children so that unknown wrappers (e.g. <switch>,
-            // <a>) don't hide their contents. <style> elements are handled
-            // separately during parse and don't reach render.
-            for child in &node.children {
-                render_node(child, canvas, ctx, &state, depth);
-            }
-        }
+        // Containers are walked by `render_node`; definition-only elements
+        // (and a rect with a non-positive size) draw nothing.
+        _ => {}
+    }
+}
+
+/// Whether `node` is an element named `tag` that has no typed node kind.
+fn is_unknown(node: &SvgNode, tag: &str) -> bool {
+    matches!(&node.kind, SvgNodeKind::Unknown(name) if name == tag)
+}
+
+/// Elements whose children must not be drawn where the element appears:
+/// resources that render only by reference, and descriptive or scripting
+/// content.
+fn is_never_rendered_directly(tag: &str) -> bool {
+    matches!(
+        tag,
+        "symbol"
+            | "mask"
+            | "pattern"
+            | "filter"
+            | "marker"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "style"
+            | "script"
+    )
+}
+
+/// The viewport a nested `<svg>` establishes in its parent's user space, as
+/// resolved by the parser. `None` for the root and for other elements.
+fn nested_viewport(node: &SvgNode) -> Option<Rect> {
+    if !matches!(node.kind, SvgNodeKind::Svg) {
+        return None;
+    }
+    let v: Vec<Scalar> = node
+        .attributes
+        .get(crate::parser::VIEWPORT_ATTR)?
+        .split(' ')
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    (v.len() == 4).then(|| Rect::from_xywh(v[0], v[1], v[2], v[3]))
+}
+
+/// Whether the units attribute `key` of a mask or pattern is
+/// `userSpaceOnUse`, given what it defaults to.
+fn is_user_space(node: &SvgNode, key: &str, default: bool) -> bool {
+    match node.attributes.get(key).map(|v| v.trim()) {
+        Some("userSpaceOnUse") => true,
+        Some("objectBoundingBox") => false,
+        _ => default,
+    }
+}
+
+/// The `x`/`y`/`width`/`height` rectangle of a mask or pattern in user space.
+/// In object-bounding-box units the values are fractions of `bbox`.
+fn unit_rect(node: &SvgNode, user_space: bool, bbox: Rect, defaults: [&str; 4]) -> Rect {
+    let get = |key: &str, default: &str| {
+        crate::parser::parse_length(node.attributes.get(key).map_or(default, String::as_str))
+    };
+    let (x, y) = (get("x", defaults[0]), get("y", defaults[1]));
+    let (w, h) = (get("width", defaults[2]), get("height", defaults[3]));
+    if user_space {
+        Rect::from_xywh(x, y, w, h)
+    } else {
+        Rect::from_xywh(
+            x.mul_add(bbox.width(), bbox.left),
+            y.mul_add(bbox.height(), bbox.top),
+            w * bbox.width(),
+            h * bbox.height(),
+        )
+    }
+}
+
+/// Turns a rendered mask into coverage: alpha becomes the pixel's luminance
+/// (linear-light coefficients applied to sRGB values, as `SkLumaColorFilter`
+/// and browsers do) times its alpha.
+#[derive(Debug)]
+struct LuminanceMask;
+
+impl ColorFilter for LuminanceMask {
+    fn filter_color(&self, color: Color4f) -> Color4f {
+        let luma = color
+            .r
+            .mul_add(0.2126, color.g.mul_add(0.7152, color.b * 0.0722));
+        Color4f::new(0.0, 0.0, 0.0, luma * color.a)
+    }
+}
+
+/// Draw `mask`'s content and multiply the element layer beneath (opened by
+/// the caller) by its coverage (`SkSVGMask::renderMask`).
+fn composite_mask(
+    mask: &SvgNode,
+    bbox: Rect,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    depth: u32,
+) {
+    let mut paint = Paint::new();
+    paint.set_blend_mode(BlendMode::DstIn);
+    if mask.attributes.get("mask-type").map(|v| v.trim()) != Some("alpha") {
+        paint.set_color_filter(Some(Arc::new(LuminanceMask)));
+    }
+    canvas.save_layer(&SaveLayerRec {
+        bounds: None,
+        paint: Some(&paint),
+        flags: SaveLayerFlags::default(),
+    });
+
+    // Nothing shows outside the mask region. An element without a bounding
+    // box (text, <use>) has no region in bounding-box units; leave it
+    // unclipped rather than hide the element.
+    let has_bbox = bbox.width() > 0.0 && bbox.height() > 0.0;
+    let user_space = is_user_space(mask, "maskUnits", false);
+    if user_space || has_bbox {
+        let region = unit_rect(mask, user_space, bbox, ["-10%", "-10%", "120%", "120%"]);
+        canvas.clip_rect(&region, ClipOp::Intersect, true);
+    }
+    if !is_user_space(mask, "maskContentUnits", true) {
+        canvas.concat(&obb_matrix(bbox));
     }
 
-    if layer_open {
-        canvas.restore();
+    let state = PresentationState::initial().resolve(mask);
+    let resource_depth = ctx.resource_depth.get();
+    ctx.resource_depth.set(resource_depth + 1);
+    for child in &mask.children {
+        render_node(child, canvas, ctx, &state, depth + 1);
     }
+    ctx.resource_depth.set(resource_depth);
     canvas.restore();
+}
+
+/// Build the image filter for a `<filter>` element: its primitives applied
+/// in document order, each to the result of the one before.
+///
+/// `feGaussianBlur`, `feOffset` and `feDropShadow` are supported. Returns
+/// `None` (the element is then drawn unfiltered) when the filter is empty or
+/// uses any other primitive, since a partial result would be wrong.
+fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
+    let number = |node: &SvgNode, key: &str| {
+        node.attributes
+            .get(key)
+            .and_then(|v| v.trim().parse::<Scalar>().ok())
+            .unwrap_or(0.0)
+    };
+    // `stdDeviation` is one number for both axes, or two.
+    let std_deviation = |node: &SvgNode| {
+        let mut values = node
+            .attributes
+            .get("stdDeviation")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|v| v.parse::<Scalar>().ok());
+        let x = values.next().unwrap_or(0.0).max(0.0);
+        (x, values.next().map_or(x, |y| y.max(0.0)))
+    };
+
+    let mut chain: Option<ImageFilterRef> = None;
+    for primitive in &filter.children {
+        let SvgNodeKind::Unknown(tag) = &primitive.kind else {
+            return None;
+        };
+        let next: ImageFilterRef = match tag.as_str() {
+            "feGaussianBlur" => {
+                let (sx, sy) = std_deviation(primitive);
+                Arc::new(BlurImageFilter::new(sx, sy, TileMode::Decal))
+            }
+            "feOffset" => Arc::new(OffsetImageFilter::new(
+                number(primitive, "dx"),
+                number(primitive, "dy"),
+                None,
+            )),
+            "feDropShadow" => {
+                let (sx, sy) = if primitive.attributes.contains_key("stdDeviation") {
+                    std_deviation(primitive)
+                } else {
+                    (2.0, 2.0)
+                };
+                let mut color = primitive
+                    .attributes
+                    .get("flood-color")
+                    .and_then(|c| crate::parser::parse_color(c))
+                    .map_or(Color4f::new(0.0, 0.0, 0.0, 1.0), Color4f::from_color);
+                if let Some(opacity) = primitive.attributes.get("flood-opacity") {
+                    color.a *= opacity
+                        .trim()
+                        .parse::<Scalar>()
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
+                }
+                let offset = |key: &str| {
+                    if primitive.attributes.contains_key(key) {
+                        number(primitive, key)
+                    } else {
+                        2.0
+                    }
+                };
+                Arc::new(DropShadowImageFilter::new(
+                    offset("dx"),
+                    offset("dy"),
+                    sx,
+                    sy,
+                    color,
+                    false,
+                ))
+            }
+            _ => return None,
+        };
+        chain = Some(match chain {
+            Some(inner) => Arc::new(ComposeImageFilter::new(next, inner)),
+            None => next,
+        });
+    }
+    chain
+}
+
+/// Build the tiling shader for a `<pattern>` filling an element
+/// (`SkSVGPattern::onSetupPaint`): the pattern content is rendered once into
+/// an offscreen tile at the resolution it will be drawn at, and the tile
+/// repeats in both directions. `None` when the tile is empty.
+fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<ShaderRef> {
+    let bbox = env.node_bounds;
+    let user_space = is_user_space(pattern, "patternUnits", false);
+    let tile = unit_rect(pattern, user_space, bbox, ["0", "0", "0", "0"]);
+    let (tile_w, tile_h) = (tile.width(), tile.height());
+    if !(tile_w > 0.0 && tile_h > 0.0 && tile_w.is_finite() && tile_h.is_finite()) {
+        return None;
+    }
+
+    let pattern_transform = pattern
+        .attributes
+        .get("patternTransform")
+        .map_or(Matrix::IDENTITY, |t| crate::parser::parse_transform_str(t));
+
+    // Tile pixels per user unit on each axis, from the device transform.
+    let device = env.ctm.concat(&pattern_transform).values;
+    let scale_x = device[0].hypot(device[3]);
+    let scale_y = device[1].hypot(device[4]);
+    let pixels = |user: Scalar, scale: Scalar| {
+        let px = (user * scale).ceil();
+        if px.is_finite() {
+            px.clamp(1.0, MAX_PATTERN_TILE_DIMENSION)
+        } else {
+            1.0
+        }
+    };
+    let (px_w, px_h) = (pixels(tile_w, scale_x), pixels(tile_h, scale_y));
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "both values are whole numbers clamped to 1..=MAX_PATTERN_TILE_DIMENSION"
+    )]
+    let (int_w, int_h) = (px_w as i32, px_h as i32);
+
+    let mut surface = Surface::new_raster_n32_premul(int_w, int_h)?;
+    {
+        let mut canvas = surface.canvas();
+        canvas.concat(&Matrix::scale(px_w / tile_w, px_h / tile_h));
+        let view_box = pattern
+            .attributes
+            .get("viewBox")
+            .and_then(|vb| crate::parser::parse_viewbox(vb));
+        if let Some(view_box) = view_box {
+            let par = pattern
+                .attributes
+                .get("preserveAspectRatio")
+                .map(|par| crate::parser::parse_preserve_aspect_ratio(par))
+                .unwrap_or_default();
+            let viewport = Rect::from_xywh(0.0, 0.0, tile_w, tile_h);
+            canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
+        } else if !is_user_space(pattern, "patternContentUnits", true) {
+            canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
+        }
+        let state = PresentationState::initial().resolve(pattern);
+        let resource_depth = env.ctx.resource_depth.get();
+        env.ctx.resource_depth.set(resource_depth + 1);
+        for child in &pattern.children {
+            render_node(child, &mut canvas, env.ctx, &state, env.depth + 1);
+        }
+        env.ctx.resource_depth.set(resource_depth);
+    }
+
+    let info = ImageInfo::new(int_w, int_h, ColorType::Rgba8888, AlphaType::Premul).ok()?;
+    let local = pattern_transform
+        .concat(&Matrix::translate(tile.left, tile.top))
+        .concat(&Matrix::scale(tile_w / px_w, tile_h / px_h));
+    let shader = ImageShader::with_pixels(
+        Arc::new(surface.pixels().to_vec()),
+        info,
+        TileMode::Repeat,
+        TileMode::Repeat,
+        SamplingOptions::LINEAR,
+    )
+    .with_local_matrix(local);
+    Some(Arc::new(shader) as ShaderRef)
 }
 
 /// Build a dash [`PathEffectRef`] from the resolved presentation state, or
@@ -712,10 +1277,37 @@ fn add_node_geometry(node: &SvgNode, builder: &mut PathBuilder, parent: &Matrix)
     }
 }
 
+/// The font a `<text>` element is drawn with: the typeface the render
+/// context's [`SvgFontProvider`] resolves for it, else the default typeface.
+fn text_font(text: &SvgText, italic: bool, ctx: &RenderContext<'_>) -> Font {
+    let size = text.font_size.max(1.0);
+    let typeface = ctx.fonts.and_then(|provider| {
+        let families = text
+            .font_family
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(|family| family.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+            .filter(|family| !family.is_empty())
+            .map(str::to_string)
+            .collect();
+        provider.typeface(&SvgFontQuery {
+            families,
+            weight: text.font_weight,
+            italic,
+        })
+    });
+    typeface.map_or_else(
+        || Font::from_size(size),
+        |typeface| Font::new(typeface, size),
+    )
+}
+
 /// Render a `<text>` element by converting each glyph to a path and
 /// filling/stroking it. Uses skia-rs-text for glyph-to-path conversion.
 fn render_text(
     text: &SvgText,
+    font: &Font,
     canvas: &mut Canvas<'_>,
     fill_paint: Option<&Paint>,
     stroke_paint: Option<&Paint>,
@@ -724,7 +1316,6 @@ fn render_text(
         return;
     }
 
-    let font = Font::from_size(text.font_size.max(1.0));
     let width = font.measure_text(&text.content);
 
     let anchor_offset = match text.text_anchor {
@@ -817,6 +1408,20 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     STANDARD.decode(&cleaned).ok()
 }
 
+/// What [`build_paint`] needs to know about the element being painted.
+struct PaintEnv<'a, 'dom> {
+    /// The element's resolved presentation state.
+    state: &'a PresentationState,
+    /// The render context (definitions, fonts).
+    ctx: &'a RenderContext<'dom>,
+    /// The element's bounding box, for object-bounding-box units.
+    node_bounds: Rect,
+    /// The canvas matrix the element is drawn under.
+    ctm: Matrix,
+    /// The current reference depth (see [`MAX_USE_DEPTH`]).
+    depth: u32,
+}
+
 /// Build a [`Paint`] for a resolved fill/stroke paint selector.
 ///
 /// `opacity_prop` is the fill-opacity or stroke-opacity; `deferred` is the
@@ -828,10 +1433,14 @@ fn build_paint(
     style: Style,
     opacity_prop: Scalar,
     deferred: Scalar,
-    state: &PresentationState,
-    ctx: &RenderContext<'_>,
-    node_bounds: Rect,
+    env: &PaintEnv<'_, '_>,
 ) -> Option<Paint> {
+    let PaintEnv {
+        state,
+        ctx,
+        node_bounds,
+        ..
+    } = *env;
     let mut paint = Paint::new();
     paint.set_style(style);
     paint.set_anti_alias(true);
@@ -849,11 +1458,19 @@ fn build_paint(
         }
         SvgPaint::Url(url, fallback) => {
             let id = url.trim_start_matches('#');
-            let shader = ctx
-                .defs
-                .get(id)
-                .copied()
-                .and_then(|r| build_gradient_shader(r, node_bounds));
+            let referenced = ctx.defs.get(id).copied();
+            let shader = match referenced {
+                // A pattern that cannot be drawn (empty tile, or nested
+                // past MAX_RESOURCE_DEPTH) paints nothing; it does not fall
+                // back.
+                Some(pattern) if is_unknown(pattern, "pattern") => {
+                    if ctx.resource_depth.get() >= MAX_RESOURCE_DEPTH {
+                        return None;
+                    }
+                    Some(build_pattern_shader(pattern, env)?)
+                }
+                other => other.and_then(|r| build_gradient_shader(r, node_bounds)),
+            };
             if let Some(shader) = shader {
                 paint.set_shader(Some(shader));
             } else {
@@ -997,7 +1614,13 @@ pub fn render_svg_in_container(
     let viewport = Rect::from_xywh(0.0, 0.0, container_w, container_h);
     let view_box = working.view_box.unwrap_or(viewport);
 
-    render_dom_into_viewport(&working, canvas, viewport, view_box);
+    render_dom_into_viewport(
+        &working,
+        canvas,
+        viewport,
+        view_box,
+        &SvgRenderOptions::default(),
+    );
 }
 
 /// Render an SVG string to a new surface.
