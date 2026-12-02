@@ -1393,6 +1393,7 @@ mod tests {
     #[cfg(feature = "vulkan")]
     #[test]
     fn test_vulkan_context_creation_is_clean_and_repeatable() {
+        let _device_lock = crate::device_test::lock();
         for _ in 0..3 {
             let config = VulkanContextConfig {
                 enable_validation: true,
@@ -1414,8 +1415,11 @@ mod tests {
                     }
                     assert!(ctx.wait_idle().is_ok());
                 }
-                Err(GpuError::DeviceCreation(_) | GpuError::ResourceCreation(_)) => {
+                Err(e @ (GpuError::DeviceCreation(_) | GpuError::ResourceCreation(_))) => {
                     // No loader / no device on this host.
+                    crate::device_test::skip(&format!(
+                        "no native Vulkan device is available ({e})"
+                    ));
                 }
                 Err(other) => panic!("unexpected error kind: {other:?}"),
             }
@@ -1497,8 +1501,13 @@ mod tests {
     #[cfg(feature = "vulkan")]
     #[test]
     fn test_vulkan_context_respects_min_version_per_device() {
-        let Ok(ctx) = VulkanContext::new() else {
-            return; // no loader / device on this host
+        let _device_lock = crate::device_test::lock();
+        let ctx = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                crate::device_test::skip(&format!("no native Vulkan device is available ({e})"));
+                return;
+            }
         };
         let device_version = ctx.vulkan_caps().vulkan_version.expect("reported");
         assert!(device_version.meets(&VulkanVersion::V1_1));
@@ -1566,9 +1575,10 @@ mod tests {
     fn test_vulkan_wgpu_executor_renders_when_adapter_present() {
         use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
         use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+        let _device_lock = crate::device_test::lock();
 
         if !WgpuContext::adapter_available(wgpu::Backends::VULKAN) {
-            eprintln!("no Vulkan adapter for wgpu on this host; skipping");
+            crate::device_test::skip("wgpu finds no Vulkan adapter on this host");
             assert!(matches!(
                 new_vulkan_wgpu_context(),
                 Err(GpuError::DeviceCreation(_))

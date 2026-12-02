@@ -134,6 +134,57 @@ pub(crate) mod cast_util {
     }
 }
 
+/// Support for tests that create a real GPU device.
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    any(feature = "wgpu-backend", feature = "vulkan")
+))]
+pub(crate) mod device_test {
+    use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+
+    static LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
+
+    /// Hold this for the whole of any test that creates, uses or drops a
+    /// Vulkan-backed context (wgpu or native).
+    ///
+    /// With `wgpu::InstanceFlags::DEBUG` on, wgpu names every Vulkan object
+    /// through `vkSetDebugUtilsObjectNameEXT`, and the Vulkan loader's
+    /// implementation of that call walks its list of instances without
+    /// taking the lock that instance creation and destruction hold. With
+    /// the test harness running device tests on several threads, one
+    /// test's `create_buffer` / `create_texture` raced another test's
+    /// context creation or drop and crashed inside `libvulkan.so` (SIGSEGV
+    /// at address 0, in roughly a third of full runs). `WgpuContext` no
+    /// longer sets that flag by default (see
+    /// `WgpuContextOptions::debug_labels`), which removed the crash on its
+    /// own; this lock stays as a second line of defence, e.g. for a run
+    /// with `WGPU_DEBUG=1`. It is re-entrant so a test may take it more
+    /// than once (helpers that each create a context); declare the guard
+    /// before the contexts so it is dropped after them.
+    pub fn lock() -> ReentrantMutexGuard<'static, ()> {
+        LOCK.lock()
+    }
+
+    /// True if `SKIA_RS_REQUIRE_GPU` is set to anything but the empty
+    /// string or `0`: the host is meant to have an adapter (CI installs
+    /// Mesa's software one), so its absence is a failure, not a skip.
+    pub fn gpu_required() -> bool {
+        std::env::var_os("SKIA_RS_REQUIRE_GPU").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    /// Call where a device test is about to return early because the host
+    /// has no adapter or device. Prints `reason` and returns, or panics
+    /// with it if [`gpu_required`].
+    pub fn skip(reason: &str) {
+        assert!(
+            !gpu_required(),
+            "SKIA_RS_REQUIRE_GPU is set but {reason}; install a (software) adapter or unset the variable"
+        );
+        eprintln!("{reason}; skipping device test");
+    }
+}
+
 pub mod atlas;
 pub mod command;
 pub mod context;

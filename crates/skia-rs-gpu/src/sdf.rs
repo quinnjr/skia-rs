@@ -139,6 +139,11 @@ impl SdfRenderParams {
 /// texels were outside (0). `spread` is used by magnitude; NaN is treated
 /// as 0. If `width * height` does not fit in `usize` (only possible on
 /// 32-bit targets) the field cannot exist and an empty vector is returned.
+///
+/// The transform needs three `f32` buffers of `width * height` texels
+/// whatever the length of `mask`, so the field size is limited to
+/// [`MAX_SDF_TEXELS`]; a larger request returns an empty vector without
+/// allocating.
 #[must_use]
 pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32) -> Vec<f32> {
     let w = width as usize;
@@ -149,6 +154,9 @@ pub fn generate_sdf_from_mask(mask: &[u8], width: u32, height: u32, spread: f32)
     let Some(texels) = checked_texel_count(width, height) else {
         return Vec::new();
     };
+    if texels > MAX_SDF_TEXELS {
+        return Vec::new();
+    }
     let inf = f32::MAX / 4.0;
     // `clamp(-spread, spread)` below panics for NaN or negative spread.
     let spread = if spread.is_nan() { 0.0 } else { spread.abs() };
@@ -412,6 +420,14 @@ const fn checked_texel_count(width: u32, height: u32) -> Option<usize> {
     (width as usize).checked_mul(height as usize)
 }
 
+/// Largest distance field, in texels, that this module allocates.
+///
+/// [`generate_sdf_from_mask`] and [`MsdfData::new`] refuse anything above
+/// 16384 x 16384, the largest texture common GPUs accept. The dimensions are caller-supplied, so without a limit a mistaken
+/// or hostile size requested tens of gigabytes (or panicked with a capacity
+/// overflow) before any input was looked at.
+pub const MAX_SDF_TEXELS: usize = 1 << 28;
+
 /// Cap on the capacity reserved up front for a generated field; larger
 /// fields still work, the buffer simply grows.
 const MAX_PREALLOC_TEXELS: usize = 16 * 1024 * 1024;
@@ -487,9 +503,16 @@ pub struct MsdfData {
 
 impl MsdfData {
     /// Create empty MSDF data.
+    ///
+    /// The three channels hold `width * height` zeros. If that exceeds
+    /// [`MAX_SDF_TEXELS`] the channels are left empty (the dimensions are
+    /// kept): [`Self::to_texture`] then yields no texels.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Self {
-        let size = texel_count(width, height);
+        let size = match checked_texel_count(width, height) {
+            Some(texels) if texels <= MAX_SDF_TEXELS => texels,
+            _ => 0,
+        };
         Self {
             r: vec![0.0; size],
             g: vec![0.0; size],
@@ -630,6 +653,28 @@ impl SdfTextBatch {
 mod tests {
     use super::*;
     use crate::cast_util::u32_from_usize;
+
+    #[test]
+    fn test_oversized_fields_are_refused_without_allocating() {
+        // Regression: the buffers are sized from the caller's dimensions, so
+        // `u32::MAX` squared asked for the whole address space (a capacity
+        // overflow panic) before the mask was even looked at.
+        assert_eq!(
+            generate_sdf_from_mask(&[255; 4], u32::MAX, u32::MAX, 4.0).len(),
+            0
+        );
+        assert_eq!(
+            generate_sdf_from_mask(&[255; 4], 1 << 15, 1 << 15, 4.0).len(),
+            0
+        );
+        let huge = MsdfData::new(u32::MAX, u32::MAX);
+        assert!(huge.r.is_empty() && huge.g.is_empty() && huge.b.is_empty());
+        assert_eq!((huge.width, huge.height), (u32::MAX, u32::MAX));
+        assert_eq!(huge.to_texture(4.0).len(), 0);
+        // Ordinary sizes are unaffected.
+        assert_eq!(generate_sdf_from_mask(&[255; 16], 4, 4, 4.0).len(), 16);
+        assert_eq!(MsdfData::new(4, 8).r.len(), 32);
+    }
 
     #[test]
     #[allow(

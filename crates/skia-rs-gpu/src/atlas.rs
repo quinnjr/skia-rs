@@ -236,11 +236,18 @@ pub struct TextureAtlas {
     generation: u64,
 }
 
+/// Layer slots reserved when an atlas is created; more are allocated as
+/// layers are actually added.
+const INITIAL_LAYER_CAPACITY: u32 = 4;
+
 impl TextureAtlas {
     /// Create a new texture atlas.
     #[must_use]
     pub fn new(config: AtlasConfig) -> Self {
-        let mut layers = Vec::with_capacity(config.max_layers as usize);
+        // Layers are added on demand; `max_layers` is only a limit. Reserving
+        // it up front asked the allocator for tens of gigabytes when a
+        // caller passed "no limit" (`u32::MAX`).
+        let mut layers = Vec::with_capacity(config.max_layers.min(INITIAL_LAYER_CAPACITY) as usize);
         layers.push(AtlasLayer::new(config.width, config.height));
 
         Self {
@@ -591,6 +598,21 @@ impl Default for AtlasManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unlimited_layers_do_not_reserve_up_front() {
+        // Regression: `max_layers` was used as the initial capacity, so
+        // "no limit" reserved `u32::MAX` layer records.
+        let atlas = TextureAtlas::new(AtlasConfig {
+            width: 64,
+            height: 64,
+            max_layers: u32::MAX,
+            padding: 0,
+            allow_resize: false,
+        });
+        assert_eq!(atlas.layer_count(), 1);
+        assert!(atlas.layers.capacity() <= 64);
+    }
 
     #[test]
     fn test_atlas_region_uv() {

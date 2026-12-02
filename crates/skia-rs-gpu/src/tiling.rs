@@ -340,7 +340,8 @@ fn fit_insets(near: f32, far: f32, extent: f32) -> (f32, f32) {
 /// along one axis and the centre along both. If `dest_rect` is narrower
 /// (or shorter) than the two insets of that axis combined, the insets are
 /// scaled down proportionally so the tiles still partition `dest_rect`
-/// without overlapping, as Skia does.
+/// without overlapping, as Skia does. Insets that together exceed the image
+/// are fitted to the image the same way, so every UV stays within `[0, 1]`.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -363,11 +364,16 @@ pub fn generate_nine_patch(
     let img_w = scalar_from_u32(image_width);
     let img_h = scalar_from_u32(image_height);
 
-    // Source regions (in pixels)
-    let src_left = patch.left;
-    let src_top = patch.top;
-    let src_right = img_w - patch.right;
-    let src_bottom = img_h - patch.bottom;
+    // Source regions (in pixels). Insets that together exceed the image
+    // are shrunk proportionally, as on the destination side: unfitted they
+    // put the inner edges outside the image (UVs above 1) and in reverse
+    // order (a centre sampled backwards).
+    let (src_inset_left, src_inset_right) = fit_insets(patch.left, patch.right, img_w);
+    let (src_inset_top, src_inset_bottom) = fit_insets(patch.top, patch.bottom, img_h);
+    let src_left = src_inset_left;
+    let src_top = src_inset_top;
+    let src_right = (img_w - src_inset_right).max(src_left);
+    let src_bottom = (img_h - src_inset_bottom).max(src_top);
 
     // Destination regions
     let dst_left = dest_rect.left;
@@ -493,6 +499,26 @@ pub fn generate_nine_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_nine_patch_insets_larger_than_image_stay_inside_it() {
+        // Regression: insets wider than the image put the inner source
+        // edges outside it (u = 1.04) and in reverse order.
+        let patch = NinePatch::new(22.845_856, 14.475_615, 23.824_87, 13.298_053);
+        let dest = Rect::new(-23.0, -16.0, 43.0, 74.0);
+        let tiles = generate_nine_patch(22, 17, &patch, &dest);
+        assert!(!tiles.is_empty());
+        for tile in &tiles {
+            let [u0, v0, u1, v1] = tile.uv;
+            for c in tile.uv {
+                assert!((0.0..=1.0).contains(&c), "{tile:?}");
+            }
+            assert!(u0 <= u1 && v0 <= v1, "{tile:?}");
+        }
+        // Insets that fit are used exactly.
+        let exact = generate_nine_patch(20, 20, &NinePatch::uniform(5.0), &dest);
+        assert!(exact.iter().any(|t| (t.uv[2] - 0.25).abs() < 1e-6));
+    }
 
     #[test]
     fn test_tile_mode() {

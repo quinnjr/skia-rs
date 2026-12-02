@@ -414,13 +414,97 @@ pub fn build_pipeline_descriptor(selection: &PipelineSelection) -> RenderPipelin
     build_pipeline_descriptor_with_target(selection, TextureFormat::Rgba8Unorm)
 }
 
+/// WGSL appended to a built-in fragment shader for `*UnormSrgb` targets.
+///
+/// The built-in shaders produce premultiplied colours whose components are
+/// sRGB-encoded (the values of `Paint::color`, of gradient stops and of
+/// image texels). An sRGB target treats what the shader writes as *linear*
+/// and encodes it again, so each (premultiplied) component is linearized
+/// first -- what `clear` does with its colour. The target therefore stores
+/// the same bytes an `*Unorm` target would.
+const SRGB_TARGET_WGSL: &str = r"
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn encoded_premul_to_linear(color: vec4<f32>) -> vec4<f32> {
+    // Channel-wise on the premultiplied value: the target then stores
+    // exactly the bytes a non-sRGB target would.
+    let rgb = clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b),
+        color.a,
+    );
+}
+";
+
+/// True for the formats whose stored values are sRGB-encoded by the GPU.
+const fn target_is_srgb(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// Rewrite a built-in fragment shader so its output is linearized for an
+/// sRGB render target: the original entry point becomes a plain function
+/// and a new `fs_main` converts its result.
+///
+/// Returns the source unchanged if it does not have the entry-point shape
+/// of the built-ins.
+fn fragment_source_for_srgb_target(fs: &str) -> String {
+    const NO_INPUT: &str = "@fragment\nfn fs_main() -> @location(0) vec4<f32> {";
+    const LOCAL_INPUT: &str =
+        "@fragment\nfn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {";
+    let (pattern, encoded_signature, parameters, arguments) = if fs.contains(NO_INPUT) {
+        (NO_INPUT, "fn fs_main_encoded() -> vec4<f32> {", "", "")
+    } else if fs.contains(LOCAL_INPUT) {
+        (
+            LOCAL_INPUT,
+            "fn fs_main_encoded(local_position: vec2<f32>) -> vec4<f32> {",
+            "@location(0) local_position: vec2<f32>",
+            "local_position",
+        )
+    } else {
+        return fs.to_string();
+    };
+    let mut source = fs.replacen(pattern, encoded_signature, 1);
+    source.push_str(SRGB_TARGET_WGSL);
+    source.push_str("\n@fragment\nfn fs_main(");
+    source.push_str(parameters);
+    source.push_str(
+        ") -> @location(0) vec4<f32> {\n    return encoded_premul_to_linear(fs_main_encoded(",
+    );
+    source.push_str(arguments);
+    source.push_str("));\n}\n");
+    source
+}
+
 /// Build a `RenderPipelineDescriptor` for a specific render target format.
+///
+/// For the sRGB formats (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) the fragment
+/// shader linearizes its sRGB-encoded output before writing it, so a paint
+/// colour reads back from the target as the same bytes it was given -- the
+/// convention `CommandBuffer::clear` follows. Blending then happens on
+/// linear values, as it does for anything drawn to an sRGB target.
 #[must_use]
 pub fn build_pipeline_descriptor_with_target(
     selection: &PipelineSelection,
     target: TextureFormat,
 ) -> RenderPipelineDescriptor {
     let (vs, fs) = selection.shader.wgsl_sources();
+    let srgb_fs;
+    let fs = if target_is_srgb(target) {
+        srgb_fs = fragment_source_for_srgb_target(fs);
+        srgb_fs.as_str()
+    } else {
+        fs
+    };
 
     // Vertex layout matches the `TessVertex` layout in `tessellation.rs`:
     // position (Float32x2) then uv (Float32x2), stride 16 bytes.
@@ -602,10 +686,33 @@ fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintU
         ShaderKind::RadialGradient => downcast::<RadialGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
+                let radius = g.radius();
+                if radius.is_nan() || radius <= DEGENERATE_RADIUS {
+                    // Skia's degenerate-radius rule (`MakeDegenerateGradient`):
+                    // one colour everywhere -- the last stop for Clamp, the
+                    // gradient's average for Repeat / Mirror, nothing for
+                    // Decal. The CPU shader owns that rule and returns the
+                    // same colour at every point, so ask it rather than
+                    // repeat it; a single stop then draws it whatever `t`.
+                    let constant = g.sample(g.center().x, g.center().y).unpremul();
+                    return gradient_plan(
+                        BuiltinShader::RadialGradient,
+                        &GradientDescription {
+                            geometry: [g.center().x, g.center().y, 1.0, 0.0],
+                            radii: [0.0, 0.0],
+                            colors: &[constant],
+                            positions: None,
+                            tile_mode: TileMode::Clamp,
+                            flags: g.flags(),
+                        },
+                        &space,
+                        paint,
+                    );
+                }
                 gradient_plan(
                     BuiltinShader::RadialGradient,
                     &GradientDescription {
-                        geometry: [g.center().x, g.center().y, g.radius(), 0.0],
+                        geometry: [g.center().x, g.center().y, radius, 0.0],
                         radii: [0.0, 0.0],
                         colors: g.colors(),
                         positions: g.positions(),
@@ -685,6 +792,11 @@ fn pack_solid_color(r: f32, g: f32, b: f32, a: f32) -> PaintUniforms {
 }
 
 // ----- Gradients -----
+
+/// Largest radius at which a radial gradient is degenerate
+/// (`kDegenerateThreshold` of `SkGradientShader.cpp`, the value
+/// `skia_rs_paint`'s `RadialGradient` uses).
+const DEGENERATE_RADIUS: f32 = 1.0 / 32768.0;
 
 /// Most color stops the built-in gradient shaders evaluate. A gradient with
 /// more stops maps to [`BuiltinShader::Unsupported`].
@@ -864,13 +976,10 @@ fn gradient_plan(
     let Some(stops) = GradientStops::new(gradient.colors, gradient.positions, premultiplied) else {
         return unsupported(paint);
     };
-    // `skia_rs_paint` draws a single-color gradient as that color for every
-    // `t`, also outside `[0, 1]` under `Decal`.
-    let tile = if gradient.colors.len() == 1 {
-        0
-    } else {
-        tile_mode_number(gradient.tile_mode)
-    };
+    // The tile mode applies whatever the number of colors: a one-color
+    // `Decal` gradient is still transparent outside `[0, 1]`, as in
+    // `skia_rs_paint`.
+    let tile = tile_mode_number(gradient.tile_mode);
     match space {
         LocalSpace::Perspective => unsupported(paint),
         // A non-invertible local matrix draws nothing, as in Skia.
@@ -1154,6 +1263,45 @@ mod tests {
         LinearGradient as LG, RadialGradient as RG, ShaderRef, SweepGradient as SG,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn test_srgb_target_fragment_shaders_are_valid_and_converted() {
+        // Every built-in gets a linearizing wrapper for sRGB targets and
+        // still parses; other targets keep the original source.
+        for shader in [
+            BuiltinShader::SolidColor,
+            BuiltinShader::LinearGradient,
+            BuiltinShader::RadialGradient,
+            BuiltinShader::SweepGradient,
+            BuiltinShader::TwoPointConicalGradient,
+            BuiltinShader::Image,
+            BuiltinShader::Unsupported,
+        ] {
+            let (_, fs) = shader.wgsl_sources();
+            let converted = fragment_source_for_srgb_target(fs);
+            assert!(converted.contains("fn fs_main_encoded("), "{shader:?}");
+            assert!(
+                converted.contains("encoded_premul_to_linear(fs_main_encoded("),
+                "{shader:?}"
+            );
+            assert_eq!(converted.matches("@fragment").count(), 1, "{shader:?}");
+            naga::front::wgsl::parse_str(&converted)
+                .unwrap_or_else(|e| panic!("{shader:?}: {}", e.emit_to_string(&converted)));
+        }
+        let selection = paint_to_pipeline(&Paint::new()).selection;
+        let (_, plain) = selection.shader.wgsl_sources();
+        let unorm = build_pipeline_descriptor_with_target(&selection, TextureFormat::Bgra8Unorm);
+        assert_eq!(unorm.fragment_shader, plain);
+        for format in [TextureFormat::Rgba8UnormSrgb, TextureFormat::Bgra8UnormSrgb] {
+            let srgb = build_pipeline_descriptor_with_target(&selection, format);
+            assert_ne!(srgb.fragment_shader, plain, "{format:?}");
+        }
+        // A shader without the built-in entry-point shape is left alone.
+        assert_eq!(
+            fragment_source_for_srgb_target("fn other() {}"),
+            "fn other() {}"
+        );
+    }
 
     #[test]
     fn test_solid_color_paint_plan() {
@@ -1957,15 +2105,18 @@ mod tests {
     }
 
     #[test]
-    fn test_single_color_gradient_ignores_decal() {
-        // `skia_rs_paint` draws a one-color gradient as that color for
-        // every `t`, also outside [0, 1] under Decal.
+    fn test_single_color_gradient_keeps_decal() {
+        // `skia_rs_paint` applies Decal to a one-color gradient too: it is
+        // transparent outside [0, 1].
         let plan = plan_for(linear(
             vec![Color4f::new(0.5, 0.5, 0.5, 1.0)],
             None,
             TileMode::Decal,
         ));
-        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET), 0.0);
+        assert_eq!(
+            uniform_f32(&plan, GRADIENT_PARAMS_OFFSET),
+            f32::from(tile_mode_number(TileMode::Decal))
+        );
         assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 4), 1.0);
     }
 

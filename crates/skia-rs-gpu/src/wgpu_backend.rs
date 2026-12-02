@@ -24,6 +24,14 @@ use std::sync::Arc;
 /// `GpuResult` would abort instead of reporting. On wasm32 the scope result
 /// is only available asynchronously, so there `f` runs unscoped (errors go
 /// to the browser's uncaptured-error event rather than a panic).
+///
+/// wgpu keeps one error-scope stack per *device*, not per thread. Two
+/// threads running scoped operations on the same device at the same time
+/// therefore share the stack: an error raised by one may be reported to the
+/// other (or to neither). Nothing is unsound, but callers that need
+/// reliable error attribution must not use one device's executors,
+/// surfaces and image backend from several threads at once; separate
+/// devices are independent.
 fn with_error_scope<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -109,6 +117,59 @@ const fn compute_supported(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -
         && limits.max_compute_invocations_per_workgroup > 0
 }
 
+/// How a [`WgpuContext`] creates its wgpu instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgpuContextOptions {
+    /// Backends wgpu may pick an adapter from. Default: all.
+    pub backends: wgpu::Backends,
+    /// Pass object labels to the driver (`wgpu::InstanceFlags::DEBUG`), so
+    /// that tools such as `RenderDoc` show them. Default: `false`, in every
+    /// build profile.
+    ///
+    /// On Vulkan this flag enables `VK_EXT_debug_utils`, and wgpu then
+    /// names every object it creates through
+    /// `vkSetDebugUtilsObjectNameEXT`. The Vulkan loader's implementation
+    /// of that call walks its list of instances without a lock, so it can
+    /// crash (a null dereference inside `libvulkan.so`) when another thread
+    /// creates or drops a context at the same moment. Turn this on only in
+    /// a process that keeps a single context, or that never creates or
+    /// drops one while another thread is using one. With it off, Vulkan
+    /// validation-layer messages are not logged either (wgpu's own
+    /// validation, which is what the `Result`s of this module report, is
+    /// unaffected).
+    ///
+    /// wgpu's environment override still applies: `WGPU_DEBUG=1` turns the
+    /// flag on (and `WGPU_VALIDATION` controls the validation layer)
+    /// whatever this field says.
+    pub debug_labels: bool,
+}
+
+impl Default for WgpuContextOptions {
+    fn default() -> Self {
+        Self {
+            backends: wgpu::Backends::all(),
+            debug_labels: false,
+        }
+    }
+}
+
+impl WgpuContextOptions {
+    /// The instance flags these options ask for: the validation layer in
+    /// debug builds (wgpu's default), `DEBUG` only on request, then wgpu's
+    /// environment variables.
+    fn instance_flags(self) -> wgpu::InstanceFlags {
+        let mut flags = if cfg!(debug_assertions) {
+            wgpu::InstanceFlags::VALIDATION
+        } else {
+            wgpu::InstanceFlags::empty()
+        };
+        if self.debug_labels {
+            flags |= wgpu::InstanceFlags::DEBUG;
+        }
+        flags.with_env()
+    }
+}
+
 /// wgpu-based GPU context.
 // Some fields (e.g. `instance`, `adapter`) are retained to keep the
 // underlying wgpu handles alive for the lifetime of the context even though
@@ -149,9 +210,26 @@ impl WgpuContext {
     /// # Errors
     /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
     /// requested backends or no device can be created on it.
+    ///
+    /// Debug labels are off; see [`WgpuContextOptions::debug_labels`].
     pub async fn new_with_backends(backends: wgpu::Backends) -> GpuResult<Self> {
+        Self::new_with_options(&WgpuContextOptions {
+            backends,
+            ..WgpuContextOptions::default()
+        })
+        .await
+    }
+
+    /// Create a new wgpu context from explicit [`WgpuContextOptions`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
+    pub async fn new_with_options(options: &WgpuContextOptions) -> GpuResult<Self> {
+        let backends = options.backends;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
+            flags: options.instance_flags(),
             ..Default::default()
         });
 
@@ -267,6 +345,18 @@ impl WgpuContext {
         pollster::block_on(Self::new_with_backends(backends))
     }
 
+    /// Blocking counterpart to [`Self::new_with_options`].
+    ///
+    /// Not available on wasm32 (see [`Self::new_blocking`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceCreation`] if no adapter is available for the
+    /// requested backends or no device can be created on it.
+    pub fn new_with_options_blocking(options: &WgpuContextOptions) -> GpuResult<Self> {
+        pollster::block_on(Self::new_with_options(options))
+    }
+
     /// True if wgpu can enumerate at least one adapter for `backends`.
     /// Lets tests tell "no driver on this host" apart from "driver present
     /// but device creation failed".
@@ -278,6 +368,7 @@ impl WgpuContext {
     pub(crate) fn adapter_available(backends: wgpu::Backends) -> bool {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
+            flags: WgpuContextOptions::default().instance_flags(),
             ..Default::default()
         });
         !instance.enumerate_adapters(backends).is_empty()
@@ -1239,6 +1330,16 @@ pub struct ExecuteStats {
 /// the vertex/index buffers your commands reference (by the same `buffer_id`
 /// values recorded into the `CommandBuffer`), then call `execute` to replay
 /// the recorded stream against the GPU.
+///
+/// # Concurrency
+///
+/// Errors are captured with wgpu error scopes, and wgpu keeps one scope
+/// stack per device rather than per thread. Using executors, surfaces or
+/// the image backend of the *same* [`WgpuContext`] from several threads at
+/// once is memory-safe, but a validation error raised on one thread may be
+/// returned to another thread's call (or be missed). Serialise access per
+/// context if you rely on the returned errors; different contexts are
+/// independent.
 pub struct WgpuExecutor {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -1407,6 +1508,14 @@ impl WgpuExecutor {
     /// `RenderPassEncoder::set_bind_group`. Build the bind group against the
     /// pipeline's auto-derived layout: fetch the pipeline with
     /// [`Self::pipeline`] and call `get_bind_group_layout(index)` on it.
+    ///
+    /// The bind group, and every buffer, texture view and sampler in it,
+    /// must have been created on this executor's device
+    /// ([`WgpuContext::device`] of the context passed to [`Self::new`]).
+    /// wgpu 23 exposes no way to check the origin of a `wgpu::BindGroup`,
+    /// so this cannot be validated here: objects from a different
+    /// `WgpuContext` belong to a different wgpu instance and make wgpu
+    /// panic when the bind group is used.
     pub fn register_bind_group(&self, bind_group_id: u64, bind_group: wgpu::BindGroup) {
         self.bind_groups
             .lock()
@@ -1451,6 +1560,8 @@ impl WgpuExecutor {
     /// * a pipeline, buffer or bind group id that was never registered;
     /// * a buffer range, draw range or scissor rectangle that overflows or
     ///   lies outside the buffer / surface;
+    /// * a `surface` created by a different [`WgpuContext`] than this
+    ///   executor (checked before anything is encoded);
     /// * a texture copy command (not supported by this executor);
     /// * anything wgpu itself rejects (drawing without a pipeline, a missing
     ///   bind group, mismatched attachments, ...): encoding and submission
@@ -1465,6 +1576,14 @@ impl WgpuExecutor {
         surface: &WgpuSurface,
         commands: &CommandBuffer,
     ) -> GpuResult<ExecuteStats> {
+        // A surface from another context lives in a different wgpu instance:
+        // its handles mean nothing to this device, and wgpu-core asserts
+        // (panics) on them instead of reporting a validation error.
+        if !Arc::ptr_eq(&self.device, &surface.device) {
+            return Err(GpuError::OperationFailed(
+                "surface was created by a different WgpuContext than this executor".into(),
+            ));
+        }
         with_error_scope(&self.device, || self.execute_unscoped(surface, commands)).map_err(
             |e| GpuError::OperationFailed(format!("command buffer rejected by wgpu: {e}")),
         )?
@@ -2274,15 +2393,39 @@ mod tests {
     use super::*;
 
     /// A real device, or `None` (with a note on stderr) when the host has
-    /// no adapter. Device-dependent tests skip in that case.
+    /// no adapter. Device-dependent tests skip in that case -- unless
+    /// `SKIA_RS_REQUIRE_GPU` is set (non-empty and not `0`), when a missing
+    /// adapter panics instead.
     fn test_context() -> Option<WgpuContext> {
         match WgpuContext::new_blocking() {
             Ok(ctx) => Some(ctx),
             Err(e) => {
-                eprintln!("no wgpu adapter available ({e}); skipping device test");
+                crate::device_test::skip(&format!("no wgpu adapter is available ({e})"));
                 None
             }
         }
+    }
+
+    #[test]
+    fn test_debug_labels_are_opt_in() {
+        // `InstanceFlags::DEBUG` makes wgpu name Vulkan objects, which
+        // crashes inside the Vulkan loader when contexts on several threads
+        // overlap; it must never be on unless asked for (or forced through
+        // wgpu's environment variable).
+        if std::env::var_os("WGPU_DEBUG").is_some() {
+            return;
+        }
+        let default_flags = WgpuContextOptions::default().instance_flags();
+        assert!(!default_flags.contains(wgpu::InstanceFlags::DEBUG));
+        let opted_in = WgpuContextOptions {
+            debug_labels: true,
+            ..WgpuContextOptions::default()
+        };
+        assert!(
+            opted_in
+                .instance_flags()
+                .contains(wgpu::InstanceFlags::DEBUG)
+        );
     }
 
     fn surface(ctx: &WgpuContext, width: u32, height: u32, format: TextureFormat) -> WgpuSurface {
@@ -2296,6 +2439,99 @@ mod tests {
             .try_read_pixels(&mut pixels, surface.width() as usize * 4)
             .expect("read back");
         pixels
+    }
+
+    #[test]
+    fn test_execute_rejects_surface_from_another_context() {
+        let _device_lock = crate::device_test::lock();
+        // Regression: a surface from a second context reached wgpu-core,
+        // which asserts ("TextureView ... is no longer alive") instead of
+        // reporting an error.
+        let Some(ctx) = test_context() else { return };
+        let Some(other) = test_context() else { return };
+        let executor = WgpuExecutor::new(&ctx);
+        let foreign = surface(&other, 4, 4, TextureFormat::Rgba8Unorm);
+        let mut commands = CommandBuffer::new();
+        commands.clear(Color::from_argb(255, 0, 255, 0));
+        let err = executor
+            .execute(&foreign, &commands)
+            .expect_err("foreign surface must be rejected");
+        assert!(
+            matches!(&err, GpuError::OperationFailed(msg) if msg.contains("different WgpuContext")),
+            "{err:?}"
+        );
+        // Both contexts stay usable.
+        let own = surface(&ctx, 4, 4, TextureFormat::Rgba8Unorm);
+        executor.execute(&own, &commands).expect("own surface");
+        assert_eq!(&read_rgba(&own)[0..4], &[0, 255, 0, 255]);
+        WgpuExecutor::new(&other)
+            .execute(&foreign, &commands)
+            .expect("matching executor");
+        assert_eq!(&read_rgba(&foreign)[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn test_srgb_target_draws_match_clear_and_unorm_targets() {
+        // Regression: the built-in shaders wrote sRGB-encoded colours to
+        // `*UnormSrgb` targets unconverted, so the target encoded them a
+        // second time: (128, 64, 32) read back as (188, 137, 99) while a
+        // clear with the same colour read back as (128, 64, 32).
+        use skia_rs_core::{Color4f, Point};
+        use skia_rs_paint::shader::{LinearGradient, TileMode};
+        let _device_lock = crate::device_test::lock();
+
+        let Some(ctx) = test_context() else { return };
+        let close = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 2);
+
+        let mut solid = skia_rs_paint::Paint::new();
+        solid.set_color32(Color::from_argb(255, 128, 64, 32));
+        for format in [TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm] {
+            let drawn = render_paint_plan_to(&ctx, &solid, 4, format);
+            assert!(
+                close(&drawn[0..4], &[128, 64, 32, 255]),
+                "{format:?}: {:?}",
+                &drawn[0..4]
+            );
+
+            let cleared = surface(&ctx, 4, 4, format);
+            let mut commands = CommandBuffer::new();
+            commands.clear(Color::from_argb(255, 128, 64, 32));
+            WgpuExecutor::new(&ctx)
+                .execute(&cleared, &commands)
+                .expect("clear");
+            assert!(
+                close(&read_rgba(&cleared)[0..4], &drawn[0..4]),
+                "{format:?}"
+            );
+        }
+
+        // Translucent solid and a gradient: same bytes on both target kinds.
+        let mut translucent = skia_rs_paint::Paint::new();
+        translucent.set_color32(Color::from_argb(128, 200, 100, 50));
+        let mut gradient = skia_rs_paint::Paint::new();
+        gradient.set_shader(Some(std::sync::Arc::new(LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(8.0, 0.0),
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 0.5),
+            ],
+            None,
+            TileMode::Clamp,
+        ))));
+        for paint in [&translucent, &gradient] {
+            let linear = render_paint_plan_to(&ctx, paint, 8, TextureFormat::Rgba8Unorm);
+            let srgb = render_paint_plan_to(&ctx, paint, 8, TextureFormat::Rgba8UnormSrgb);
+            for (i, (a, b)) in linear
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(srgb.as_chunks::<4>().0)
+                .enumerate()
+            {
+                assert!(close(a, b), "pixel {i}: unorm {a:?} vs srgb {b:?}");
+            }
+        }
     }
 
     #[test]
@@ -2399,6 +2635,7 @@ mod tests {
 
     #[test]
     fn test_upload_buffer_reports_errors_instead_of_panicking() {
+        let _device_lock = crate::device_test::lock();
         // Regression: `upload_buffer` had no error scope, so an empty or
         // invalid usage reached wgpu's panicking uncaptured-error handler.
         let Some(ctx) = test_context() else { return };
@@ -2478,6 +2715,7 @@ mod tests {
 
     #[test]
     fn test_surface_creation_rejects_invalid_props() {
+        let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
         // Each of these used to panic inside wgpu.
         assert!(matches!(
@@ -2510,6 +2748,7 @@ mod tests {
 
     #[test]
     fn test_execute_clear_and_read_back() {
+        let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
         let surface = surface(&ctx, 5, 3, TextureFormat::Rgba8Unorm);
         let executor = WgpuExecutor::new(&ctx);
@@ -2543,6 +2782,7 @@ mod tests {
 
     #[test]
     fn test_begin_render_pass_linearizes_srgb_clear() {
+        let _device_lock = crate::device_test::lock();
         // Regression: `begin_render_pass` passed the clear color through
         // unlinearized, unlike `clear()` and the executor, so an sRGB 0.5
         // clear read back as ~188 instead of ~128.
@@ -2660,6 +2900,7 @@ mod tests {
 
     #[test]
     fn test_execute_draws_with_registered_bind_group() {
+        let _device_lock = crate::device_test::lock();
         // The executor used to ignore `SetBindGroup`, so no built-in shader
         // (they all declare @group(0) uniforms) could ever be drawn through
         // it. With the registry, a solid-color quad reaches the target.
@@ -2707,6 +2948,7 @@ mod tests {
 
     #[test]
     fn test_execute_reports_errors_instead_of_panicking() {
+        let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
         let surface = surface(&ctx, 4, 4, TextureFormat::Rgba8Unorm);
         let executor = WgpuExecutor::new(&ctx);
@@ -2793,6 +3035,7 @@ mod tests {
     fn test_register_pipeline_reports_shader_errors() {
         use crate::pipeline::ColorTargetState;
         use crate::shader::builtin;
+        let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
         let executor = WgpuExecutor::new(&ctx);
         let target = || ColorTargetState::new(TextureFormat::Rgba8Unorm);
@@ -2832,6 +3075,7 @@ mod tests {
     #[test]
     fn test_image_backend_round_trip_and_validation() {
         use skia_rs_core::{AlphaType, ColorType};
+        let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
         let backend = WgpuGpuImageBackend::new(&ctx);
         let info = CodecImageInfo::new(2, 2, ColorType::Rgba8888, AlphaType::Premul);
@@ -3058,6 +3302,7 @@ mod tests {
             VertexBufferLayout, VertexFormat, VertexStepMode,
         };
         use crate::shader::builtin;
+        let _device_lock = crate::device_test::lock();
 
         let Some(ctx) = test_context() else { return };
 
@@ -3134,6 +3379,7 @@ mod tests {
 
     #[test]
     fn test_new_with_backends_accepts_individual_backends() {
+        let _device_lock = crate::device_test::lock();
         // Compile-time assertion that the backend-specific adapters can be
         // constructed from the right Backends mask. We don't actually
         // request an adapter (that requires a GPU), but we exercise the
@@ -3165,19 +3411,32 @@ mod tests {
 
     /// Draw `paint` over a transparent `size` x `size` target through its
     /// `paint_bridge` plan (a quad in pixel coordinates) and read it back.
+    fn render_paint_plan(ctx: &WgpuContext, paint: &skia_rs_paint::Paint, size: u32) -> Vec<u8> {
+        render_paint_plan_to(ctx, paint, size, TextureFormat::Rgba8Unorm)
+    }
+
+    /// [`render_paint_plan`] for a chosen target format.
     #[allow(
         clippy::too_many_lines,
         reason = "one linear pipeline / buffers / bind group / draw / read-back sequence"
     )]
-    fn render_paint_plan(ctx: &WgpuContext, paint: &skia_rs_paint::Paint, size: u32) -> Vec<u8> {
-        use crate::paint_bridge::{build_pipeline_descriptor, paint_to_pipeline};
+    fn render_paint_plan_to(
+        ctx: &WgpuContext,
+        paint: &skia_rs_paint::Paint,
+        size: u32,
+        format: TextureFormat,
+    ) -> Vec<u8> {
+        use crate::paint_bridge::{build_pipeline_descriptor_with_target, paint_to_pipeline};
         use wgpu::util::DeviceExt;
 
         let plan = paint_to_pipeline(paint);
-        let target = surface(ctx, size, size, TextureFormat::Rgba8Unorm);
+        let target = surface(ctx, size, size, format);
         let executor = WgpuExecutor::new(ctx);
         executor
-            .register_pipeline(1, &build_pipeline_descriptor(&plan.selection))
+            .register_pipeline(
+                1,
+                &build_pipeline_descriptor_with_target(&plan.selection, format),
+            )
             .expect("plan pipeline");
 
         #[allow(clippy::cast_precision_loss, reason = "tiny test surface size")]
@@ -3378,6 +3637,59 @@ mod tests {
     }
 
     #[test]
+    fn test_degenerate_radial_gradients_render_like_the_cpu_shader() {
+        // A radius at or below Skia's degenerate threshold is one colour
+        // everywhere: the last stop (Clamp), the gradient's average
+        // (Repeat / Mirror) or nothing (Decal). The device used to draw the
+        // last stop for every tile mode, Decal included.
+        use skia_rs_core::{Color4f, Point};
+        use skia_rs_paint::shader::{RadialGradient, Shader, TileMode};
+        let _device_lock = crate::device_test::lock();
+
+        let Some(ctx) = test_context() else { return };
+        let colors = || {
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 1.0, 0.0, 0.5),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ]
+        };
+        for radius in [0.0f32, 1e-5, 3e-5, -1.0] {
+            for tile in [
+                TileMode::Clamp,
+                TileMode::Repeat,
+                TileMode::Mirror,
+                TileMode::Decal,
+            ] {
+                for positions in [None, Some(vec![0.0, 0.25, 1.0])] {
+                    let name = format!("radius {radius} {tile:?} positions {positions:?}");
+                    let shader: Arc<dyn Shader> = Arc::new(RadialGradient::new(
+                        Point::new(16.0, 16.0),
+                        radius,
+                        colors(),
+                        positions,
+                        tile,
+                    ));
+                    assert_renders_like_cpu_shader(&ctx, &name, &shader, 0.75);
+                }
+            }
+        }
+        // Decal really is empty (the comparison above would also pass if
+        // both sides agreed on something else).
+        let decal: Arc<dyn Shader> = Arc::new(RadialGradient::new(
+            Point::new(16.0, 16.0),
+            0.0,
+            colors(),
+            None,
+            TileMode::Decal,
+        ));
+        let mut paint = skia_rs_paint::Paint::new();
+        paint.set_shader(Some(decal));
+        let pixels = render_paint_plan(&ctx, &paint, 8);
+        assert!(pixels.iter().all(|&b| b == 0), "{pixels:?}");
+    }
+
+    #[test]
     #[allow(
         clippy::too_many_lines,
         reason = "one table of gradient cases checked by one comparison loop"
@@ -3392,6 +3704,7 @@ mod tests {
         use skia_rs_paint::shader::{
             GradientFlags, LinearGradient, RadialGradient, Shader, SweepGradient, TileMode,
         };
+        let _device_lock = crate::device_test::lock();
 
         let Some(ctx) = test_context() else { return };
         let rgb = || {
@@ -3541,6 +3854,7 @@ mod tests {
     fn test_singular_local_matrix_gradient_draws_nothing() {
         use skia_rs_core::{Color4f, Matrix, Point};
         use skia_rs_paint::shader::{LinearGradient, TileMode};
+        let _device_lock = crate::device_test::lock();
 
         let Some(ctx) = test_context() else { return };
         let gradient = LinearGradient::new(
@@ -3575,6 +3889,7 @@ mod tests {
             GradientFlags, LinearGradient, LocalMatrixShader, RadialGradient, Shader, TileMode,
             TwoPointConicalGradient,
         };
+        let _device_lock = crate::device_test::lock();
 
         let Some(ctx) = test_context() else { return };
         let rgb = || {
@@ -3724,6 +4039,7 @@ mod tests {
             FilterMode, ImageShader, LocalMatrixShader, MipmapMode, SamplingOptions, Shader,
             TileMode,
         };
+        let _device_lock = crate::device_test::lock();
 
         let Some(ctx) = test_context() else { return };
 

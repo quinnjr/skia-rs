@@ -1824,9 +1824,10 @@ mod tests {
     fn test_opengl_wgpu_executor_renders_when_adapter_present() {
         use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
         use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+        let _device_lock = crate::device_test::lock();
 
         if !WgpuContext::adapter_available(wgpu::Backends::GL) {
-            eprintln!("no OpenGL adapter for wgpu on this host; skipping");
+            crate::device_test::skip("wgpu finds no OpenGL adapter on this host");
             assert!(matches!(
                 new_opengl_wgpu_context(),
                 Err(GpuError::DeviceCreation(_))

@@ -705,7 +705,7 @@ impl PathTessellator {
     /// which is harmless for opaque/stencil rasterization).
     fn flush_stroke_contour(&mut self, mesh: &mut TessMesh, style: &StrokeStyle, closed: bool) {
         let pts = std::mem::take(&mut self.contour_points);
-        stroke_contour(&pts, style, closed, mesh);
+        stroke_contour(&pts, style, closed, self.src_tolerance(), mesh);
     }
 }
 
@@ -719,11 +719,25 @@ fn dedup_ring(points: &mut Vec<Point>) {
 }
 
 /// Stroke a flattened contour into triangles.
-fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut TessMesh) {
+///
+/// `tolerance` is the source-space flattening tolerance; it sets how finely
+/// round joins and caps are subdivided (see [`round_fan_step`]). A width
+/// that is not a positive finite number strokes nothing.
+fn stroke_contour(
+    raw: &[Point],
+    style: &StrokeStyle,
+    closed: bool,
+    tolerance: Scalar,
+    mesh: &mut TessMesh,
+) {
     let hw = style.width * 0.5;
-    if hw <= 0.0 {
+    // `!(hw > 0.0)` also rejects NaN, which `hw <= 0.0` let through to
+    // poison every offset vertex; an infinite half-width has no finite
+    // outline either.
+    if !(hw > 0.0 && hw.is_finite()) {
         return;
     }
+    let step = round_fan_step(hw, tolerance);
 
     // Drop non-finite points and consecutive duplicates so segment directions
     // are well-defined. A NaN/infinite coordinate (or two finite points whose
@@ -758,7 +772,7 @@ fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut T
         if let Some(&p) = pts.first()
             && (closed || finite_points >= 2)
         {
-            emit_zero_length_caps(mesh, p, hw, style.cap);
+            emit_zero_length_caps(mesh, p, hw, style.cap, step);
         }
         return;
     }
@@ -795,15 +809,15 @@ fn stroke_contour(raw: &[Point], style: &StrokeStyle, closed: bool, mesh: &mut T
         if !closed && (v == 0 || v >= seg_count) {
             continue;
         }
-        emit_join(mesh, p, dirs[in_seg], dirs[out_seg], hw, style);
+        emit_join(mesh, p, dirs[in_seg], dirs[out_seg], hw, style, step);
     }
 
     // Caps on open contours.
     if !closed {
         // Start cap: outward tangent points backward along the first segment.
-        emit_cap(mesh, pts[0], neg(dirs[0]), hw, style.cap);
+        emit_cap(mesh, pts[0], neg(dirs[0]), hw, style.cap, step);
         // End cap: outward tangent points forward along the last segment.
-        emit_cap(mesh, pts[n - 1], dirs[seg_count - 1], hw, style.cap);
+        emit_cap(mesh, pts[n - 1], dirs[seg_count - 1], hw, style.cap, step);
     }
 }
 
@@ -871,6 +885,7 @@ fn emit_join(
     d_out: Point,
     hw: Scalar,
     style: &StrokeStyle,
+    step: Scalar,
 ) {
     let n0 = left_normal(d_in);
     let n1 = left_normal(d_out);
@@ -888,7 +903,7 @@ fn emit_join(
         // skips the *nearly straight* case).
         let reverses = d_in.x.mul_add(d_out.x, d_in.y * d_out.y) < 0.0;
         if reverses && style.join == StrokeJoin::Round {
-            emit_cap(mesh, v, d_in, hw, StrokeCap::Round);
+            emit_cap(mesh, v, d_in, hw, StrokeCap::Round, step);
         }
         return;
     }
@@ -901,7 +916,7 @@ fn emit_join(
     match style.join {
         StrokeJoin::Bevel | StrokeJoin::Round => {
             if style.join == StrokeJoin::Round {
-                emit_round_fan(mesh, v, n0, n1, hw);
+                emit_round_fan(mesh, v, n0, n1, hw, step);
             }
         }
         StrokeJoin::Miter => {
@@ -929,13 +944,44 @@ fn emit_join(
     }
 }
 
-/// Upper bound on the number of wedges in one round-join fan. The sweep is at
-/// most half a turn at `PI / 8` per wedge, i.e. 8; anything larger is a bug.
-const MAX_ROUND_FAN_STEPS: u32 = 16;
+/// Coarsest wedge of a round join or cap: 8 wedges per half turn. Narrow
+/// strokes, where this is already well within tolerance, keep it.
+const MAX_ROUND_FAN_STEP: Scalar = std::f32::consts::PI / 8.0;
+
+/// Upper bound on the number of wedges in one round join or cap (at most
+/// half a turn). It bounds the work per join whatever the width and
+/// tolerance: beyond it (a half-width of roughly 3,300 tolerances) the
+/// outline is as fine as it gets.
+const MAX_ROUND_FAN_STEPS: u32 = 256;
+
+/// Angle per wedge for a round join or cap of radius `hw` so that the chord
+/// stays within `tolerance` of the arc: the sagitta of a wedge of angle
+/// `s` is `hw * (1 - cos(s / 2))`, hence `s = 2 * acos(1 - tolerance / hw)`.
+///
+/// The result is never coarser than [`MAX_ROUND_FAN_STEP`] and never finer
+/// than half a turn divided by [`MAX_ROUND_FAN_STEPS`]. `tolerance` is in
+/// source units, i.e. already divided by the view scale, so a magnified
+/// stroke is subdivided more finely just like magnified curves are.
+fn round_fan_step(hw: Scalar, tolerance: Scalar) -> Scalar {
+    let finest = std::f32::consts::PI / scalar_from_u32(MAX_ROUND_FAN_STEPS);
+    if !(hw.is_finite() && tolerance.is_finite() && hw > 0.0 && tolerance > 0.0) {
+        return MAX_ROUND_FAN_STEP;
+    }
+    if tolerance >= hw {
+        return MAX_ROUND_FAN_STEP;
+    }
+    let step = 2.0 * (1.0 - tolerance / hw).acos();
+    step.clamp(finest, MAX_ROUND_FAN_STEP)
+}
+
+/// Number of wedges for a sweep of `sweep` radians at `step` radians each.
+fn round_fan_steps(sweep: Scalar, step: Scalar) -> u32 {
+    crate::cast_util::u32_from_scalar_sat((sweep.abs() / step).ceil()).clamp(1, MAX_ROUND_FAN_STEPS)
+}
 
 /// Fill a round join/cap as a triangle fan from `v` sweeping between the two
-/// offset normals at radius `hw`.
-fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scalar) {
+/// offset normals at radius `hw`, in wedges of at most `step` radians.
+fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scalar, step: Scalar) {
     let a0 = n0.y.atan2(n0.x);
     let a1 = n1.y.atan2(n1.x);
     // Sweep the shorter way around.
@@ -943,11 +989,9 @@ fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scala
     if !(delta.is_finite() && hw.is_finite()) {
         return;
     }
-    // |delta| <= PI, so at PI/8 per step this never legitimately exceeds 8;
-    // the clamp keeps the loop bounded whatever the inputs.
-    let steps =
-        crate::cast_util::u32_from_scalar_sat((delta.abs() / (std::f32::consts::PI / 8.0)).ceil())
-            .clamp(1, MAX_ROUND_FAN_STEPS);
+    // |delta| <= PI; the clamp inside keeps the loop bounded whatever the
+    // inputs.
+    let steps = round_fan_steps(delta, step);
     for i in 0..steps {
         let t0 = delta.mul_add(scalar_from_u32(i) / scalar_from_u32(steps), a0);
         let t1 = delta.mul_add(scalar_from_u32(i + 1) / scalar_from_u32(steps), a0);
@@ -961,8 +1005,16 @@ fn emit_round_fan(mesh: &mut TessMesh, v: Point, n0: Point, n1: Point, hw: Scala
     }
 }
 
-/// Emit an end cap at endpoint `p` whose outward tangent is `out_dir`.
-fn emit_cap(mesh: &mut TessMesh, p: Point, out_dir: Point, hw: Scalar, cap: StrokeCap) {
+/// Emit an end cap at endpoint `p` whose outward tangent is `out_dir`. Round
+/// caps use wedges of at most `step` radians.
+fn emit_cap(
+    mesh: &mut TessMesh,
+    p: Point,
+    out_dir: Point,
+    hw: Scalar,
+    cap: StrokeCap,
+    step: Scalar,
+) {
     let nrm = left_normal(out_dir);
     match cap {
         StrokeCap::Butt => {}
@@ -985,7 +1037,7 @@ fn emit_cap(mesh: &mut TessMesh, p: Point, out_dir: Point, hw: Scalar, cap: Stro
                 let d = wrap_to_pi(out_ang - start);
                 if d >= 0.0 { 1.0 } else { -1.0 }
             };
-            let steps = 8u32;
+            let steps = round_fan_steps(std::f32::consts::PI, step);
             for i in 0..steps {
                 let t0 = (dir_sign * std::f32::consts::PI)
                     .mul_add(scalar_from_u32(i) / scalar_from_u32(steps), start);
@@ -1002,7 +1054,7 @@ fn emit_cap(mesh: &mut TessMesh, p: Point, out_dir: Point, hw: Scalar, cap: Stro
 /// Caps of a zero-length contour at `p`: a full disc of radius `hw` for a
 /// round cap, an axis-aligned square of side `2 * hw` for a square cap and
 /// nothing for a butt cap.
-fn emit_zero_length_caps(mesh: &mut TessMesh, p: Point, hw: Scalar, cap: StrokeCap) {
+fn emit_zero_length_caps(mesh: &mut TessMesh, p: Point, hw: Scalar, cap: StrokeCap, step: Scalar) {
     if !hw.is_finite() {
         return;
     }
@@ -1011,8 +1063,8 @@ fn emit_zero_length_caps(mesh: &mut TessMesh, p: Point, hw: Scalar, cap: StrokeC
     match cap {
         StrokeCap::Butt => {}
         StrokeCap::Square | StrokeCap::Round => {
-            emit_cap(mesh, p, forward, hw, cap);
-            emit_cap(mesh, p, neg(forward), hw, cap);
+            emit_cap(mesh, p, forward, hw, cap, step);
+            emit_cap(mesh, p, neg(forward), hw, cap, step);
         }
     }
 }
@@ -2050,8 +2102,114 @@ mod tests {
             Point::new(f32::NAN, 0.0),
             Point::new(0.0, 1.0),
             2.0,
+            MAX_ROUND_FAN_STEP,
         );
         assert_eq!(mesh.triangle_count(), 0);
+    }
+
+    /// Largest distance by which the round-capped stroke of a horizontal
+    /// segment falls short of the true cap circle around its end point.
+    fn round_cap_deficit(tess: &mut PathTessellator, width: f32) -> f32 {
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.move_to(0.0, 0.0).line_to(3.0 * width, 0.0);
+        let style = StrokeStyle::new(width)
+            .with_cap(StrokeCap::Round)
+            .with_join(StrokeJoin::Round);
+        let mesh = tess.tessellate_stroke_styled(&builder.build(), &style);
+        let hw = width / 2.0;
+        let end = 3.0 * width;
+        // The cap outline is the fan vertices beyond the end point; the
+        // polygon through them is closest to the centre at chord midpoints.
+        let mut rim: Vec<(f32, f32)> = mesh
+            .vertices
+            .iter()
+            .map(|v| (v.position[0] - end, v.position[1]))
+            .filter(|(x, y)| *x >= -1e-3 * hw && (x.hypot(*y) - hw).abs() < 1e-3 * hw)
+            .collect();
+        rim.sort_by(|a, b| a.1.atan2(a.0).total_cmp(&b.1.atan2(b.0)));
+        rim.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-4 * hw);
+        assert!(rim.len() >= 9, "cap rim has {} vertices", rim.len());
+        rim.windows(2)
+            .map(|w| hw - f32::midpoint(w[0].0, w[1].0).hypot(f32::midpoint(w[0].1, w[1].1)))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn test_round_caps_follow_tolerance_at_any_width() {
+        // Regression: round caps and joins used 8 wedges per half turn
+        // whatever the width, so a 1000-wide stroke was a 16-gon that fell
+        // 8.7 units short of the circle with a tolerance of 0.25.
+        let tolerance = TessQuality::default().tolerance;
+        for width in [1.0f32, 20.0, 100.0, 400.0, 1000.0] {
+            let deficit = round_cap_deficit(&mut PathTessellator::new(), width);
+            assert!(
+                deficit <= tolerance * 1.05,
+                "width {width}: cap is {deficit} short of the circle"
+            );
+        }
+        // A magnifying view matrix tightens the source-space tolerance.
+        let mut zoomed = PathTessellator::new();
+        zoomed.set_view_matrix(&Matrix::scale(10.0, 10.0));
+        let deficit = round_cap_deficit(&mut zoomed, 100.0);
+        assert!(deficit <= tolerance / 10.0 * 1.05, "zoomed: {deficit}");
+    }
+
+    #[test]
+    fn test_round_fan_step_is_bounded() {
+        // Narrow strokes keep the coarse step; nothing exceeds the cap.
+        assert!((round_fan_step(1.0, 0.25) - MAX_ROUND_FAN_STEP).abs() < 1e-6);
+        assert!((round_fan_step(0.1, 0.25) - MAX_ROUND_FAN_STEP).abs() < 1e-6);
+        for (hw, tolerance) in [
+            (1e9f32, 1e-4f32),
+            (f32::MAX, 0.25),
+            (5.0, 0.0),
+            (5.0, f32::NAN),
+            (f32::NAN, 0.25),
+            (5.0, -1.0),
+        ] {
+            let step = round_fan_step(hw, tolerance);
+            assert!(step.is_finite() && step > 0.0, "{hw} {tolerance}: {step}");
+            assert!(round_fan_steps(std::f32::consts::PI, step) <= MAX_ROUND_FAN_STEPS);
+        }
+        // Per-join work is bounded for an absurd width.
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder
+            .move_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(10.0, 10.0);
+        let style = StrokeStyle::new(1e9)
+            .with_cap(StrokeCap::Round)
+            .with_join(StrokeJoin::Round);
+        let mesh = PathTessellator::new().tessellate_stroke_styled(&builder.build(), &style);
+        assert!(mesh.triangle_count() <= 4 * MAX_ROUND_FAN_STEPS as usize + 16);
+    }
+
+    #[test]
+    fn test_non_finite_stroke_width_emits_nothing() {
+        // Regression: NaN passed the `hw <= 0.0` test and infinity is not a
+        // usable half-width; both produced non-finite vertices.
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder
+            .move_to(0.0, 0.0)
+            .cubic_to(30.0, 80.0, 60.0, -80.0, 90.0, 0.0);
+        let path = builder.build();
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -3.0] {
+            for cap in [StrokeCap::Butt, StrokeCap::Round, StrokeCap::Square] {
+                let style = StrokeStyle::new(width)
+                    .with_cap(cap)
+                    .with_join(StrokeJoin::Miter);
+                let mesh = PathTessellator::new().tessellate_stroke_styled(&path, &style);
+                assert!(mesh.is_empty(), "width {width} {cap:?}");
+            }
+        }
+        // A huge but finite width still yields finite vertices.
+        let mesh =
+            PathTessellator::new().tessellate_stroke_styled(&path, &StrokeStyle::new(f32::MAX));
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite()))
+        );
     }
 
     /// True if `p` is strictly inside triangle `tri` of `mesh`.

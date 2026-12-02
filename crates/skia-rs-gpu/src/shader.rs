@@ -308,13 +308,11 @@ fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
     let p = gradient_local(local_position);
     let dist = length(p - gradient.geometry.xy);
     let radius = gradient.geometry.z;
-    // A zero (or negative) radius is a degenerate gradient: everything away
-    // from the centre is past the last stop. Guard the division so the
-    // result is never NaN.
-    var t = 1.0;
-    if radius > 0.0001 {
-        t = dist / radius;
-    }
+    // `paint_bridge` never packs a degenerate radius (it resolves those
+    // gradients to the single colour Skia's rule gives them), so the radius
+    // is positive here; the `max` only keeps a hand-packed zero from
+    // producing NaN.
+    let t = dist / max(radius, 1e-12);
     return gradient_color(t);
 }
 "
@@ -384,7 +382,11 @@ fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
 
     var t = 0.0;
     var inside = false;
-    if abs(a) < 1e-7 {
+    // The quadratic degenerates to a linear equation when the focal point
+    // lies on the end circle (`|d| == |dr|`). `a` is then rounding noise of
+    // the size of its operands, so the test must be relative: an absolute
+    // epsilon sent these gradients through the quadratic with a garbage `a`.
+    if abs(a) <= 1e-5 * max(dot(d, d), dr * dr) {
         // Linear case: a single root, valid where the radius is not negative.
         if abs(b) >= 1e-7 {
             t = -c / b;
@@ -1046,7 +1048,9 @@ fn fs_main() -> @location(0) vec4<f32> {
 
     #[test]
     fn test_radial_gradient_guards_zero_radius() {
-        assert!(builtin::RADIAL_GRADIENT_FS.contains("if radius > 0.0001"));
+        // The division is guarded; degenerate radii are resolved by
+        // `paint_bridge` before they reach the shader.
+        assert!(builtin::RADIAL_GRADIENT_FS.contains("dist / max(radius, 1e-12)"));
         assert!(ShaderCompiler::new().validate(builtin::RADIAL_GRADIENT_FS));
         assert!(ShaderCompiler::new().validate(builtin::BLUR_CS));
     }
