@@ -210,19 +210,19 @@ impl FontMgr for DefaultFontMgr {
             .or_else(|| self.match_family_style("Default", style))
     }
 
-    fn make_from_data(&self, data: &[u8], _index: i32) -> Option<TypefaceRef> {
-        // Index > 0 refers to the Nth face in a TTC collection; our
-        // Typeface::from_data parses index 0 only, so anything else is
-        // treated as "font not found" rather than silently returning the
-        // wrong face.
-        Typeface::from_data(data.to_vec()).map(Arc::new)
+    fn make_from_data(&self, data: &[u8], index: i32) -> Option<TypefaceRef> {
+        // `index` selects a face in a font collection; a negative index is
+        // not a face.
+        let index = u32::try_from(index).ok()?;
+        Typeface::from_data_with_index(data.to_vec(), index).map(Arc::new)
     }
 
-    fn make_from_file(&self, path: &str, _index: i32) -> Option<TypefaceRef> {
-        // Same TTC caveat as `make_from_data`. Propagate I/O errors as
-        // `None` — the FontMgr trait has no error channel.
+    fn make_from_file(&self, path: &str, index: i32) -> Option<TypefaceRef> {
+        // Propagate I/O errors as `None`: the FontMgr trait has no error
+        // channel.
+        let index = u32::try_from(index).ok()?;
         let data = std::fs::read(path).ok()?;
-        Typeface::from_data(data).map(Arc::new)
+        Typeface::from_data_with_index(data, index).map(Arc::new)
     }
 }
 

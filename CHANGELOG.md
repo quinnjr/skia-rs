@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Shaper` maps each character to its glyph.
 - `skia-rs-codec`: `jpeg-decode` and `jpeg-encode` features; `jpeg` enables
   both.
+- `skia-rs-text`: `Typeface::from_data_with_index` and
+  `Typeface::face_index`, for a face other than the first in a font
+  collection (`.ttc`/`.otc`).
+- `skia-rs-canvas`: `Surface::into_pixels`, which returns the pixel buffer
+  without copying it.
 
 ### Changed
 
@@ -38,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<filter>`, `<symbol>`, `<marker>`, `<title>`, `<desc>`, `<metadata>` and
   `<script>` is no longer drawn where the element appears.
 - `skia-rs-svg`: `font-weight="bold"` is read as 700.
+- `skia-rs-svg`: an explicit `width="0"` or `height="0"` gives a zero
+  natural size instead of being treated as missing, and a size derived from
+  an extreme `viewBox` ratio is never infinite.
+- `skia-rs-svg`: a mask or pattern used inside its own content is a
+  reference cycle, and the element using it is not drawn. Rendering stops
+  drawing masks, patterns, filters and group opacity once one document has
+  used 2^26 offscreen pixels, and a `<filter>` with more than 64 primitives
+  is ignored.
 - `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
   than 128 deep, and rendering stops following references past 192 nested
   nodes, eight nested masks or pattern tiles, or one million rendered
@@ -52,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
+  the collection index and always returned the first face. Glyph lookup,
+  outlines, metrics and shaping now read a typeface's own face.
+- `skia-rs-svg`: a `<filter>` with tens of thousands of primitives
+  overflowed the stack, and masks or patterns that refer to themselves, or
+  chain through one another, took exponential time.
+- `skia-rs-paint`: `BlurMaskFilter` did not clamp its sigma, so a huge
+  sigma made blurring take time proportional to it.
 - `skia-rs-svg`: documents with a `<!DOCTYPE>` (including internal entity
   declarations) failed to parse.
 - `skia-rs-svg`: a deeply nested document overflowed the stack while

@@ -24,7 +24,7 @@ use skia_rs_paint::{
 };
 use skia_rs_path::{DashEffect, FillType, Path, PathBuilder, PathEffectRef};
 use skia_rs_text::{Font, TypefaceRef};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -51,6 +51,18 @@ const MAX_RESOURCE_DEPTH: u32 = 8;
 /// each instantiate the previous one several times multiply the work
 /// exponentially from a tiny document; past this budget the rest is skipped.
 const MAX_RENDERED_NODES: u32 = 1_000_000;
+
+/// Maximum number of offscreen pixels for one document: pattern tiles, the
+/// layers that masks, filters and group opacity render through, and the
+/// area of each shape drawn inside mask or pattern content. Masks and
+/// patterns whose content uses further masks and patterns multiply this work
+/// exponentially; past the budget, such elements are not drawn.
+const MAX_OFFSCREEN_PIXELS: u64 = 1 << 26;
+
+/// Maximum number of primitives in a `<filter>`. Each one wraps the chain
+/// built so far, and applying or dropping the chain recurses through every
+/// level. A longer filter is ignored.
+const MAX_FILTER_PRIMITIVES: usize = 64;
 
 /// Largest side, in pixels, of the offscreen tile a `<pattern>` is rendered
 /// into. A pattern drawn at a larger device size is sampled up from this.
@@ -235,6 +247,12 @@ struct RenderContext<'a> {
     resource_depth: Cell<u32>,
     /// How many more nodes may be rendered (see [`MAX_RENDERED_NODES`]).
     budget: Cell<u32>,
+    /// How many more offscreen pixels may be used (see [`MAX_OFFSCREEN_PIXELS`]).
+    offscreen_budget: Cell<u64>,
+    /// The masks and patterns whose content is being rendered. A mask or
+    /// pattern used inside its own content is a reference cycle, and the
+    /// element using it is not drawn.
+    active_resources: RefCell<Vec<*const SvgNode>>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -247,7 +265,40 @@ impl<'a> RenderContext<'a> {
             recursion: Cell::new(0),
             resource_depth: Cell::new(0),
             budget: Cell::new(MAX_RENDERED_NODES),
+            offscreen_budget: Cell::new(MAX_OFFSCREEN_PIXELS),
+            active_resources: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Spend `pixels` of the offscreen budget, or return `false` when not
+    /// enough is left.
+    fn spend_offscreen(&self, pixels: u64) -> bool {
+        let left = self.offscreen_budget.get();
+        if pixels > left {
+            self.offscreen_budget.set(0);
+            return false;
+        }
+        self.offscreen_budget.set(left - pixels);
+        true
+    }
+
+    /// Whether `resource`'s content is being rendered.
+    fn is_active(&self, resource: &SvgNode) -> bool {
+        self.active_resources
+            .borrow()
+            .iter()
+            .any(|active| std::ptr::eq(*active, resource))
+    }
+
+    /// Render `resource`'s content with `render`, one resource level deeper.
+    fn with_active<R>(&self, resource: &SvgNode, render: impl FnOnce() -> R) -> R {
+        let resource_depth = self.resource_depth.get();
+        self.resource_depth.set(resource_depth + 1);
+        self.active_resources.borrow_mut().push(resource);
+        let result = render();
+        self.active_resources.borrow_mut().pop();
+        self.resource_depth.set(resource_depth);
+        result
     }
 
     /// The node an `url(#id)` attribute value refers to, when it is an
@@ -496,6 +547,10 @@ fn render_node(
                 }
             }
         }
+        // Inside mask and pattern content, drawing is charged to the
+        // offscreen budget too: that content can be drawn many times over.
+        _ if ctx.resource_depth.get() > 0
+            && !ctx.spend_offscreen(device_pixels(canvas, scope.node_bounds)) => {}
         _ => draw_shape(node, canvas, ctx, &scope, depth),
     }
 
@@ -590,6 +645,10 @@ fn enter_node<'dom>(
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
     let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
+    if use_layer && !ctx.spend_offscreen(layer_pixels(canvas)) {
+        canvas.restore();
+        return None;
+    }
     let layer_open = if use_layer {
         let mut layer_paint = Paint::new();
         layer_paint.set_alpha(opacity);
@@ -607,11 +666,13 @@ fn enter_node<'dom>(
 
     // A mask multiplies the element (as a unit) by the mask's coverage, so
     // the element is drawn into a layer the mask is then composited into.
-    // Masks nested deeper than MAX_RESOURCE_DEPTH (such as a mask that masks
-    // its own content) are ignored.
-    let mask = (ctx.resource_depth.get() < MAX_RESOURCE_DEPTH)
-        .then(|| ctx.lookup_unknown(node, "mask", "mask"))
-        .flatten();
+    let Ok(mask) = node_mask(node, canvas, ctx) else {
+        if layer_open {
+            canvas.restore();
+        }
+        canvas.restore();
+        return None;
+    };
     if mask.is_some() {
         canvas.save_layer(&SaveLayerRec {
             bounds: None,
@@ -623,7 +684,8 @@ fn enter_node<'dom>(
     // A filter applies to the element as a unit, before clipping and masking.
     let filter = ctx
         .lookup_unknown(node, "filter", "filter")
-        .and_then(build_filter);
+        .and_then(build_filter)
+        .filter(|_| ctx.spend_offscreen(layer_pixels(canvas)));
     let filter_open = filter.is_some();
     if let Some(filter) = &filter {
         let mut filter_paint = Paint::new();
@@ -644,6 +706,27 @@ fn enter_node<'dom>(
         mask,
         filter_open,
     })
+}
+
+/// The mask `node` is drawn through, if any. Masks nested deeper than
+/// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
+/// drawn: its mask is used inside its own content (a reference cycle), or
+/// the offscreen budget cannot afford the element and mask layers.
+fn node_mask<'dom>(
+    node: &SvgNode,
+    canvas: &Canvas<'_>,
+    ctx: &RenderContext<'dom>,
+) -> Result<Option<&'dom SvgNode>, ()> {
+    if ctx.resource_depth.get() >= MAX_RESOURCE_DEPTH {
+        return Ok(None);
+    }
+    let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
+        return Ok(None);
+    };
+    if ctx.is_active(mask) || !ctx.spend_offscreen(2 * layer_pixels(canvas)) {
+        return Err(());
+    }
+    Ok(Some(mask))
 }
 
 /// Finish rendering a node: close the layers [`enter_node`] opened,
@@ -952,6 +1035,25 @@ impl ColorFilter for LuminanceMask {
     }
 }
 
+/// The number of pixels `bounds` (in local coordinates) covers on `canvas`,
+/// at most the whole canvas. Stroke width is not included.
+fn device_pixels(canvas: &Canvas<'_>, bounds: Rect) -> u64 {
+    let device = canvas.total_matrix().map_rect(&bounds);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to the canvas area, which fits in u64; NaN saturates to 0"
+    )]
+    let area = (device.width().max(1.0) * device.height().max(1.0)).ceil() as u64;
+    area.min(layer_pixels(canvas))
+}
+
+/// The number of pixels a layer opened on `canvas` can cover.
+fn layer_pixels(canvas: &Canvas<'_>) -> u64 {
+    let side = |length: i32| u64::from(length.unsigned_abs());
+    side(canvas.width()) * side(canvas.height())
+}
+
 /// Draw `mask`'s content and multiply the element layer beneath (opened by
 /// the caller) by its coverage (`SkSVGMask::renderMask`).
 fn composite_mask(
@@ -986,12 +1088,11 @@ fn composite_mask(
     }
 
     let state = PresentationState::initial().resolve(mask);
-    let resource_depth = ctx.resource_depth.get();
-    ctx.resource_depth.set(resource_depth + 1);
-    for child in &mask.children {
-        render_node(child, canvas, ctx, &state, depth + 1);
-    }
-    ctx.resource_depth.set(resource_depth);
+    ctx.with_active(mask, || {
+        for child in &mask.children {
+            render_node(child, canvas, ctx, &state, depth + 1);
+        }
+    });
     canvas.restore();
 }
 
@@ -1000,7 +1101,8 @@ fn composite_mask(
 ///
 /// `feGaussianBlur`, `feOffset` and `feDropShadow` are supported. Returns
 /// `None` (the element is then drawn unfiltered) when the filter is empty or
-/// uses any other primitive, since a partial result would be wrong.
+/// uses any other primitive, since a partial result would be wrong, or has
+/// more than [`MAX_FILTER_PRIMITIVES`] primitives.
 fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
     let number = |node: &SvgNode, key: &str| {
         node.attributes
@@ -1021,6 +1123,9 @@ fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
         (x, values.next().map_or(x, |y| y.max(0.0)))
     };
 
+    if filter.children.len() > MAX_FILTER_PRIMITIVES {
+        return None;
+    }
     let mut chain: Option<ImageFilterRef> = None;
     for primitive in &filter.children {
         let SvgNodeKind::Unknown(tag) = &primitive.kind else {
@@ -1085,6 +1190,10 @@ fn build_filter(filter: &SvgNode) -> Option<ImageFilterRef> {
 /// an offscreen tile at the resolution it will be drawn at, and the tile
 /// repeats in both directions. `None` when the tile is empty.
 fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<ShaderRef> {
+    // A pattern used inside its own content is a reference cycle.
+    if env.ctx.is_active(pattern) {
+        return None;
+    }
     let bbox = env.node_bounds;
     let user_space = is_user_space(pattern, "patternUnits", false);
     let tile = unit_rect(pattern, user_space, bbox, ["0", "0", "0", "0"]);
@@ -1116,6 +1225,12 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
         reason = "both values are whole numbers clamped to 1..=MAX_PATTERN_TILE_DIMENSION"
     )]
     let (int_w, int_h) = (px_w as i32, px_h as i32);
+    if !env
+        .ctx
+        .spend_offscreen(u64::from(int_w.unsigned_abs()) * u64::from(int_h.unsigned_abs()))
+    {
+        return None;
+    }
 
     let mut surface = Surface::new_raster_n32_premul(int_w, int_h)?;
     {
@@ -1137,12 +1252,11 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
             canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
         }
         let state = PresentationState::initial().resolve(pattern);
-        let resource_depth = env.ctx.resource_depth.get();
-        env.ctx.resource_depth.set(resource_depth + 1);
-        for child in &pattern.children {
-            render_node(child, &mut canvas, env.ctx, &state, env.depth + 1);
-        }
-        env.ctx.resource_depth.set(resource_depth);
+        env.ctx.with_active(pattern, || {
+            for child in &pattern.children {
+                render_node(child, &mut canvas, env.ctx, &state, env.depth + 1);
+            }
+        });
     }
 
     let info = ImageInfo::new(int_w, int_h, ColorType::Rgba8888, AlphaType::Premul).ok()?;

@@ -96,6 +96,24 @@ fn natural_size_keeps_view_box_ratio_for_one_given_dimension() {
 }
 
 #[test]
+fn natural_size_keeps_an_explicit_zero() {
+    assert_eq!(
+        natural_size(&format!(
+            r#"<svg {NS} width="0" height="0" viewBox="0 0 200 50"/>"#
+        )),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="0" viewBox="0 0 200 50"/>"#)),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        natural_size(&format!(r#"<svg {NS} width="-5" height="20"/>"#)),
+        (300.0, 20.0)
+    );
+}
+
+#[test]
 fn natural_size_defaults_to_300_by_150() {
     assert_eq!(natural_size(&format!("<svg {NS}/>")), (300.0, 150.0));
     assert_eq!(
@@ -113,7 +131,7 @@ fn natural_size_ignores_percentages_and_junk() {
         (80.0, 40.0)
     );
     assert_eq!(
-        natural_size(&format!(r#"<svg {NS} width="-5" height="0"/>"#)),
+        natural_size(&format!(r#"<svg {NS} width="-5" height="auto"/>"#)),
         (300.0, 150.0)
     );
 }
@@ -155,7 +173,9 @@ fn self_referencing_mask_terminates() {
             <rect width="10" height="10" fill="red" mask="url(#m)"/>
         </svg>"#
     );
-    let _ = render(&svg, 10, 10);
+    // The mask's own content is a reference cycle and draws nothing, so the
+    // mask hides the rect.
+    assert_eq!(pixel(&render(&svg, 10, 10), 5, 5), CLEAR);
 }
 
 #[test]
@@ -401,4 +421,109 @@ fn exponential_use_fan_out_finishes() {
     }
     svg.push_str(r##"</defs><use href="#l30"/></svg>"##);
     let _ = render(&svg, 10, 10);
+}
+
+/// Run `f` on a small stack and fail if it takes longer than `limit`.
+fn finishes_within<T: Send + 'static>(
+    limit: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let start = std::time::Instant::now();
+    let result = on_small_stack(f);
+    assert!(start.elapsed() < limit, "took {:?}", start.elapsed());
+    result
+}
+
+const SECONDS_30: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[test]
+fn long_filter_chain_is_ignored_instead_of_overflowing_the_stack() {
+    let svg = format!(
+        r#"<svg {NS} width="10" height="10"><filter id="f">{}</filter>
+            <rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"#,
+        r#"<feOffset dx="0"/>"#.repeat(30_000)
+    );
+    let surface = finishes_within(SECONDS_30, move || render(&svg, 10, 10));
+    assert_eq!(pixel(&surface, 5, 5), RED);
+}
+
+#[test]
+fn self_referencing_pattern_fan_out_finishes() {
+    let rects = r#"<rect width="2000" height="2000" fill="url(#p)"/>"#.repeat(4);
+    let svg = format!(
+        r#"<svg {NS} width="100" height="100">
+            <pattern id="p" patternUnits="userSpaceOnUse" width="2000" height="2000">{rects}</pattern>
+            <rect width="100" height="100" fill="url(#p)"/>
+        </svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || render(&svg, 100, 100));
+}
+
+#[test]
+fn chained_pattern_fan_out_finishes() {
+    // Eight patterns, each filling four large rects with the next one.
+    let mut patterns = String::new();
+    for level in 0..8 {
+        let rects = format!(
+            r#"<rect width="2000" height="2000" fill="url(#p{})"/>"#,
+            level + 1
+        )
+        .repeat(4);
+        write!(
+            patterns,
+            r#"<pattern id="p{level}" patternUnits="userSpaceOnUse" width="2000" height="2000">{rects}</pattern>"#
+        )
+        .expect("write to a string");
+    }
+    let svg = format!(
+        r#"<svg {NS} width="100" height="100">{patterns}
+            <rect width="100" height="100" fill="url(#p0)"/></svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || render(&svg, 100, 100));
+}
+
+#[test]
+fn self_referencing_mask_fan_out_finishes() {
+    let rects = r#"<rect width="200" height="200" fill="white" mask="url(#m)"/>"#.repeat(5);
+    let svg = format!(
+        r#"<svg {NS} width="200" height="200">
+            <mask id="m" maskUnits="userSpaceOnUse" width="200" height="200">{rects}</mask>
+            <rect width="200" height="200" fill="red" mask="url(#m)"/>
+        </svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || render(&svg, 200, 200));
+}
+
+#[test]
+fn chained_mask_fan_out_finishes() {
+    let mut masks = String::new();
+    for level in 0..8 {
+        let rects = format!(
+            r#"<rect width="200" height="200" fill="white" mask="url(#m{})"/>"#,
+            level + 1
+        )
+        .repeat(5);
+        write!(
+            masks,
+            r#"<mask id="m{level}" maskUnits="userSpaceOnUse" width="200" height="200">{rects}</mask>"#
+        )
+        .expect("write to a string");
+    }
+    let svg = format!(
+        r#"<svg {NS} width="200" height="200">{masks}
+            <rect width="200" height="200" fill="red" mask="url(#m0)"/></svg>"#
+    );
+    let _ = finishes_within(SECONDS_30, move || render(&svg, 200, 200));
+}
+
+#[test]
+fn natural_size_derived_from_an_extreme_view_box_is_finite() {
+    let (width, height) = natural_size(&format!(
+        r#"<svg {NS} width="1e30" viewBox="0 0 1e-30 1"/>"#
+    ));
+    assert!(width.is_finite() && height.is_finite());
+    let (width, height) = natural_size(&format!(
+        r#"<svg {NS} height="1e30" viewBox="0 0 1e30 1e-30"/>"#
+    ));
+    assert!(width.is_finite() && height.is_finite());
 }

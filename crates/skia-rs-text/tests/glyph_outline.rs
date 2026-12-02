@@ -917,3 +917,73 @@ fn paragraph_empty_line_uses_paragraph_style_height() {
         "empty line height {empty_height} must reflect the size-100 style"
     );
 }
+
+/// Build a font collection (`ttcf`) from single fonts, rewriting each table
+/// directory so its offsets point into the collection.
+fn font_collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+    let u32_be = |value: usize| u32::try_from(value).unwrap().to_be_bytes();
+    let be16 = |d: &[u8], at: usize| u16::from_be_bytes([d[at], d[at + 1]]) as usize;
+    let be32 = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+    let directory_len = |font: &[u8]| 12 + 16 * be16(font, 4);
+
+    let header_len = 12 + 4 * fonts.len();
+    let mut directory_offset = header_len;
+    let mut data_offset = header_len + fonts.iter().map(|f| directory_len(f)).sum::<usize>();
+
+    let mut header = b"ttcf".to_vec();
+    header.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    header.extend_from_slice(&u32_be(fonts.len()));
+    let mut directories = Vec::new();
+    let mut tables = Vec::new();
+    for font in fonts {
+        header.extend_from_slice(&u32_be(directory_offset));
+        directory_offset += directory_len(font);
+        directories.extend_from_slice(&font[..12]);
+        for record in 0..be16(font, 4) {
+            let at = 12 + 16 * record;
+            let (offset, length) = (be32(font, at + 8) as usize, be32(font, at + 12) as usize);
+            directories.extend_from_slice(&font[at..at + 8]);
+            directories.extend_from_slice(&u32_be(data_offset));
+            directories.extend_from_slice(&u32_be(length));
+            let mut table = font[offset..offset + length].to_vec();
+            table.resize(length.next_multiple_of(4), 0);
+            data_offset += table.len();
+            tables.extend_from_slice(&table);
+        }
+    }
+    [header, directories, tables].concat()
+}
+
+/// `demo.ttf` with its `cmap` renamed, so no character maps to a glyph.
+fn demo_without_cmap() -> Vec<u8> {
+    let mut font = DEMO_TTF.to_vec();
+    let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    for record in 0..tables {
+        let at = 12 + 16 * record;
+        if &font[at..at + 4] == b"cmap" {
+            font[at..at + 4].copy_from_slice(b"xmap");
+        }
+    }
+    font
+}
+
+#[test]
+fn typeface_reads_the_requested_face_of_a_collection() {
+    let collection = font_collection(&[demo_without_cmap(), DEMO_TTF.to_vec()]);
+
+    let first = Typeface::from_data(collection.clone()).expect("face 0");
+    assert_eq!(first.face_index(), 0);
+    assert_eq!(first.char_to_glyph('A'), 0, "face 0 has no cmap");
+
+    let second = Typeface::from_data_with_index(collection.clone(), 1).expect("face 1");
+    assert_eq!(second.face_index(), 1);
+    assert_eq!(second.char_to_glyph('A'), 1, "face 1 is demo.ttf");
+    let font = Font::new(Arc::new(second), 64.0);
+    assert!(
+        font.glyph_path(1).is_some_and(|path| !path.is_empty()),
+        "glyph outlines come from face 1"
+    );
+
+    assert!(Typeface::from_data_with_index(collection, 2).is_none());
+    assert!(Typeface::from_data_with_index(DEMO_TTF.to_vec(), 1).is_none());
+}
