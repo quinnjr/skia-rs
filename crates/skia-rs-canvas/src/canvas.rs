@@ -2942,7 +2942,9 @@ impl<'a> Canvas<'a> {
         };
         // Apply the layer's in-glyph transform, then translate to origin.
         // The paint's geometry (gradient points) is in the same glyph space
-        // as the outline and moves with it.
+        // but has its own transform: a PaintTransform inside the layer's
+        // PaintGlyph moves the paint, not the outline (nor the clip glyph,
+        // which has the transform of its own PaintGlyph).
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
         let to_canvas = place.concat(&layer.transform);
         outline = outline.transformed(&to_canvas);
@@ -2964,7 +2966,7 @@ impl<'a> Canvas<'a> {
         if let Some(clip_id) = layer.clip_glyph
             && let Some(clip_path) = plain_glyph_path(font, clip_id, budget)
         {
-            let clip = clip_path.transformed(&to_canvas);
+            let clip = clip_path.transformed(&place.concat(&layer.clip_transform));
             if restore_to.is_none() {
                 restore_to = Some(self.save());
             }
@@ -2976,7 +2978,7 @@ impl<'a> Canvas<'a> {
             &layer.paint,
             layer.composite_mode,
             base_paint,
-            &to_canvas,
+            &place.concat(&layer.paint_transform),
         );
         if let Some(count) = restore_to {
             self.restore_to_count(count);
@@ -3060,7 +3062,8 @@ impl<'a> Canvas<'a> {
                 p.set_shader(Some(Arc::new(g) as _));
             }
         }
-        // Gradients are defined in glyph space: map them like the outline.
+        // Gradients are defined in glyph space: map them by the paint's
+        // transform.
         if let Some(shader) = p.shader().cloned()
             && !to_canvas.is_identity()
         {
@@ -8287,7 +8290,9 @@ mod colr_layer_tests {
             glyph: 1,
             paint,
             transform,
+            paint_transform: transform,
             clip_glyph: None,
+            clip_transform: Matrix::IDENTITY,
             clip_box: None,
             composite_mode: CompositeMode::SourceOver,
         }
@@ -8324,6 +8329,42 @@ mod colr_layer_tests {
         };
         let buffer = draw_layer(&layer(paint, Matrix::translate(30.0, 0.0)));
         let pixels = opaque(&buffer);
+        assert!(pixels.len() > 100, "the glyph is drawn");
+        for (x, _, c) in pixels {
+            let t =
+                ((skia_rs_core::cast::scalar_from_i32(x) + 0.5 - 130.0) / 200.0).clamp(0.0, 1.0);
+            let expected = t * 255.0;
+            assert!(
+                (Scalar::from(c.blue()) - expected).abs() <= 4.0,
+                "x {x}: blue {} expected {expected}",
+                c.blue()
+            );
+        }
+    }
+
+    #[test]
+    fn colr_paint_transform_moves_the_gradient_but_not_the_outline() {
+        // PaintGlyph(1, PaintTransform(translate 30, gradient)): the
+        // outline stays where it is, only the gradient moves.
+        let paint = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let unmoved = draw_layer(&layer(paint.clone(), Matrix::IDENTITY));
+        let mut moved = layer(paint, Matrix::IDENTITY);
+        moved.paint_transform = Matrix::translate(30.0, 0.0);
+        let moved = draw_layer(&moved);
+        let coverage = |b: &PixelBuffer| -> Vec<(i32, i32)> {
+            opaque(b).into_iter().map(|(x, y, _)| (x, y)).collect()
+        };
+        assert_eq!(coverage(&moved), coverage(&unmoved), "outline unmoved");
+        let pixels = opaque(&moved);
         assert!(pixels.len() > 100, "the glyph is drawn");
         for (x, _, c) in pixels {
             let t =

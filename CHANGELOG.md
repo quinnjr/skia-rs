@@ -479,6 +479,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upstream `sksg::MaskEffect` does (opaque masks that only intersect and
   subtract become a chain of clips instead), and each mask draw is charged
   by its verbs, area and edge rows before it is done.
+- `skia-rs-text`: `FontMetrics::underline_position` added half the `post`
+  underline thickness to the table's position. FreeType already subtracts
+  that half-thickness before Skia adds it back, so Skia reports
+  `-post.underlinePosition / upem`; underlines now sit where Skia draws them.
+- `skia-rs-text`: `Font::glyph_image` reported the bitmap's bottom edge as
+  `top` for `sbix`, `CBDT` and `EBDT` glyphs, so emoji bitmaps were placed
+  a full image height too low. `top` is now the image's top edge.
+- `skia-rs-text`: `ParagraphStyle::default()` aligned text to the left,
+  so right-to-left paragraphs started at the wrong edge. It now uses
+  `TextAlign::Start`, Skia's default, which is also `TextAlign`'s `Default`.
+- `skia-rs-text`: `ParagraphStyle::ellipsis` was never used: text cut off
+  by `max_lines` ended without one. As in Skia, the last line now gives up
+  grapheme clusters from its end until the ellipsis fits behind it (no
+  ellipsis after a hard break or at a non-finite width), and an ellipsis
+  with unlimited `max_lines` keeps the paragraph to one line.
+  `height_override` and `strut_enabled` are still ignored, and now say so.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `PaintTransform` inside a
+  `PaintGlyph` (a rotated or scaled gradient in a glyph) transformed the
+  glyph's outline and clip as well as its paint. `ColorGlyphLayer` now has
+  `paint_transform` (the paint's geometry) and `clip_transform` (the
+  `clip_glyph` outline) beside `transform` (the outline's), each the
+  transform active where Skia applies it, and the canvas draws each part
+  with its own. Code that builds a `ColorGlyphLayer` literal must set the
+  two new fields.
 
 ## [0.5.1] - 2026-11-25
 

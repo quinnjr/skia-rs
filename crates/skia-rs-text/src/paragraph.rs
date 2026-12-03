@@ -21,7 +21,6 @@ use unicode_bidi::{BidiInfo, Level};
 #[repr(u8)]
 pub enum TextAlign {
     /// Left-aligned text.
-    #[default]
     Left = 0,
     /// Right-aligned text.
     Right,
@@ -29,7 +28,10 @@ pub enum TextAlign {
     Center,
     /// Justified text.
     Justify,
-    /// Start-aligned (based on text direction).
+    /// Start-aligned (based on text direction): left for left-to-right
+    /// paragraphs, right for right-to-left ones. The default, as in Skia's
+    /// `ParagraphStyle`.
+    #[default]
     Start,
     /// End-aligned (based on text direction).
     End,
@@ -38,13 +40,20 @@ pub enum TextAlign {
 /// Paragraph style settings.
 #[derive(Debug, Clone)]
 pub struct ParagraphStyle {
-    /// Text alignment.
+    /// Text alignment. Defaults to [`TextAlign::Start`], as in Skia.
     pub text_align: TextAlign,
     /// Text direction.
     pub text_direction: TextDirection,
     /// Maximum number of lines (0 = unlimited).
     pub max_lines: usize,
-    /// Ellipsis string for truncated text.
+    /// Ellipsis string for truncated text (`None` or empty: none).
+    ///
+    /// As in Skia, when `max_lines` cuts the text off at a soft break the
+    /// last line's trailing grapheme clusters make way for the ellipsis
+    /// until it fits in the layout width; with an ellipsis and unlimited
+    /// `max_lines` the paragraph keeps only its first line. A last line
+    /// that ends at a hard break gets no ellipsis, nor does a paragraph
+    /// laid out at a non-finite width.
     pub ellipsis: Option<String>,
     /// Line height multiplier, applied to every line's
     /// `ascent + descent + leading`. A value that is not a positive finite
@@ -52,16 +61,20 @@ pub struct ParagraphStyle {
     /// treated as 1.0, so line boxes are never empty, inverted or
     /// non-finite.
     pub height: Scalar,
-    /// Whether to use height strictly.
+    /// Whether to use height strictly. **Not yet implemented**: ignored by
+    /// [`Paragraph::layout`], which always applies `height` as a multiplier
+    /// of the line's font metrics.
     pub height_override: bool,
-    /// Strutting (minimum line height from font metrics).
+    /// Strutting (minimum line height from font metrics). **Not yet
+    /// implemented**: ignored by [`Paragraph::layout`] (there is no strut
+    /// style to take the metrics from).
     pub strut_enabled: bool,
 }
 
 impl Default for ParagraphStyle {
     fn default() -> Self {
         Self {
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             text_direction: TextDirection::Ltr,
             max_lines: 0,
             ellipsis: None,
@@ -267,6 +280,7 @@ pub struct TextLine {
 /// has a single break-kind and a single bidi embedding level; it is shaped
 /// as a whole so ligatures/kerning survive. Only a cluster of a word wider
 /// than the line is ever broken inside (`Paragraph::split_cluster`).
+#[derive(Clone)]
 struct Cluster {
     /// Shaped glyphs in this cluster, in visual order.
     glyphs: Vec<ShapedGlyph>,
@@ -404,6 +418,35 @@ fn levels_with_separators_reset(bidi: &BidiInfo<'_>, base: Level) -> Vec<Level> 
         }
     }
     levels
+}
+
+/// Shape `seg` in `font` and direction, falling back to one glyph per
+/// character once `budgets` no longer cover shaping.
+fn shape_segment(
+    shaper: &Shaper,
+    seg: &str,
+    font: &Font,
+    rtl: bool,
+    budgets: &mut (ShapeBudget, GlyphWorkBudget),
+) -> Vec<ShapedGlyph> {
+    let direction = if rtl {
+        TextDirection::Rtl
+    } else {
+        TextDirection::Ltr
+    };
+    shaper
+        .shape_with_budget(
+            seg,
+            font,
+            direction,
+            detect_script(seg),
+            None,
+            &mut budgets.0,
+        )
+        .map_or_else(
+            || fallback_shape(seg, font, rtl, &mut budgets.1),
+            |runs| runs.into_iter().flat_map(|r| r.glyphs).collect(),
+        )
 }
 
 /// Width of the widest hard line (text between `\n`s) with no soft
@@ -546,7 +589,9 @@ impl Paragraph {
         } else {
             Scalar::INFINITY
         };
-        self.pack_clusters_into_lines(clusters, wrap_width);
+        if let Some(last_line) = self.pack_clusters_into_lines(clusters, wrap_width) {
+            self.ellipsize_last_line(last_line, wrap_width, &shaper, base_level, &mut budgets);
+        }
 
         if !width.is_finite() {
             // Unbounded layout: the box is the longest line.
@@ -609,25 +654,7 @@ impl Paragraph {
             };
             let seg: &str = &seg;
 
-            let font = &run.style.font;
-            let direction = if level.is_rtl() {
-                TextDirection::Rtl
-            } else {
-                TextDirection::Ltr
-            };
-            let glyphs: Vec<ShapedGlyph> = shaper
-                .shape_with_budget(
-                    seg,
-                    font,
-                    direction,
-                    detect_script(seg),
-                    None,
-                    &mut budgets.0,
-                )
-                .map_or_else(
-                    || fallback_shape(seg, font, level.is_rtl(), &mut budgets.1),
-                    |runs| runs.into_iter().flat_map(|r| r.glyphs).collect(),
-                );
+            let glyphs = shape_segment(shaper, seg, &run.style.font, level.is_rtl(), budgets);
 
             let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
             let word_spacing = if kind == ClusterKind::Space {
@@ -766,17 +793,46 @@ impl Paragraph {
             .collect()
     }
 
+    /// The most lines a layout at `width` may have (0: no limit), and
+    /// whether a last line the limit cuts short gets the ellipsis.
+    fn line_limit(&self, width: Scalar) -> (usize, bool) {
+        let has_ellipsis = self
+            .style
+            .ellipsis
+            .as_deref()
+            .is_some_and(|e| !e.is_empty());
+        let max_lines = if has_ellipsis && self.style.max_lines == 0 {
+            1
+        } else {
+            self.style.max_lines
+        };
+        (max_lines, has_ellipsis && width.is_finite())
+    }
+
+    /// Break `clusters` into lines no wider than `width`, at most
+    /// `max_lines` of them.
+    ///
+    /// Returns the clusters of the last line when that line has to be
+    /// ellipsized, as Skia's `TextWrapper` decides: the paragraph has an
+    /// ellipsis, the width is finite, and `max_lines` cut the text off at a
+    /// soft break (a last line that a hard break ends gets no ellipsis).
+    /// With an ellipsis and no `max_lines`, the first line is the last.
     #[allow(
         clippy::neg_cmp_op_on_partial_ord,
         reason = "`!(a > b)` keeps a NaN advance on the line, as `a <= b` would not"
     )]
-    fn pack_clusters_into_lines(&mut self, clusters: Vec<Cluster>, width: Scalar) {
+    fn pack_clusters_into_lines(
+        &mut self,
+        clusters: Vec<Cluster>,
+        width: Scalar,
+    ) -> Option<Vec<Cluster>> {
         let mut pending: Vec<Cluster> = Vec::new();
         let mut pending_advance: Scalar = 0.0;
         let mut y: Scalar = 0.0;
 
-        let max_lines = self.style.max_lines;
+        let (max_lines, ellipsize) = self.line_limit(width);
         let mut reached_max = false;
+        let mut ellipsized: Option<Vec<Cluster>> = None;
         // True while the text so far ends in a hard break: the (possibly
         // empty) line after it still has to be emitted.
         let mut line_open = false;
@@ -784,11 +840,12 @@ impl Paragraph {
         // Emit `line_clusters` as a line and leave it empty. Whitespace
         // at the end of a line is not part of it, and a line that holds
         // nothing else is only emitted for a forced (hard) break. Returns
-        // true once `max_lines` lines exist.
-        let flush = |this: &mut Self,
-                     line_clusters: &mut Vec<Cluster>,
-                     y: &mut Scalar,
-                     forced_break: bool| {
+        // true once `max_lines` lines exist. (Only a glyph that does not fit
+        // makes a soft break, so then there is always text left over.)
+        let mut flush = |this: &mut Self,
+                         line_clusters: &mut Vec<Cluster>,
+                         y: &mut Scalar,
+                         forced_break: bool| {
             while line_clusters
                 .last()
                 .is_some_and(|c| matches!(c.kind, ClusterKind::Space))
@@ -798,10 +855,13 @@ impl Paragraph {
             if line_clusters.is_empty() && !forced_break {
                 return false;
             }
+            let last = max_lines > 0 && this.lines.len() + 1 >= max_lines;
+            // Once `last`, this is not called again.
+            ellipsized = (last && ellipsize && !forced_break).then(|| line_clusters.clone());
             let line = this.build_line(std::mem::take(line_clusters), *y);
             *y += line.bounds.height();
             this.lines.push(line);
-            max_lines > 0 && this.lines.len() >= max_lines
+            last
         };
 
         let mut clusters = clusters.into_iter().peekable();
@@ -894,6 +954,89 @@ impl Paragraph {
             // so is the only line of an empty paragraph.
             let line = self.build_line(pending, y);
             self.lines.push(line);
+        }
+        ellipsized
+    }
+
+    /// Rebuild the last line from its clusters `line` with the paragraph's
+    /// ellipsis at its (logical) end, as Skia's `TextLine::createEllipsis`
+    /// does: drop the line's grapheme clusters from the end until the
+    /// ellipsis fits in `width` behind the rest, skipping whitespace. The
+    /// ellipsis takes the style of the text it follows and the paragraph's
+    /// direction. When it does not fit even behind nothing, the line is
+    /// left as it is.
+    fn ellipsize_last_line(
+        &mut self,
+        mut line: Vec<Cluster>,
+        width: Scalar,
+        shaper: &Shaper,
+        base_level: Level,
+        budgets: &mut (ShapeBudget, GlyphWorkBudget),
+    ) {
+        let Some(ellipsis) = self.style.ellipsis.clone() else {
+            return;
+        };
+        let Some(y) = self.lines.last().map(|l| l.bounds.top) else {
+            return;
+        };
+        let mut cached: Option<(TextStyle, Cluster)> = None;
+        let mut line_advance: Scalar = line.iter().map(|c| c.advance).sum();
+        let mut fits = false;
+        // Grapheme pieces of the cluster being taken off the line (each
+        // cluster is split once: splitting walks all of its text).
+        let mut pieces: Vec<Cluster> = Vec::new();
+        loop {
+            let Some(piece) = pieces.pop() else {
+                let Some(cluster) = line.pop() else {
+                    break;
+                };
+                if cluster.kind == ClusterKind::Glyph {
+                    pieces = self.split_cluster(cluster);
+                } else {
+                    line_advance -= cluster.advance;
+                }
+                continue;
+            };
+            // The ellipsis is shaped in the style of the text before it.
+            let ellipsis_cluster = match &cached {
+                Some((style, cluster)) if styles_eq(style, &piece.style) => cluster,
+                _ => {
+                    let rtl = base_level.is_rtl();
+                    let glyphs = shape_segment(shaper, &ellipsis, &piece.style.font, rtl, budgets);
+                    let base: Scalar = glyphs.iter().map(|g| g.x_advance).sum();
+                    let count = skia_rs_core::cast::scalar_from_i32(
+                        i32::try_from(glyphs.len()).unwrap_or(i32::MAX),
+                    );
+                    let cluster = Cluster {
+                        advance: piece.style.letter_spacing.mul_add(count, base),
+                        word_spacing: 0.0,
+                        glyphs,
+                        style: piece.style.clone(),
+                        kind: ClusterKind::Glyph,
+                        level: base_level.number(),
+                        // Not text of any run: never split.
+                        run: usize::MAX,
+                        start: 0,
+                        end: 0,
+                    };
+                    &cached.insert((piece.style.clone(), cluster)).1
+                }
+            };
+            if line_advance + ellipsis_cluster.advance <= width {
+                let ellipsis_cluster = ellipsis_cluster.clone();
+                line.append(&mut pieces);
+                line.push(piece);
+                line.push(ellipsis_cluster);
+                fits = true;
+                break;
+            }
+            line_advance -= piece.advance;
+        }
+        if fits {
+            let rebuilt = self.build_line(line, y);
+            if let Some(last) = self.lines.last_mut() {
+                *last = rebuilt;
+            }
         }
     }
 
@@ -1645,6 +1788,27 @@ mod tests {
     }
 
     #[test]
+    fn default_alignment_is_start_so_rtl_paragraphs_are_flush_right() {
+        // Skia's ParagraphStyle defaults to TextAlign::kStart.
+        assert_eq!(ParagraphStyle::default().text_align, TextAlign::Start);
+        let style = ParagraphStyle {
+            text_direction: TextDirection::Rtl,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("שלום", colored(BLUE))]);
+        p.layout(100.0);
+        let line = &p.lines()[0];
+        assert!(
+            (line.fragments[0].positions[0].x - (100.0 - line.width)).abs() < 1e-4,
+            "RTL text must start at the right edge"
+        );
+        // Left-to-right paragraphs still start at the left edge.
+        let mut p = paragraph(ParagraphStyle::default(), &[("abc", colored(RED))]);
+        p.layout(100.0);
+        assert_eq!(p.lines()[0].fragments[0].positions[0].x, 0.0);
+    }
+
+    #[test]
     fn fallback_shape_uses_byte_clusters_and_visual_order() {
         let font = Font::default();
         let ltr = fallback_shape("aé", &font, false, &mut GlyphWorkBudget::new());
@@ -1775,6 +1939,105 @@ mod tests {
         let mut p = paragraph(ParagraphStyle::default(), &[("A", TextStyle::default())]);
         p.layout(100.0);
         assert_eq!(p.line_count(), 1);
+    }
+
+    fn ellipsized(text: &str, max_lines: usize, width: Scalar) -> Paragraph {
+        let style = ParagraphStyle {
+            max_lines,
+            ellipsis: Some("...".to_owned()),
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[(text, colored(RED))]);
+        p.layout(width);
+        p
+    }
+
+    fn line_glyphs(line: &TextLine) -> Vec<u16> {
+        line.fragments
+            .iter()
+            .flat_map(|f| f.glyphs.clone())
+            .collect()
+    }
+
+    #[test]
+    fn max_lines_truncation_appends_the_ellipsis_to_the_last_line() {
+        // 6 px per character. "aaa bbb" (42) does not fit 40, so the
+        // single line is "aaa" (18) and "..." (18) fits behind it.
+        let p = ellipsized("aaa bbb ccc", 1, 40.0);
+        assert_eq!(p.line_count(), 1);
+        let line = &p.lines()[0];
+        assert_eq!(line_glyphs(line), vec![97, 97, 97, 46, 46, 46]);
+        assert_eq!(line.width, 36.0);
+        let xs: Vec<Scalar> = line.fragments[0].positions.iter().map(|p| p.x).collect();
+        assert_eq!(xs, vec![0.0, 6.0, 12.0, 18.0, 24.0, 30.0]);
+
+        // The second of two lines is the one ellipsized.
+        let p = ellipsized("aaa bbb ccc", 2, 40.0);
+        assert_eq!(p.line_count(), 2);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![97, 97, 97]);
+        assert_eq!(line_glyphs(&p.lines()[1]), vec![98, 98, 98, 46, 46, 46]);
+    }
+
+    #[test]
+    fn the_ellipsis_replaces_graphemes_until_it_fits() {
+        // "abcdef" (36) fills the line; the ellipsis needs 18 of the 40,
+        // so "def" makes way for it.
+        let p = ellipsized("abcdef ghi", 1, 40.0);
+        let line = &p.lines()[0];
+        assert_eq!(line_glyphs(line), vec![97, 98, 99, 46, 46, 46]);
+        assert_eq!(line.width, 36.0);
+        // An ellipsis that does not fit even on an empty line is left out,
+        // as in Skia, and the line keeps its text.
+        let p = ellipsized("aaaa bbbb", 1, 10.0);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![97]);
+    }
+
+    #[test]
+    fn no_ellipsis_without_truncation_or_after_a_hard_break() {
+        // Everything fits.
+        let p = ellipsized("abc", 1, 100.0);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![97, 98, 99]);
+        // Skia adds no ellipsis to a last line a hard break ended.
+        let p = ellipsized("A\nB", 1, 100.0);
+        assert_eq!(p.line_count(), 1);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![65]);
+        // An empty ellipsis string is no ellipsis.
+        let style = ParagraphStyle {
+            max_lines: 1,
+            ellipsis: Some(String::new()),
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("aaa bbb", colored(RED))]);
+        p.layout(40.0);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![97, 97, 97]);
+    }
+
+    #[test]
+    fn an_ellipsis_with_unlimited_lines_keeps_one_line() {
+        // Skia's TextWrapper: with an ellipsis and no max_lines, the first
+        // line is the last one.
+        let p = ellipsized("aaa bbb ccc", 0, 40.0);
+        assert_eq!(p.line_count(), 1);
+        assert_eq!(line_glyphs(&p.lines()[0]), vec![97, 97, 97, 46, 46, 46]);
+    }
+
+    #[test]
+    fn a_right_to_left_line_ends_with_the_ellipsis_on_its_left() {
+        let style = ParagraphStyle {
+            max_lines: 1,
+            ellipsis: Some("...".to_owned()),
+            text_direction: TextDirection::Rtl,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("אבג דהו", colored(RED))]);
+        p.layout(40.0);
+        let line = &p.lines()[0];
+        let glyphs = line_glyphs(line);
+        assert_eq!(glyphs.len(), 6);
+        assert_eq!(glyphs[..3], [46, 46, 46]);
+        // Flush right (TextAlign::Start): the line spans [4, 40].
+        assert_eq!(line.width, 36.0);
+        assert_eq!(line.fragments[0].positions[0].x, 4.0);
     }
 
     #[test]
@@ -2493,7 +2756,9 @@ mod tests {
                 _ => 5.0 + Scalar::from(u16::try_from(rng.below(2500)).unwrap_or(0)) / 10.0,
             };
             let rtl = rng.below(2) == 0;
+            // Left-aligned so every line starts at x = 0 (checked below).
             let style = ParagraphStyle {
+                text_align: TextAlign::Left,
                 text_direction: if rtl {
                     TextDirection::Rtl
                 } else {
