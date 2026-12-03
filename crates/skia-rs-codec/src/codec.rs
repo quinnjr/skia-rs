@@ -44,6 +44,20 @@ const MAX_CANVAS_BYTES: usize = 1 << 28; // 256 MiB
 #[cfg(feature = "gif")]
 const MAX_ANIMATION_BYTES: usize = MAX_CANVAS_BYTES * 4; // 1 GiB
 
+/// `gif` decode options shared by every GIF entry point: RGBA output, and
+/// a per-frame memory limit equal to our own decode budget instead of the
+/// crate's default 50 MB, which would reject valid frames that
+/// [`check_decode_budget`] accepts (e.g. 4000x4000).
+#[cfg(feature = "gif")]
+fn gif_decode_options() -> gif::DecodeOptions {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.set_memory_limit(gif::MemoryLimit::Bytes(
+        std::num::NonZeroU64::new(MAX_CANVAS_BYTES as u64).expect("budget is non-zero"),
+    ));
+    options
+}
+
 /// Validate header-declared dimensions against the shared decode budget and
 /// return the size in bytes of the RGBA8888 canvas they describe.
 ///
@@ -931,9 +945,7 @@ impl GifDecoder {
         data: &[u8],
         max_total_bytes: usize,
     ) -> CodecResult<crate::AnimatedImage> {
-        let mut options = gif::DecodeOptions::new();
-        options.set_color_output(gif::ColorOutput::RGBA);
-        let mut decoder = options
+        let mut decoder = gif_decode_options()
             .read_info(std::io::Cursor::new(data))
             .map_err(|e| CodecError::DecodingError(e.to_string()))?;
 
@@ -1015,9 +1027,7 @@ impl GifDecoder {
 impl ImageDecoder for GifDecoder {
     #[cfg(feature = "gif")]
     fn decode<R: Read>(&self, reader: R) -> CodecResult<Image> {
-        let mut decoder = gif::DecodeOptions::new();
-        decoder.set_color_output(gif::ColorOutput::RGBA);
-        let mut decoder = decoder
+        let mut decoder = gif_decode_options()
             .read_info(reader)
             .map_err(|e| CodecError::DecodingError(e.to_string()))?;
 
@@ -1223,18 +1233,34 @@ impl ImageEncoder for WebpEncoder {
     fn encode<W: Write>(&self, image: &Image, mut writer: W) -> CodecResult<()> {
         // WebP stores straight alpha; `encode_source` normalizes color
         // type, row padding and premultiplication.
+        //
+        // The format caps each dimension at 16383 (`WEBP_MAX_DIMENSION`);
+        // reject larger images before converting any pixels.
+        const WEBP_MAX_DIMENSION: i32 = 16_383;
+        if image.width() > WEBP_MAX_DIMENSION || image.height() > WEBP_MAX_DIMENSION {
+            return Err(CodecError::EncodingError(format!(
+                "image {}x{} exceeds the WebP maximum of {WEBP_MAX_DIMENSION} per dimension",
+                image.width(),
+                image.height()
+            )));
+        }
         let source = encode_source(image)?;
         let too_large = || CodecError::EncodingError("image too large for WebP".into());
         let width = u32::try_from(source.width).map_err(|_| too_large())?;
         let height = u32::try_from(source.height).map_err(|_| too_large())?;
         let rgba = source.rgba;
 
+        // `Encoder::encode`/`encode_lossless` unwrap libwebp's result and
+        // panic on any encoder error; `encode_simple` reports it instead.
         let webp_encoder = webp::Encoder::from_rgba(&rgba, width, height);
-        let webp_bytes = if self.lossless {
-            webp_encoder.encode_lossless()
+        let quality = if self.lossless {
+            75.0
         } else {
-            webp_encoder.encode(f32::from(self.quality.value()))
+            f32::from(self.quality.value())
         };
+        let webp_bytes = webp_encoder
+            .encode_simple(self.lossless, quality)
+            .map_err(|e| CodecError::EncodingError(format!("WebP encoding failed: {e:?}")))?;
 
         writer.write_all(&webp_bytes).map_err(CodecError::Io)?;
         Ok(())
@@ -3502,6 +3528,39 @@ mod tests {
         assert_eq!(decoded.dimensions(), (16, 16));
     }
 
+    /// WebP caps each dimension at 16383; a wider image must be reported
+    /// as an encoding error, not panic inside the `webp` crate's
+    /// `unwrap` of libwebp's `VP8_ENC_ERROR_BAD_DIMENSION`.
+    #[cfg(feature = "webp")]
+    #[test]
+    fn test_webp_encode_rejects_oversized_dimension() {
+        for encoder in [WebpEncoder::new(), WebpEncoder::lossless()] {
+            let wide = rgba_image(
+                16_384,
+                1,
+                vec![0; 16_384 * 4],
+                skia_rs_core::AlphaType::Unpremul,
+            );
+            let err = encoder.encode_bytes(&wide).unwrap_err();
+            assert!(matches!(err, CodecError::EncodingError(_)), "got {err}");
+            let tall = rgba_image(
+                1,
+                16_384,
+                vec![0; 16_384 * 4],
+                skia_rs_core::AlphaType::Unpremul,
+            );
+            assert!(encoder.encode_bytes(&tall).is_err());
+            // The format maximum itself still encodes.
+            let max = rgba_image(
+                16_383,
+                1,
+                vec![0; 16_383 * 4],
+                skia_rs_core::AlphaType::Unpremul,
+            );
+            assert!(encoder.encode_bytes(&max).is_ok());
+        }
+    }
+
     #[test]
     fn test_wbmp_encode_decode_roundtrip() {
         // WBMP is 1-bit: the checkerboard's red texels (luma 76) threshold
@@ -4236,6 +4295,7 @@ mod tests {
     }
 
     /// Bitwise CRC-32 (IEEE), as required by PNG chunks.
+    #[cfg(feature = "png")]
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFF_u32;
         for &byte in bytes {
@@ -4254,6 +4314,7 @@ mod tests {
     /// A PNG consisting of only the signature, an 8-bit RGBA IHDR chunk
     /// declaring `width` x `height`, and an empty IDAT chunk — no pixel
     /// data at all.
+    #[cfg(feature = "png")]
     fn png_header_only(width: u32, height: u32) -> Vec<u8> {
         let mut chunk = b"IHDR".to_vec();
         chunk.extend_from_slice(&width.to_be_bytes());
@@ -4330,6 +4391,37 @@ mod tests {
         assert!(
             matches!(err, CodecError::InvalidData(_)),
             "expected budget rejection, got {err}"
+        );
+    }
+
+    /// A valid GIF whose RGBA frame (3600x3600x4 = 51.8 MB) is above the
+    /// `gif` crate's default 50 MB per-frame limit but well within our own
+    /// decode budget must decode, through both entry points.
+    #[cfg(feature = "gif")]
+    #[test]
+    fn test_gif_frame_above_crate_default_memory_limit_decodes() {
+        const SIDE: u16 = 3600;
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            use gif::{Encoder, Frame};
+            let palette = [0, 0, 0, 255, 255, 255];
+            let mut encoder = Encoder::new(&mut buf, SIDE, SIDE, &palette).unwrap();
+            let frame = Frame {
+                width: SIDE,
+                height: SIDE,
+                buffer: std::borrow::Cow::Owned(vec![1u8; usize::from(SIDE).pow(2)]),
+                ..Frame::default()
+            };
+            encoder.write_frame(&frame).unwrap();
+        }
+
+        let image = GifDecoder::new().decode_bytes(&buf).unwrap();
+        assert_eq!(image.dimensions(), (i32::from(SIDE), i32::from(SIDE)));
+        let animated = GifDecoder::new().decode_animated(&buf).unwrap();
+        assert_eq!(animated.frame_count(), 1);
+        assert_eq!(
+            &animated.frames[0].image.peek_pixels().unwrap()[0..4],
+            &[255, 255, 255, 255]
         );
     }
 

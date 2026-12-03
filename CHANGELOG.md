@@ -131,6 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
   `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
   (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-codec`: `WebpEncoder` panicked on an image wider or taller than
+  16383 pixels (the WebP maximum); it now returns an encoding error, as it
+  does for any other libwebp failure.
+- `skia-rs-codec`: GIFs with a frame over 50 MB of RGBA (e.g. 4000x4000)
+  failed to decode with "Out of Memory"; GIF frames are now held to the
+  same 256 MiB budget as every other format.
 
 ## [0.5.1] - 2026-11-25
 
