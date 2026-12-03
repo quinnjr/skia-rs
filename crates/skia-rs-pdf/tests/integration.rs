@@ -1622,6 +1622,52 @@ fn pdfa_rejects_dct_image_that_is_not_a_jpeg() {
     );
 }
 
+/// Only 8-bit baseline, extended sequential and progressive JPEGs (SOF0,
+/// SOF1, SOF2), which `/DCTDecode` readers support and Skia passes
+/// through (`SkGetJpegInfo`), are accepted: lossless, hierarchical,
+/// arithmetic-coded and 12-bit frames are refused by the fallible
+/// constructor and under PDF/A.
+#[test]
+fn dct_pass_through_accepts_only_8_bit_sof0_to_sof2() {
+    let jpeg = |marker: u8, precision: u8| {
+        vec![
+            0xFF, 0xD8, 0xFF, marker, 0, 11, precision, 0, 4, 0, 4, 1, 1, 0x11, 0, 0xFF, 0xD9,
+        ]
+    };
+    for marker in [0xC0, 0xC1, 0xC2] {
+        assert!(
+            PdfImage::try_from_jpeg(jpeg(marker, 8)).is_ok(),
+            "{marker:#x}"
+        );
+        assert!(
+            PdfImage::try_from_jpeg(jpeg(marker, 12)).is_err(),
+            "{marker:#x}"
+        );
+    }
+    // Lossless, hierarchical and arithmetic-coded frames.
+    for marker in [0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF] {
+        assert!(
+            PdfImage::try_from_jpeg(jpeg(marker, 8)).is_err(),
+            "{marker:#x}"
+        );
+    }
+
+    for data in [jpeg(0xC3, 8), jpeg(0xC9, 8), jpeg(0xC1, 12)] {
+        let mut doc = PdfDocument::new();
+        doc.set_pdfa_conformance(PdfALevel::A2b);
+        let idx = doc.images_mut().add_jpeg(4, 4, data);
+        doc.images_mut().get_mut(idx).unwrap().interpolate = false;
+        add_page(&mut doc, |c| c.draw_image(idx, 0.0, 0.0, 10.0, 10.0));
+        let errors = doc.validate_pdfa().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == PdfAErrorCode::DisallowedImageCompression),
+            "{errors:?}"
+        );
+    }
+}
+
 /// Out-of-range resource indices are ignored instead of panicking, and
 /// leave nothing behind in the page.
 #[test]

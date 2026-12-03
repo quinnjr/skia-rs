@@ -36,12 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `skia-rs-skottie`: when the frame cannot afford a layer's masks, the layer
-  is skipped instead of drawn through its opaque clip. On a canvas without
-  offscreen layers (`Canvas::supports_layers` is `false`) masks are
-  approximated by clips: an Add merges its outline into the region while
-  that is a single outline, and an Add or Difference that cannot be
-  expressed as a clip is ignored.
+- `skia-rs-skottie`: when the frame cannot afford the offscreen layers a
+  layer's masks take as coverage, the layer is drawn through an
+  approximating chain of clips, and skipped only when it cannot afford even
+  that. On a canvas without offscreen layers (`Canvas::supports_layers` is
+  `false`) translucent or expanded masks, and opaque masks too large to
+  combine within their bound, are approximated by clips the same way: an
+  Add merges its outline into the region while that is a single outline,
+  and an Add or Difference that cannot be expressed as a clip is ignored.
 - **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
   `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
   error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
@@ -231,6 +233,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace, so the output could not be parsed back. Only the attributes
   the exporter writes for that element kind are now left to it, and
   `xlink:` attributes are written under their SVG 2 local name.
+- `skia-rs-pdf`: `PdfImage::try_from_jpeg` and PDF/A validation accepted
+  any JPEG frame header, so lossless (SOF3), hierarchical, arithmetic-coded
+  (SOF9 to SOF15) and 12-bit JPEGs were passed through as `/DCTDecode` with 8
+  bits per component, which readers cannot decode. As Skia's
+  `SkGetJpegInfo`, only 8-bit SOF0, SOF1 and SOF2 frames are accepted now.
+- `skia-rs-skottie`: opaque masks that add or take a difference were drawn
+  as coverage (one offscreen layer per mask, plus three), so a few hundred
+  layers with two opaque Add masks each exhausted the frame and about half
+  of them were not drawn; on a canvas without layers they were approximated,
+  so an Add of outlines wound in opposite directions left a hole where they
+  overlap and a later Add or Difference could be lost. As upstream
+  `AttachMask` does, they are now combined exactly into one clip with path
+  boolean operations, each flattened first and charged by its worst case
+  (every pair of segments crossing) before it runs, and refused past 1,024
+  segments or when it would cost more than the coverage it replaces.
+- `skia-rs-skottie`: masks in Lighten or Darken mode, or in a mode that is
+  not recognised, took part in rendering (an unknown mode read as Add): they
+  seeded the mask region and counted towards the per-layer mask cap. As in
+  upstream Skottie, which supports only Add, Subtract, Intersect and
+  Difference, they are now ignored, and `MaskMode::from` maps an unknown
+  mode to `MaskMode::None`.
+- `skia-rs-skottie`: evaluating an animated property scanned every one of
+  its keyframes on every frame, so a property with a million keyframes in a
+  precomp instanced thousands of times took over a minute per frame. The
+  keyframes bracketing a frame are now found by binary search.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader

@@ -293,6 +293,11 @@ impl PdfImage {
     /// CMYK JPEGs carrying an Adobe APP14 marker (the kind Photoshop and
     /// most print tools write) store inverted samples; the image dictionary
     /// then gets `/Decode [1 0 1 0 1 0 1 0]` so they render correctly.
+    ///
+    /// The data is embedded as given; use
+    /// [`try_from_jpeg`](Self::try_from_jpeg) to refuse JPEGs `/DCTDecode`
+    /// cannot read (lossless, hierarchical, arithmetic-coded or 12-bit),
+    /// which PDF/A validation also reports.
     #[must_use]
     pub fn from_jpeg(width: u32, height: u32, jpeg_data: Vec<u8>) -> Self {
         let info = scan_jpeg(&jpeg_data);
@@ -316,17 +321,23 @@ impl PdfImage {
     }
 
     /// Fallible variant of [`from_jpeg`](Self::from_jpeg): the data must be
-    /// a JPEG stream, i.e. start with the SOI marker and carry a frame
-    /// header (SOF) declaring non-zero dimensions before its first scan.
-    /// The dimensions and colour space are taken from that header.
+    /// a JPEG stream `/DCTDecode` can read, i.e. start with the SOI marker
+    /// and carry a frame header (SOF) declaring non-zero dimensions before
+    /// its first scan, for an 8-bit baseline, extended sequential or
+    /// progressive frame (SOF0, SOF1 or SOF2, the frames Skia passes
+    /// through). The dimensions and colour space are taken from that
+    /// header.
     ///
     /// # Errors
     ///
-    /// Returns [`PdfError::Unsupported`] if `jpeg_data` is not a JPEG.
+    /// Returns [`PdfError::Unsupported`] if `jpeg_data` is not a JPEG, or is
+    /// a lossless, hierarchical, arithmetic-coded or 12-bit one.
     pub fn try_from_jpeg(jpeg_data: Vec<u8>) -> Result<Self, PdfError> {
         if !is_baseline_readable_jpeg(&jpeg_data) {
             return Err(PdfError::Unsupported(
-                "data is not a JPEG (no SOI marker or no frame header)".to_string(),
+                "data is not a JPEG /DCTDecode can read (no SOI marker, no frame \
+                 header, or not an 8-bit baseline, extended or progressive frame)"
+                    .to_string(),
             ));
         }
         Ok(Self::from_jpeg(0, 0, jpeg_data))
@@ -418,12 +429,17 @@ fn compress_flate(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-/// True if `data` starts with the JPEG SOI marker (`FF D8`) and has a frame
-/// header (SOF) with non-zero dimensions before its first scan — the minimum
-/// for a reader to accept it as a `/DCTDecode` stream.
+/// True if `data` starts with the JPEG SOI marker (`FF D8`) and its first
+/// frame header (SOF), before the first scan, declares non-zero dimensions
+/// and a frame `/DCTDecode` readers support: 8-bit baseline, extended
+/// sequential or progressive Huffman-coded (SOF0, SOF1, SOF2), the frames
+/// Skia passes through (`SkGetJpegInfo`). Lossless, hierarchical,
+/// arithmetic-coded and 12-bit frames are not.
 pub(crate) fn is_baseline_readable_jpeg(data: &[u8]) -> bool {
+    let info = scan_jpeg(data);
     data.starts_with(&[0xFF, 0xD8])
-        && matches!(scan_jpeg(data).dimensions, Some((w, h)) if w > 0 && h > 0)
+        && matches!(info.dimensions, Some((w, h)) if w > 0 && h > 0)
+        && matches!(info.frame, Some((0xC0..=0xC2, 8)))
 }
 
 /// What the JPEG header says about the image.
@@ -432,6 +448,9 @@ struct JpegInfo {
     color_space: PdfColorSpace,
     /// `(width, height)` from the frame header, if one was found.
     dimensions: Option<(u32, u32)>,
+    /// `(SOF marker, sample precision in bits)` of the frame header, if
+    /// one was found.
+    frame: Option<(u8, u8)>,
     /// Whether an Adobe APP14 segment is present.
     adobe_marker: bool,
 }
@@ -442,6 +461,7 @@ fn scan_jpeg(data: &[u8]) -> JpegInfo {
     let mut info = JpegInfo {
         color_space: PdfColorSpace::DeviceRGB,
         dimensions: None,
+        frame: None,
         adobe_marker: false,
     };
 
@@ -466,6 +486,7 @@ fn scan_jpeg(data: &[u8]) -> JpegInfo {
             let height = u32::from(u16::from_be_bytes([data[i + 5], data[i + 6]]));
             let width = u32::from(u16::from_be_bytes([data[i + 7], data[i + 8]]));
             info.dimensions = Some((width, height));
+            info.frame = Some((marker, data[i + 4]));
             info.color_space = match data[i + 9] {
                 1 => PdfColorSpace::DeviceGray,
                 4 => PdfColorSpace::DeviceCMYK,
