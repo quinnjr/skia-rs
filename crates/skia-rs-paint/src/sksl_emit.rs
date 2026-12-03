@@ -1674,12 +1674,12 @@ impl<'a> Wgsl<'a> {
     /// statement or a loop update) into statements.
     fn effect(&mut self, expr: &Expr, pre: &mut Vec<String>) -> EmitResult<()> {
         match expr {
-            Expr::Assign { target, value } => self.assign(target, None, value, pre),
+            Expr::Assign { target, value } => self.assign(target, None, value, pre).map(drop),
             Expr::CompoundAssign { target, op, value } => {
-                self.assign(target, Some(*op), value, pre)
+                self.assign(target, Some(*op), value, pre).map(drop)
             }
             Expr::PostIncDec { expr, inc } | Expr::PreIncDec { expr, inc } => {
-                self.step(expr, *inc, pre)
+                self.step(expr, *inc, pre).map(drop)
             }
             Expr::Call { name, args } if self.env.is_user_fn(name) => {
                 let text = self.expr(expr, pre)?;
@@ -1710,13 +1710,20 @@ impl<'a> Wgsl<'a> {
         }
     }
 
-    /// Where `target` stores, with index expressions lowered.
+    /// Where `target` stores, with index expressions lowered and computed
+    /// indices held in temporaries: the place's text has no effects and
+    /// can be read and written any number of times.
     fn place(&mut self, target: &Expr, pre: &mut Vec<String>) -> EmitResult<Place> {
         match target {
             Expr::Var(_) => Ok(Place::Whole(self.expr(target, pre)?)),
             Expr::Index { expr, index } => {
                 let base = self.place(expr, pre)?;
-                let index_text = self.expr(index, pre)?;
+                let mut index_text = self.expr(index, pre)?;
+                if !matches!(index.as_ref(), Expr::IntLit(_)) {
+                    let temp = self.temp();
+                    pre.push(format!("let {temp} = {index_text};"));
+                    index_text = temp;
+                }
                 match base {
                     Place::Whole(base) => Ok(Place::Whole(format!("{base}[{index_text}]"))),
                     Place::Components(parts) => match index.as_ref() {
@@ -1756,8 +1763,16 @@ impl<'a> Wgsl<'a> {
         }
     }
 
+    /// The current value of a place of type `ty`.
+    fn load(place: &Place, ty: &SkslType) -> String {
+        match place {
+            Place::Whole(text) => text.clone(),
+            Place::Components(parts) => format!("{}({})", wgsl_type(ty), parts.join(", ")),
+        }
+    }
+
     /// Store `value` (a WGSL expression) into a place.
-    fn store(&mut self, place: Place, value: &str, pre: &mut Vec<String>) {
+    fn store(&mut self, place: &Place, value: &str, pre: &mut Vec<String>) {
         match place {
             Place::Whole(target) => pre.push(format!("{target} = {value};")),
             Place::Components(parts) => {
@@ -1770,21 +1785,23 @@ impl<'a> Wgsl<'a> {
         }
     }
 
-    /// `target = value` or `target op= value` as statements.
+    /// `target = value` or `target op= value` as statements; returns the
+    /// place stored to, so that the value can be read back without
+    /// evaluating the target again.
     fn assign(
         &mut self,
         target: &Expr,
         op: Option<BinaryOp>,
         value: &Expr,
         pre: &mut Vec<String>,
-    ) -> EmitResult<()> {
+    ) -> EmitResult<Place> {
         let target_ty = self.env.type_of(target);
         let value_ty = self.env.type_of(value);
         let place = self.place(target, pre)?;
         let value_text = self.expr(value, pre)?;
         let Some(op) = op else {
-            self.store(place, &value_text, pre);
-            return Ok(());
+            self.store(&place, &value_text, pre);
+            return Ok(place);
         };
         // `a op= b` where WGSL has the same compound assignment.
         let int_div =
@@ -1795,23 +1812,34 @@ impl<'a> Wgsl<'a> {
             && !matches!(op, BinaryOp::Shl | BinaryOp::Shr);
         if plain && let Place::Whole(target_text) = &place {
             pre.push(format!("{target_text} {}= {value_text};", op.glsl_str()));
-            return Ok(());
+            return Ok(place);
         }
-        let current = self.expr(target, pre)?;
+        let current = Self::load(&place, &target_ty);
         let combined = self.binary(op, &current, &target_ty, &value_text, &value_ty, pre);
-        self.store(place, &combined, pre);
-        Ok(())
+        self.store(&place, &combined, pre);
+        Ok(place)
     }
 
-    /// `target++` / `target--` as statements.
-    fn step(&mut self, target: &Expr, inc: bool, pre: &mut Vec<String>) -> EmitResult<()> {
+    /// `target++` / `target--` as statements; returns the place stepped.
+    fn step(&mut self, target: &Expr, inc: bool, pre: &mut Vec<String>) -> EmitResult<Place> {
         let ty = self.env.type_of(target);
         let place = self.place(target, pre)?;
+        self.step_place(place, &ty, inc, pre)
+    }
+
+    /// Step a place of type `ty` (see [`Self::step`]).
+    fn step_place(
+        &mut self,
+        place: Place,
+        ty: &SkslType,
+        inc: bool,
+        pre: &mut Vec<String>,
+    ) -> EmitResult<Place> {
         if matches!(ty, SkslType::Int)
             && let Place::Whole(target_text) = &place
         {
             pre.push(format!("{target_text}{};", if inc { "++" } else { "--" }));
-            return Ok(());
+            return Ok(place);
         }
         if ty.is_matrix() {
             return Err("++/-- on a matrix is not supported in WGSL".into());
@@ -1821,10 +1849,10 @@ impl<'a> Wgsl<'a> {
         } else {
             "1.0"
         };
-        let current = self.expr(target, pre)?;
+        let current = Self::load(&place, ty);
         let sign = if inc { '+' } else { '-' };
-        self.store(place, &format!("({current} {sign} {one})"), pre);
-        Ok(())
+        self.store(&place, &format!("({current} {sign} {one})"), pre);
+        Ok(place)
     }
 
     /// A scalar argument converted to `f32` where WGSL would not convert.
@@ -2025,16 +2053,19 @@ impl<'a> Wgsl<'a> {
         for (param, arg) in func.params.iter().zip(args) {
             match param.qualifier {
                 ParamQualifier::Out | ParamQualifier::InOut => {
+                    // The argument's place is evaluated once, before the
+                    // call, and both read and written through.
+                    let place = self.place(arg, pre)?;
                     let temp = self.temp();
                     let ty = wgsl_type(&param.ty);
                     if matches!(param.qualifier, ParamQualifier::InOut) {
-                        let current = self.expr(arg, pre)?;
+                        let current = Self::load(&place, &self.env.type_of(arg));
                         pre.push(format!("var {temp}: {ty} = {current};"));
                     } else {
                         pre.push(format!("var {temp}: {ty};"));
                     }
                     texts.push(format!("&{temp}"));
-                    copy_back.push((arg, temp));
+                    copy_back.push((place, temp));
                 }
                 ParamQualifier::None | ParamQualifier::In => texts.push(self.expr(arg, pre)?),
             }
@@ -2051,9 +2082,8 @@ impl<'a> Wgsl<'a> {
             pre.push(format!("let {temp} = {call};"));
             temp
         };
-        for (arg, temp) in copy_back {
-            let place = self.place(arg, pre)?;
-            self.store(place, &temp, pre);
+        for (place, temp) in copy_back {
+            self.store(&place, &temp, pre);
         }
         Ok(result)
     }
@@ -2252,22 +2282,23 @@ impl<'a> Wgsl<'a> {
                 temp
             }
             Expr::Assign { target, value } => {
-                self.assign(target, None, value, pre)?;
-                self.expr(target, pre)?
+                let place = self.assign(target, None, value, pre)?;
+                Self::load(&place, &self.env.type_of(target))
             }
             Expr::CompoundAssign { target, op, value } => {
-                self.assign(target, Some(*op), value, pre)?;
-                self.expr(target, pre)?
+                let place = self.assign(target, Some(*op), value, pre)?;
+                Self::load(&place, &self.env.type_of(target))
             }
             Expr::PreIncDec { expr, inc } => {
-                self.step(expr, *inc, pre)?;
-                self.expr(expr, pre)?
+                let place = self.step(expr, *inc, pre)?;
+                Self::load(&place, &self.env.type_of(expr))
             }
             Expr::PostIncDec { expr, inc } => {
-                let before = self.expr(expr, pre)?;
+                let ty = self.env.type_of(expr);
+                let place = self.place(expr, pre)?;
                 let temp = self.temp();
-                pre.push(format!("let {temp} = {before};"));
-                self.step(expr, *inc, pre)?;
+                pre.push(format!("let {temp} = {};", Self::load(&place, &ty)));
+                self.step_place(place, &ty, *inc, pre)?;
                 temp
             }
         })
@@ -2850,5 +2881,56 @@ mod tests {
         assert!(wgsl.contains("select("), "{wgsl}");
         #[cfg(feature = "spirv")]
         naga_validate(&wgsl);
+    }
+
+    #[test]
+    fn test_assignment_targets_are_evaluated_once_in_wgsl() {
+        // The index `f(i)` runs once: the value of the assignment is read
+        // back from the element that was stored to.
+        let src = "int f(inout int k) { k = k + 1; return k; }
+                   vec4 main(vec2 c) { vec4 v = vec4(1); int i = 0;
+                   float y = (v[f(i)] = 3.0); return vec4(float(i), y, v.y, 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 3.0, 3.0, 1.0]);
+        let [_, wgsl, _] = all_targets(src);
+        assert_eq!(wgsl.matches("f(&").count(), 1, "{wgsl}");
+        // The same for compound assignments that WGSL spells out, and for
+        // increments.
+        for (body, expect) in [
+            (
+                "mat2 m = mat2(1); vec2 z = (m[f(i)].yx += vec2(1, 3)); \
+              return vec4(float(i), m[1][0], z);",
+                [1.0, 3.0, 2.0, 3.0],
+            ),
+            (
+                "mat2 m = mat2(2); vec2 z = (m[f(i)] *= mat2(1, 2, 3, 4)); \
+              return vec4(float(i), m[1][1], z.x, 1);",
+                [1.0, 8.0, 4.0, 1.0],
+            ),
+            (
+                "vec2 w = vec2(1); float z = (w[f(i)] += 2.0); return vec4(float(i), z, w.y, 1);",
+                [1.0, 3.0, 3.0, 1.0],
+            ),
+            (
+                "vec2 w = vec2(1); float z = ++w[f(i)]; return vec4(float(i), z, w.y, 1);",
+                [1.0, 2.0, 2.0, 1.0],
+            ),
+            (
+                "mat2 m = mat2(1); m[f(i)] *= 2.0; return vec4(float(i), m[1][1], 0, 1);",
+                [1.0, 2.0, 0.0, 1.0],
+            ),
+            (
+                "vec2 w = vec2(1); g(w[f(i)]); return vec4(float(i), w.y, w.x, 1);",
+                [1.0, 2.0, 1.0, 1.0],
+            ),
+        ] {
+            let src = format!(
+                "int f(inout int k) {{ k = k + 1; return k; }}
+                 void g(inout float x) {{ x += 1.0; }}
+                 vec4 main(vec2 c) {{ int i = 0; {body} }}"
+            );
+            assert_eq!(sample(effect(&src), 0.0, 0.0), expect, "{src}");
+            let [_, wgsl, _] = all_targets(&src);
+            assert_eq!(wgsl.matches("f(&").count(), 1, "{src}\n{wgsl}");
+        }
     }
 }
