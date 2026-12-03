@@ -239,21 +239,20 @@ fn gradient_color(t_in: f32) -> vec4<f32> {
     }
 
     let count = clamp(i32(gradient.params.y), 1, 8);
-    // Past the last stop the gradient holds the last color; at or before
-    // the first stop, the first.
+    // The segment holding `t` is the last one that starts at or before it
+    // (Skia's stop search, `t >= ts[i]`), so at a hard stop (two equal
+    // positions) `t` takes the later color. Before the first stop the
+    // gradient holds the first color; from the last stop on, the last.
     var color = gradient.colors[count - 1];
-    if t <= gradient_stop_position(0) {
+    if t < gradient_stop_position(0) {
         color = gradient.colors[0];
     } else {
         for (var i = 0; i < count - 1; i++) {
             let p1 = gradient_stop_position(i + 1);
-            if t <= p1 {
+            if t < p1 {
+                // p0 <= t < p1: the segment is not empty.
                 let p0 = gradient_stop_position(i);
-                var s = 0.0;
-                if p1 > p0 {
-                    s = (t - p0) / (p1 - p0);
-                }
-                color = mix(gradient.colors[i], gradient.colors[i + 1], s);
+                color = mix(gradient.colors[i], gradient.colors[i + 1], (t - p0) / (p1 - p0));
                 break;
             }
         }
@@ -279,7 +278,10 @@ fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
     let start = gradient.geometry.xy;
     let dir = gradient.geometry.zw - start;
     let len_sq = dot(dir, dir);
-    // Degenerate gradient (start == end): the first stop everywhere.
+    // `paint_bridge` never packs a degenerate gradient (start and end
+    // within 1/32768: it resolves those to the one color Skia's
+    // `MakeDegenerateGradient` gives them); this only keeps a hand-packed
+    // one from dividing by zero.
     if len_sq < 1e-10 {
         return gradient_finish(gradient.colors[0]);
     }
@@ -339,6 +341,9 @@ fn fs_main(@location(0) local_position: vec2<f32>) -> @location(0) vec4<f32> {
     if angle < 0.0 {
         angle = angle + 360.0;
     }
+    // `paint_bridge` never packs equal, reversed or non-finite angles (it
+    // plans those as `SkGradientShader::MakeSweep` does); the test only
+    // keeps hand-packed equal angles from dividing by zero.
     let sweep = gradient.geometry.w - gradient.geometry.z;
     var t = 0.0;
     if abs(sweep) >= 1e-10 {

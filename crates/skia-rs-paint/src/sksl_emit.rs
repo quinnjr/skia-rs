@@ -1328,6 +1328,10 @@ pub struct Wgsl<'a> {
     next_temp: usize,
     /// Locals renamed because their `SkSL` name is not usable in WGSL.
     renamed: HashSet<String>,
+    /// Uniform arrays whose elements the `Uniforms` struct wraps in a
+    /// 16-byte struct with the value in field `v`; see
+    /// [`Self::set_wrapped_uniform_arrays`].
+    wrapped_uniforms: HashSet<String>,
 }
 
 impl<'a> Wgsl<'a> {
@@ -1336,7 +1340,22 @@ impl<'a> Wgsl<'a> {
             env: Env::new(program),
             next_temp: 0,
             renamed: HashSet::new(),
+            wrapped_uniforms: HashSet::new(),
         }
+    }
+
+    /// Name the uniform arrays whose elements are wrapped: `u[i]` reads
+    /// `uniforms.u[i].v`. (`SkSL` validation only lets an array be
+    /// indexed, never used whole.)
+    pub fn set_wrapped_uniform_arrays(&mut self, names: HashSet<String>) {
+        self.wrapped_uniforms = names;
+    }
+
+    /// Whether `expr` names a wrapped uniform array (not shadowed).
+    fn is_wrapped_uniform(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Var(name)
+            if self.wrapped_uniforms.contains(name)
+                && matches!(self.env.lookup(name), Some((_, Binding::Uniform))))
     }
 
     /// Give the values of the `int` top-level constants, so that integer
@@ -2105,6 +2124,12 @@ impl<'a> Wgsl<'a> {
             Expr::FloatLit(n) => float_literal(*n)?,
             Expr::BoolLit(b) => b.to_string(),
             Expr::Var(name) => match self.env.lookup(name) {
+                Some((_, Binding::Uniform)) if self.wrapped_uniforms.contains(name) => {
+                    // Validation allows an array only where it is indexed.
+                    return Err(format!(
+                        "uniform array '{name}' can only be read element by element"
+                    ));
+                }
                 Some((_, Binding::Uniform)) => format!("uniforms.{name}"),
                 Some((_, Binding::Pointer)) => format!("(*{})", self.local_ref(name)),
                 Some((_, Binding::Local)) => self.local_ref(name),
@@ -2180,6 +2205,12 @@ impl<'a> Wgsl<'a> {
             Expr::Constructor { ty, args } => self.constructor(ty, args, pre)?,
             Expr::Field { expr, field } => {
                 format!("{}.{}", self.expr(expr, pre)?, xyzw(field))
+            }
+            Expr::Index { expr, index }
+                if let Expr::Var(name) = expr.as_ref()
+                    && self.is_wrapped_uniform(expr) =>
+            {
+                format!("uniforms.{name}[{}].v", self.expr(index, pre)?)
             }
             Expr::Index { expr, index } => {
                 let base = self.expr(expr, pre)?;
@@ -2515,11 +2546,14 @@ mod tests {
         // A constant that overflows to infinity has no literal.
         let e = effect("const float BIG = 1e30 * 1e30; vec4 main(vec2 c) { return vec4(BIG); }");
         assert!(e.compile_to(ShaderTarget::Wgsl).is_err());
-        // Tightly packed uniform arrays cannot be declared in WGSL.
+        // Uniform arrays of float are declared in WGSL with a 16-byte
+        // element wrapper (see `uniform_layout`).
         let e = effect("uniform float arr[3]; vec4 main(vec2 c) { return vec4(arr[1]); }");
         assert!(e.compile_to(ShaderTarget::GlslEs300).is_ok());
         assert!(
-            matches!(e.compile_to(ShaderTarget::Wgsl), Err(RuntimeEffectError::CompileError(m)) if m.contains("arr"))
+            e.compile_to(ShaderTarget::Wgsl)
+                .unwrap()
+                .contains("uniforms.arr[1i].v")
         );
         // Children have no generated bindings.
         let e = effect("uniform shader child; vec4 main(vec2 c) { return child.eval(c); }");
@@ -2557,9 +2591,9 @@ mod tests {
     }
 
     /// Validate `wgsl` with naga and return the byte offsets of the members
-    /// of its `Uniforms` struct.
+    /// of its `Uniforms` struct and the struct's size.
     #[cfg(feature = "spirv")]
-    fn wgsl_uniform_offsets(wgsl: &str) -> Vec<usize> {
+    fn wgsl_uniform_layout(wgsl: &str) -> (Vec<usize>, usize) {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("{}\n{wgsl}", e.message()));
         naga::valid::Validator::new(
@@ -2572,10 +2606,13 @@ mod tests {
             .types
             .iter()
             .find_map(|(_, ty)| match &ty.inner {
-                naga::TypeInner::Struct { members, .. }
+                naga::TypeInner::Struct { members, span }
                     if ty.name.as_deref() == Some("Uniforms") =>
                 {
-                    Some(members.iter().map(|m| m.offset as usize).collect())
+                    Some((
+                        members.iter().map(|m| m.offset as usize).collect(),
+                        *span as usize,
+                    ))
                 }
                 _ => None,
             })
@@ -2583,50 +2620,143 @@ mod tests {
     }
 
     #[test]
-    fn test_uniform_structs_match_the_packed_uniform_data() {
-        // The uniform data packs tightly (4-byte granularity); a WGSL or
-        // MSL struct that places a member elsewhere would read the wrong
-        // bytes, so it is refused.
-        for (src, wgsl_ok, msl_ok) in [
-            // A vec4 after a float is at 4, the structs put it at 16.
-            ("uniform float a; uniform vec4 b;", false, false),
-            // Element / column strides of 16, data strides of 12.
-            ("uniform vec3 v[2];", false, false),
-            ("uniform mat3 m;", false, false),
-            // WGSL arrays need a stride that is a multiple of 16.
-            ("uniform vec2 v[2];", false, true),
-            ("uniform float f[3];", false, true),
+    #[allow(clippy::too_many_lines, reason = "a table of layout cases")]
+    fn test_uniform_structs_follow_the_target_layout() {
+        // The uniform data packs tightly (4-byte granularity); the WGSL
+        // and MSL structs follow their own alignment rules, and
+        // `uniform_layout` reports where each member is. naga computes the
+        // WGSL layout independently; MSL's comes from the Metal Shading
+        // Language specification's size / alignment tables.
+        type Case = (
+            &'static str,
+            &'static [usize],
+            usize,
+            &'static [usize],
+            usize,
+        );
+        let cases: &[Case] = &[
+            // (source, WGSL offsets, WGSL size, MSL offsets, MSL size)
+            (
+                "uniform float a; uniform vec4 b;",
+                &[0, 16],
+                32,
+                &[0, 16],
+                32,
+            ),
+            ("uniform float t; uniform vec2 r;", &[0, 8], 16, &[0, 8], 16),
+            ("uniform vec3 v[2];", &[0], 32, &[0], 32),
+            (
+                "uniform mat3 m; uniform float f;",
+                &[0, 48],
+                64,
+                &[0, 48],
+                64,
+            ),
+            (
+                "uniform float a; uniform mat3 m[2];",
+                &[0, 16],
+                112,
+                &[0, 16],
+                112,
+            ),
+            (
+                "uniform float a; uniform vec2 v[2];",
+                &[0, 16],
+                48,
+                &[0, 8],
+                24,
+            ),
+            (
+                "uniform float a; uniform float f[3];",
+                &[0, 16],
+                64,
+                &[0, 4],
+                16,
+            ),
+            (
+                "uniform int i[2]; uniform float g;",
+                &[0, 32],
+                48,
+                &[0, 8],
+                12,
+            ),
+            (
+                "uniform float a; uniform mat2 m[2];",
+                &[0, 16],
+                48,
+                &[0, 8],
+                40,
+            ),
             // A float3 is 12 bytes in WGSL, 16 in MSL.
-            ("uniform vec3 v; uniform float f;", true, false),
+            (
+                "uniform vec3 v; uniform float f;",
+                &[0, 12],
+                16,
+                &[0, 16],
+                32,
+            ),
             (
                 "uniform vec4 b; uniform float a; uniform float a2; uniform vec2 c; \
                  uniform mat2 m2; uniform mat4 m; uniform vec4 arr[2]; uniform int i;",
-                true,
-                true,
+                &[0, 16, 20, 24, 32, 48, 112, 144],
+                160,
+                &[0, 16, 20, 24, 32, 48, 112, 144],
+                160,
             ),
-        ] {
+        ];
+        for &(src, wgsl_offsets, wgsl_size, msl_offsets, msl_size) in cases {
             let src = format!("{src} vec4 main(vec2 c) {{ return vec4(0); }}");
             let e = effect(&src);
             assert!(e.compile_to(ShaderTarget::GlslEs300).is_ok(), "{src}");
-            let wgsl = e.compile_to(ShaderTarget::Wgsl);
-            assert_eq!(wgsl.is_ok(), wgsl_ok, "{src}: {wgsl:?}");
-            if let Err(RuntimeEffectError::CompileError(m)) = &wgsl {
-                assert!(m.contains("uniform"), "{m}");
-            }
-            let msl = e.compile_to(ShaderTarget::Msl);
-            assert_eq!(msl.is_ok(), msl_ok, "{src}: {msl:?}");
+            let wgsl = e.compile_to(ShaderTarget::Wgsl).unwrap();
+            assert!(e.compile_to(ShaderTarget::Msl).is_ok(), "{src}");
+            let layout = e.uniform_layout(ShaderTarget::Wgsl).unwrap();
+            let offsets: Vec<usize> = layout.fields.iter().map(|f| f.offset).collect();
+            assert_eq!(
+                (&offsets[..], layout.size),
+                (wgsl_offsets, wgsl_size),
+                "{src}"
+            );
             #[cfg(feature = "spirv")]
-            if let Ok(wgsl) = &wgsl {
-                let offsets: Vec<usize> = e.uniforms().iter().map(|u| u.offset).collect();
-                assert_eq!(wgsl_uniform_offsets(wgsl), offsets, "{wgsl}");
+            {
+                assert_eq!(wgsl_uniform_layout(&wgsl), (offsets, layout.size), "{wgsl}");
+                assert!(e.compile_to_spirv().is_ok(), "{src}");
             }
+            let _ = wgsl;
+            let layout = e.uniform_layout(ShaderTarget::Msl).unwrap();
+            let offsets: Vec<usize> = layout.fields.iter().map(|f| f.offset).collect();
+            assert_eq!(
+                (&offsets[..], layout.size),
+                (msl_offsets, msl_size),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wrapped_wgsl_uniform_arrays_read_their_elements() {
+        // Arrays of float, vec2 and int sit in 16-byte wrappers in a WGSL
+        // uniform buffer: indexing reads the wrapped value.
+        let src = "uniform float f[3]; uniform vec2 v[2]; uniform int n[2]; \
+                   vec4 main(vec2 c) { int k = int(c.x); \
+                   return vec4(f[k] + f[1], v[k].y, float(n[1]), v[1][0]); }";
+        let e = effect(src);
+        let wgsl = e.compile_to(ShaderTarget::Wgsl).unwrap();
+        assert!(wgsl.contains("@size(16) v: f32"), "{wgsl}");
+        assert!(wgsl.contains("uniforms.f[k].v"), "{wgsl}");
+        assert!(wgsl.contains("uniforms.v[k].v.y"), "{wgsl}");
+        assert!(wgsl.contains("uniforms.n[1i].v"), "{wgsl}");
+        #[cfg(feature = "spirv")]
+        {
+            let _ = wgsl_uniform_layout(&wgsl);
+            assert!(e.compile_to_spirv().is_ok());
         }
     }
 
     /// Validate a WGSL module with naga.
     #[cfg(feature = "spirv")]
     fn naga_validate(wgsl: &str) {
-        let _ = wgsl_uniform_offsets(wgsl);
+        let _ = wgsl_uniform_layout(wgsl);
     }
 
     #[test]
