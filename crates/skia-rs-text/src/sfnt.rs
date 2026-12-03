@@ -137,6 +137,12 @@ impl<'a> TableDirectory<'a> {
         })
     }
 
+    /// The whole font file the directory was parsed from.
+    #[must_use]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// The bytes of table `tag`, exactly as `ttf_parser::Face::parse`
     /// resolves it.
     ///

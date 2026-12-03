@@ -131,6 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
   `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
   (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-text`: `Typeface::from_shared_data` read the shared bytes again
+  for the shaping face and `font_data`, so an `AsRef` that returned
+  different bytes later bypassed the admission checks and layout budget.
+  The bytes are now read once; the shaping face refuses any other slice.
 
 ## [0.5.1] - 2026-11-25
 

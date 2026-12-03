@@ -306,6 +306,11 @@ struct ParsedFace<'a> {
 
 /// Font file bytes shared with whoever supplied them, such as a memory map
 /// or an embedder's font cache, so that a typeface does not copy them.
+///
+/// A typeface calls `as_ref` once, when it is created, and validates and
+/// parses the slice it gets; every later use of the bytes goes through
+/// that slice. The bytes behind it must not change while the typeface
+/// lives (for a memory map: the file must not be modified).
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 self_cell::self_cell!(
@@ -495,7 +500,10 @@ struct FaceShared {
 impl std::fmt::Debug for FaceShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FaceShared")
-            .field("data_len", &(**self.cell.borrow_owner()).as_ref().len())
+            .field(
+                "data_len",
+                &self.cell.borrow_dependent().tables.data().len(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1035,18 +1043,22 @@ impl Typeface {
     /// [`Self::from_data_with_index`]; the typeface is untrusted.
     #[must_use]
     pub fn from_shared_data(data: FontBytes, index: u32) -> Option<Self> {
-        // Validate the container before any parser sees the bytes.
-        validate_font_container((*data).as_ref(), index)?;
-
         // Last resort behind the validation above: `ttf-parser` carries
         // debug assertions on length arithmetic that hostile table headers
         // can still trip in builds with debug assertions enabled. A panic
         // while parsing means "not a usable font", not a crashed caller.
         let (cell, units_per_em, glyph_count, family_name, weight, slant, width) =
             guard_parser(|| {
-                let cell =
-                    FaceCell::try_new(data, |data| parse_face((**data).as_ref(), index).ok_or(()))
-                        .ok()?;
+                // `as_ref` is called exactly once: the slice validated and
+                // parsed here is the one every later use goes through
+                // (see `FontBytes`).
+                let cell = FaceCell::try_new(data, |data| {
+                    let bytes = (**data).as_ref();
+                    // Validate the container before any parser sees the bytes.
+                    validate_font_container(bytes, index).ok_or(())?;
+                    parse_face(bytes, index).ok_or(())
+                })
+                .ok()?;
                 let face = &cell.borrow_dependent().face;
 
                 // Pull the first English family name from the name table if
@@ -1746,9 +1758,13 @@ impl Typeface {
                 #[cfg(test)]
                 counters::SHAPING_FACES.with(|count| count.set(count.get() + 1));
                 guard_parser(|| {
+                    // The bytes validated and parsed when the typeface was
+                    // created; the shaping face must see exactly these.
+                    let validated = shared.cell.borrow_dependent().tables.data();
+                    let (validated_at, validated_len) = (validated.as_ptr(), validated.len());
                     let data = Arc::clone(shared.cell.borrow_owner());
                     let patched = |tag: &[u8; 4]| {
-                        TableDirectory::parse((*data).as_ref(), index)
+                        TableDirectory::parse(validated, index)
                             .and_then(|tables| tables.table(tag))
                             .and_then(layout_without_stch)
                     };
@@ -1760,8 +1776,17 @@ impl Typeface {
                         gpos_without_stch,
                     };
                     ShapingCell::try_new(owner, |owner| {
-                        let tables =
-                            TableDirectory::parse((*owner.data).as_ref(), index).ok_or(())?;
+                        // The face must borrow from the owner, so `as_ref`
+                        // is asked again; anything but the validated slice
+                        // (same address, same length: in safe code, the
+                        // same bytes) is refused.
+                        let bytes = (*owner.data).as_ref();
+                        if !std::ptr::eq(bytes.as_ptr(), validated_at)
+                            || bytes.len() != validated_len
+                        {
+                            return Err(());
+                        }
+                        let tables = TableDirectory::parse(bytes, index).ok_or(())?;
                         let mut raw = shaping_tables(&tables, capabilities);
                         if let Some(gsub) = owner.gsub_without_stch.as_deref() {
                             raw.gsub = Some(gsub);
@@ -1949,7 +1974,7 @@ impl Typeface {
     pub fn font_data(&self) -> Option<&[u8]> {
         self.shared
             .as_deref()
-            .map(|shared| (**shared.cell.borrow_owner()).as_ref())
+            .map(|shared| shared.cell.borrow_dependent().tables.data())
     }
 
     /// The `SVG ` document of `glyph`, found through the per-typeface
@@ -2238,5 +2263,52 @@ mod tests {
         // rather than panic, so callers use the bbox fallback.
         assert_eq!(os2_avg_char_width(&[0x00, 0x04, 0x02]), None);
         assert_eq!(os2_avg_char_width(&[]), None);
+    }
+
+    /// Font bytes whose `as_ref` answers `benign` the first time and
+    /// `hostile` after that: a safe (if perverse) `AsRef`.
+    struct FlipBytes {
+        calls: std::sync::atomic::AtomicUsize,
+        benign: Vec<u8>,
+        hostile: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for FlipBytes {
+        fn as_ref(&self) -> &[u8] {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                &self.benign
+            } else {
+                &self.hostile
+            }
+        }
+    }
+
+    #[test]
+    fn shared_bytes_are_read_once_and_only_the_validated_bytes_are_used() {
+        // Regression: `as_ref` was called separately for validation, for
+        // parsing, for the shaping face and for `font_data`, so bytes that
+        // changed between calls reached the shaper without the admission
+        // checks or the layout budget ever seeing them.
+        use crate::test_fonts::{aliased_lookup, layout_table_of, mapped_font, single_subst};
+        let benign = mapped_font(2, &[(u32::from('A'), 1)], vec![]);
+        let gsub = layout_table_of(&[aliased_lookup(1, 1, &single_subst(&[1]))], *b"liga");
+        let hostile = mapped_font(2, &[(u32::from('A'), 1)], vec![(b"GSUB", gsub)]);
+        let bytes = Arc::new(FlipBytes {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            benign: benign.clone(),
+            hostile,
+        });
+        let tf = Typeface::from_shared_data(bytes, 0).expect("benign bytes parse");
+        assert!(
+            tf.font_data() == Some(benign.as_slice()),
+            "font_data must be the validated bytes"
+        );
+        assert!(tf.table(b"GSUB").is_none());
+        #[cfg(feature = "shaping")]
+        assert!(
+            tf.shaping_face()
+                .is_none_or(|face| face.tables().gsub.is_none()),
+            "the shaping face must not be built from bytes that were never validated"
+        );
     }
 }
