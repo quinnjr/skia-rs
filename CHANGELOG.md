@@ -126,6 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: `Canvas::clip_rect` ignores a non-finite rect (a NaN
+  edge clipped everything away) and sorts the rect first, as
+  `SkCanvas::clipRect` does.
 - `skia-rs-canvas`: the clip stack's budget for the anti-aliased masks its
   saved states hold now grows with the device (eight device-sized masks,
   at most 2^29 pixels), so one saved device-sized mask no longer turns

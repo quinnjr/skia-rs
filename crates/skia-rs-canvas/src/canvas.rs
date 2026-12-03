@@ -936,7 +936,14 @@ impl<'a> Canvas<'a> {
     /// Under a rotated/skewed CTM the mapped rect is a quad, so the clip is
     /// applied as a path; `map_rect` (which would clip to the quad's
     /// bounding box) is only used for axis-aligned CTMs.
+    ///
+    /// As `SkCanvas::clipRect`, a non-finite rect is ignored (nothing is
+    /// clipped or recorded) and the rect is sorted first.
     pub fn clip_rect(&mut self, rect: &Rect, op: ClipOp, do_anti_alias: bool) {
+        if !rect.is_finite() {
+            return;
+        }
+        let rect = &sorted_rect(rect);
         let matrix = *self.total_matrix();
 
         if matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 && !matrix.has_perspective() {
@@ -8202,5 +8209,82 @@ mod oval_tests {
         assert_eq!(buffer.get_pixel(200, 307).unwrap().alpha(), 255);
         assert_eq!(buffer.get_pixel(200, 101).unwrap().alpha(), 255);
         assert_eq!(buffer.get_pixel(200, 99).unwrap().alpha(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pass4_tests {
+    use super::{Canvas, ClipOp, Paint, Rect};
+    use crate::PixelBuffer;
+
+    fn red() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(skia_rs_core::Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    #[test]
+    fn non_finite_clip_rects_are_ignored_and_rects_are_sorted() {
+        // SkCanvas::clipRect returns early for a non-finite rect and clips
+        // to rect.makeSorted() otherwise.
+        for aa in [false, true] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(&Rect::new(f32::NAN, 0.0, 50.0, 50.0), ClipOp::Intersect, aa);
+            canvas.clip_rect(
+                &Rect::new(0.0, 0.0, f32::INFINITY, 50.0),
+                ClipOp::Difference,
+                aa,
+            );
+            canvas.draw_paint(&red());
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(80, 80).unwrap().alpha(), 255, "aa {aa}");
+
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.rotate(0.0001);
+            canvas.clip_rect(&Rect::new(50.0, 50.0, 0.0, 0.0), ClipOp::Intersect, aa);
+            canvas.draw_paint(&red());
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(25, 25).unwrap().alpha(), 255, "aa {aa}");
+            assert_eq!(buffer.get_pixel(80, 80).unwrap().alpha(), 0, "aa {aa}");
+        }
+    }
+
+    #[test]
+    fn non_finite_round_rect_and_path_clips_are_empty_shapes() {
+        // SkRRect::setRectXY makes an empty rrect from a non-finite rect,
+        // and SkRegion::setPath treats a non-finite path as empty: an
+        // intersect clips everything, a difference nothing.
+        for aa in [false, true] {
+            let mut path = skia_rs_path::PathBuilder::new();
+            path.move_to(0.0, 0.0)
+                .line_to(f32::NAN, 0.0)
+                .line_to(50.0, 50.0)
+                .close();
+            let path = path.build();
+            for op in [ClipOp::Intersect, ClipOp::Difference] {
+                let expected = if op == ClipOp::Intersect { 0 } else { 255 };
+                let mut buffer = PixelBuffer::new(100, 100);
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clip_round_rect(&Rect::new(f32::NAN, 0.0, 50.0, 50.0), 5.0, 5.0, op, aa);
+                canvas.draw_paint(&red());
+                drop(canvas);
+                for (x, y) in [(10, 10), (80, 80)] {
+                    let a = buffer.get_pixel(x, y).unwrap().alpha();
+                    assert_eq!(a, expected, "rrect {op:?} aa {aa} ({x}, {y})");
+                }
+
+                let mut buffer = PixelBuffer::new(100, 100);
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clip_path(&path, op, aa);
+                canvas.draw_paint(&red());
+                drop(canvas);
+                for (x, y) in [(10, 10), (80, 80)] {
+                    let a = buffer.get_pixel(x, y).unwrap().alpha();
+                    assert_eq!(a, expected, "path {op:?} aa {aa} ({x}, {y})");
+                }
+            }
+        }
     }
 }
