@@ -141,6 +141,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   circle / up to the angle; Repeat and Mirror: the average; Decal:
   nothing), and a sweep with a start after its end or non-finite angles
   draws nothing, like the null shader `MakeSweep` returns.
+- `skia-rs-paint`: `TileImageFilter` kept the input outside its destination
+  rect (and everything when a rect was empty); like `SkTileImageFilter`,
+  its output is now transparent outside the destination rect.
+- `skia-rs-paint`: `BlurMaskFilter::apply_mask` extended the mask's edge
+  pixels outward, so a mask filling its buffer did not fall off at the
+  edges; outside the mask is now empty, as in `SkBlurMask`. A non-finite
+  or non-positive sigma (for which `SkMaskFilter::MakeBlur` makes no
+  filter) leaves the mask unchanged instead of erasing it for `Outer`.
 
 
 ## [0.5.1] - 2026-11-25
