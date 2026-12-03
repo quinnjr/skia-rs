@@ -607,24 +607,40 @@ fn mask_fits(bounds: &IRect) -> bool {
     width <= 0 || height <= 0 || width.saturating_mul(height) <= MAX_MASK_PIXELS
 }
 
-/// Most coverage-mask pixels (bytes) the saved clip states may hold between
-/// them, plus a new mask, before further anti-aliased clips are applied
-/// without anti-aliasing. Each saved state keeps its own mask (Skia's AA
-/// clips are run-length encoded instead), so without a whole-stack bound
-/// deeply nested AA clips (nested SVG `clip-path` groups) would hold one
-/// device-sized mask per level. A single mask is still bounded by
-/// [`MAX_MASK_PIXELS`] alone.
+/// Fewest coverage-mask pixels (bytes) the saved clip states may hold
+/// between them, plus a new mask, before further anti-aliased clips are
+/// applied without anti-aliasing. Each saved state keeps its own mask
+/// (Skia's AA clips are run-length encoded instead), so without a
+/// whole-stack bound deeply nested AA clips (nested SVG `clip-path` groups)
+/// would hold one device-sized mask per level. A single mask is still
+/// bounded by [`MAX_MASK_PIXELS`] alone.
+///
+/// The budget grows with the device (see [`STACK_MASKS_PER_DEVICE`]), so
+/// one device-sized mask never starves the clips nested inside it.
 const MAX_STACK_MASK_PIXELS: i64 = 1 << 26;
+
+/// How many device-sized masks the clip stack's budget holds (up to
+/// [`MAX_STACK_MASK_BUDGET`]).
+const STACK_MASKS_PER_DEVICE: i64 = 8;
+
+/// The most mask pixels the stack's budget allows on any device.
+const MAX_STACK_MASK_BUDGET: i64 = 2 * MAX_MASK_PIXELS;
 
 /// A stack of clip states for save/restore semantics.
 #[derive(Debug, Clone)]
 pub struct ClipStack {
     /// Stack of saved clip states.
     stack: Vec<ClipState>,
+    /// The mask pixels held by the saved states up to and including each
+    /// entry of `stack` (each shared mask counted once), kept as a running
+    /// total so admitting a new mask does not walk the whole stack.
+    retained: Vec<i64>,
     /// Current clip state.
     current: ClipState,
-    /// [`MAX_STACK_MASK_PIXELS`] (lowered by tests).
-    mask_budget: i64,
+    /// The device the clip stack was created for (sizes the mask budget).
+    device: Rect,
+    /// Overrides the device-derived mask budget (lowered by tests).
+    mask_budget: Option<i64>,
 }
 
 impl ClipStack {
@@ -633,27 +649,36 @@ impl ClipStack {
     pub const fn new(device_bounds: &Rect) -> Self {
         Self {
             stack: Vec::new(),
+            retained: Vec::new(),
             current: ClipState::Rect(*device_bounds),
-            mask_budget: MAX_STACK_MASK_PIXELS,
+            device: *device_bounds,
+            mask_budget: None,
         }
+    }
+
+    /// The most mask pixels the saved states plus a new mask may hold:
+    /// [`STACK_MASKS_PER_DEVICE`] device-sized masks, at least
+    /// [`MAX_STACK_MASK_PIXELS`] and at most [`MAX_STACK_MASK_BUDGET`].
+    fn stack_mask_budget(&self) -> i64 {
+        if let Some(budget) = self.mask_budget {
+            return budget;
+        }
+        let device = if self.device.is_finite() {
+            self.device.round_out()
+        } else {
+            IRect::new(0, 0, 0, 0)
+        };
+        let (width, height) = irect_span(&device);
+        width
+            .max(0)
+            .saturating_mul(height.max(0))
+            .saturating_mul(STACK_MASKS_PER_DEVICE)
+            .clamp(MAX_STACK_MASK_PIXELS, MAX_STACK_MASK_BUDGET)
     }
 
     /// The mask pixels the saved states hold (each shared mask once).
     fn retained_mask_pixels(&self) -> i64 {
-        let mut total = 0_i64;
-        let mut last = None;
-        for state in &self.stack {
-            let (ClipState::Mask(m) | ClipState::RegionAndMask(_, m)) = state else {
-                continue;
-            };
-            let bytes = Arc::as_ptr(&m.coverage);
-            // Saves share a mask with the states next to them.
-            if last != Some(bytes) {
-                total = total.saturating_add(i64::try_from(m.coverage.len()).unwrap_or(i64::MAX));
-            }
-            last = Some(bytes);
-        }
-        total
+        self.retained.last().copied().unwrap_or(0)
     }
 
     /// Whether an anti-aliased clip may build a mask over `bounds`: within
@@ -666,17 +691,35 @@ impl ClipStack {
         let retained = self.retained_mask_pixels();
         let (width, height) = irect_span(bounds);
         let pixels = width.max(0).saturating_mul(height.max(0));
-        retained == 0 || retained.saturating_add(pixels) <= self.mask_budget
+        retained == 0 || retained.saturating_add(pixels) <= self.stack_mask_budget()
     }
 
     /// Save the current clip state.
     pub fn save(&mut self) {
+        let mask_coverage = |state: &ClipState| match state {
+            ClipState::Mask(m) | ClipState::RegionAndMask(_, m) => Some(Arc::clone(&m.coverage)),
+            _ => None,
+        };
+        let below = self.retained_mask_pixels();
+        // Saves share a mask with the states next to them (a state never
+        // gets a mask back once it dropped it, so the states sharing one
+        // mask are adjacent): count it once.
+        let added = match (
+            mask_coverage(&self.current),
+            self.stack.last().and_then(mask_coverage),
+        ) {
+            (Some(m), Some(prev)) if Arc::ptr_eq(&m, &prev) => 0,
+            (Some(m), _) => i64::try_from(m.len()).unwrap_or(i64::MAX),
+            (None, _) => 0,
+        };
         self.stack.push(self.current.clone());
+        self.retained.push(below.saturating_add(added));
     }
 
     /// Restore the previous clip state.
     pub fn restore(&mut self) {
         if let Some(state) = self.stack.pop() {
+            self.retained.pop();
             self.current = state;
         }
     }
@@ -1028,7 +1071,9 @@ impl ClipStack {
     /// Reset the clip to device bounds.
     pub fn reset(&mut self, device_bounds: &Rect) {
         self.stack.clear();
+        self.retained.clear();
         self.current = ClipState::Rect(*device_bounds);
+        self.device = *device_bounds;
     }
 
     /// Check if a rectangle is completely outside the current clip.
@@ -1731,7 +1776,7 @@ mod tests {
         let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
         let device = IRect::new(0, 0, 100, 100);
         let mut stack = ClipStack::new(&bounds);
-        stack.mask_budget = 4 * 100 * 100;
+        stack.mask_budget = Some(4 * 100 * 100);
         for i in 0..40u8 {
             stack.save();
             let r = f32::from(i).mul_add(-0.25, 60.0);
@@ -1780,5 +1825,66 @@ mod tests {
             panic!("still a mask");
         };
         assert!(Arc::ptr_eq(&before, &restored.coverage));
+    }
+
+    #[test]
+    fn one_device_sized_mask_leaves_room_for_nested_masks() {
+        // A single saved device-sized mask (allowed by MAX_MASK_PIXELS) used
+        // to fill the fixed 2^26-pixel stack budget, so every later AA clip
+        // under the save lost its anti-aliasing, however small.
+        let device_mask = 8192_i64 * 8192;
+        let stack = ClipStack::new(&Rect::new(0.0, 0.0, 8192.0, 8192.0));
+        assert!(stack.stack_mask_budget() >= 2 * device_mask);
+        // Four nested full-size masks on a 4096 x 4096 canvas fit, too.
+        let stack = ClipStack::new(&Rect::new(0.0, 0.0, 4096.0, 4096.0));
+        assert!(stack.stack_mask_budget() >= 5 * 4096 * 4096);
+        // Small and huge logical devices stay within the fixed bounds.
+        let stack = ClipStack::new(&Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(stack.stack_mask_budget(), MAX_STACK_MASK_PIXELS);
+        let stack = ClipStack::new(&Rect::new(-1e9, -1e9, 1e9, 1e9));
+        assert_eq!(stack.stack_mask_budget(), MAX_STACK_MASK_BUDGET);
+    }
+
+    #[test]
+    fn retained_mask_pixels_are_a_running_total() {
+        // The total the saved states hold is kept per level (save/restore
+        // are O(1)); it must match a walk of the stack, counting masks
+        // shared between adjacent levels once.
+        fn walk(stack: &ClipStack) -> i64 {
+            let mut total = 0;
+            let mut last = None;
+            for state in &stack.stack {
+                let (ClipState::Mask(m) | ClipState::RegionAndMask(_, m)) = state else {
+                    continue;
+                };
+                let bytes = Arc::as_ptr(&m.coverage);
+                if last != Some(bytes) {
+                    total += i64::try_from(m.coverage.len()).unwrap();
+                }
+                last = Some(bytes);
+            }
+            total
+        }
+        let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let device = IRect::new(0, 0, 64, 64);
+        let mut stack = ClipStack::new(&bounds);
+        for i in 0..200_u16 {
+            stack.save();
+            match i % 4 {
+                0 => {
+                    let inset = f32::from(i).mul_add(0.1, 0.5);
+                    stack.clip_rect_aa(&Rect::new(inset, inset, 64.0 - inset, 60.5), &device);
+                }
+                1 => stack.clip_rect_op(&Rect::new(0.0, 0.0, 2.0, 2.0), crate::ClipOp::Difference),
+                2 => {}
+                _ => stack.reset_to_rect(&bounds),
+            }
+            assert_eq!(stack.retained_mask_pixels(), walk(&stack), "level {i}");
+        }
+        while stack.save_count() > 0 {
+            stack.restore();
+            assert_eq!(stack.retained_mask_pixels(), walk(&stack));
+        }
+        assert_eq!(stack.retained_mask_pixels(), 0);
     }
 }

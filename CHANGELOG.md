@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: the clip stack's budget for the anti-aliased masks its
+  saved states hold now grows with the device (eight device-sized masks,
+  at most 2^29 pixels), so one saved device-sized mask no longer turns
+  every later anti-aliased clip under it aliased; and the held total is
+  kept per save level instead of recounted on every clip, which made deeply
+  nested anti-aliased clips quadratic.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
