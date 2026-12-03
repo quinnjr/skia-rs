@@ -994,13 +994,13 @@ impl<'a> Canvas<'a> {
         op: ClipOp,
         do_anti_alias: bool,
     ) {
-        let matrix = *self.total_matrix();
         let mut path_builder = skia_rs_path::PathBuilder::new();
         path_builder.add_round_rect(rect, rx, ry);
-        let mut path = path_builder.build();
-        path.transform(&matrix);
-
-        let device_bounds = IRect::new(0, 0, self.width, self.height);
+        // As clip_path: cut at the w plane under perspective, and size the
+        // mask to the shape within the current target (a layer may extend
+        // past the device).
+        let path = device_clip_path(&path_builder.build(), self.total_matrix());
+        let device_bounds = self.clip_mask_area(&path.bounds(), op, false);
         self.clip_stack
             .clip_path_with_op(&path, &device_bounds, op, do_anti_alias);
 
@@ -7857,5 +7857,43 @@ mod colr_layer_tests {
     fn rgba_at(buffer: &PixelBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
         let c = buffer.get_pixel(x, y).unwrap();
         (c.red(), c.green(), c.blue(), c.alpha())
+    }
+}
+
+#[cfg(test)]
+mod clip_round_rect_tests {
+    use super::*;
+
+    fn painted(clip: impl FnOnce(&mut Canvas<'_>)) -> usize {
+        let mut buffer = PixelBuffer::new(100, 100);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut m = Matrix::IDENTITY;
+            m.values[Matrix::PERSP_1] = 0.01;
+            canvas.concat(&m);
+            clip(&mut canvas);
+            canvas.draw_color(
+                Color::from_argb(255, 255, 0, 0),
+                skia_rs_paint::BlendMode::Src,
+            );
+        }
+        (0..100)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter(|&(x, y)| buffer.get_pixel(x, y).unwrap().alpha() > 0)
+            .count()
+    }
+
+    #[test]
+    fn round_rect_clips_are_cut_at_the_w_plane_like_path_clips() {
+        // Part of the rrect lies behind the camera (y < -100).
+        let rect = Rect::new(10.0, -300.0, 90.0, 90.0);
+        let round = painted(|c| c.clip_round_rect(&rect, 5.0, 5.0, ClipOp::Intersect, false));
+        let path = painted(|c| {
+            let mut b = skia_rs_path::PathBuilder::new();
+            b.add_round_rect(&rect, 5.0, 5.0);
+            c.clip_path(&b.build(), ClipOp::Intersect, false);
+        });
+        assert!(path > 2000, "the visible part is large: {path}");
+        assert_eq!(round, path);
     }
 }

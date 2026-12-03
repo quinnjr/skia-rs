@@ -144,6 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-canvas`: `Canvas::draw_text_blob` drew colour (COLR) glyphs as
   their plain outlines; it now draws their colour layers like `draw_string`
   and `draw_glyphs`.
+- `skia-rs-canvas`: `Canvas::clip_round_rect` did not cut the shape at the
+  w plane under perspective (as `clip_path` does), and sized its mask to
+  the device instead of the shape and the current layer.
 
 ## [0.5.1] - 2026-11-25
 
