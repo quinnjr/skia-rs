@@ -17,6 +17,19 @@ use skia_rs_core::{Point, Rect, Scalar};
 
 const MAX_SUBDIVISION_DEPTH: u32 = 12;
 
+/// `tolerance²`, floored at the smallest normal `f32`.
+///
+/// Callers scale the tolerance with the path (boolean ops, `contains`), so a
+/// tiny path asks for a tolerance whose square underflows to zero; no
+/// deviation is then `< 0`, not even a straight curve's, and every curve would
+/// subdivide to [`MAX_SUBDIVISION_DEPTH`]. With the floor a curve stops once
+/// its squared deviation underflows too, i.e. once it is flat to within `f32`
+/// precision.
+#[inline]
+fn squared_tolerance(tolerance: Scalar) -> Scalar {
+    (tolerance * tolerance).max(Scalar::MIN_POSITIVE)
+}
+
 /// Flatten a quadratic Bezier curve into line segments with given tolerance.
 ///
 /// Appends points (excluding `start`) to the output vec. Subdivides until
@@ -43,7 +56,7 @@ fn flatten_quad_recursive(
     let dx = ctrl.x - chord_mid.x;
     let dy = ctrl.y - chord_mid.y;
     let dev_sq = dy.mul_add(dy, dx * dx);
-    let tol_sq = tolerance * tolerance;
+    let tol_sq = squared_tolerance(tolerance);
 
     if depth >= MAX_SUBDIVISION_DEPTH || dev_sq < tol_sq * 4.0 {
         output.push(end);
@@ -109,7 +122,7 @@ fn flatten_cubic_recursive(
     };
 
     let max_dev = dev_of(ctrl1).max(dev_of(ctrl2));
-    let tol_sq = tolerance * tolerance;
+    let tol_sq = squared_tolerance(tolerance);
 
     if depth >= MAX_SUBDIVISION_DEPTH || max_dev < tol_sq {
         output.push(end);
@@ -217,7 +230,7 @@ fn flatten_conic_recursive(
     let dx = pm.x - chord_mid.x;
     let dy = pm.y - chord_mid.y;
     let dev_sq = dy.mul_add(dy, dx * dx);
-    let tol_sq = tolerance * tolerance;
+    let tol_sq = squared_tolerance(tolerance);
 
     if depth >= MAX_SUBDIVISION_DEPTH || dev_sq < tol_sq {
         output.push(p1);
@@ -297,7 +310,7 @@ fn flatten_quad_culled(
     let dx = ctrl.x - chord_mid.x;
     let dy = ctrl.y - chord_mid.y;
     let dev_sq = dx.mul_add(dx, dy * dy);
-    let tol_sq = tolerance * tolerance;
+    let tol_sq = squared_tolerance(tolerance);
 
     if depth >= MAX_SUBDIVISION_DEPTH
         || dev_sq < tol_sq * 4.0
@@ -369,7 +382,7 @@ fn flatten_cubic_culled(
     };
 
     let max_dev = dev_of(ctrl1).max(dev_of(ctrl2));
-    let tol_sq = tolerance * tolerance;
+    let tol_sq = squared_tolerance(tolerance);
 
     if depth >= MAX_SUBDIVISION_DEPTH
         || max_dev < tol_sq
@@ -517,7 +530,7 @@ impl CulledConic<'_> {
         let dx = pm.x - chord_mid.x;
         let dy = pm.y - chord_mid.y;
         let dev_sq = dx.mul_add(dx, dy * dy);
-        let tol_sq = self.tolerance * self.tolerance;
+        let tol_sq = squared_tolerance(self.tolerance);
 
         if depth >= MAX_SUBDIVISION_DEPTH || dev_sq < tol_sq || self.is_culled(t0, t1, p0, p1) {
             output.push(p1);
@@ -532,6 +545,43 @@ impl CulledConic<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tiny_tolerance_does_not_subdivide_to_max_depth() {
+        // A tolerance whose square underflows f32 to zero (boolean ops and
+        // `contains` scale it with the path, so a 1e-25 path asks for 1e-28)
+        // used to fail every `dev_sq < tol_sq` test, even for straight
+        // curves, and split each curve into 2^12 segments.
+        let s = 1.0e-25;
+        let start = Point::new(0.0, 0.0);
+        let ctrl = Point::new(s, s);
+        let end = Point::new(2.0 * s, 0.0);
+        for tol in [s * 1e-3, 0.0] {
+            let mut pts = Vec::new();
+            flatten_quad_adaptive(&mut pts, start, ctrl, end, tol);
+            assert!(pts.len() <= 16, "quad, tol {tol}: {} points", pts.len());
+            assert_eq!(pts.last(), Some(&end));
+            let mut pts = Vec::new();
+            flatten_cubic_adaptive(&mut pts, start, ctrl, ctrl, end, tol);
+            assert!(pts.len() <= 16, "cubic, tol {tol}: {} points", pts.len());
+            let mut pts = Vec::new();
+            flatten_conic_adaptive(&mut pts, start, ctrl, end, 0.5, tol);
+            assert!(pts.len() <= 16, "conic, tol {tol}: {} points", pts.len());
+        }
+        // Straight (degenerate) curves at ordinary scale with a zero
+        // tolerance stop at once as well.
+        let (a, m, b) = (
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(2.0, 0.0),
+        );
+        let mut pts = Vec::new();
+        flatten_quad_adaptive(&mut pts, a, m, b, 0.0);
+        assert_eq!(pts, vec![b]);
+        let mut pts = Vec::new();
+        flatten_cubic_adaptive(&mut pts, a, m, m, b, 0.0);
+        assert_eq!(pts, vec![b]);
+    }
 
     #[test]
     fn test_conic_with_huge_weight_flattens_to_finite_points() {

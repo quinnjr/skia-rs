@@ -544,6 +544,24 @@ mod tests {
     }
 
     #[test]
+    fn test_tiny_curves_do_not_flatten_to_max_depth() {
+        // At this scale the relative flattening tolerance squared underflows
+        // f32; each quad used to become 4096 segments.
+        let s = 1.0e-25;
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..8u8 {
+            let x = f32::from(i) * 2.0 * s;
+            b.quad_to(x + s, s, x + s + s, 0.0);
+        }
+        b.close();
+        let tiny = b.build();
+        let polygons = path_to_polygons(&tiny, ops_flatten_tolerance(&tiny.bounds()));
+        let points: usize = polygons.iter().map(|p| p.points.len()).sum();
+        assert!(points < 200, "{points} points");
+    }
+
+    #[test]
     fn test_small_operands_keep_their_curves() {
         // A fixed 0.5-unit tolerance flattened unit circles into diamonds.
         let mut b = PathBuilder::new();
