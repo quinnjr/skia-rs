@@ -239,6 +239,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and repack the tightly packed uniform data into it for binding, as
   Skia's GPU backends do. `uniforms()` and `UniformData` keep Skia's
   tightly packed layout.
+- `skia-rs-gpu`: gradient plans now draw what the CPU shaders do: at a
+  hard stop (two equal positions) the later color, as Skia's stop search
+  does; a one-color gradient as a solid color (no tiling, no conical cone);
+  a linear gradient whose ends are within 1/32768 (or not finite), a sweep
+  with equal angles and a conical gradient with the same circle twice as
+  `MakeDegenerateGradient` resolves them (with `MakeSweep` /
+  `MakeTwoPointConical`'s Clamp cases); and a sweep with reversed or
+  non-finite angles as nothing.
 - `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
   integers are 32-bit like the interpreter's instead of defaulting to
   mediump.

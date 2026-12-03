@@ -361,7 +361,11 @@ pub struct PaintPlan {
 ///   [`crate::shader::builtin::RADIAL_GRADIENT_FS`]): the geometry, up to
 ///   [`MAX_GRADIENT_STOPS`] color stops with their positions, the tile mode
 ///   (clamp, repeat, mirror, decal), the premultiplied-interpolation flag,
-///   the inverse of the local matrix and the paint alpha.
+///   the inverse of the local matrix and the paint alpha. A gradient that
+///   is one color everywhere -- one stop (Skia's `SkShaders::Color`), or
+///   degenerate geometry resolved by `MakeDegenerateGradient` or refused by
+///   `MakeSweep` -- is planned as that solid color (or nothing), exactly as
+///   the CPU shader samples it.
 /// * **Image shaders**: the image-shader pipeline
 ///   ([`crate::shader::builtin::IMAGE_SHADER_FS`]). The uniform block
 ///   ([`IMAGE_UNIFORM_SIZE`] bytes) carries the inverse local matrix, the
@@ -680,6 +684,13 @@ fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintU
         ShaderKind::LinearGradient => downcast::<LinearGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
+                // One color, or start and end within 1/32768 (or not
+                // finite): one color everywhere, as `MakeLinear` makes it.
+                let (start, end) = (g.start(), g.end());
+                let length = (end.x - start.x).hypot(end.y - start.y);
+                if g.colors().len() == 1 || !length.is_finite() || length <= DEGENERATE_THRESHOLD {
+                    return constant_plan(g.sample(start.x, start.y), &space, paint);
+                }
                 gradient_plan(
                     BuiltinShader::LinearGradient,
                     &GradientDescription {
@@ -699,27 +710,10 @@ fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintU
             || unsupported(paint),
             |g| {
                 let radius = g.radius();
-                if radius.is_nan() || radius <= DEGENERATE_RADIUS {
-                    // Skia's degenerate-radius rule (`MakeDegenerateGradient`):
-                    // one colour everywhere -- the last stop for Clamp, the
-                    // gradient's average for Repeat / Mirror, nothing for
-                    // Decal. The CPU shader owns that rule and returns the
-                    // same colour at every point, so ask it rather than
-                    // repeat it; a single stop then draws it whatever `t`.
-                    let constant = g.sample(g.center().x, g.center().y).unpremul();
-                    return gradient_plan(
-                        BuiltinShader::RadialGradient,
-                        &GradientDescription {
-                            geometry: [g.center().x, g.center().y, 1.0, 0.0],
-                            radii: [0.0, 0.0],
-                            colors: &[constant],
-                            positions: None,
-                            tile_mode: TileMode::Clamp,
-                            flags: g.flags(),
-                        },
-                        &space,
-                        paint,
-                    );
+                if g.colors().len() == 1 || radius.is_nan() || radius <= DEGENERATE_THRESHOLD {
+                    // One color, or Skia's degenerate-radius rule
+                    // (`MakeDegenerateGradient`): one colour everywhere.
+                    return constant_plan(g.sample(g.center().x, g.center().y), &space, paint);
                 }
                 gradient_plan(
                     BuiltinShader::RadialGradient,
@@ -739,6 +733,37 @@ fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintU
         ShaderKind::SweepGradient => downcast::<SweepGradient>(shader).map_or_else(
             || unsupported(paint),
             |g| {
+                let (start, end) = (g.start_angle(), g.end_angle());
+                let center = g.center();
+                // One color; or angles `MakeSweep` refuses (not finite, or
+                // the start after the end), which draw nothing.
+                let valid = start.is_finite() && end.is_finite() && start <= end;
+                if g.colors().len() == 1 || !valid {
+                    return constant_plan(g.sample(center.x, center.y), &space, paint);
+                }
+                if (start - end).abs() <= DEGENERATE_THRESHOLD {
+                    // Equal angles. Clamped with a positive angle, Skia
+                    // sweeps from 0 to it with stops {c0, c0, cLast} at
+                    // {0, 1, 1}; otherwise it is one color.
+                    if let (TileMode::Clamp, true, [first, .., last]) =
+                        (g.tile_mode(), end > DEGENERATE_THRESHOLD, g.colors())
+                    {
+                        return gradient_plan(
+                            BuiltinShader::SweepGradient,
+                            &GradientDescription {
+                                geometry: [center.x, center.y, 0.0, end],
+                                radii: [0.0, 0.0],
+                                colors: &[*first, *first, *last],
+                                positions: Some(&[0.0, 1.0, 1.0]),
+                                tile_mode: TileMode::Clamp,
+                                flags: g.flags(),
+                            },
+                            &space,
+                            paint,
+                        );
+                    }
+                    return constant_plan(g.sample(center.x, center.y), &space, paint);
+                }
                 gradient_plan(
                     BuiltinShader::SweepGradient,
                     &GradientDescription {
@@ -758,6 +783,37 @@ fn classify_shader(shader: &dyn Shader, paint: &Paint) -> (BuiltinShader, PaintU
             .map_or_else(
                 || unsupported(paint),
                 |g| {
+                    let (c0, c1) = (g.start_center(), g.end_center());
+                    if g.colors().len() == 1 {
+                        return constant_plan(g.sample(c0.x, c0.y), &space, paint);
+                    }
+                    // (Nearly) the same circle twice: degenerate. Clamped
+                    // with a positive radius, Skia makes a radial gradient
+                    // with stops {c0, c0, cLast} at {0, 1, 1}; otherwise it
+                    // is one color.
+                    let (r0, r1) = (g.start_radius(), g.end_radius());
+                    if (c1.x - c0.x).hypot(c1.y - c0.y) <= DEGENERATE_THRESHOLD
+                        && (r0 - r1).abs() <= DEGENERATE_THRESHOLD
+                    {
+                        if let (TileMode::Clamp, true, [first, .., last]) =
+                            (g.tile_mode(), r1 > DEGENERATE_THRESHOLD, g.colors())
+                        {
+                            return gradient_plan(
+                                BuiltinShader::RadialGradient,
+                                &GradientDescription {
+                                    geometry: [c0.x, c0.y, r1, 0.0],
+                                    radii: [0.0, 0.0],
+                                    colors: &[*first, *first, *last],
+                                    positions: Some(&[0.0, 1.0, 1.0]),
+                                    tile_mode: TileMode::Clamp,
+                                    flags: g.flags(),
+                                },
+                                &space,
+                                paint,
+                            );
+                        }
+                        return constant_plan(g.sample(c0.x, c0.y), &space, paint);
+                    }
                     gradient_plan(
                         BuiltinShader::TwoPointConicalGradient,
                         &GradientDescription {
@@ -805,10 +861,33 @@ fn pack_solid_color(r: f32, g: f32, b: f32, a: f32) -> PaintUniforms {
 
 // ----- Gradients -----
 
-/// Largest radius at which a radial gradient is degenerate
-/// (`kDegenerateThreshold` of `SkGradientShader.cpp`, the value
-/// `skia_rs_paint`'s `RadialGradient` uses).
-const DEGENERATE_RADIUS: f32 = 1.0 / 32768.0;
+/// Largest radius, distance between the ends or difference of angles or
+/// radii at which a gradient is degenerate (`kDegenerateThreshold` of
+/// `SkGradientShader.cpp`, the value `skia_rs_paint`'s gradients use).
+const DEGENERATE_THRESHOLD: f32 = 1.0 / 32768.0;
+
+/// The plan of a gradient that is one color everywhere: `premul`, the
+/// color the CPU shader samples everywhere (premultiplied). Skia makes a
+/// one-color gradient `SkShaders::Color` and resolves degenerate ones to a
+/// single color (`MakeDegenerateGradient`), so no tiling applies. As for
+/// every shader here, a non-invertible local matrix draws nothing.
+fn constant_plan(
+    premul: Color4f,
+    space: &LocalSpace,
+    paint: &Paint,
+) -> (BuiltinShader, PaintUniforms) {
+    match space {
+        LocalSpace::Singular => draws_nothing(),
+        LocalSpace::Affine(_) | LocalSpace::Perspective => {
+            // The solid-color uniform is straight alpha.
+            let c = premul.unpremul();
+            (
+                BuiltinShader::SolidColor,
+                pack_solid_color(c.r, c.g, c.b, c.a * paint.alpha()),
+            )
+        }
+    }
+}
 
 /// Most color stops the built-in gradient shaders evaluate. A gradient with
 /// more stops maps to [`BuiltinShader::Unsupported`].
@@ -988,9 +1067,6 @@ fn gradient_plan(
     let Some(stops) = GradientStops::new(gradient.colors, gradient.positions, premultiplied) else {
         return unsupported(paint);
     };
-    // The tile mode applies whatever the number of colors: a one-color
-    // `Decal` gradient is still transparent outside `[0, 1]`, as in
-    // `skia_rs_paint`.
     let tile = tile_mode_number(gradient.tile_mode);
     match space {
         LocalSpace::Perspective => unsupported(paint),
@@ -1853,13 +1929,14 @@ mod tests {
             vec![0.0, 0.5, 1.0]
         );
 
-        // One color, no colors, the maximum, and one too many.
+        // One color (a solid color), no colors, the maximum, and one too
+        // many.
         let plan = plan_for(linear(
             vec![Color4f::new(0.5, 0.5, 0.5, 1.0)],
             None,
             TileMode::Clamp,
         ));
-        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 4), 1.0);
+        assert_eq!(plan.selection.shader, BuiltinShader::SolidColor);
         let plan = plan_for(linear(Vec::new(), None, TileMode::Clamp));
         assert_eq!(plan.selection.shader, BuiltinShader::LinearGradient);
         assert_eq!(
@@ -2170,19 +2247,241 @@ mod tests {
     }
 
     #[test]
-    fn test_single_color_gradient_keeps_decal() {
-        // `skia_rs_paint` applies Decal to a one-color gradient too: it is
-        // transparent outside [0, 1].
-        let plan = plan_for(linear(
-            vec![Color4f::new(0.5, 0.5, 0.5, 1.0)],
-            None,
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one table of cases checked by one loop"
+    )]
+    fn test_one_color_and_degenerate_gradients_plan_the_cpu_shaders_color() {
+        // `SkGradientShader::Make*` makes a one-color gradient a solid color
+        // (no tiling: `Decal` does not cut it off) and resolves degenerate
+        // geometry to one color (`MakeDegenerateGradient`: the last color
+        // for Clamp, the average for Repeat / Mirror, nothing for Decal);
+        // `MakeSweep` refuses reversed or non-finite angles. The CPU
+        // shaders do the same; the plan must be a solid color equal to the
+        // CPU shader's color at every point.
+        use skia_rs_paint::shader::TwoPointConicalGradient as TPC;
+        let pt = Point::new;
+        let half_red = || vec![Color4f::new(1.0, 0.0, 0.0, 0.5)];
+        let mut shaders: Vec<(String, ShaderRef)> = vec![
+            (
+                "linear one color Decal".into(),
+                Arc::new(linear(half_red(), None, TileMode::Decal)),
+            ),
+            (
+                "radial one color Decal".into(),
+                Arc::new(RG::new(
+                    pt(0.0, 0.0),
+                    2.0,
+                    half_red(),
+                    None,
+                    TileMode::Decal,
+                )),
+            ),
+            (
+                "sweep one color".into(),
+                Arc::new(SG::new(
+                    pt(0.0, 0.0),
+                    0.0,
+                    90.0,
+                    half_red(),
+                    None,
+                    TileMode::Decal,
+                )),
+            ),
+            (
+                "conical one color".into(),
+                Arc::new(TPC::new(
+                    pt(0.0, 0.0),
+                    1.0,
+                    pt(3.0, 0.0),
+                    2.0,
+                    half_red(),
+                    None,
+                    TileMode::Decal,
+                )),
+            ),
+            (
+                "linear NaN".into(),
+                Arc::new(LG::new(
+                    pt(0.0, 0.0),
+                    pt(f32::NAN, 0.0),
+                    rgb_stops(),
+                    None,
+                    TileMode::Clamp,
+                )),
+            ),
+            (
+                "linear within 1/32768".into(),
+                Arc::new(LG::new(
+                    pt(4.0, 4.0),
+                    pt(4.0, 4.0 + 1.0 / 65536.0),
+                    rgb_stops(),
+                    None,
+                    TileMode::Mirror,
+                )),
+            ),
+            (
+                "sweep reversed".into(),
+                Arc::new(SG::new(
+                    pt(0.0, 0.0),
+                    90.0,
+                    10.0,
+                    rgb_stops(),
+                    None,
+                    TileMode::Clamp,
+                )),
+            ),
+            (
+                "sweep infinite".into(),
+                Arc::new(SG::new(
+                    pt(0.0, 0.0),
+                    0.0,
+                    f32::INFINITY,
+                    rgb_stops(),
+                    None,
+                    TileMode::Repeat,
+                )),
+            ),
+            (
+                "sweep equal zero angles Clamp".into(),
+                Arc::new(SG::new(
+                    pt(0.0, 0.0),
+                    0.0,
+                    0.0,
+                    rgb_stops(),
+                    None,
+                    TileMode::Clamp,
+                )),
+            ),
+            (
+                "conical same circle r = 0 Clamp".into(),
+                Arc::new(TPC::new(
+                    pt(1.0, 1.0),
+                    0.0,
+                    pt(1.0, 1.0),
+                    0.0,
+                    rgb_stops(),
+                    None,
+                    TileMode::Clamp,
+                )),
+            ),
+        ];
+        for tile in [
+            TileMode::Clamp,
+            TileMode::Repeat,
+            TileMode::Mirror,
             TileMode::Decal,
+        ] {
+            shaders.push((
+                format!("linear same point {tile:?}"),
+                Arc::new(LG::new(
+                    pt(4.0, 4.0),
+                    pt(4.0, 4.0),
+                    rgb_stops(),
+                    Some(vec![0.0, 0.2, 1.0]),
+                    tile,
+                )),
+            ));
+            shaders.push((
+                format!("radial zero radius {tile:?}"),
+                Arc::new(RG::new(pt(4.0, 4.0), 0.0, rgb_stops(), None, tile)),
+            ));
+            if tile != TileMode::Clamp {
+                shaders.push((
+                    format!("sweep equal angles {tile:?}"),
+                    Arc::new(SG::new(pt(0.0, 0.0), 45.0, 45.0, rgb_stops(), None, tile)),
+                ));
+                shaders.push((
+                    format!("conical same circle {tile:?}"),
+                    Arc::new(TPC::new(
+                        pt(1.0, 1.0),
+                        5.0,
+                        pt(1.0, 1.0),
+                        5.0,
+                        rgb_stops(),
+                        None,
+                        tile,
+                    )),
+                ));
+            }
+        }
+        for (name, shader) in shaders {
+            let mut paint = Paint::new();
+            paint.set_shader(Some(shader.clone()));
+            paint.set_alpha(0.5);
+            let plan = paint_to_pipeline(&paint);
+            assert_eq!(plan.selection.shader, BuiltinShader::SolidColor, "{name}");
+            // Straight alpha in the uniform, the paint alpha applied.
+            let rgba = uniform_floats(&plan, 0, 4);
+            let alpha = rgba[3];
+            for (x, y) in [(0.0, 0.0), (-7.0, 3.0), (9.0, -2.0), (30.0, 30.0)] {
+                let cpu = skia_rs_paint::shader::sample_with_local_matrix(shader.as_ref(), x, y);
+                let want = [cpu.r * 0.5, cpu.g * 0.5, cpu.b * 0.5, cpu.a * 0.5];
+                let got = [rgba[0] * alpha, rgba[1] * alpha, rgba[2] * alpha, alpha];
+                for (got, want) in got.iter().zip(want) {
+                    assert!(
+                        (got - want).abs() < 1e-6,
+                        "{name} at ({x}, {y}): {got} vs {want}"
+                    );
+                }
+            }
+        }
+
+        // Clamped equal angles / the same circle with a positive radius:
+        // the first color up to the angle / radius, the last past it, as
+        // the stops {c0, c0, cLast} at {0, 1, 1} Skia makes.
+        let sweep = plan_for(SG::new(
+            pt(2.0, 3.0),
+            90.0,
+            90.0,
+            rgb_stops(),
+            None,
+            TileMode::Clamp,
         ));
+        assert_eq!(sweep.selection.shader, BuiltinShader::SweepGradient);
         assert_eq!(
-            uniform_f32(&plan, GRADIENT_PARAMS_OFFSET),
-            f32::from(tile_mode_number(TileMode::Decal))
+            uniform_floats(&sweep, GRADIENT_GEOMETRY_OFFSET, 4),
+            [2.0, 3.0, 0.0, 90.0]
         );
-        assert_eq!(uniform_f32(&plan, GRADIENT_PARAMS_OFFSET + 4), 1.0);
+        let conical = plan_for(TPC::new(
+            pt(2.0, 3.0),
+            5.0,
+            pt(2.0, 3.0),
+            5.0,
+            rgb_stops(),
+            None,
+            TileMode::Clamp,
+        ));
+        assert_eq!(conical.selection.shader, BuiltinShader::RadialGradient);
+        assert_eq!(
+            uniform_floats(&conical, GRADIENT_GEOMETRY_OFFSET, 3),
+            [2.0, 3.0, 5.0]
+        );
+        for plan in [sweep, conical] {
+            assert_eq!(uniform_floats(&plan, GRADIENT_PARAMS_OFFSET, 2), [0.0, 3.0]);
+            assert_eq!(
+                uniform_floats(&plan, GRADIENT_POSITIONS_OFFSET, 3),
+                [0.0, 1.0, 1.0]
+            );
+            assert_eq!(
+                uniform_floats(&plan, GRADIENT_COLORS_OFFSET, 12),
+                [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+            );
+        }
+
+        // A singular local matrix still draws nothing.
+        let plan = plan_for(
+            linear(half_red(), None, TileMode::Clamp).with_local_matrix(Matrix::scale(0.0, 1.0)),
+        );
+        assert_eq!(uniform_floats(&plan, 0, 4), [0.0; 4]);
+    }
+
+    #[test]
+    fn test_gradient_stop_search_takes_the_later_color_at_a_hard_stop() {
+        // Skia's stop search (`t >= ts[i]`), as `skia_rs_paint` samples it.
+        let (_, fs) = BuiltinShader::LinearGradient.wgsl_sources();
+        assert!(fs.contains("if t < gradient_stop_position(0)"), "{fs}");
+        assert!(fs.contains("if t < p1"), "{fs}");
     }
 
     fn image(tile_x: TileMode, tile_y: TileMode, sampling: SamplingOptions) -> ImageShader {

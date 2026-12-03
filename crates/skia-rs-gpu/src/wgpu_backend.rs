@@ -3877,6 +3877,226 @@ mod tests {
     #[test]
     #[allow(
         clippy::too_many_lines,
+        reason = "one table of gradient cases checked by one comparison loop"
+    )]
+    fn test_hard_stop_and_degenerate_gradient_plans_render_like_the_cpu_shaders() {
+        // The CPU shaders follow `SkGradientShader` at hard stops (the
+        // later color at the stop), for one color (a solid color, no
+        // tiling) and for degenerate geometry (`MakeDegenerateGradient`,
+        // `MakeSweep`'s angle rules, conical with the same circle twice).
+        // The GPU plans must draw the same.
+        use skia_rs_core::{Color4f, Point};
+        use skia_rs_paint::shader::{
+            LinearGradient, RadialGradient, Shader, SweepGradient, TileMode,
+            TwoPointConicalGradient,
+        };
+        let _device_lock = crate::device_test::lock();
+
+        let Some(ctx) = test_context() else { return };
+        let rgb = || {
+            vec![
+                Color4f::new(1.0, 0.0, 0.0, 1.0),
+                Color4f::new(0.0, 1.0, 0.0, 1.0),
+                Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ]
+        };
+        let tiles = [
+            TileMode::Clamp,
+            TileMode::Repeat,
+            TileMode::Mirror,
+            TileMode::Decal,
+        ];
+        let mut cases: Vec<(String, Arc<dyn Shader>, f32)> = Vec::new();
+        let linear = |start: (f32, f32), end: (f32, f32), colors, positions, tile| {
+            LinearGradient::new(
+                Point::new(start.0, start.1),
+                Point::new(end.0, end.1),
+                colors,
+                positions,
+                tile,
+            )
+        };
+
+        // Hard stops: at 0 (left of the start is the second color), at 1
+        // (past the end is the last color) and in the middle.
+        for (name, positions) in [
+            ("hard stop at 0", vec![0.0, 0.0, 1.0]),
+            ("hard stop at 1", vec![0.0, 1.0, 1.0]),
+            ("hard stop in the middle", vec![0.0, 0.5, 0.5]),
+        ] {
+            for tile in [TileMode::Clamp, TileMode::Decal] {
+                cases.push((
+                    format!("linear {name} {tile:?}"),
+                    Arc::new(linear(
+                        (8.0, 0.0),
+                        (24.0, 0.0),
+                        rgb(),
+                        Some(positions.clone()),
+                        tile,
+                    )),
+                    1.0,
+                ));
+            }
+        }
+        cases.push((
+            "radial hard stop at 0".into(),
+            Arc::new(RadialGradient::new(
+                Point::new(16.0, 16.0),
+                10.0,
+                rgb(),
+                Some(vec![0.0, 0.0, 1.0]),
+                TileMode::Clamp,
+            )),
+            1.0,
+        ));
+
+        // Degenerate linear: the same point, within 1/32768, NaN.
+        for tile in tiles {
+            cases.push((
+                format!("linear degenerate {tile:?}"),
+                Arc::new(linear((16.0, 16.0), (16.0, 16.0), rgb(), None, tile)),
+                1.0,
+            ));
+        }
+        cases.push((
+            "linear nearly degenerate".into(),
+            Arc::new(linear(
+                (16.0, 16.0),
+                (16.0 + 1.0 / 65536.0, 16.0),
+                rgb(),
+                None,
+                TileMode::Clamp,
+            )),
+            1.0,
+        ));
+        cases.push((
+            "linear NaN end".into(),
+            Arc::new(linear(
+                (16.0, 16.0),
+                (f32::NAN, 16.0),
+                rgb(),
+                None,
+                TileMode::Repeat,
+            )),
+            1.0,
+        ));
+
+        // One color: a solid color whatever the tiling or geometry.
+        let half_red = || vec![Color4f::new(1.0, 0.0, 0.0, 0.5)];
+        cases.push((
+            "linear one color Decal".into(),
+            Arc::new(linear(
+                (8.0, 8.0),
+                (12.0, 8.0),
+                half_red(),
+                None,
+                TileMode::Decal,
+            )),
+            1.0,
+        ));
+        cases.push((
+            "radial one color Decal".into(),
+            Arc::new(RadialGradient::new(
+                Point::new(4.0, 4.0),
+                3.0,
+                half_red(),
+                None,
+                TileMode::Decal,
+            )),
+            0.5,
+        ));
+        cases.push((
+            "sweep one color reversed".into(),
+            Arc::new(SweepGradient::new(
+                Point::new(16.0, 16.0),
+                200.0,
+                100.0,
+                half_red(),
+                None,
+                TileMode::Clamp,
+            )),
+            1.0,
+        ));
+        cases.push((
+            "conical one color".into(),
+            Arc::new(TwoPointConicalGradient::new(
+                Point::new(4.0, 4.0),
+                1.0,
+                Point::new(6.0, 4.0),
+                2.0,
+                half_red(),
+                None,
+                TileMode::Decal,
+            )),
+            1.0,
+        ));
+
+        // Sweep: equal angles (Clamp with a positive angle: the first color
+        // up to it, the last past it; otherwise one color), within
+        // 1/32768, reversed and non-finite angles (nothing).
+        let sweep = |start: f32, end: f32, tile| {
+            SweepGradient::new(Point::new(16.0, 16.0), start, end, rgb(), None, tile)
+        };
+        for tile in tiles {
+            cases.push((
+                format!("sweep equal angles {tile:?}"),
+                Arc::new(sweep(90.0, 90.0, tile)),
+                1.0,
+            ));
+        }
+        cases.push((
+            "sweep zero angles".into(),
+            Arc::new(sweep(0.0, 0.0, TileMode::Clamp)),
+            1.0,
+        ));
+        cases.push((
+            "sweep nearly equal angles".into(),
+            Arc::new(sweep(135.0, 135.0 + 1.0 / 65536.0, TileMode::Clamp)),
+            1.0,
+        ));
+        cases.push((
+            "sweep reversed".into(),
+            Arc::new(sweep(200.0, 100.0, TileMode::Repeat)),
+            1.0,
+        ));
+        cases.push((
+            "sweep NaN".into(),
+            Arc::new(sweep(f32::NAN, 100.0, TileMode::Clamp)),
+            1.0,
+        ));
+        cases.push((
+            "sweep infinite".into(),
+            Arc::new(sweep(0.0, f32::INFINITY, TileMode::Clamp)),
+            1.0,
+        ));
+
+        // Conical with the same circle twice.
+        for tile in tiles {
+            for r in [9.0, 0.0] {
+                cases.push((
+                    format!("conical equal circles r={r} {tile:?}"),
+                    Arc::new(TwoPointConicalGradient::new(
+                        Point::new(16.0, 16.0),
+                        r,
+                        Point::new(16.0, 16.0),
+                        r,
+                        rgb(),
+                        None,
+                        tile,
+                    )),
+                    1.0,
+                ));
+            }
+        }
+
+        for (name, shader, alpha) in cases {
+            assert_renders_like_cpu_shader(&ctx, &name, &shader, alpha);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
         reason = "one table of gradient cases checked by one comparison helper"
     )]
     fn test_conical_and_wrapped_gradient_plans_render_like_the_cpu_shaders() {
