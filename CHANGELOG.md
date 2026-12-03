@@ -202,8 +202,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compound assignment or increment had to be spelled out, and when an
   `inout` argument was copied back, so side effects in an index ran twice
   and the value was read from a different element. The target is now
-  evaluated once, before the value, with computed indices held in
-  temporaries.
+  evaluated once, with computed indices held in temporaries.
+- `skia-rs-paint`: side effects inside an expression now happen in the same
+  order on every target, the interpreter's: operands and arguments left to
+  right; an indexed variable is read after its index (the interpreter read
+  a vector or matrix before an index with side effects, an array after);
+  an assignment evaluates its value before its target's indices, a compound
+  assignment reads its target before the value. The WGSL emitter hoisted a
+  side effect ahead of the operands to its left (`x + (x = 2.0)` was 4, not
+  3; `vec2(x, x++)` read its first `x` after the increment) and, since the
+  previous fix, computed `v[i] = float(++i)`'s index before the value; it
+  now holds such operands in `let` temporaries. GLSL and MSL, which print the
+  expression as it is (C++ leaves the order unspecified), now refuse an
+  expression that both changes a variable and uses it elsewhere, or passes
+  overlapping `out`/`inout` arguments, with "split the expression into
+  statements".
 - `skia-rs-canvas`: a mask filter's coverage mask covers the shape's device
   bounds within the clip, each outset by the filter's full reach, as
   Skia's `SkDraw::ComputeMaskBounds`. It used to cover the whole clip (a
