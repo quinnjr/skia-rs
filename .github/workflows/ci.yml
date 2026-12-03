@@ -195,6 +195,16 @@ jobs:
           done
         shell: bash
 
+      # The Node binding's JavaScript tests (crates/skia-rs-node/test.js),
+      # against the addon built above. Linux only: the addon file name and
+      # loading differ per platform, and the code under test does not.
+      - name: Run Node binding tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p skia-rs-node
+          cp target/debug/libskia_rs_node.so target/debug/skia_rs_node.node
+          SKIA_RS_NODE_BINDING=target/debug/skia_rs_node.node node crates/skia-rs-node/test.js
+
       # The serde feature (derives and deserialization validation) is off
       # by default, so test it explicitly on every platform (the
       # `all-features` job covers it on Linux only).

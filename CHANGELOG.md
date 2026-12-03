@@ -112,7 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dependency feature is not hidden by workspace feature unification. The
   GPU legs of the `Conformance` job are named for what they do (build the
   backend and run the raster conformance test); the unused
-  `SKIA_RS_BACKEND` variable was removed.
+  `SKIA_RS_BACKEND` variable was removed. The Node binding's `test.js` now
+  runs in CI (Linux).
 
 ### Fixed
 
@@ -148,6 +149,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SVG `<text>` without shaping or system font fallback, because only the
   `text` feature turned on `skia-rs-text`'s `shaping` and `system-fonts`
   features. `svg` now turns them on too.
+- `skia-rs-node`: passing an object of the wrong class (a `Point` where a
+  `Paint` is expected, a `Point` to `Matrix.concat`) or reading a getter
+  of one class on an object of another (also after
+  `Object.setPrototypeOf`) read memory of the wrong type and could crash
+  Node. Every class now carries a type tag that is checked before its
+  data is read; a mismatch throws `Expected a <Class> object`.
 
 ## [0.5.1] - 2026-11-25
 
