@@ -243,6 +243,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WGSL), and shift counts are masked to 0..32 on every target. GLSL now
   also refuses user identifiers starting with `sk_`.
 
+- `skia-rs-canvas`: ordinary draws (shapes, paths, text, images, vertices)
+  ignored the paint's color, mask and image filters; only layers applied
+  them. As in Skia, the color filter now runs on the paint's source color,
+  the mask filter on the shape's coverage (before the clip), and an image
+  filter on the whole draw through an implicit layer. (Image draws do not
+  apply a mask filter yet.) `MaskFilter::map_params` (default: no change)
+  maps a mask filter by the CTM: a blur's sigma follows the matrix.
+- `skia-rs-canvas`: COLR v1 gradients were placed in canvas space instead of
+  the glyph's: they did not move with the glyph's origin or a
+  `PaintTransform`. Colour glyph layers' `ClipList` boxes are now applied.
+- `skia-rs-canvas`: `Canvas::draw_text_blob` drew colour (COLR) glyphs as
+  their plain outlines; it now draws their colour layers like `draw_string`
+  and `draw_glyphs`.
+- `skia-rs-canvas`: `Canvas::clip_round_rect` did not cut the shape at the
+  w plane under perspective (as `clip_path` does), and sized its mask to
+  the device instead of the shape and the current layer.
+- `skia-rs-canvas`: an oval whose radii differed by less than 0.01 local
+  units was drawn as a circle, which a scaling matrix could make pixels
+  wrong.
+- `skia-rs-canvas`: every saved level of nested anti-aliased clips kept its
+  own coverage mask (60 nested circle clips on a 2000 x 2000 canvas held
+  about 240 MB). The saved clips' masks now share a 64 Mi-pixel budget past
+  which new clips are aliased, masks shrink to the area they cover, and
+  aliased clips on top of a mask no longer copy it.
+- `skia-rs-canvas`: anti-aliased path fills cleared and scanned the whole
+  clip width on every row they crossed, so small shapes on a wide canvas
+  were up to 25 times slower; they now visit only the columns they touch.
 
 ## [0.5.1] - 2026-11-25
 

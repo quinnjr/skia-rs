@@ -338,6 +338,21 @@ pub trait MaskFilter: Send + Sync + std::fmt::Debug {
     fn serialize(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// This filter with its parameters mapped from local space into the
+    /// pixels of the mask [`apply_mask`](Self::apply_mask) will filter, by
+    /// `matrix` (the CTM, followed by the translation to the mask's
+    /// origin), as Skia's mask filters read the CTM: a blur's sigma follows
+    /// `SkMatrix::mapRadius`, a shader is sampled in local space. `None`
+    /// when nothing changes (the default, for filters that work on the mask
+    /// pixels alone).
+    ///
+    /// The result is for drawing, not for keeping (see
+    /// [`ImageFilter::map_params`]).
+    fn map_params(&self, matrix: &Matrix) -> Option<MaskFilterRef> {
+        let _ = matrix;
+        None
+    }
 }
 
 /// A blur mask filter.
@@ -370,6 +385,19 @@ impl BlurMaskFilter {
 impl MaskFilter for BlurMaskFilter {
     fn blur_radius(&self) -> Option<Scalar> {
         Some(self.sigma)
+    }
+
+    /// `SkBlurMaskFilterImpl::computeXformedSigma`: the sigma mapped by
+    /// `SkMatrix::mapRadius` (the geometric mean of the mapped unit
+    /// vectors' lengths), clamped to 532.
+    fn map_params(&self, matrix: &Matrix) -> Option<MaskFilterRef> {
+        let v = &matrix.values;
+        let d0 = v[Matrix::SCALE_X].hypot(v[Matrix::SKEW_Y]);
+        let d1 = v[Matrix::SKEW_X].hypot(v[Matrix::SCALE_Y]);
+        Some(Arc::new(Self {
+            style: self.style,
+            sigma: max_sigma(self.sigma * (d0 * d1).sqrt()),
+        }))
     }
 
     fn apply_mask(&self, mask: &mut [u8], width: usize, height: usize) {
@@ -953,6 +981,14 @@ impl ShaderMaskFilter {
 impl MaskFilter for ShaderMaskFilter {
     fn blur_radius(&self) -> Option<Scalar> {
         None
+    }
+
+    /// The shader is sampled in local space: mask pixels map back through
+    /// `matrix`.
+    fn map_params(&self, matrix: &Matrix) -> Option<MaskFilterRef> {
+        Some(Arc::new(Self::new(Arc::new(
+            crate::shader::LocalMatrixShader::new(self.shader.clone(), *matrix),
+        ))))
     }
 
     /// Modulate the mask by the shader's alpha, sampled at pixel centers

@@ -255,6 +255,32 @@ impl ClipMask {
         }
     }
 
+    /// The intersection of this mask with `other`, as a new mask over just
+    /// the overlap of their bounds (instead of a copy of this one, which a
+    /// saved clip state may still share).
+    #[must_use]
+    pub fn intersected(&self, other: &Self) -> Self {
+        let overlap = self.bounds.intersect(&other.bounds).unwrap_or_else(|| {
+            IRect::new(
+                self.bounds.left,
+                self.bounds.top,
+                self.bounds.left,
+                self.bounds.top,
+            )
+        });
+        let mut out = Self::zeroed_over(&overlap);
+        let bounds = out.bounds;
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let (dx, dy) = (x + bounds.left, y + bounds.top);
+                let a = u32::from(self.get_coverage_device(dx, dy));
+                let b = u32::from(other.get_coverage_device(dx, dy));
+                out.set_coverage(x, y, u8::try_from((a * b) / 255).unwrap_or(255));
+            }
+        }
+        out
+    }
+
     /// Apply a rectangular clip to this mask.
     pub fn clip_rect(&mut self, rect: &IRect) {
         for y in 0..self.height {
@@ -487,16 +513,19 @@ impl ClipState {
                 let irect = clamp_irect(rect.round(), &r.bounds());
                 r.op_region(&irect_region(irect), skia_rs_core::RegionOp::Intersect);
             }
+            // Mask states narrow a region beside the mask rather than
+            // rewrite the mask, which saved states may share.
             Self::Mask(m) => {
-                m.clip_rect(&rect.round());
+                let region = irect_region(clamp_irect(rect.round(), &m.bounds()));
+                let m = m.clone();
+                *self = Self::RegionAndMask(region, m);
             }
-            Self::RegionAndMask(r, m) => {
+            Self::RegionAndMask(r, _) => {
                 let irect = rect.round();
                 r.op_region(
                     &irect_region(clamp_irect(irect, &r.bounds())),
                     skia_rs_core::RegionOp::Intersect,
                 );
-                m.clip_rect(&irect);
             }
         }
     }
@@ -510,33 +539,15 @@ impl ClipState {
                 new_region.op_region(region, skia_rs_core::RegionOp::Intersect);
                 *self = Self::Region(new_region);
             }
-            Self::Region(r) => {
+            Self::Region(r) | Self::RegionAndMask(r, _) => {
                 r.op_region(region, skia_rs_core::RegionOp::Intersect);
             }
+            // (A region beside the mask, as in `intersect_rect`.)
             Self::Mask(m) => {
-                // Convert region to mask intersection
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if !region.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
-            }
-            Self::RegionAndMask(r, m) => {
-                r.op_region(region, skia_rs_core::RegionOp::Intersect);
-                // Also update mask
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if !region.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
+                let mut narrowed = irect_region(m.bounds());
+                narrowed.op_region(region, skia_rs_core::RegionOp::Intersect);
+                let m = m.clone();
+                *self = Self::RegionAndMask(narrowed, m);
             }
         }
     }
@@ -558,35 +569,23 @@ impl ClipState {
                 let irect = clamp_irect(rect.round(), &r.bounds());
                 r.op_region(&irect_region(irect), skia_rs_core::RegionOp::Difference);
             }
+            // (A region beside the mask, as in `intersect_rect`.)
             Self::Mask(m) => {
-                // Zero out coverage in the rect area
-                let irect = rect.round();
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if irect.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
+                let bounds = m.bounds();
+                let mut region = irect_region(bounds);
+                region.op_region(
+                    &irect_region(clamp_irect(rect.round(), &bounds)),
+                    skia_rs_core::RegionOp::Difference,
+                );
+                let m = m.clone();
+                *self = Self::RegionAndMask(region, m);
             }
-            Self::RegionAndMask(r, m) => {
+            Self::RegionAndMask(r, _) => {
                 let irect = rect.round();
                 r.op_region(
                     &irect_region(clamp_irect(irect, &r.bounds())),
                     skia_rs_core::RegionOp::Difference,
                 );
-                // Also zero out coverage in the rect area
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if irect.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
             }
         }
     }
@@ -608,6 +607,15 @@ fn mask_fits(bounds: &IRect) -> bool {
     width <= 0 || height <= 0 || width.saturating_mul(height) <= MAX_MASK_PIXELS
 }
 
+/// Most coverage-mask pixels (bytes) the saved clip states may hold between
+/// them, plus a new mask, before further anti-aliased clips are applied
+/// without anti-aliasing. Each saved state keeps its own mask (Skia's AA
+/// clips are run-length encoded instead), so without a whole-stack bound
+/// deeply nested AA clips (nested SVG `clip-path` groups) would hold one
+/// device-sized mask per level. A single mask is still bounded by
+/// [`MAX_MASK_PIXELS`] alone.
+const MAX_STACK_MASK_PIXELS: i64 = 1 << 26;
+
 /// A stack of clip states for save/restore semantics.
 #[derive(Debug, Clone)]
 pub struct ClipStack {
@@ -615,6 +623,8 @@ pub struct ClipStack {
     stack: Vec<ClipState>,
     /// Current clip state.
     current: ClipState,
+    /// [`MAX_STACK_MASK_PIXELS`] (lowered by tests).
+    mask_budget: i64,
 }
 
 impl ClipStack {
@@ -624,7 +634,39 @@ impl ClipStack {
         Self {
             stack: Vec::new(),
             current: ClipState::Rect(*device_bounds),
+            mask_budget: MAX_STACK_MASK_PIXELS,
         }
+    }
+
+    /// The mask pixels the saved states hold (each shared mask once).
+    fn retained_mask_pixels(&self) -> i64 {
+        let mut total = 0_i64;
+        let mut last = None;
+        for state in &self.stack {
+            let (ClipState::Mask(m) | ClipState::RegionAndMask(_, m)) = state else {
+                continue;
+            };
+            let bytes = Arc::as_ptr(&m.coverage);
+            // Saves share a mask with the states next to them.
+            if last != Some(bytes) {
+                total = total.saturating_add(i64::try_from(m.coverage.len()).unwrap_or(i64::MAX));
+            }
+            last = Some(bytes);
+        }
+        total
+    }
+
+    /// Whether an anti-aliased clip may build a mask over `bounds`: within
+    /// [`MAX_MASK_PIXELS`], and with the masks the saved states hold within
+    /// the stack's budget (always, when they hold none).
+    fn can_add_mask(&self, bounds: &IRect) -> bool {
+        if !mask_fits(bounds) {
+            return false;
+        }
+        let retained = self.retained_mask_pixels();
+        let (width, height) = irect_span(bounds);
+        let pixels = width.max(0).saturating_mul(height.max(0));
+        retained == 0 || retained.saturating_add(pixels) <= self.mask_budget
     }
 
     /// Save the current clip state.
@@ -742,8 +784,9 @@ impl ClipStack {
         // Only the part of the device both the current clip and the rect
         // can reach needs a mask.
         let bounds = self.mask_bounds(device_bounds, Some(rect));
-        if !mask_fits(&bounds) {
-            // Too large to mask (huge logical device): clip without AA.
+        if !self.can_add_mask(&bounds) {
+            // Too large to mask (huge logical device), or the saved clips
+            // hold too many masks: clip without AA.
             self.clip_rect(rect);
             return;
         }
@@ -771,7 +814,7 @@ impl ClipStack {
                 self.current = ClipState::Mask(new_mask);
             }
             ClipState::Mask(m) => {
-                m.intersect(&mask);
+                *m = m.intersected(&mask);
             }
             ClipState::RegionAndMask(r, m) => {
                 use skia_rs_core::cast::{ceil_to_i32, floor_to_i32};
@@ -787,7 +830,7 @@ impl ClipStack {
                     &irect_region(clamp_irect(rounded_rect, &r.bounds())),
                     RegionOp::Intersect,
                 );
-                m.intersect(&mask);
+                *m = m.intersected(&mask);
             }
         }
     }
@@ -816,7 +859,7 @@ impl ClipStack {
                     // The result needs a mask over the whole current clip;
                     // when that is too large (huge logical device), subtract
                     // without AA instead of clipping everything out.
-                    if !mask_fits(&self.mask_bounds(device_bounds, None)) {
+                    if !self.can_add_mask(&self.mask_bounds(device_bounds, None)) {
                         self.current.difference_rect(rect);
                         return;
                     }
@@ -865,31 +908,15 @@ impl ClipStack {
                 cur.op_region(sub, RegionOp::Difference);
                 self.current = ClipState::Region(cur);
             }
-            ClipState::Region(r) => {
+            ClipState::Region(r) | ClipState::RegionAndMask(r, _) => {
                 r.op_region(sub, RegionOp::Difference);
             }
+            // A region beside the mask (see `ClipState::intersect_rect`).
             ClipState::Mask(m) => {
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if sub.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
-            }
-            ClipState::RegionAndMask(r, m) => {
-                r.op_region(sub, RegionOp::Difference);
-                for y in 0..m.height {
-                    for x in 0..m.width {
-                        let dx = x + m.bounds.left;
-                        let dy = y + m.bounds.top;
-                        if sub.contains(dx, dy) {
-                            m.set_coverage(x, y, 0);
-                        }
-                    }
-                }
+                let mut region = irect_region(m.bounds());
+                region.op_region(sub, RegionOp::Difference);
+                let m = m.clone();
+                self.current = ClipState::RegionAndMask(region, m);
             }
         }
     }
@@ -911,7 +938,7 @@ impl ClipStack {
     /// logical devices) are applied without anti-aliasing.
     pub fn clip_path(&mut self, path: &Path, device_bounds: &IRect, anti_alias: bool) {
         let mask_bounds = self.path_mask_bounds(path, device_bounds);
-        if anti_alias && mask_fits(&mask_bounds) {
+        if anti_alias && self.can_add_mask(&mask_bounds) {
             let mask = ClipMask::from_path_aa(path, &mask_bounds);
             match &mut self.current {
                 ClipState::Rect(r) => {
@@ -924,7 +951,7 @@ impl ClipStack {
                     self.current = ClipState::RegionAndMask(r.clone(), mask);
                 }
                 ClipState::Mask(m) | ClipState::RegionAndMask(_, m) => {
-                    m.intersect(&mask);
+                    *m = m.intersected(&mask);
                 }
             }
             return;
@@ -979,7 +1006,7 @@ impl ClipStack {
                 // form needs a mask over the whole current clip, so it is
                 // only used when that mask is within budget.
                 let reach = self.mask_bounds(device_bounds, None);
-                if anti_alias && mask_fits(&reach) {
+                if anti_alias && self.can_add_mask(&reach) {
                     let bounds = self.path_mask_bounds(path, device_bounds);
                     let sub = ClipMask::from_path_aa(path, &bounds);
                     self.subtract_coverage(&sub, device_bounds);
@@ -1694,6 +1721,33 @@ mod tests {
         stack.clip_path(&circle_path(0.0, 0.0, 20.0), &device, false);
         assert_eq!(stack.get_coverage(-10, 0), 255);
         assert_eq!(stack.get_coverage(-30, 0), 0);
+    }
+
+    #[test]
+    fn nested_aa_clips_stay_within_the_stack_mask_budget() {
+        // Every level of 40 nested anti-aliased circle clips held its own
+        // full mask. With a budget of four masks, the levels past it clip
+        // without anti-aliasing and share the masks they inherit.
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let device = IRect::new(0, 0, 100, 100);
+        let mut stack = ClipStack::new(&bounds);
+        stack.mask_budget = 4 * 100 * 100;
+        for i in 0..40u8 {
+            stack.save();
+            let r = f32::from(i).mul_add(-0.25, 60.0);
+            stack.clip_path(&circle_path(50.0, 50.0, r), &device, true);
+        }
+        let mut held = stack.retained_mask_pixels();
+        if let ClipState::Mask(m) | ClipState::RegionAndMask(_, m) = stack.current() {
+            held += i64::try_from(m.coverage.len()).unwrap();
+        }
+        assert!(held <= 5 * 100 * 100, "the clips hold {held} mask pixels");
+        // Still the innermost circle (radius 50.25).
+        assert_eq!(stack.get_coverage(50, 50), 255);
+        assert_eq!(stack.get_coverage(10, 10), 0);
+        assert_eq!(stack.get_coverage(2, 2), 0);
+        stack.restore_to_count(0);
+        assert_eq!(stack.get_coverage(2, 2), 255);
     }
 
     #[test]

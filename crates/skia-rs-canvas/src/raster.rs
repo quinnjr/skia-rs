@@ -353,7 +353,33 @@ enum PixelSource<'p> {
         shader: &'p dyn skia_rs_paint::Shader,
         inv: Matrix,
         alpha: u8,
+        /// The paint's color filter, run on each shaded color.
+        color_filter: Option<&'p dyn skia_rs_paint::ColorFilter>,
     },
+}
+
+/// Runs premultiplied `color` through color filter `filter` the way Skia's
+/// pipeline does: on the unpremultiplied color, clamped, then premultiplied
+/// again.
+pub(crate) fn filter_premul_color(filter: &dyn skia_rs_paint::ColorFilter, color: Color) -> Color {
+    let unpremul = skia_rs_core::unpremultiply_color(color);
+    filter_color(filter, Color4f::from_color(unpremul))
+}
+
+/// Runs unpremultiplied `color` through `filter`; the result is clamped and
+/// premultiplied.
+pub(crate) fn filter_color(filter: &dyn skia_rs_paint::ColorFilter, color: Color4f) -> Color {
+    let filtered = filter.filter_color(color);
+    let clamp = |v: Scalar| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    premultiply_color(
+        Color4f::new(
+            clamp(filtered.r),
+            clamp(filtered.g),
+            clamp(filtered.b),
+            clamp(filtered.a),
+        )
+        .to_color(),
+    )
 }
 
 /// Sample the source at device pixel (x, y). Returns a PREMULTIPLIED color.
@@ -365,7 +391,12 @@ enum PixelSource<'p> {
 fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
     match source {
         PixelSource::Solid(c) => *c,
-        PixelSource::Shader { shader, inv, alpha } => {
+        PixelSource::Shader {
+            shader,
+            inv,
+            alpha,
+            color_filter,
+        } => {
             let local = inv.map_point(Point::new(
                 skia_rs_core::cast::scalar_from_i32(x) + 0.5,
                 skia_rs_core::cast::scalar_from_i32(y) + 0.5,
@@ -375,7 +406,10 @@ fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
             // shaders that hand back unpremultiplied colors.
             let a = c.alpha();
             let c = Color::from_argb(a, c.red().min(a), c.green().min(a), c.blue().min(a));
-            apply_coverage(c, *alpha)
+            let c = apply_coverage(c, *alpha);
+            // SkRasterPipelineBlitter: shader, paint alpha, then the color
+            // filter.
+            color_filter.map_or(c, |cf| filter_premul_color(cf, c))
         }
     }
 }
@@ -850,9 +884,21 @@ impl<'a> Rasterizer<'a> {
     /// the paint's shader with the inverse of (CTM x shader local matrix)
     /// for local-space sampling (`Shader::sample` expects coordinates in the
     /// shader's own space; the caller applies the local matrix).
+    ///
+    /// The paint's color filter is folded in as Skia's pipeline runs it on
+    /// the source color: on the paint color once (`SkPaint` color filtered
+    /// up front), or on every shaded color (after the paint alpha).
     fn make_source<'p>(&self, paint: &'p Paint) -> PixelSource<'p> {
+        let color_filter = paint
+            .color_filter()
+            .map(|cf| -> &dyn skia_rs_paint::ColorFilter { cf.as_ref() });
         paint.shader().map_or_else(
-            || PixelSource::Solid(premultiply_color(paint.color32())),
+            || {
+                PixelSource::Solid(color_filter.map_or_else(
+                    || premultiply_color(paint.color32()),
+                    |cf| filter_color(cf, paint.color32().to_color4f()),
+                ))
+            },
             |shader| {
                 let total = shader
                     .local_matrix()
@@ -864,6 +910,7 @@ impl<'a> Rasterizer<'a> {
                     shader: shader.as_ref(),
                     inv,
                     alpha,
+                    color_filter,
                 }
             },
         )
@@ -944,6 +991,36 @@ impl<'a> Rasterizer<'a> {
         let color = source_color_at(source, x, y);
         self.buffer
             .blend_pixel_coverage(x, y, color, combined, blend_mode);
+    }
+
+    /// Blends `paint`'s source (shader or color, color filter included)
+    /// with its blend mode through the 8-bit coverage `mask`, `width`
+    /// pixels per row, whose pixel (0, 0) sits at **device** pixel
+    /// `origin`, and through the clip, like `SkBlitter::blitMask` after a
+    /// mask filter has run.
+    pub fn blit_mask(&mut self, mask: &[u8], width: usize, origin: (i32, i32), paint: &Paint) {
+        if width == 0 {
+            return;
+        }
+        let source = self.make_source(paint);
+        let blend_mode = paint.blend_mode();
+        let to_i32 = |v: usize| i32::try_from(v).unwrap_or(i32::MAX);
+        for (row, line) in mask.chunks_exact(width).enumerate() {
+            let y = origin
+                .1
+                .saturating_add(to_i32(row))
+                .saturating_sub(self.origin.1);
+            if y < 0 || y >= self.buffer.height {
+                continue;
+            }
+            for (column, &coverage) in line.iter().enumerate() {
+                let x = origin
+                    .0
+                    .saturating_add(to_i32(column))
+                    .saturating_sub(self.origin.0);
+                self.blit_pixel_cov(x, y, coverage, &source, blend_mode);
+            }
+        }
     }
 
     /// Blend a full-coverage horizontal span `[x0, x1)` at row `y` through
@@ -1719,8 +1796,14 @@ impl<'a> Rasterizer<'a> {
         let rx = rect.width() / 2.0;
         let ry = rect.height() / 2.0;
 
-        if (rx - ry).abs() < 0.01 {
-            // Close to circle, use circle drawing
+        // Only an exact circle takes the circle path: a tolerance in local
+        // units can be many pixels once the matrix scales it up.
+        #[allow(
+            clippy::float_cmp,
+            reason = "exactly equal radii are a circle; any difference is an ellipse"
+        )]
+        let circle = rx == ry;
+        if circle {
             self.draw_circle(center, rx, paint);
         } else {
             // Conic-based oval geometry (Task 2's conic-aware add_oval).
@@ -2155,10 +2238,16 @@ impl<'a> Rasterizer<'a> {
         let mut coverage = vec![0.0f32; row_width];
 
         for y in y_min..y_max {
-            accumulate_row_coverage(spans, y, clip_x0, &mut coverage);
-
-            for (i, &cov) in coverage.iter().enumerate() {
-                let mut cov = cov.min(1.0);
+            // Only the cells the row's spans touched are visited (and
+            // cleared for the next row): a small shape in a wide clip costs
+            // its own width per row, not the clip's. An inverse fill covers
+            // the whole row.
+            let touched = add_row_coverage(spans, y, clip_x0, &mut coverage);
+            let visit = if inverse { 0..row_width } else { touched };
+            #[cfg(test)]
+            AA_ROW_CELLS_VISITED.with(|n| n.set(n.get() + visit.len()));
+            for i in visit.clone() {
+                let mut cov = coverage[i].min(1.0);
                 if inverse {
                     cov = 1.0 - cov;
                 }
@@ -2168,6 +2257,7 @@ impl<'a> Rasterizer<'a> {
                     self.blit_pixel_cov(x, y, cov8, &source, blend_mode);
                 }
             }
+            coverage[visit].fill(0.0);
         }
     }
 }
@@ -2222,10 +2312,30 @@ fn accumulate_row_coverage(
     x_origin: i32,
     coverage: &mut [f32],
 ) {
+    coverage.fill(0.0);
+    add_row_coverage(source, y, x_origin, coverage);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Row cells [`fill_spans_aa`](Rasterizer::fill_spans_aa) visited, for
+    /// tests of its cost.
+    static AA_ROW_CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`accumulate_row_coverage`] adding to `coverage` as it is (the caller
+/// clears it), returning the range of cells it may have touched (empty
+/// when none).
+fn add_row_coverage(
+    source: &mut FillSpans<'_>,
+    y: i32,
+    x_origin: i32,
+    coverage: &mut [f32],
+) -> std::ops::Range<usize> {
     use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
     const SAMPLE_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 
-    coverage.fill(0.0);
+    let (mut lo, mut hi) = (usize::MAX, 0);
     let x_end = x_origin.saturating_add(i32::try_from(coverage.len()).unwrap_or(i32::MAX));
     let (left_edge, right_edge) = (scalar_from_i32(x_origin), scalar_from_i32(x_end));
 
@@ -2242,6 +2352,11 @@ fn accumulate_row_coverage(
             }
             let px_start = floor_to_i32(x0).max(x_origin);
             let px_end = ceil_to_i32(x1).min(x_end);
+            if px_start < px_end {
+                let index = |x: i32| usize::try_from(x - x_origin).unwrap_or(0);
+                lo = lo.min(index(px_start));
+                hi = hi.max(index(px_end).min(coverage.len()));
+            }
             for x in px_start..px_end {
                 let l = scalar_from_i32(x).max(x0);
                 let r = scalar_from_i32(x + 1).min(x1);
@@ -2254,6 +2369,7 @@ fn accumulate_row_coverage(
             }
         }
     }
+    if lo < hi { lo..hi } else { 0..0 }
 }
 
 /// Rasterize the anti-aliased coverage of a device-space `path` into `out`,
@@ -3488,6 +3604,28 @@ mod tests {
         assert_eq!(result.alpha(), 255);
         assert!(result.red() > 100);
         assert!(result.blue() > 100);
+    }
+
+    #[test]
+    fn aa_fills_visit_only_their_own_columns() {
+        // A small anti-aliased shape in a 16000 px wide clip used to clear
+        // and scan all 16000 cells of every row it crossed.
+        let mut buffer = PixelBuffer::new(16_000, 100);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_anti_alias(true);
+        let mut b = PathBuilder::new();
+        b.add_circle(8000.0, 50.0, 2.0);
+        b.add_circle(8010.0, 50.0, 2.0);
+        AA_ROW_CELLS_VISITED.with(|n| n.set(0));
+        Rasterizer::new(&mut buffer).draw_path(&b.build(), &paint);
+        let visited = AA_ROW_CELLS_VISITED.with(std::cell::Cell::get);
+        assert!(visited > 0 && visited < 200, "visited {visited} cells");
+        // Both shapes are drawn, and the cells between rows were cleared.
+        assert_eq!(buffer.get_pixel(8000, 50).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(8010, 50).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(8005, 50).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(8000, 47).unwrap().alpha(), 0);
     }
 
     #[test]
