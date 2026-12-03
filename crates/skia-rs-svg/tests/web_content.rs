@@ -273,7 +273,9 @@ fn gaussian_blur_spreads_past_the_shape() {
         </svg>"#
     );
     let surface = render(&svg, 60, 60);
-    let outside = pixel(&surface, 16, 30);
+    // (Inside the default filter region, which ends 2 units past the
+    // shape: the blur is cropped there.)
+    let outside = pixel(&surface, 19, 30);
     assert!(
         outside[3] > 0 && outside[3] < 255,
         "expected a partly covered pixel beside the shape, got {outside:?}"
@@ -286,7 +288,7 @@ fn gaussian_blur_spreads_past_the_shape() {
 fn offset_filter_moves_the_shape() {
     let svg = format!(
         r#"<svg {NS} width="40" height="20">
-            <filter id="f"><feOffset dx="20"/></filter>
+            <filter id="f" x="0" y="0" width="300%" height="100%"><feOffset dx="20"/></filter>
             <rect width="10" height="20" fill="red" filter="url(#f)"/>
         </svg>"#
     );
@@ -706,17 +708,26 @@ fn image_reused_through_use_is_decoded_once() {
 }
 
 #[test]
-fn layers_outside_masks_and_patterns_do_not_spend_pixel_work() {
-    // Many full-canvas translucent groups, with only enough pixel work for
-    // their shapes: all of them draw.
+fn layers_are_charged_to_the_pixel_work() {
+    // Fifty translucent groups, each a content-sized (here canvas-sized)
+    // layer around a canvas-sized rect: 10_000 pixels of work for the rect
+    // and 10_000 for the layer.
     let groups = r#"<g opacity="0.5"><rect width="100" height="100" fill="red"/></g>"#.repeat(50);
     let svg = format!(r#"<svg {NS} width="100" height="100">{groups}</svg>"#);
-    let surface = render_with_pixel_work(&svg, 100, 100, 50 * 10_000);
-    assert_eq!(
-        pixel(&surface, 50, 50)[3],
-        255,
-        "all fifty layers composited"
-    );
+    let dom = parse_svg(&svg).expect("parses");
+    let render = |max_pixel_work| {
+        let mut surface = Surface::new_raster_n32_premul(100, 100).expect("surface");
+        render_svg_with_options(
+            &dom,
+            &mut surface.canvas(),
+            &SvgRenderOptions::default().with_max_pixel_work(max_pixel_work),
+        )
+        .budget_exceeded
+    };
+    // Enough for the rects and the layers: all of it is drawn.
+    assert!(!render(50 * 20_000));
+    // Enough for the rects only: the layers were drawn for free before.
+    assert!(render(50 * 10_000));
 }
 
 #[test]

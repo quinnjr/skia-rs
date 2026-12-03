@@ -110,6 +110,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: the layers of translucent, masked and filtered elements
+  are charged to the work budget (`max_pixel_work` and the draw cost)
+  wherever they are, not only inside mask and pattern content, and mask
+  and filter layers are bounded by the mask or filter region and the
+  element instead of covering the whole clip. A thousand 1x1 masked or
+  blurred rects reached through `<use>` on a 1000x1000 canvas took a
+  minute with no budget reporting it; a group's opacity layer is now also
+  sized to content reached through `<use>`.
+- `skia-rs-svg`: `render_svg_in_container_with_options` and
+  `render_svg_element_in_container_with_options` take render options and
+  report the outcome; `draw_glyph_svg` renders a glyph with a work budget
+  sized to the glyph.
+- `skia-rs-svg`: filters honour their filter region (the blur of a shape is
+  cropped to its bounding box plus 10% by default, as in browsers),
+  `filterUnits` and `primitiveUnits="objectBoundingBox"`. A primitive that
+  reads anything but the previous result (`in="SourceAlpha"`, an earlier
+  `result`) leaves the element unfiltered, like an unsupported primitive,
+  instead of being applied to the wrong input. Filter graphs remain
+  unsupported (see the crate's `GAPS.md`).
 - `skia-rs-svg`: a translucent group whose layer does not fit
   `MAX_LAYER_PIXELS`, or that is nested in 16 other translucent groups, is
   not drawn and sets `SvgRenderOutcome::budget_exceeded`; it was drawn at

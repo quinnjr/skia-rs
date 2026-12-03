@@ -6,8 +6,9 @@
 //! union of geometry inside the referenced `<clipPath>` element. Nested
 //! `<svg>` elements and instantiated `<symbol>`s establish their own
 //! viewport (position, size, viewBox mapping, clip). Luminance and alpha
-//! `<mask>`s, `<pattern>` fills and `<filter>`s made of `feGaussianBlur`,
-//! `feOffset` and `feDropShadow` are rendered through offscreen layers.
+//! `<mask>`s, `<pattern>` fills and `<filter>`s made of a chain of
+//! `feGaussianBlur`, `feOffset` and `feDropShadow` are rendered through
+//! offscreen layers, cropped to the mask or filter region.
 //!
 //! # Text
 //!
@@ -36,9 +37,10 @@
 //!   edges and points it makes the rasterizer walk; running out ends the
 //!   render. Its pixel work ([`SvgRenderOptions::max_pixel_work`]) counts
 //!   the device pixels it touches — shapes, decoded images, pattern tiles,
-//!   filter passes and the layers of mask and pattern content, which is
-//!   where content is redrawn exponentially; an operation that no longer
-//!   fits is skipped and the render goes on with what does;
+//!   the layers of translucent, masked and filtered elements (bounded by
+//!   their content, mask region or filter region) and filter passes; an
+//!   operation that no longer fits is skipped and the render goes on with
+//!   what does;
 //! - an optional deadline ([`SvgRenderOptions::deadline`]) after which no
 //!   further element is drawn, for the work neither measure accounts for
 //!   exactly;
@@ -497,14 +499,13 @@ pub struct SvgRenderOptions<'a> {
     pub draw_cost_budget: u64,
     /// The most pixel work rendering one document may do, counted as the
     /// device pixels each operation touches: every shape drawn (its bounds
-    /// within the clip), each decoded image, each pattern tile, and inside
-    /// mask and pattern content every layer that group opacity, masks and
-    /// filters render through (the clip) and each filter pass. Masks and
-    /// patterns that reuse content can multiply this work exponentially from
-    /// a tiny document. Work that no longer fits is skipped — a shape or
-    /// masked element is not drawn, a filter is not applied — and the render
-    /// goes on. A layer outside masks and patterns only has to fit this
-    /// budget on its own. `None` is [`DEFAULT_MAX_PIXEL_WORK`].
+    /// within the clip), each decoded image, each pattern tile, and every
+    /// layer that group opacity, masks and filters render through (bounded
+    /// by the element's content, mask region or filter region) and each
+    /// filter pass. Masks and patterns that reuse content can multiply this
+    /// work exponentially from a tiny document. Work that no longer fits is
+    /// skipped — a shape, translucent, masked or filtered element is not
+    /// drawn — and the render goes on. `None` is [`DEFAULT_MAX_PIXEL_WORK`].
     ///
     /// This and [`draw_cost_budget`](Self::draw_cost_budget) are the two
     /// measures of one work budget: every operation is charged both, and
@@ -862,24 +863,27 @@ impl<'a> RenderContext<'a> {
     }
 
     /// Open a layer costing `pixels` of pixel work, or return `false` when it
-    /// cannot be afforded (the caller then does without it).
+    /// cannot be afforded (the caller then does without it, and the render
+    /// reports it).
     ///
-    /// The layers open at once, nested inside one another, may together cost
-    /// at most `max_open_layer_pixels`: their work all runs as they close,
-    /// after the deadline may have passed. Only layers inside mask and
-    /// pattern content are also spent from the pixel work, since that is
-    /// where content is redrawn exponentially; other layers one after
-    /// another are bounded by the node budget, the draw cost of what they
-    /// hold and the deadline. Otherwise ordinary drawings with many
-    /// translucent, masked or filtered elements would lose them, because a
-    /// layer may cover the whole clip rather than just its element. Pair
-    /// with [`Self::close_layer`].
+    /// The layer is charged to the work budget like any other operation
+    /// ([`Self::charge`]): `pixels` of pixel work and as many units of draw
+    /// cost, for allocating, filling and compositing it (callers bound each
+    /// layer to what can show of it, so that this is proportional to the
+    /// element rather than the canvas). In addition, the layers open at
+    /// once, nested inside one another, may together cost at most
+    /// `max_open_layer_pixels`: their work all runs as they close, after the
+    /// deadline may have passed. Pair with [`Self::close_layer`].
     fn open_layer(&self, pixels: u64) -> bool {
         let open = self.open_layer_pixels.get();
         if open.saturating_add(pixels) > self.max_open_layer_pixels.get() {
+            self.cut_short.set(true);
             return false;
         }
-        if self.resource_depth.get() > 0 && !self.spend_pixels(pixels) {
+        if !self.charge(Work {
+            cost: pixels,
+            pixels,
+        }) {
             return false;
         }
         self.open_layer_pixels.set(open + pixels);
@@ -1860,7 +1864,7 @@ fn render_node_inner(
         }
     }
 
-    close_effect_layers(&layers, node, canvas, ctx, &state, depth);
+    close_effect_layers(&layers, canvas, ctx, &state, depth);
 }
 
 /// Intersect the clip with `node`'s `clip-path`, if it has one. `false`
@@ -1905,17 +1909,37 @@ fn apply_clip_path(node: &SvgNode, canvas: &mut Canvas<'_>, ctx: &RenderContext<
 struct EffectLayers<'dom> {
     /// Whether a group-opacity layer is open.
     opacity: bool,
-    /// The mask to composite into the mask layer that is open, if any.
-    mask: Option<&'dom SvgNode>,
-    /// Whether a filter layer is open.
+    /// The mask to composite into the mask layer that is open, if any (see
+    /// [`MaskLayer`]).
+    mask: Option<MaskLayer<'dom>>,
+    /// Whether a filter layer is open (inside a save holding the clip to
+    /// the filter region).
     filter: bool,
     /// The pixel work of these layers (see `RenderContext::open_layer`).
+    pixels: u64,
+}
+
+/// A mask whose layer [`open_mask_layer`] opened.
+#[derive(Clone, Copy)]
+struct MaskLayer<'dom> {
+    /// The `<mask>` element.
+    mask: &'dom SvgNode,
+    /// The mask region; `None` when unclipped.
+    region: Option<Rect>,
+    /// The masked element's bounding box (empty when not needed).
+    bbox: Rect,
+    /// The pixel work of the mask's layers.
     pixels: u64,
 }
 
 /// Open the layers an element renders through: group `opacity` (when the
 /// element needs a layer for it), its mask and its filter. `None` — with
 /// nothing left open — when the element must not be drawn.
+///
+/// Each layer is bounded by what can show of it — the opacity layer by the
+/// element's content, the mask layer by the mask region and the content,
+/// the filter layer by the filter region — and is charged by that area to
+/// the work budget before it is opened ([`RenderContext::open_layer`]).
 #[inline(never)]
 fn open_effect_layers<'dom>(
     node: &SvgNode,
@@ -1944,55 +1968,74 @@ fn open_effect_layers<'dom>(
 
     // A mask multiplies the element (as a unit) by the mask's coverage, so
     // the element is drawn into a layer the mask is then composited into.
-    let Ok(mask) = node_mask(node, canvas, ctx) else {
-        if layers.opacity {
-            canvas.restore();
-            ctx.layers.set(ctx.layers.get() - 1);
-        }
-        ctx.close_layer(layers.pixels);
+    let Ok(mask) = open_mask_layer(node, canvas, ctx, state) else {
+        close_effect_layers_unwinding(&layers, canvas, ctx);
         return None;
     };
-    if mask.is_some() {
-        layers.mask = mask;
-        layers.pixels += MASK_LAYER_COST * layer_pixels(canvas);
-        canvas.save_layer(&SaveLayerRec {
-            bounds: None,
-            paint: None,
-            flags: SaveLayerFlags::default(),
-        });
+    if let Some(mask) = mask {
+        layers.pixels += mask.pixels;
+        layers.mask = Some(mask);
     }
 
     // A filter applies to the element as a unit, before clipping and masking.
-    if let Some(pixels) = open_filter_layer(node, canvas, ctx) {
-        layers.filter = true;
-        layers.pixels += pixels;
+    match open_filter_layer(node, canvas, ctx, state) {
+        Ok(Some(pixels)) => {
+            layers.filter = true;
+            layers.pixels += pixels;
+        }
+        Ok(None) => {}
+        Err(()) => {
+            if layers.mask.is_some() {
+                canvas.restore();
+            }
+            close_effect_layers_unwinding(&layers, canvas, ctx);
+            return None;
+        }
     }
     Some(layers)
 }
 
-/// Close the layers [`open_effect_layers`] opened for `node`, compositing
-/// its mask.
+/// Close the opacity layer `layers` holds (if any) and release the pixels
+/// of all of them, when an element is abandoned before its content is
+/// drawn. A mask or filter layer must have been restored by the caller.
+fn close_effect_layers_unwinding(
+    layers: &EffectLayers<'_>,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+) {
+    if layers.opacity {
+        canvas.restore();
+        ctx.layers.set(ctx.layers.get() - 1);
+    }
+    ctx.close_layer(layers.pixels);
+}
+
+/// Close the layers [`open_effect_layers`] opened for an element,
+/// compositing its mask.
 #[inline(never)]
 fn close_effect_layers(
     layers: &EffectLayers<'_>,
-    node: &SvgNode,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     state: &PresentationState,
     depth: usize,
 ) {
     if layers.filter {
+        // The layer, then the clip to the filter region.
+        canvas.restore();
         canvas.restore();
     }
     if let Some(mask) = layers.mask {
-        composite_mask(mask, node, canvas, ctx, state, depth);
+        composite_mask(&mask, canvas, ctx, state, depth);
         canvas.restore();
     }
-    if layers.opacity {
-        canvas.restore();
-        ctx.layers.set(ctx.layers.get() - 1);
-    }
-    ctx.close_layer(layers.pixels);
+    close_effect_layers_unwinding(layers, canvas, ctx);
+}
+
+/// The device pixels `bounds` (in the current local coordinates) covers
+/// within the clip on `canvas`; the whole clip when `bounds` is `None`.
+fn layer_area(canvas: &Canvas<'_>, bounds: Option<Rect>) -> u64 {
+    bounds.map_or_else(|| layer_pixels(canvas), |b| device_pixels(canvas, b))
 }
 
 /// What [`open_opacity_layer`] did.
@@ -2021,7 +2064,7 @@ fn open_opacity_layer(
     opacity: Scalar,
 ) -> OpacityLayer {
     let clip = canvas.clip_bounds();
-    let content = layer_content_bounds(node, state);
+    let content = layer_content_bounds(node, state, ctx);
     let device = match content {
         LayerBounds::Rect(bounds) => canvas.total_matrix().map_rect(&bounds).intersect(&clip),
         // Content with no extent at all: an empty layer.
@@ -2058,63 +2101,143 @@ fn open_opacity_layer(
 }
 
 /// Open the layer `node`'s filter applies through, if it has a supported
-/// filter the layers open at once can afford: its layer plus each
-/// primitive's passes over it. Returns the pixel work of the layer opened;
-/// `None` (the element is then drawn unfiltered) otherwise.
+/// filter (see [`build_filter`]): a save clipped to the filter region, and
+/// in it a layer bounded by the region. The layer is charged its area once
+/// plus once per pass of the filter over it. Returns the pixel work of the
+/// layer opened; `Ok(None)` when no filter applies (the element is then
+/// drawn unfiltered); `Err` when the element must not be drawn: its filter
+/// region is empty (`objectBoundingBox` units on an element without a
+/// bounding box) or the layer cannot be afforded.
 fn open_filter_layer(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
-) -> Option<u64> {
-    let (filter, passes) = ctx
-        .lookup_unknown(node, "filter", "filter")
-        .and_then(build_filter)?;
-    let pixels = (1 + passes).saturating_mul(layer_pixels(canvas));
+    state: &PresentationState,
+) -> Result<Option<u64>, ()> {
+    let Some(filter_node) = ctx.lookup_unknown(node, "filter", "filter") else {
+        return Ok(None);
+    };
+    let user_space = is_user_space(filter_node, "filterUnits", false);
+    let primitive_bbox = !is_user_space(filter_node, "primitiveUnits", true);
+    let bbox = if user_space && !primitive_bbox {
+        Rect::EMPTY
+    } else {
+        object_bounds(node, ctx)
+    };
+    let has_bbox = is_positive(bbox.width()) && is_positive(bbox.height());
+    let Some((filter, passes)) = build_filter(filter_node, primitive_bbox.then_some(bbox)) else {
+        return Ok(None);
+    };
+    if !user_space && !has_bbox {
+        return Err(());
+    }
+    let region = unit_rect(
+        own_attr(filter_node),
+        user_space,
+        bbox,
+        state.viewport,
+        ["-10%", "-10%", "120%", "120%"],
+    );
+    if !(is_positive(region.width()) && is_positive(region.height())) {
+        return Err(());
+    }
+    let pixels = (1 + passes).saturating_mul(layer_area(canvas, Some(region)));
     if !ctx.open_layer(pixels) {
-        return None;
+        return Err(());
+    }
+    canvas.save();
+    if !clip_to_rect(&region, canvas, ctx) {
+        canvas.restore();
+        ctx.close_layer(pixels);
+        return Err(());
     }
     let mut filter_paint = Paint::new();
     filter_paint.set_image_filter(Some(filter));
     canvas.save_layer(&SaveLayerRec {
-        bounds: None,
+        bounds: Some(&region),
         paint: Some(&filter_paint),
         flags: SaveLayerFlags::default(),
     });
-    Some(pixels)
+    Ok(Some(pixels))
 }
 
-/// The mask `node` is drawn through, if any. Masks nested deeper than
+/// Open the layer `node` is drawn into for its mask, if it has one: bounded
+/// by the mask region and the element's content, and charged
+/// [`MASK_LAYER_COST`] times that area. Masks nested deeper than
 /// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
 /// drawn: its mask is used inside its own content (a reference cycle), or
-/// the layers open at once cannot afford the element and mask layers.
-fn node_mask<'dom>(
+/// the layers cannot be afforded.
+fn open_mask_layer<'dom>(
     node: &SvgNode,
-    canvas: &Canvas<'_>,
+    canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'dom>,
-) -> Result<Option<&'dom SvgNode>, ()> {
+    state: &PresentationState,
+) -> Result<Option<MaskLayer<'dom>>, ()> {
     if ctx.resource_depth.get() >= MAX_RESOURCE_DEPTH {
         return Ok(None);
     }
     let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
         return Ok(None);
     };
-    if ctx.is_active(mask) || !ctx.open_layer(MASK_LAYER_COST * layer_pixels(canvas)) {
+    if ctx.is_active(mask) {
         return Err(());
     }
-    Ok(Some(mask))
+
+    // Nothing shows outside the mask region. An element without a bounding
+    // box (text without a font, an empty group) has no region in
+    // bounding-box units; leave it unclipped rather than hide the element.
+    let user_space = is_user_space(mask, "maskUnits", false);
+    let bbox = if user_space && is_user_space(mask, "maskContentUnits", true) {
+        Rect::EMPTY
+    } else {
+        object_bounds(node, ctx)
+    };
+    let has_bbox = is_positive(bbox.width()) && is_positive(bbox.height());
+    let region = (user_space || has_bbox).then(|| {
+        unit_rect(
+            own_attr(mask),
+            user_space,
+            bbox,
+            state.viewport,
+            ["-10%", "-10%", "120%", "120%"],
+        )
+    });
+    let bounds = match (region, layer_content_bounds(node, state, ctx)) {
+        (_, LayerBounds::Empty) => Some(Rect::EMPTY),
+        (Some(region), LayerBounds::Rect(content)) => {
+            Some(region.intersect(&content).unwrap_or(Rect::EMPTY))
+        }
+        (None, LayerBounds::Rect(content)) => Some(content),
+        (region, LayerBounds::Unknown) => region,
+    };
+    let pixels = MASK_LAYER_COST.saturating_mul(layer_area(canvas, bounds));
+    if !ctx.open_layer(pixels) {
+        return Err(());
+    }
+    canvas.save_layer(&SaveLayerRec {
+        bounds: bounds.as_ref(),
+        paint: None,
+        flags: SaveLayerFlags::default(),
+    });
+    Ok(Some(MaskLayer {
+        mask,
+        region,
+        bbox,
+        pixels,
+    }))
 }
 
-/// Draw `mask`'s content and multiply the element layer beneath (opened by
-/// the caller) by its coverage (`SkSVGMask::renderMask`). `node` is the
-/// masked element and `state` its presentation state.
+/// Draw the mask's content and multiply the element layer beneath (opened
+/// by [`open_mask_layer`]) by its coverage (`SkSVGMask::renderMask`).
+/// `state` is the masked element's presentation state.
 fn composite_mask(
-    mask: &SvgNode,
-    node: &SvgNode,
+    layer: &MaskLayer<'_>,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     state: &PresentationState,
     depth: usize,
 ) {
+    let mask = layer.mask;
     let mut paint = Paint::new();
     paint.set_blend_mode(BlendMode::DstIn);
     if mask.attributes.get("mask-type").map(|v| v.trim()) != Some("alpha") {
@@ -2126,26 +2249,13 @@ fn composite_mask(
         flags: SaveLayerFlags::default(),
     });
 
-    // Nothing shows outside the mask region. An element without a bounding
-    // box (text, <use>) has no region in bounding-box units; leave it
-    // unclipped rather than hide the element.
-    let bbox = object_bounds(node, ctx);
-    let has_bbox = is_positive(bbox.width()) && is_positive(bbox.height());
-    let user_space = is_user_space(mask, "maskUnits", false);
     let clip_mask = ctx.mask_pixels.get();
-    let clipped = !(user_space || has_bbox) || {
-        let region = unit_rect(
-            own_attr(mask),
-            user_space,
-            bbox,
-            state.viewport,
-            ["-10%", "-10%", "120%", "120%"],
-        );
-        clip_to_rect(&region, canvas, ctx)
-    };
+    let clipped = layer
+        .region
+        .is_none_or(|region| clip_to_rect(&region, canvas, ctx));
     if clipped {
         if !is_user_space(mask, "maskContentUnits", true) {
-            canvas.concat(&obb_matrix(bbox));
+            canvas.concat(&obb_matrix(layer.bbox));
         }
         let content = PresentationState::initial(state.viewport).resolve(mask);
         ctx.with_resource(mask, || {
@@ -2176,15 +2286,24 @@ impl ColorFilter for LuminanceMask {
 /// Build the image filter for a `<filter>` element: its primitives applied
 /// in document order, each to the result of the one before.
 ///
-/// `feGaussianBlur`, `feOffset` and `feDropShadow` are supported. Returns
-/// `None` (the element is then drawn unfiltered) when the filter is empty or
-/// uses any other primitive, since a partial result would be wrong, or has
-/// more than [`MAX_FILTER_PRIMITIVES`] primitives.
+/// `feGaussianBlur`, `feOffset` and `feDropShadow` are supported, each
+/// reading the previous primitive's result: no `in`, `in="SourceGraphic"`
+/// on the first primitive, or `in` naming the previous primitive's
+/// `result`. Returns `None` (the element is then drawn unfiltered) when the
+/// filter is empty, uses any other primitive or input (`SourceAlpha`, an
+/// earlier result, …), since a partial result would be wrong, or has more
+/// than [`MAX_FILTER_PRIMITIVES`] primitives.
+///
+/// With `primitive_bbox` (`primitiveUnits="objectBoundingBox"`), the
+/// primitives' lengths (`stdDeviation`, `dx`, `dy`) are fractions of that
+/// bounding box.
 ///
 /// Also returns roughly how many passes over the layer the filter makes.
-fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
+fn build_filter(filter: &SvgNode, primitive_bbox: Option<Rect>) -> Option<(ImageFilterRef, u64)> {
     // Non-finite numbers are not SVG numbers; they read as absent.
     let parse = |v: &str| v.trim().parse::<Scalar>().ok().filter(|v| v.is_finite());
+    // Lengths along each axis in user units.
+    let (scale_x, scale_y) = primitive_bbox.map_or((1.0, 1.0), |b| (b.width(), b.height()));
     let number = |node: &SvgNode, key: &str| {
         node.attributes
             .get(key)
@@ -2201,7 +2320,8 @@ fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter_map(parse);
         let x = values.next().unwrap_or(0.0).max(0.0);
-        (x, values.next().map_or(x, |y| y.max(0.0)))
+        let y = values.next().map_or(x, |y| y.max(0.0));
+        (x * scale_x, y * scale_y)
     };
 
     if filter.children.len() > MAX_FILTER_PRIMITIVES {
@@ -2209,10 +2329,22 @@ fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
     }
     let mut chain: Option<ImageFilterRef> = None;
     let mut passes = 0;
-    for primitive in &filter.children {
+    let mut previous_result: Option<&str> = None;
+    for (index, primitive) in filter.children.iter().enumerate() {
         let SvgNodeKind::Unknown(tag) = &primitive.kind else {
             return None;
         };
+        // Only the chain of results can be expressed.
+        let input = primitive.attributes.get("in").map(|v| v.trim());
+        let chained = match input {
+            None | Some("") => true,
+            Some("SourceGraphic") => index == 0,
+            Some(name) => previous_result == Some(name),
+        };
+        if !chained {
+            return None;
+        }
+        previous_result = primitive.attributes.get("result").map(|v| v.trim());
         // A blur is three box passes on each axis; a drop shadow adds a
         // composite.
         passes += match tag.as_str() {
@@ -2226,15 +2358,15 @@ fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
                 Arc::new(BlurImageFilter::new(sx, sy, TileMode::Decal))
             }
             "feOffset" => Arc::new(OffsetImageFilter::new(
-                number(primitive, "dx"),
-                number(primitive, "dy"),
+                number(primitive, "dx") * scale_x,
+                number(primitive, "dy") * scale_y,
                 None,
             )),
             "feDropShadow" => {
                 let (sx, sy) = if primitive.attributes.contains_key("stdDeviation") {
                     std_deviation(primitive)
                 } else {
-                    (2.0, 2.0)
+                    (2.0 * scale_x, 2.0 * scale_y)
                 };
                 let mut color = primitive
                     .attributes
@@ -2252,8 +2384,8 @@ fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
                     }
                 };
                 Arc::new(DropShadowImageFilter::new(
-                    offset("dx"),
-                    offset("dy"),
+                    offset("dx") * scale_x,
+                    offset("dy") * scale_y,
                     sx,
                     sy,
                     color,
@@ -2402,117 +2534,149 @@ enum LayerBounds {
 
 /// Conservative bounds of everything `node` draws, in the coordinate system
 /// its content is drawn in (after the element's own transform and viewport
-/// mapping), for sizing its opacity layer.
+/// mapping), for sizing its opacity and mask layers.
 ///
 /// [`LayerBounds::Unknown`] when the bounds cannot be computed cheaply and
-/// reliably: the subtree holds a `<use>`, text, a nested viewport, an image
-/// with an automatic size, non-finite geometry, or more than
-/// [`MAX_LAYER_BOUNDS_NODES`] elements.
+/// reliably: the subtree holds text, a nested viewport (also through
+/// `<use>`), a filter, an image with an automatic size, non-finite
+/// geometry, or more than [`MAX_LAYER_BOUNDS_NODES`] elements (counting
+/// those `<use>` instantiates).
 ///
 /// Every shape is outset by 2.5× the stroke width in effect for it (half
 /// the width times the default miter limit of 4, plus slack), whether or
 /// not it is actually stroked.
-fn layer_content_bounds(node: &SvgNode, state: &PresentationState) -> LayerBounds {
-    fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(Rect::new(
-                a.left.min(b.left),
-                a.top.min(b.top),
-                a.right.max(b.right),
-                a.bottom.max(b.bottom),
-            )),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// `Err` if the subtree's bounds are not known.
-    fn walk(
-        node: &SvgNode,
-        inherited_stroke: Scalar,
-        top: bool,
-        count: &mut usize,
-    ) -> Result<Option<Rect>, ()> {
-        *count += 1;
-        if *count > MAX_LAYER_BOUNDS_NODES {
-            return Err(());
-        }
-        if !node.visible {
-            return Ok(None);
-        }
-        let stroke = node.stroke_width.unwrap_or(inherited_stroke);
-        if !stroke.is_finite() {
-            return Err(());
-        }
-        let children = |count: &mut usize| {
-            let mut all = None;
-            for child in &node.children {
-                all = union(all, walk(child, stroke, false, count)?);
-            }
-            Ok(all)
-        };
-        let local = match &node.kind {
-            SvgNodeKind::Group => children(count)?,
-            // The top element's viewport has been entered by the caller; a
-            // nested one further down would need its mapping.
-            SvgNodeKind::Svg if top => children(count)?,
-            SvgNodeKind::Unknown(tag) if tag != "symbol" => {
-                if NON_RENDERED_ELEMENTS.contains(&tag.as_str()) {
-                    None
-                } else {
-                    children(count)?
-                }
-            }
-            SvgNodeKind::Defs
-            | SvgNodeKind::ClipPath(_)
-            | SvgNodeKind::LinearGradient(_)
-            | SvgNodeKind::RadialGradient(_) => None,
-            SvgNodeKind::Image(img) => {
-                if !(is_positive(img.width) && is_positive(img.height)) {
-                    return Err(());
-                }
-                Some(Rect::from_xywh(img.x, img.y, img.width, img.height))
-            }
-            SvgNodeKind::Rect(_)
-            | SvgNodeKind::Circle(_)
-            | SvgNodeKind::Ellipse(_)
-            | SvgNodeKind::Line(_)
-            | SvgNodeKind::Polyline(_)
-            | SvgNodeKind::Polygon(_)
-            | SvgNodeKind::Path(_) => shape_path(node).map(|path| {
-                let b = path.bounds();
-                let outset = stroke.abs() * 2.5;
-                Rect::new(
-                    b.left - outset,
-                    b.top - outset,
-                    b.right + outset,
-                    b.bottom + outset,
-                )
-            }),
-            SvgNodeKind::Svg
-            | SvgNodeKind::Use(_)
-            | SvgNodeKind::Text(_)
-            | SvgNodeKind::Unknown(_) => return Err(()),
-        };
-        let bounds = if top {
-            local
-        } else {
-            local.map(|r| node.transform.map_rect(&r))
-        };
-        let finite = |r: &Rect| {
-            r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
-        };
-        if bounds.as_ref().is_some_and(|r| !finite(r)) {
-            return Err(());
-        }
-        Ok(bounds)
-    }
-
-    let mut count = 0;
-    match walk(node, state.stroke_width, true, &mut count) {
+fn layer_content_bounds(
+    node: &SvgNode,
+    state: &PresentationState,
+    ctx: &RenderContext<'_>,
+) -> LayerBounds {
+    let mut w = LayerBoundsWalk {
+        ctx,
+        count: 0,
+        uses: Vec::new(),
+    };
+    match layer_bounds_walk(node, state.stroke_width, true, &mut w) {
         Ok(Some(bounds)) => LayerBounds::Rect(bounds),
         Ok(None) => LayerBounds::Empty,
         Err(()) => LayerBounds::Unknown,
     }
+}
+
+/// What [`layer_bounds_walk`] needs besides the node: the render context (for
+/// `<use>` references), the elements visited so far and the `<use>`
+/// targets being walked.
+struct LayerBoundsWalk<'c, 'a> {
+    ctx: &'c RenderContext<'a>,
+    count: usize,
+    uses: Vec<*const SvgNode>,
+}
+
+/// The bounds [`layer_content_bounds`] walks for; `Err` if the subtree's
+/// bounds are not known.
+fn layer_bounds_walk(
+    node: &SvgNode,
+    inherited_stroke: Scalar,
+    top: bool,
+    w: &mut LayerBoundsWalk<'_, '_>,
+) -> Result<Option<Rect>, ()> {
+    w.count += 1;
+    if w.count > MAX_LAYER_BOUNDS_NODES {
+        return Err(());
+    }
+    if !node.visible {
+        return Ok(None);
+    }
+    // A filter draws outside its element's geometry.
+    if node
+        .attributes
+        .get("filter")
+        .is_some_and(|f| extract_url_id(f).is_some())
+    {
+        return Err(());
+    }
+    let stroke = node.stroke_width.unwrap_or(inherited_stroke);
+    if !stroke.is_finite() {
+        return Err(());
+    }
+    let children = |w: &mut LayerBoundsWalk<'_, '_>| {
+        let mut all = None;
+        for child in &node.children {
+            all = union_bounds(all, layer_bounds_walk(child, stroke, false, w)?);
+        }
+        Ok(all)
+    };
+    let local = match &node.kind {
+        SvgNodeKind::Group => children(w)?,
+        // The top element's viewport has been entered by the caller; a
+        // nested one further down would need its mapping.
+        SvgNodeKind::Svg if top => children(w)?,
+        SvgNodeKind::Unknown(tag) if tag != "symbol" => {
+            if NON_RENDERED_ELEMENTS.contains(&tag.as_str()) {
+                None
+            } else {
+                children(w)?
+            }
+        }
+        SvgNodeKind::Defs
+        | SvgNodeKind::ClipPath(_)
+        | SvgNodeKind::LinearGradient(_)
+        | SvgNodeKind::RadialGradient(_) => None,
+        SvgNodeKind::Image(img) => {
+            if !(is_positive(img.width) && is_positive(img.height)) {
+                return Err(());
+            }
+            Some(Rect::from_xywh(img.x, img.y, img.width, img.height))
+        }
+        SvgNodeKind::Rect(_)
+        | SvgNodeKind::Circle(_)
+        | SvgNodeKind::Ellipse(_)
+        | SvgNodeKind::Line(_)
+        | SvgNodeKind::Polyline(_)
+        | SvgNodeKind::Polygon(_)
+        | SvgNodeKind::Path(_) => shape_path(node).map(|path| {
+            let b = path.bounds();
+            let outset = stroke.abs() * 2.5;
+            Rect::new(
+                b.left - outset,
+                b.top - outset,
+                b.right + outset,
+                b.bottom + outset,
+            )
+        }),
+        // The referenced element, under its own transform (`walk` maps
+        // it) — unless it establishes a viewport of its own.
+        SvgNodeKind::Use(href) => {
+            let Some(referenced) = w.ctx.lookup(href) else {
+                return Ok(None);
+            };
+            let key = std::ptr::from_ref(referenced);
+            if matches!(referenced.kind, SvgNodeKind::Svg)
+                || is_unknown(referenced, "symbol")
+                || w.uses.contains(&key)
+            {
+                return Err(());
+            }
+            w.uses.push(key);
+            let bounds = layer_bounds_walk(referenced, stroke, false, w);
+            w.uses.pop();
+            bounds?
+        }
+        SvgNodeKind::Svg | SvgNodeKind::Text(_) | SvgNodeKind::Unknown(_) => {
+            return Err(());
+        }
+    };
+    let bounds = if top {
+        local
+    } else {
+        local.map(|r| node.transform.map_rect(&r))
+    };
+    let finite = |r: &Rect| {
+        r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
+    };
+    if bounds.as_ref().is_some_and(|r| !finite(r)) {
+        return Err(());
+    }
+    Ok(bounds)
 }
 
 /// The union of two optional rectangles (`None` is no extent; a rectangle
@@ -3736,13 +3900,35 @@ const fn spread_to_tile_mode(spread: SpreadMethod) -> TileMode {
 /// (`upem × upem`) as the container so the glyph renders in font units at the
 /// requested pixel size (`SkSVGOpenTypeSVGDecoder::render` +
 /// `setContainerSize`).
+///
+/// Renders under the default work budget; see
+/// [`render_svg_in_container_with_options`] to set another (or fonts).
 pub fn render_svg_in_container(
     dom: &SvgDom,
     canvas: &mut Canvas<'_>,
     container_w: Scalar,
     container_h: Scalar,
 ) {
-    render_in_container(dom, canvas, container_w, container_h, None);
+    render_in_container(
+        dom,
+        canvas,
+        container_w,
+        container_h,
+        None,
+        &SvgRenderOptions::default(),
+    );
+}
+
+/// [`render_svg_in_container`] with the given [`SvgRenderOptions`] (fonts,
+/// work budget, deadline). Returns whether the render was cut short.
+pub fn render_svg_in_container_with_options(
+    dom: &SvgDom,
+    canvas: &mut Canvas<'_>,
+    container_w: Scalar,
+    container_h: Scalar,
+    options: &SvgRenderOptions,
+) -> SvgRenderOutcome {
+    render_in_container(dom, canvas, container_w, container_h, None, options)
 }
 
 /// Render a single element of an SVG DOM into a container.
@@ -3761,7 +3947,35 @@ pub fn render_svg_element_in_container(
     container_h: Scalar,
     element_id: &str,
 ) {
-    render_in_container(dom, canvas, container_w, container_h, Some(element_id));
+    render_in_container(
+        dom,
+        canvas,
+        container_w,
+        container_h,
+        Some(element_id),
+        &SvgRenderOptions::default(),
+    );
+}
+
+/// [`render_svg_element_in_container`] with the given [`SvgRenderOptions`]
+/// (fonts, work budget, deadline). Returns whether the render was cut
+/// short.
+pub fn render_svg_element_in_container_with_options(
+    dom: &SvgDom,
+    canvas: &mut Canvas<'_>,
+    container_w: Scalar,
+    container_h: Scalar,
+    element_id: &str,
+    options: &SvgRenderOptions,
+) -> SvgRenderOutcome {
+    render_in_container(
+        dom,
+        canvas,
+        container_w,
+        container_h,
+        Some(element_id),
+        options,
+    )
 }
 
 fn render_in_container(
@@ -3770,7 +3984,8 @@ fn render_in_container(
     container_w: Scalar,
     container_h: Scalar,
     only_id: Option<&str>,
-) {
+    options: &SvgRenderOptions,
+) -> SvgRenderOutcome {
     let working = styled_working_copy(dom);
 
     // The document viewport is the container; a viewBox (when present) is
@@ -3778,14 +3993,7 @@ fn render_in_container(
     let viewport = Rect::from_xywh(0.0, 0.0, container_w, container_h);
     let view_box = working.view_box.unwrap_or(viewport);
 
-    render_dom_into_viewport(
-        &working,
-        canvas,
-        viewport,
-        view_box,
-        only_id,
-        &SvgRenderOptions::default(),
-    );
+    render_dom_into_viewport(&working, canvas, viewport, view_box, only_id, options)
 }
 
 /// Render an SVG string to a new surface.
@@ -5590,10 +5798,30 @@ mod tests {
             },
         ));
 
-        // Content that cannot be bounded cheaply (a <use>) gets a layer the
-        // size of the clip — here the whole canvas — and is charged for it.
-        let unbounded = doc(
+        // Content reached through <use> is bounded too: 40x30 plus slack.
+        let used = doc(
             "<defs><rect id=\"r\" width=\"30\" height=\"30\" fill=\"red\"/></defs>\
+             <g opacity=\"0.5\"><use href=\"#r\"/><use href=\"#r\" x=\"10\"/></g>",
+        );
+        walk_with_context(
+            &used,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                let spent = MAX_LAYER_PIXELS - ctx.layer_pixels.get();
+                assert!(
+                    (40 * 30..50 * 40).contains(&spent),
+                    "content-sized: {spent}"
+                );
+            },
+        );
+
+        // Content that cannot be bounded cheaply (a <symbol>, which
+        // establishes a viewport) gets a layer the size of the clip — here
+        // the whole canvas — and is charged for it.
+        let unbounded = doc(
+            "<defs><symbol id=\"r\"><rect width=\"30\" height=\"30\" fill=\"red\"/></symbol></defs>\
              <g opacity=\"0.5\"><use href=\"#r\"/><use href=\"#r\" x=\"10\"/></g>",
         );
         let surface = walk_with_context(
@@ -6449,5 +6677,186 @@ mod tests {
             assert!(red_at(&surface, 60, 60), "{content}");
             assert!(white_at(&surface, 10, 10), "{content}");
         }
+    }
+
+    /// Mask and filter layers are bounded by the mask or filter region and
+    /// the element, and charged by that area (and a filter once per pass) to
+    /// both measures of the work budget — also outside mask and pattern
+    /// content, where they used to cost nothing and cover the whole clip.
+    #[test]
+    fn test_mask_and_filter_layers_are_bounded_and_charged() {
+        let spent = |body: &str| {
+            let mut spent = (0, 0);
+            walk_with_context(
+                &doc(body),
+                100,
+                100,
+                |_| {},
+                |ctx, _| {
+                    spent = (
+                        DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get(),
+                        MAX_RENDER_DRAW_COST - ctx.draw_cost.get(),
+                    );
+                    assert!(!ctx.cut_short.get());
+                },
+            );
+            spent
+        };
+        let rect = r#"x="10" y="10" width="10" height="10" fill="red""#;
+        // The 10x10 rect alone: 100 pixels.
+        let (plain, plain_cost) = spent(&format!("<rect {rect}/>"));
+        assert_eq!(plain, 100);
+
+        // Masked: the default region is the bbox plus 10% on each side,
+        // 12x12 = 144 pixels, and the mask layers cost six times that. The
+        // mask content (a canvas-sized rect) is drawn into the region too.
+        let (masked, masked_cost) = spent(&format!(
+            r#"<mask id="m"><rect width="100" height="100" fill="white"/></mask>
+               <rect {rect} mask="url(#m)"/>"#
+        ));
+        assert_eq!(masked, 100 + MASK_LAYER_COST * 144 + 144);
+        assert!(masked_cost >= plain_cost + MASK_LAYER_COST * 144);
+
+        // Filtered with a blur (six passes): the layer plus its passes over
+        // the 144-pixel filter region.
+        let (filtered, filtered_cost) = spent(&format!(
+            r#"<filter id="f"><feGaussianBlur stdDeviation="1"/></filter>
+               <rect {rect} filter="url(#f)"/>"#
+        ));
+        assert_eq!(filtered, 100 + 7 * 144);
+        assert!(filtered_cost >= plain_cost + 7 * 144);
+    }
+
+    /// Masked and filtered elements fanned out through `<use>` on a large
+    /// canvas run out of work budget (and say so) instead of compositing a
+    /// canvas-sized layer each for free.
+    #[test]
+    fn test_layer_fan_out_runs_out_of_budget() {
+        for effect in [r#"mask="url(#m)""#, r#"filter="url(#f)""#] {
+            // The masked/filtered element is text, whose content is not
+            // bounded cheaply: its layers span the region, here the canvas.
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <mask id="m" maskUnits="userSpaceOnUse"><rect width="200" height="200" fill="white"/></mask>
+                <filter id="f" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="1"/></filter>
+                <defs><g id="l0"><text {effect}>x</text></g>{}</defs>
+                <use href="#l3"/></svg>"##,
+                use_tree(3, 10)
+            );
+            let mut left = 0;
+            walk_with_context(
+                &svg,
+                200,
+                200,
+                |ctx| ctx.pixel_work.set(5_000_000),
+                |ctx, _| {
+                    left = ctx.pixel_work.get();
+                    assert!(ctx.cut_short.get(), "{effect}: budget exhausted");
+                },
+            );
+            // Spent down to less than one element's layers: each is charged
+            // at least the canvas area (the region covers it).
+            assert!(left < 40_000 * 6, "{effect}: {left} left");
+        }
+    }
+
+    /// The filter region (default: the bbox plus 10%) crops the filter's
+    /// output, and `filterUnits` / `primitiveUnits` are honoured.
+    #[test]
+    fn test_filter_region_and_units() {
+        let blur = |filter_attrs: &str| {
+            render_svg_string(
+                &doc(&format!(
+                    r#"<filter id="f" {filter_attrs}><feGaussianBlur stdDeviation="4"/></filter>
+                    <rect x="20" y="20" width="20" height="20" fill="red" filter="url(#f)"/>"#
+                )),
+                100,
+                100,
+            )
+            .unwrap()
+        };
+        // Cropped at 18 (20 - 10% of 20).
+        let cropped = blur("");
+        assert!(white_at(&cropped, 16, 30));
+        assert!(!white_at(&cropped, 19, 30));
+        // A user-space region covering the canvas lets the blur spread.
+        let spread = blur(r#"filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100""#);
+        assert!(!white_at(&spread, 16, 30));
+
+        // primitiveUnits="objectBoundingBox": dx is a fraction of the bbox
+        // width (0.5 x 40 = 20 units), not 0.5 units.
+        let surface = render_svg_string(
+            &doc(r#"<filter id="f" primitiveUnits="objectBoundingBox" x="0" y="0" width="2" height="1">
+                    <feOffset dx="0.5"/></filter>
+                <rect x="20" y="20" width="40" height="40" fill="red" filter="url(#f)"/>"#),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(white_at(&surface, 30, 40));
+        assert!(red_at(&surface, 70, 40));
+    }
+
+    /// Only a chain of results can be expressed: a primitive reading
+    /// `SourceAlpha` (or another earlier result) leaves the element
+    /// unfiltered, like an unsupported primitive; one reading the previous
+    /// `result` by name applies.
+    #[test]
+    fn test_filter_inputs_outside_the_chain_are_refused() {
+        let render = |primitives: &str| {
+            render_svg_string(
+                &doc(&format!(
+                    r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">{primitives}</filter>
+                    <rect x="20" y="20" width="20" height="20" fill="red" filter="url(#f)"/>"#
+                )),
+                100,
+                100,
+            )
+            .unwrap()
+        };
+        let unfiltered = render(r#"<feOffset in="SourceAlpha" dx="30"/>"#);
+        assert!(red_at(&unfiltered, 30, 30));
+        assert!(white_at(&unfiltered, 55, 30));
+        let unfiltered =
+            render(r#"<feOffset dx="10" result="a"/><feOffset in="SourceGraphic" dx="10"/>"#);
+        assert!(red_at(&unfiltered, 30, 30));
+
+        let chained = render(r#"<feOffset dx="10" result="a"/><feOffset in="a" dx="10"/>"#);
+        assert!(white_at(&chained, 30, 30));
+        assert!(red_at(&chained, 45, 30));
+    }
+
+    /// The container entry points (used for SVG glyphs from untrusted
+    /// fonts) take render options, so their work can be budgeted.
+    #[test]
+    fn test_container_render_takes_a_budget() {
+        let dom = crate::parse_svg(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">\
+             <g id=\"glyph3\">{}</g></svg>",
+            "<rect width=\"10\" height=\"10\" opacity=\"0.5\"/>".repeat(100)
+        ))
+        .unwrap();
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        let mut canvas = surface.canvas();
+        let small = SvgRenderOptions::new().with_max_pixel_work(10_000);
+        let outcome = render_svg_in_container_with_options(&dom, &mut canvas, 100.0, 100.0, &small);
+        assert!(outcome.budget_exceeded);
+        let outcome = render_svg_element_in_container_with_options(
+            &dom,
+            &mut canvas,
+            100.0,
+            100.0,
+            "glyph3",
+            &small,
+        );
+        assert!(outcome.budget_exceeded);
+        let outcome = render_svg_in_container_with_options(
+            &dom,
+            &mut canvas,
+            100.0,
+            100.0,
+            &SvgRenderOptions::new(),
+        );
+        assert!(!outcome.budget_exceeded);
     }
 }

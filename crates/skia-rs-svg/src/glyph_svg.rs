@@ -29,7 +29,7 @@
 
 use crate::dom::SvgDom;
 use crate::parser::parse_svg;
-use crate::render::render_svg_element_in_container;
+use crate::render::{SvgRenderOptions, render_svg_element_in_container_with_options};
 use flate2::read::GzDecoder;
 use skia_rs_canvas::Canvas;
 use skia_rs_core::Point;
@@ -115,9 +115,47 @@ pub fn draw_glyph_svg(canvas: &mut Canvas<'_>, font: &Font, glyph: u16, origin: 
     // One document may describe several glyphs; draw only the element for
     // this one (id `glyph<ID>`, as SkSVGOpenTypeSVGDecoder::render does),
     // falling back to the whole document when there is no such element.
-    render_svg_element_in_container(&dom, canvas, upem, upem, &format!("glyph{glyph}"));
+    //
+    // Glyph documents come from fonts, which are untrusted: the render gets
+    // a work budget for a glyph-sized drawing rather than a page.
+    let budget = glyph_work_budget(ppem);
+    let options = SvgRenderOptions::new()
+        .with_draw_cost_budget(budget)
+        .with_max_pixel_work(budget);
+    render_svg_element_in_container_with_options(
+        &dom,
+        canvas,
+        upem,
+        upem,
+        &format!("glyph{glyph}"),
+        &options,
+    );
     canvas.restore();
     true
+}
+
+/// Least work budget of one SVG glyph render (draw cost and pixel work
+/// alike): some 80 ms of rasterization, ample for any color glyph.
+const MIN_GLYPH_WORK_BUDGET: u64 = 1 << 22;
+
+/// The work budget [`draw_glyph_svg`] renders a glyph at `ppem` pixels per
+/// em with: 64 repaints of its em box, but at least
+/// [`MIN_GLYPH_WORK_BUDGET`].
+fn glyph_work_budget(ppem: f32) -> u64 {
+    let side = if ppem.is_finite() {
+        ppem.abs().ceil()
+    } else {
+        0.0
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to a non-negative value below 2^32 first"
+    )]
+    let side = side.min(f32::from(u16::MAX)) as u64;
+    side.saturating_mul(side)
+        .saturating_mul(64)
+        .max(MIN_GLYPH_WORK_BUDGET)
 }
 
 /// Decompress gzipped SVG bytes (if the input is gzipped) and return
@@ -160,6 +198,15 @@ mod tests {
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         enc.write_all(bytes).unwrap();
         enc.finish().unwrap()
+    }
+
+    #[test]
+    fn glyph_work_budget_scales_with_the_em_box() {
+        assert_eq!(glyph_work_budget(12.0), MIN_GLYPH_WORK_BUDGET);
+        assert_eq!(glyph_work_budget(f32::NAN), MIN_GLYPH_WORK_BUDGET);
+        assert_eq!(glyph_work_budget(1000.0), 64 * 1000 * 1000);
+        assert_eq!(glyph_work_budget(f32::INFINITY), MIN_GLYPH_WORK_BUDGET);
+        assert!(glyph_work_budget(1e30) <= 64 * 65_535 * 65_535);
     }
 
     #[test]
