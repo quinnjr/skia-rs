@@ -1558,8 +1558,9 @@ impl WgpuExecutor {
     /// the stream cannot be executed faithfully:
     ///
     /// * a pipeline, buffer or bind group id that was never registered;
-    /// * a buffer range, draw range or scissor rectangle that overflows or
-    ///   lies outside the buffer / surface;
+    /// * a buffer range or draw range that overflows or lies outside the
+    ///   buffer, or a scissor rectangle whose far edge overflows `u32` (a
+    ///   scissor that merely reaches past the surface is clipped to it);
     /// * a `surface` created by a different [`WgpuContext`] than this
     ///   executor (checked before anything is encoded);
     /// * a texture copy command (not supported by this executor);
@@ -1804,18 +1805,18 @@ impl WgpuExecutor {
                     pass.set_bind_group(*index, &**bind_group, dynamic_offsets);
                 }
                 DrawCommand::SetScissor { rect } => {
-                    let fits = |origin: u32, extent: u32, limit: u32| {
-                        origin.checked_add(extent).is_some_and(|end| end <= limit)
-                    };
-                    if !fits(rect.x, rect.width, surface.width)
-                        || !fits(rect.y, rect.height, surface.height)
+                    // An overflowing box is corrupt input; one that merely
+                    // reaches past the target is intersected with it, as
+                    // Skia does with the render target's bounds.
+                    if rect.x.checked_add(rect.width).is_none()
+                        || rect.y.checked_add(rect.height).is_none()
                     {
                         return Err(GpuError::OperationFailed(format!(
-                            "scissor rect {rect:?} lies outside the {}x{} surface",
-                            surface.width, surface.height
+                            "scissor rect {rect:?} overflows"
                         )));
                     }
-                    pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                    let clamped = rect.clamp_to_framebuffer(surface.width, surface.height);
+                    pass.set_scissor_rect(clamped.x, clamped.y, clamped.width, clamped.height);
                 }
                 DrawCommand::SetViewport { viewport } => {
                     pass.set_viewport(
@@ -2947,6 +2948,53 @@ mod tests {
     }
 
     #[test]
+    fn test_execute_clamps_scissor_to_surface() {
+        let _device_lock = crate::device_test::lock();
+        // Regression: a scissor reaching past the surface (a rounded-out
+        // fractional clip such as (0.5, 0)-(4.5, 4) on a 4x4 target, or one
+        // just over the edge from float error) made `execute` fail and draw
+        // nothing. Like Skia, the scissor is intersected with the target.
+        let Some(ctx) = test_context() else { return };
+        let surface = surface(&ctx, 4, 4, TextureFormat::Rgba8Unorm);
+        let executor = WgpuExecutor::new(&ctx);
+        setup_solid_quad(&ctx, &executor, [0.0, 1.0, 0.0, 1.0]);
+        let draw_with = |scissor: crate::command::ScissorRect| {
+            let mut commands = CommandBuffer::new();
+            commands.clear(Color::from_argb(255, 0, 0, 255));
+            commands.set_pipeline(1);
+            commands.set_bind_group(0, 20, &[]);
+            commands.set_vertex_buffer(0, 10, 0, None);
+            commands.set_index_buffer(11, CrateIndexFormat::Uint32, 0, None);
+            commands.set_scissor(scissor);
+            commands.draw_indexed(6, 1);
+            executor.execute(&surface, &commands).unwrap();
+            read_rgba(&surface)
+        };
+        let check = |pixels: &[u8], inside: &dyn Fn(usize, usize) -> bool, name: &str| {
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let px = &pixels[(y * 4 + x) * 4..][..4];
+                    let expected: [u8; 4] = if inside(x, y) {
+                        [0, 255, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    };
+                    assert_eq!(px, expected, "{name}: pixel ({x},{y})");
+                }
+            }
+        };
+
+        let fractional =
+            crate::command::ScissorRect::from_rect(&skia_rs_core::Rect::new(0.5, 0.0, 4.5, 4.0));
+        assert_eq!(fractional.width, 5);
+        check(&draw_with(fractional), &|_, _| true, "fractional");
+        let past_edge = crate::command::ScissorRect::new(2, 2, 10, 10);
+        check(&draw_with(past_edge), &|x, y| x >= 2 && y >= 2, "past edge");
+        let off_surface = crate::command::ScissorRect::new(8, 0, 2, 2);
+        check(&draw_with(off_surface), &|_, _| false, "off surface");
+    }
+
+    #[test]
     fn test_execute_reports_errors_instead_of_panicking() {
         let _device_lock = crate::device_test::lock();
         let Some(ctx) = test_context() else { return };
@@ -2991,9 +3039,6 @@ mod tests {
         expect_err("draw range overflow", &|c| {
             c.set_pipeline(1);
             c.draw_with_offsets(3, 1, u32::MAX, 0);
-        });
-        expect_err("scissor outside the surface", &|c| {
-            c.set_scissor(crate::command::ScissorRect::new(2, 2, 10, 10));
         });
         expect_err("scissor overflow", &|c| {
             c.set_scissor(crate::command::ScissorRect::new(u32::MAX, 0, 2, 2));

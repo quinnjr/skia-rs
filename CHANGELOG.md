@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: `WgpuExecutor::execute` rejected any scissor reaching past
+  the surface, so a rounded-out fractional clip such as `(0.5, 0)-(100.5, 100)`
+  on a 100x100 target failed the whole command buffer and drew nothing. As in
+  Skia, the scissor is now intersected with the surface; only a box whose far
+  edge overflows `u32` is an error.
 - `skia-rs-gpu`: a contour with a zero-area spike that doubles back on
   itself (e.g. `M0,15 L0,0 L10,0 L10,10 L0,10 L0,5 Z`) was judged convex,
   because the spike's two reversal turns cancelled, and was fanned from the
