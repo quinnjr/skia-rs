@@ -2912,12 +2912,7 @@ impl<'a> Canvas<'a> {
         // `skia-rs` crate wires SVG glyphs through a thin adapter instead.
         let foreground: u32 = paint.color32().into();
         if let Some(layers) = font.glyph_color_layers_with_budget(glyph, 0, foreground, budget) {
-            for layer in layers {
-                if budget.is_exhausted() {
-                    break;
-                }
-                self.draw_colr_layer(&layer, origin, font, paint, budget);
-            }
+            self.draw_colr_layers(&layers, origin, font, paint, budget);
             return true;
         }
 
@@ -2925,6 +2920,51 @@ impl<'a> Canvas<'a> {
         // the caller either handles them via skia-rs-svg or draws the
         // plain outline as a fallback.
         false
+    }
+
+    /// Draw a color glyph's COLR `layers` in order at `origin`.
+    ///
+    /// `PaintComposite` groups become nested layers, as in Skia's COLR v1
+    /// painter: each group a layer opens is a `save_layer` composited onto
+    /// its parent with the group's mode when the next layer leaves it.
+    #[cfg(feature = "text")]
+    fn draw_colr_layers(
+        &mut self,
+        layers: &[skia_rs_text::ColorGlyphLayer],
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
+        // Open groups: (group id, save count to restore it to).
+        let mut open: Vec<(u32, usize)> = Vec::new();
+        for layer in layers {
+            if budget.is_exhausted() {
+                break;
+            }
+            let shared = open
+                .iter()
+                .zip(&layer.groups)
+                .take_while(|((id, _), g)| *id == g.id)
+                .count();
+            if let Some(&(_, count)) = open.get(shared) {
+                self.restore_to_count(count);
+                open.truncate(shared);
+            }
+            for group in &layer.groups[shared..] {
+                let mut group_paint = Paint::new();
+                group_paint.set_blend_mode(colr_composite_to_blend(group.mode));
+                let count = self.save_layer(&SaveLayerRec {
+                    paint: Some(&group_paint),
+                    ..SaveLayerRec::default()
+                });
+                open.push((group.id, count));
+            }
+            self.draw_colr_layer(layer, origin, font, paint, budget);
+        }
+        if let Some(&(_, count)) = open.first() {
+            self.restore_to_count(count);
+        }
     }
 
     #[cfg(feature = "text")]
@@ -2951,16 +2991,21 @@ impl<'a> Canvas<'a> {
 
         let anti_alias = base_paint.is_anti_alias();
         let mut restore_to = None;
-        // The ClipList box of the base glyph, in font units (y down): scaled
-        // into glyph space as the outlines are, outside any PaintTransform.
-        if let Some(clip_box) = layer.clip_box
+        // The ClipList boxes of the base glyph and of every PaintColrGlyph
+        // leading here, in font units (y down): scaled into glyph space as
+        // the outlines are, then mapped by the transform active where each
+        // box applied. The layer is clipped by all of them.
+        if !layer.clip_boxes.is_empty()
             && let Some(units_to_glyph) = colr_units_to_glyph(font)
         {
             restore_to = Some(self.save());
-            let mut b = skia_rs_path::PathBuilder::new();
-            b.add_rect(&clip_box);
-            let clip = b.build().transformed(&place.concat(&units_to_glyph));
-            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
+            for clip_box in &layer.clip_boxes {
+                let mut b = skia_rs_path::PathBuilder::new();
+                b.add_rect(&clip_box.rect);
+                let to_canvas = place.concat(&clip_box.transform).concat(&units_to_glyph);
+                let clip = b.build().transformed(&to_canvas);
+                self.clip_path(&clip, ClipOp::Intersect, anti_alias);
+            }
         }
         // Clip the outline by clip_glyph's outline if set.
         if let Some(clip_id) = layer.clip_glyph
@@ -2973,10 +3018,17 @@ impl<'a> Canvas<'a> {
             self.clip_path(&clip, ClipOp::Intersect, anti_alias);
         }
 
+        // Inside PaintComposite groups the layer is drawn with SourceOver:
+        // the composite mode applies when its group is composited.
+        let composite = if layer.groups.is_empty() {
+            layer.composite_mode
+        } else {
+            skia_rs_text::CompositeMode::SourceOver
+        };
         self.fill_colr_layer(
             &outline,
             &layer.paint,
-            layer.composite_mode,
+            composite,
             base_paint,
             &place.concat(&layer.paint_transform),
         );
@@ -8259,7 +8311,8 @@ mod paint_filter_tests {
 mod colr_layer_tests {
     use super::*;
     use skia_rs_text::{
-        ColorGlyphLayer, CompositeMode, Font, GlyphPaint, GradientExtend, GradientStop, Typeface,
+        ColorClipBox, ColorGlyphLayer, ColorLayerGroup, CompositeMode, Font, GlyphPaint,
+        GradientExtend, GradientStop, Typeface,
     };
     use std::sync::Arc;
 
@@ -8293,8 +8346,9 @@ mod colr_layer_tests {
             paint_transform: transform,
             clip_glyph: None,
             clip_transform: Matrix::IDENTITY,
-            clip_box: None,
+            clip_boxes: Vec::new(),
             composite_mode: CompositeMode::SourceOver,
+            groups: Vec::new(),
         }
     }
 
@@ -8385,7 +8439,10 @@ mod colr_layer_tests {
         let full = draw_layer(&layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY));
         let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
         // The left quarter of the em (in font units, y down): 50 px.
-        clipped.clip_box = Some(Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0));
+        clipped.clip_boxes = vec![ColorClipBox {
+            rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+            transform: Matrix::IDENTITY,
+        }];
         let clipped = draw_layer(&clipped);
         let right_of_box = |b: &PixelBuffer| {
             (0..b.height)
@@ -8396,6 +8453,122 @@ mod colr_layer_tests {
         assert!(right_of_box(&full) > 0, "the glyph reaches past the box");
         assert_eq!(right_of_box(&clipped), 0);
         assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+    }
+
+    /// Pixel count with alpha > 0 right of `x`.
+    fn drawn_right_of(b: &PixelBuffer, x: i32) -> usize {
+        (0..b.height)
+            .flat_map(|y| (x..b.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| b.get_pixel(x, y).unwrap().alpha() > 0)
+            .count()
+    }
+
+    #[test]
+    fn colr_clip_boxes_move_with_their_transform() {
+        // PaintTransform(translate 120 px) → PaintColrGlyph(X) whose
+        // ClipList box covers X's left quarter: the box moves with the
+        // outline, so the layer is drawn left of 150 + 120 px only.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let moved = Matrix::translate(120.0, 0.0);
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), moved);
+        clipped.clip_boxes = vec![ColorClipBox {
+            rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+            transform: moved,
+        }];
+        let clipped = draw_layer(&clipped);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+        assert_eq!(drawn_right_of(&clipped, 271), 0);
+        let full = draw_layer(&layer(GlyphPaint::Solid(0xFFFF_0000), moved));
+        assert!(
+            drawn_right_of(&full, 271) > 0,
+            "the glyph reaches past the box"
+        );
+    }
+
+    #[test]
+    fn colr_layers_are_clipped_by_every_clip_box() {
+        // The base glyph's box (left quarter) still clips inside a nested
+        // PaintColrGlyph's (wide open) box.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        clipped.clip_boxes = vec![
+            ColorClipBox {
+                rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+            ColorClipBox {
+                rect: Rect::new(-upem * 4.0, -upem * 4.0, upem * 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+        ];
+        let clipped = draw_layer(&clipped);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+        assert_eq!(drawn_right_of(&clipped, 151), 0);
+    }
+
+    #[test]
+    fn colr_paint_composite_draws_into_an_isolated_group() {
+        // PaintComposite{backdrop: Glyph(A, blue), SourceIn,
+        // source: Glyph(B = A moved 40 px right, red)} on opaque white: red
+        // only where A and B overlap, white everywhere else (SourceIn
+        // never reaches the page; the backdrop outside B is dropped).
+        const OUTER: ColorLayerGroup = ColorLayerGroup {
+            id: 0,
+            mode: CompositeMode::SourceOver,
+        };
+        const SOURCE: ColorLayerGroup = ColorLayerGroup {
+            id: 1,
+            mode: CompositeMode::SourceIn,
+        };
+        let shift = Matrix::translate(40.0, 0.0);
+        let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        backdrop.groups = vec![OUTER];
+        let mut source = layer(GlyphPaint::Solid(0xFFFF_0000), shift);
+        source.groups = vec![OUTER, SOURCE];
+        source.composite_mode = CompositeMode::SourceIn;
+
+        let font = demo_font();
+        let draw = |layers: &[ColorGlyphLayer]| {
+            let mut buffer = PixelBuffer::new(400, 400);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clear(Color::WHITE);
+                let mut budget = font.work_budget();
+                canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+            }
+            buffer
+        };
+        let a = draw(&[layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)]);
+        let b = draw(&[layer(GlyphPaint::Solid(0xFFFF_0000), shift)]);
+        let composite = draw(&[backdrop, source]);
+
+        let white = (255, 255, 255, 255);
+        let (mut overlap, mut b_only, mut a_only) = (0, 0, 0);
+        for y in 0..400 {
+            for x in 0..400 {
+                let in_a = rgba_at(&a, x, y) == (0, 0, 255, 255);
+                let in_b = rgba_at(&b, x, y) == (255, 0, 0, 255);
+                let got = rgba_at(&composite, x, y);
+                match (in_a, in_b) {
+                    (true, true) => {
+                        overlap += 1;
+                        assert_eq!(got, (255, 0, 0, 255), "overlap at ({x}, {y})");
+                    }
+                    (false, true) => {
+                        b_only += 1;
+                        assert_eq!(got, white, "source outside the backdrop at ({x}, {y})");
+                    }
+                    (true, false) => {
+                        a_only += 1;
+                        assert_eq!(got, white, "backdrop outside the source at ({x}, {y})");
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+        assert!(overlap > 0 && b_only > 0 && a_only > 0);
     }
 
     /// A COLR v0 font whose "A" (glyph 2, no outline of its own) is one

@@ -1529,12 +1529,13 @@ impl Font {
     ///
     ///   The combined affine transform active at the paint node is
     ///   folded into [`ColorGlyphLayer::transform`] so the caller
-    ///   applies a single transform per layer. Clip paths (from
-    ///   `PaintClip` nodes) and composite modes are tracked on the
-    ///   layer; only the subset of [`CompositeMode`] actually emitted
-    ///   by real fonts (`SourceOver` is overwhelmingly the common case)
-    ///   is preserved, others are reported verbatim for callers that
-    ///   want to implement the full Porter-Duff set.
+    ///   applies a single transform per layer. Clip glyphs (from
+    ///   `PaintGlyph` nodes) and `ClipList` boxes (each with its own
+    ///   transform, see [`ColorGlyphLayer::clip_boxes`]) are tracked on
+    ///   the layer, as are the `PaintComposite` groups it is drawn into
+    ///   ([`ColorGlyphLayer::groups`]): a renderer opens an offscreen
+    ///   layer per group and composites it onto its parent with the
+    ///   group's [`CompositeMode`], as Skia does with `saveLayer`.
     ///
     /// `palette` selects which `CPAL` palette to use; pass 0 for the
     /// default palette. An index the font has no palette for selects
@@ -1633,6 +1634,7 @@ impl Font {
             transform_stack: vec![Matrix::IDENTITY],
             clip_stack: Vec::new(),
             layer_stack: Vec::new(),
+            next_group_id: 0,
         };
 
         face.paint_color_glyph(gid, palette, fg, &mut walker)?;
@@ -2765,16 +2767,50 @@ pub struct ColorGlyphLayer {
     /// Affine transform of `clip_glyph`'s outline: the one active at its
     /// `PaintGlyph`. Identity when there is no `clip_glyph`.
     pub clip_transform: Matrix,
-    /// Optional rectangular clip from the COLR v1 `ClipList` (the
-    /// `PaintColrGlyph` / base-glyph clip box), in font design units
-    /// converted to y-down screen convention (`top = -yMax`,
-    /// `bottom = -yMin`). Callers scale it by `size / units_per_em`
-    /// alongside the glyph outline. `None` when no clip box is active.
-    pub clip_box: Option<skia_rs_core::Rect>,
-    /// Composite mode active at the paint node. Defaults to
-    /// [`CompositeMode::SourceOver`] for COLR v0 and most v1 paints;
-    /// set only when the paint is inside a `PaintComposite` subtree.
+    /// Every rectangular clip from the COLR v1 `ClipList` active at the
+    /// layer — the base glyph's box and those of the `PaintColrGlyph`s
+    /// leading to it — outermost first. The layer is clipped by all of
+    /// them (their intersection). Empty when no clip box is active.
+    pub clip_boxes: Vec<ColorClipBox>,
+    /// Composite mode of the innermost `PaintComposite` group the layer
+    /// is drawn in (the last entry of `groups`), or
+    /// [`CompositeMode::SourceOver`] outside any `PaintComposite`.
     pub composite_mode: CompositeMode,
+    /// The `PaintComposite` layer groups the layer is drawn into,
+    /// outermost first. Consecutive layers sharing a group (same
+    /// [`ColorLayerGroup::id`]) are drawn into the same offscreen layer.
+    /// As in Skia, a `PaintComposite` draws its backdrop into an isolated
+    /// group composited with `SourceOver`, and its source into a nested
+    /// group composited onto the backdrop with the composite mode; the
+    /// layers themselves are drawn with `SourceOver`. Empty outside any
+    /// `PaintComposite` (always for COLR v0).
+    pub groups: Vec<ColorLayerGroup>,
+}
+
+/// A rectangular COLR v1 `ClipList` clip box, with the transform active
+/// where it applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorClipBox {
+    /// The box in font design units converted to the y-down screen
+    /// convention (`top = -yMax`, `bottom = -yMin`). Callers scale it by
+    /// `size / units_per_em` (and the font's `scale_x`/`skew_x`) as the
+    /// glyph outlines are, then map it by `transform`.
+    pub rect: skia_rs_core::Rect,
+    /// The COLR transform active where the box applied (at its
+    /// `PaintColrGlyph`), in the same space as
+    /// [`ColorGlyphLayer::transform`]. Identity for the base glyph's box.
+    pub transform: Matrix,
+}
+
+/// One COLR v1 `PaintComposite` layer group: an offscreen layer that is
+/// composited onto its parent with `mode` when it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorLayerGroup {
+    /// Identifies the group within one glyph's layer list: layers whose
+    /// group entries carry the same id were drawn into the same group.
+    pub id: u32,
+    /// The mode the group is composited onto its parent with.
+    pub mode: CompositeMode,
 }
 
 impl ColorGlyphLayer {
@@ -2896,8 +2932,9 @@ enum ClipEntry {
     /// not to this outline).
     Glyph(u16, Matrix),
     /// Rectangular clip box from the `ClipList`, in y-down screen
-    /// convention (font units).
-    Box(skia_rs_core::Rect),
+    /// convention (font units), with the transform active when it was
+    /// pushed.
+    Box(skia_rs_core::Rect, Matrix),
 }
 
 /// Painter implementation that walks the COLR paint graph and collects
@@ -2936,9 +2973,11 @@ struct ColorLayerWalker {
     transform_stack: Vec<Matrix>,
     /// Stack of active clips (glyph outlines and/or boxes).
     clip_stack: Vec<ClipEntry>,
-    /// Stack of composite modes pushed via `push_layer`. Top element
-    /// applies to the next painted layer.
-    layer_stack: Vec<CompositeMode>,
+    /// Stack of open `PaintComposite` layer groups pushed via
+    /// `push_layer`, outermost first.
+    layer_stack: Vec<ColorLayerGroup>,
+    /// The id the next pushed layer group gets.
+    next_group_id: u32,
 }
 
 impl ColorLayerWalker {
@@ -2956,25 +2995,30 @@ impl ColorLayerWalker {
             .rev()
             .filter_map(|e| match e {
                 ClipEntry::Glyph(g, m) => Some((*g, *m)),
-                ClipEntry::Box(_) => None,
+                ClipEntry::Box(..) => None,
             })
             .nth(n)
     }
 
-    /// Return the innermost active clip box, if any.
-    fn current_clip_box(&self) -> Option<skia_rs_core::Rect> {
-        self.clip_stack.iter().rev().find_map(|e| match e {
-            ClipEntry::Box(r) => Some(*r),
-            ClipEntry::Glyph(..) => None,
-        })
+    /// Every active clip box, outermost first.
+    fn clip_boxes(&self) -> Vec<ColorClipBox> {
+        self.clip_stack
+            .iter()
+            .filter_map(|e| match e {
+                ClipEntry::Box(rect, transform) => Some(ColorClipBox {
+                    rect: *rect,
+                    transform: *transform,
+                }),
+                ClipEntry::Glyph(..) => None,
+            })
+            .collect()
     }
 
     #[inline]
     fn current_composite(&self) -> CompositeMode {
         self.layer_stack
             .last()
-            .copied()
-            .unwrap_or(CompositeMode::SourceOver)
+            .map_or(CompositeMode::SourceOver, |g| g.mode)
     }
 
     /// Convert a `ttf_parser::colr::Paint` into our typed `GlyphPaint`.
@@ -3091,7 +3135,7 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
             return;
         }
 
-        let clip_box = self.current_clip_box();
+        let clip_boxes = self.clip_boxes();
         let composite_mode = self.current_composite();
         let paint = self.convert_paint(paint);
 
@@ -3121,8 +3165,9 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
             paint_transform,
             clip_glyph,
             clip_transform,
-            clip_box,
+            clip_boxes,
             composite_mode,
+            groups: self.layer_stack.clone(),
         });
     }
 
@@ -3141,14 +3186,18 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
         // Rectangular clip from the COLR `ClipList`. Represent it as a
         // distinct box entry (never a sentinel gid 0) so it does not
         // masquerade as a glyph-shaped clip. Font space is y-up; convert
-        // to the y-down screen convention used elsewhere.
+        // to the y-down screen convention used elsewhere. The box is in
+        // the coordinate space of the `PaintColrGlyph` that reached it, so
+        // it keeps the transform active now (as Skia clips under the
+        // current canvas matrix); outer boxes keep clipping too.
         let rect = skia_rs_core::Rect::new(
             clipbox.x_min as Scalar,
             -(clipbox.y_max as Scalar),
             clipbox.x_max as Scalar,
             -(clipbox.y_min as Scalar),
         );
-        self.clip_stack.push(ClipEntry::Box(rect));
+        self.clip_stack
+            .push(ClipEntry::Box(rect, self.current_transform()));
     }
 
     fn pop_clip(&mut self) {
@@ -3156,7 +3205,16 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
     }
 
     fn push_layer(&mut self, mode: ttf_parser::colr::CompositeMode) {
-        self.layer_stack.push(mode.into());
+        // ttf-parser drives a `PaintComposite` as
+        // `push_layer(SourceOver)`, backdrop, `push_layer(mode)`, source,
+        // `pop_layer`, `pop_layer` — the nested `saveLayer`s Skia draws it
+        // with. Each push opens a distinct group.
+        let id = self.next_group_id;
+        self.next_group_id = self.next_group_id.wrapping_add(1);
+        self.layer_stack.push(ColorLayerGroup {
+            id,
+            mode: mode.into(),
+        });
     }
 
     fn pop_layer(&mut self) {
@@ -3329,8 +3387,9 @@ mod tests {
             paint_transform: Matrix::IDENTITY,
             clip_glyph: None,
             clip_transform: Matrix::IDENTITY,
-            clip_box: None,
+            clip_boxes: Vec::new(),
             composite_mode: CompositeMode::SourceOver,
+            groups: Vec::new(),
         };
         assert_eq!(layer.color(), 0xFF_AB_CD_EF);
         assert!(!layer.is_gradient());
@@ -3349,8 +3408,9 @@ mod tests {
             paint_transform: Matrix::translate(5.0, 10.0),
             clip_glyph: Some(99),
             clip_transform: Matrix::IDENTITY,
-            clip_box: None,
+            clip_boxes: Vec::new(),
             composite_mode: CompositeMode::Multiply,
+            groups: Vec::new(),
         };
         assert_eq!(grad_layer.color(), 0xFF_12_34_56);
         assert!(grad_layer.is_gradient());
@@ -3524,6 +3584,7 @@ mod tests {
             transform_stack: vec![Matrix::IDENTITY],
             clip_stack: Vec::new(),
             layer_stack: Vec::new(),
+            next_group_id: 0,
         }
     }
 
@@ -3541,7 +3602,7 @@ mod tests {
         assert_eq!(w.layers.len(), 1, "v0 must emit one layer");
         assert_eq!(w.layers[0].glyph, 7);
         assert_eq!(w.layers[0].clip_glyph, None);
-        assert_eq!(w.layers[0].clip_box, None);
+        assert_eq!(w.layers[0].clip_boxes, []);
     }
 
     #[test]
@@ -3680,11 +3741,109 @@ mod tests {
             "box clip must not appear as a glyph clip"
         );
         // The box is exposed, y-flipped into screen space.
-        let b = w.layers[0].clip_box.expect("clip box exposed");
+        let [clip_box] = w.layers[0].clip_boxes[..] else {
+            panic!("one clip box exposed: {:?}", w.layers[0].clip_boxes);
+        };
+        assert_eq!(clip_box.transform, Matrix::IDENTITY);
+        let b = clip_box.rect;
         assert_eq!(b.left, 10.0);
         assert_eq!(b.right, 30.0);
         assert_eq!(b.top, -40.0); // -y_max
         assert_eq!(b.bottom, -20.0); // -y_min
+    }
+
+    #[test]
+    fn colr_clip_boxes_keep_their_transform_and_outer_boxes_still_clip() {
+        use ttf_parser::colr::Painter;
+        // Base glyph box A, then PaintTransform(translate 500) →
+        // PaintColrGlyph(X) with box B: B lives in the translated space
+        // (as Skia clips under the current matrix), and A still clips.
+        let mut w = new_walker();
+        let a = ttf_parser::RectF {
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: 1000.0,
+            y_max: 1000.0,
+        };
+        let b = ttf_parser::RectF {
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: 100.0,
+            y_max: 100.0,
+        };
+        w.push_clip_box(a);
+        w.push_transform(ttf_parser::Transform::new_translate(500.0, 0.0));
+        w.push_clip_box(b);
+        w.outline_glyph(ttf_parser::GlyphId(3));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.pop_clip();
+        w.pop_transform();
+        w.pop_clip();
+
+        let boxes = &w.layers[0].clip_boxes;
+        assert_eq!(boxes.len(), 2, "both boxes clip: {boxes:?}");
+        assert_eq!(
+            boxes[0].rect,
+            skia_rs_core::Rect::new(0.0, -1000.0, 1000.0, 0.0)
+        );
+        assert_eq!(boxes[0].transform, Matrix::IDENTITY);
+        assert_eq!(
+            boxes[1].rect,
+            skia_rs_core::Rect::new(0.0, -100.0, 100.0, 0.0)
+        );
+        assert_eq!(boxes[1].transform, Matrix::translate(500.0, 0.0));
+        assert_eq!(boxes[1].transform, w.layers[0].transform);
+    }
+
+    #[test]
+    fn colr_paint_composite_layers_record_their_groups() {
+        use ttf_parser::colr::Painter;
+        // PaintComposite as ttf-parser drives it: backdrop in a SourceOver
+        // group, source in a nested group with the composite mode.
+        let mut w = new_walker();
+        w.push_layer(ttf_parser::colr::CompositeMode::SourceOver);
+        w.outline_glyph(ttf_parser::GlyphId(1));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.push_layer(ttf_parser::colr::CompositeMode::SourceIn);
+        w.outline_glyph(ttf_parser::GlyphId(2));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.pop_layer();
+        w.pop_layer();
+        // A second composite after it gets groups of its own.
+        w.push_layer(ttf_parser::colr::CompositeMode::SourceOver);
+        w.outline_glyph(ttf_parser::GlyphId(3));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.pop_layer();
+        // And a layer outside any composite.
+        w.outline_glyph(ttf_parser::GlyphId(4));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+
+        let groups: Vec<Vec<(u32, CompositeMode)>> = w
+            .layers
+            .iter()
+            .map(|l| l.groups.iter().map(|g| (g.id, g.mode)).collect())
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                vec![(0, CompositeMode::SourceOver)],
+                vec![(0, CompositeMode::SourceOver), (1, CompositeMode::SourceIn)],
+                vec![(2, CompositeMode::SourceOver)],
+                vec![],
+            ]
+        );
+        assert_eq!(w.layers[1].composite_mode, CompositeMode::SourceIn);
+        assert_eq!(w.layers[3].composite_mode, CompositeMode::SourceOver);
     }
 
     // =========================================================================
