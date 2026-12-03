@@ -137,6 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-codec`: GIFs with a frame over 50 MB of RGBA (e.g. 4000x4000)
   failed to decode with "Out of Memory"; GIF frames are now held to the
   same 256 MiB budget as every other format.
+- `skia-rs-skottie`: resolving a gradient's stop table searched it from the
+  start for every stop, so a gradient with a few hundred thousand stops
+  took seconds per frame; the table is now merged in one pass.
 
 ## [0.5.1] - 2026-11-25
 
