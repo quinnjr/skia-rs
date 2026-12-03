@@ -134,6 +134,15 @@ impl UniformType {
     }
 }
 
+/// The struct layout rules a generated `Uniforms` struct follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructLayout {
+    /// WGSL, `var<uniform>` address space.
+    WgslUniform,
+    /// Metal Shading Language (non-packed vector types).
+    Msl,
+}
+
 impl From<&SkslType> for UniformType {
     fn from(ty: &SkslType) -> Self {
         match ty {
@@ -443,6 +452,10 @@ impl RuntimeEffect {
     ///   binding 0) and are read as `uniforms.<name>`; `half` is `f32`.
     /// - MSL: uniforms are fields of `struct Uniforms`, which every
     ///   function takes as its first parameter (`const Uniforms& uniforms`).
+    /// - WGSL and MSL: every field of `Uniforms` is at the offset
+    ///   [`Self::uniforms`] reports, so the uniform data can be bound as it
+    ///   is; a uniform block the target's layout rules cannot match (a
+    ///   `vec4` after a `float`, a `mat3`, an array of `vec3`) is an error.
     /// - `child.eval(p)` is emitted as a call of `<child>_eval(p)`, which
     ///   the host supplies.
     ///
@@ -570,7 +583,10 @@ impl RuntimeEffect {
         // Version
         if es {
             output.push_str("#version 300 es\n");
+            // Fragment shaders have no default float precision, and `int`
+            // defaults to mediump; the interpreter computes with 32 bits.
             output.push_str("precision highp float;\n");
+            output.push_str("precision highp int;\n");
         } else {
             output.push_str("#version 450\n");
         }
@@ -657,24 +673,11 @@ impl RuntimeEffect {
 
         // Uniforms as struct
         if !self.uniforms.is_empty() {
+            self.check_struct_layout(StructLayout::WgslUniform)
+                .map_err(err)?;
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
                 Wgsl::check_module_ident(&uniform.name).map_err(err)?;
-                // WGSL lays uniform arrays out with a stride that is a
-                // multiple of 16 bytes; the tightly packed arrays of the
-                // uniform block cannot be declared.
-                if self.is_array_uniform(uniform)
-                    && matches!(
-                        uniform.ty,
-                        UniformType::Float | UniformType::Float2 | UniformType::Int
-                    )
-                {
-                    return Err(err(format!(
-                        "uniform array '{}': WGSL uniform buffers cannot hold arrays of \
-                         float, float2 or int (the element stride must be 16 bytes)",
-                        uniform.name
-                    )));
-                }
                 let _ = writeln!(
                     output,
                     "    {}: {},",
@@ -727,6 +730,73 @@ impl RuntimeEffect {
         }
 
         Ok(output)
+    }
+
+    /// Check that the `Uniforms` struct generated for `layout` puts every
+    /// uniform where the uniform data has it.
+    ///
+    /// The uniform data packs tightly with 4-byte granularity
+    /// (`SkRuntimeEffectPriv::VarAsUniform`); the struct follows the
+    /// target's alignment rules, which can only add padding. Explicit
+    /// `@align` / `@size` attributes cannot remove any, so a block whose
+    /// natural struct layout differs from the packed one is refused, naming
+    /// the first uniform that would be read from the wrong bytes.
+    fn check_struct_layout(&self, layout: StructLayout) -> Result<(), String> {
+        let target = match layout {
+            StructLayout::WgslUniform => "the WGSL uniform struct",
+            StructLayout::Msl => "the MSL struct",
+        };
+        let mut end = 0usize;
+        for uniform in &self.uniforms {
+            let name = &uniform.name;
+            let packed = uniform.ty.size_bytes();
+            // (alignment, size) of one element in the struct. A float3x3
+            // has its columns 16 bytes apart in both targets, 12 in the
+            // uniform data.
+            let (mut align, size): (usize, usize) = match (uniform.ty, layout) {
+                (UniformType::Float | UniformType::Int, _) => (4, 4),
+                (UniformType::Float2 | UniformType::Int2, _) => (8, 8),
+                (UniformType::Float3 | UniformType::Int3, StructLayout::WgslUniform) => (16, 12),
+                (UniformType::Float3 | UniformType::Int3, StructLayout::Msl)
+                | (UniformType::Float4 | UniformType::Int4, _) => (16, 16),
+                (UniformType::Float2x2, _) => (8, 16),
+                (UniformType::Float4x4, _) => (16, 64),
+                (UniformType::Float3x3, _) => {
+                    return Err(format!(
+                        "uniform '{name}': the columns of a float3x3 are 16 bytes apart in \
+                         {target} but 12 in the uniform data"
+                    ));
+                }
+            };
+            let total = if self.is_array_uniform(uniform) {
+                let stride = size.next_multiple_of(align);
+                // Uniform-buffer arrays in WGSL need a stride that is a
+                // multiple of 16, and are 16-byte aligned.
+                let wgsl = layout == StructLayout::WgslUniform;
+                if stride != packed || (wgsl && stride % 16 != 0) {
+                    return Err(format!(
+                        "uniform array '{name}': its elements are {packed} bytes apart in the \
+                         uniform data, which {target} cannot match"
+                    ));
+                }
+                if wgsl {
+                    align = align.max(16);
+                }
+                stride.saturating_mul(uniform.count)
+            } else {
+                size
+            };
+            let offset = end.next_multiple_of(align);
+            if offset != uniform.offset {
+                return Err(format!(
+                    "uniform '{name}' is at byte {} of the uniform data but would be at byte \
+                     {offset} of {target}; reorder the uniforms, largest alignment first",
+                    uniform.offset
+                ));
+            }
+            end = offset.saturating_add(total);
+        }
+        Ok(())
     }
 
     /// WGSL type of a uniform, wrapping array uniforms in `array<T, N>`.
@@ -818,6 +888,7 @@ impl RuntimeEffect {
 
         // Uniforms as struct
         if has_uniforms {
+            self.check_struct_layout(StructLayout::Msl).map_err(err)?;
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
                 emitter.check_ident(&uniform.name).map_err(err)?;
@@ -1640,22 +1711,47 @@ mod tests {
         assert!(glsl.contains("uniform vec2 resolution"));
     }
 
+    /// [`SIMPLE_SHADER`] with its uniforms in an order whose packed
+    /// offsets the WGSL and MSL structs can match.
+    const ALIGNED_SHADER: &str = r"
+        uniform vec2 resolution;
+        uniform float time;
+
+        vec4 main(vec2 fragCoord) {
+            vec2 uv = fragCoord / resolution;
+            return vec4(uv.x, uv.y, sin(time), 1.0);
+        }
+    ";
+
     #[test]
     fn test_compile_wgsl() {
-        let effect = RuntimeEffect::make_for_shader(SIMPLE_SHADER).unwrap();
+        let effect = RuntimeEffect::make_for_shader(ALIGNED_SHADER).unwrap();
         let wgsl = effect.compile_to(ShaderTarget::Wgsl).unwrap();
 
         assert!(wgsl.contains("struct Uniforms"));
         assert!(wgsl.contains("time: f32"));
+
+        // `resolution` is packed at byte 4, which a vec2 cannot be at.
+        let effect = RuntimeEffect::make_for_shader(SIMPLE_SHADER).unwrap();
+        assert!(matches!(
+            effect.compile_to(ShaderTarget::Wgsl),
+            Err(RuntimeEffectError::CompileError(m)) if m.contains("'resolution'")
+        ));
     }
 
     #[test]
     fn test_compile_msl() {
-        let effect = RuntimeEffect::make_for_shader(SIMPLE_SHADER).unwrap();
+        let effect = RuntimeEffect::make_for_shader(ALIGNED_SHADER).unwrap();
         let msl = effect.compile_to(ShaderTarget::Msl).unwrap();
 
         assert!(msl.contains("#include <metal_stdlib>"));
         assert!(msl.contains("struct Uniforms"));
+
+        let effect = RuntimeEffect::make_for_shader(SIMPLE_SHADER).unwrap();
+        assert!(matches!(
+            effect.compile_to(ShaderTarget::Msl),
+            Err(RuntimeEffectError::CompileError(m)) if m.contains("'resolution'")
+        ));
     }
 
     #[test]
@@ -1992,8 +2088,8 @@ mod tests {
     #[test]
     fn test_compile_to_spirv_with_uniforms() {
         let src = r"
-            uniform float scale;
             uniform vec2 offset;
+            uniform float scale;
             vec4 main(vec2 p) {
                 return vec4((p + offset) * scale, 0.0, 1.0);
             }

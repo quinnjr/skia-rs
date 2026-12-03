@@ -149,6 +149,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edges; outside the mask is now empty, as in `SkBlurMask`. A non-finite
   or non-positive sigma (for which `SkMaskFilter::MakeBlur` makes no
   filter) leaves the mask unchanged instead of erasing it for `Outer`.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` emitted WGSL and MSL
+  `Uniforms` structs whose members sat at other offsets than the tightly
+  packed uniform data (`uniform float a; uniform vec4 b;`, `mat3`, arrays
+  of `vec3`), so a shader bound with that data read the wrong bytes. A
+  block the target's layout rules cannot match is now a `CompileError`
+  naming the uniform (reorder the uniforms, largest alignment first).
+- `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
+  integers are 32-bit like the interpreter's instead of defaulting to
+  mediump.
 
 
 ## [0.5.1] - 2026-11-25

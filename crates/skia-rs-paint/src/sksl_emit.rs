@@ -2225,7 +2225,7 @@ mod tests {
     fn test_public_wgsl_is_a_valid_module() {
         // Uniforms are bound, and `half` needs no f16 extension.
         for src in [
-            "uniform float u; uniform half4 tint; half4 main(vec2 c) { half a = 0.5; return tint * half4(c.x * u * a); }",
+            "uniform half4 tint; uniform float u; half4 main(vec2 c) { half a = 0.5; return tint * half4(c.x * u * a); }",
             "uniform float u; vec4 main(vec2 c) { float u = 2.0; return vec4(u); }",
         ] {
             let wgsl = effect(src).compile_to(ShaderTarget::Wgsl).unwrap();
@@ -2382,5 +2382,80 @@ mod tests {
         // the directive early (and line numbers stay right).
         let src = "#define TWO /* a\n comment */ 2.0\nvec4 main(vec2 c) { return vec4(TWO); }";
         assert_eq!(sample(effect(src), 0.0, 0.0), [2.0; 4]);
+    }
+
+    #[test]
+    fn test_glsl_es_ints_are_high_precision() {
+        // GLSL ES 3.00 fragment shaders default `int` to mediump; the
+        // interpreter computes with 32 bits.
+        let [glsl, _, _] = all_targets("vec4 main(vec2 c) { int i = 70000; return vec4(i); }");
+        assert!(glsl.contains("precision highp int;"), "{glsl}");
+    }
+
+    /// Validate `wgsl` with naga and return the byte offsets of the members
+    /// of its `Uniforms` struct.
+    #[cfg(feature = "spirv")]
+    fn wgsl_uniform_offsets(wgsl: &str) -> Vec<usize> {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .unwrap_or_else(|e| panic!("{}\n{wgsl}", e.message()));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}\n{wgsl}"));
+        module
+            .types
+            .iter()
+            .find_map(|(_, ty)| match &ty.inner {
+                naga::TypeInner::Struct { members, .. }
+                    if ty.name.as_deref() == Some("Uniforms") =>
+                {
+                    Some(members.iter().map(|m| m.offset as usize).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_uniform_structs_match_the_packed_uniform_data() {
+        // The uniform data packs tightly (4-byte granularity); a WGSL or
+        // MSL struct that places a member elsewhere would read the wrong
+        // bytes, so it is refused.
+        for (src, wgsl_ok, msl_ok) in [
+            // A vec4 after a float is at 4, the structs put it at 16.
+            ("uniform float a; uniform vec4 b;", false, false),
+            // Element / column strides of 16, data strides of 12.
+            ("uniform vec3 v[2];", false, false),
+            ("uniform mat3 m;", false, false),
+            // WGSL arrays need a stride that is a multiple of 16.
+            ("uniform vec2 v[2];", false, true),
+            ("uniform float f[3];", false, true),
+            // A float3 is 12 bytes in WGSL, 16 in MSL.
+            ("uniform vec3 v; uniform float f;", true, false),
+            (
+                "uniform vec4 b; uniform float a; uniform float a2; uniform vec2 c; \
+                 uniform mat2 m2; uniform mat4 m; uniform vec4 arr[2]; uniform int i;",
+                true,
+                true,
+            ),
+        ] {
+            let src = format!("{src} vec4 main(vec2 c) {{ return vec4(0); }}");
+            let e = effect(&src);
+            assert!(e.compile_to(ShaderTarget::GlslEs300).is_ok(), "{src}");
+            let wgsl = e.compile_to(ShaderTarget::Wgsl);
+            assert_eq!(wgsl.is_ok(), wgsl_ok, "{src}: {wgsl:?}");
+            if let Err(RuntimeEffectError::CompileError(m)) = &wgsl {
+                assert!(m.contains("uniform"), "{m}");
+            }
+            let msl = e.compile_to(ShaderTarget::Msl);
+            assert_eq!(msl.is_ok(), msl_ok, "{src}: {msl:?}");
+            #[cfg(feature = "spirv")]
+            if let Ok(wgsl) = &wgsl {
+                let offsets: Vec<usize> = e.uniforms().iter().map(|u| u.offset).collect();
+                assert_eq!(wgsl_uniform_offsets(wgsl), offsets, "{wgsl}");
+            }
+        }
     }
 }
