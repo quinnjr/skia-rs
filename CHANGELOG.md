@@ -155,6 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 240 MB). The saved clips' masks now share a 64 Mi-pixel budget past
   which new clips are aliased, masks shrink to the area they cover, and
   aliased clips on top of a mask no longer copy it.
+- `skia-rs-canvas`: anti-aliased path fills cleared and scanned the whole
+  clip width on every row they crossed, so small shapes on a wide canvas
+  were up to 25 times slower; they now visit only the columns they touch.
 
 ## [0.5.1] - 2026-11-25
 

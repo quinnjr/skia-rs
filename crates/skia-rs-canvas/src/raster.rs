@@ -2238,10 +2238,16 @@ impl<'a> Rasterizer<'a> {
         let mut coverage = vec![0.0f32; row_width];
 
         for y in y_min..y_max {
-            accumulate_row_coverage(spans, y, clip_x0, &mut coverage);
-
-            for (i, &cov) in coverage.iter().enumerate() {
-                let mut cov = cov.min(1.0);
+            // Only the cells the row's spans touched are visited (and
+            // cleared for the next row): a small shape in a wide clip costs
+            // its own width per row, not the clip's. An inverse fill covers
+            // the whole row.
+            let touched = add_row_coverage(spans, y, clip_x0, &mut coverage);
+            let visit = if inverse { 0..row_width } else { touched };
+            #[cfg(test)]
+            AA_ROW_CELLS_VISITED.with(|n| n.set(n.get() + visit.len()));
+            for i in visit.clone() {
+                let mut cov = coverage[i].min(1.0);
                 if inverse {
                     cov = 1.0 - cov;
                 }
@@ -2251,6 +2257,7 @@ impl<'a> Rasterizer<'a> {
                     self.blit_pixel_cov(x, y, cov8, &source, blend_mode);
                 }
             }
+            coverage[visit].fill(0.0);
         }
     }
 }
@@ -2305,10 +2312,30 @@ fn accumulate_row_coverage(
     x_origin: i32,
     coverage: &mut [f32],
 ) {
+    coverage.fill(0.0);
+    add_row_coverage(source, y, x_origin, coverage);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Row cells [`fill_spans_aa`](Rasterizer::fill_spans_aa) visited, for
+    /// tests of its cost.
+    static AA_ROW_CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`accumulate_row_coverage`] adding to `coverage` as it is (the caller
+/// clears it), returning the range of cells it may have touched (empty
+/// when none).
+fn add_row_coverage(
+    source: &mut FillSpans<'_>,
+    y: i32,
+    x_origin: i32,
+    coverage: &mut [f32],
+) -> std::ops::Range<usize> {
     use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, scalar_from_i32};
     const SAMPLE_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 
-    coverage.fill(0.0);
+    let (mut lo, mut hi) = (usize::MAX, 0);
     let x_end = x_origin.saturating_add(i32::try_from(coverage.len()).unwrap_or(i32::MAX));
     let (left_edge, right_edge) = (scalar_from_i32(x_origin), scalar_from_i32(x_end));
 
@@ -2325,6 +2352,11 @@ fn accumulate_row_coverage(
             }
             let px_start = floor_to_i32(x0).max(x_origin);
             let px_end = ceil_to_i32(x1).min(x_end);
+            if px_start < px_end {
+                let index = |x: i32| usize::try_from(x - x_origin).unwrap_or(0);
+                lo = lo.min(index(px_start));
+                hi = hi.max(index(px_end).min(coverage.len()));
+            }
             for x in px_start..px_end {
                 let l = scalar_from_i32(x).max(x0);
                 let r = scalar_from_i32(x + 1).min(x1);
@@ -2337,6 +2369,7 @@ fn accumulate_row_coverage(
             }
         }
     }
+    if lo < hi { lo..hi } else { 0..0 }
 }
 
 /// Rasterize the anti-aliased coverage of a device-space `path` into `out`,
@@ -3571,6 +3604,28 @@ mod tests {
         assert_eq!(result.alpha(), 255);
         assert!(result.red() > 100);
         assert!(result.blue() > 100);
+    }
+
+    #[test]
+    fn aa_fills_visit_only_their_own_columns() {
+        // A small anti-aliased shape in a 16000 px wide clip used to clear
+        // and scan all 16000 cells of every row it crossed.
+        let mut buffer = PixelBuffer::new(16_000, 100);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_anti_alias(true);
+        let mut b = PathBuilder::new();
+        b.add_circle(8000.0, 50.0, 2.0);
+        b.add_circle(8010.0, 50.0, 2.0);
+        AA_ROW_CELLS_VISITED.with(|n| n.set(0));
+        Rasterizer::new(&mut buffer).draw_path(&b.build(), &paint);
+        let visited = AA_ROW_CELLS_VISITED.with(std::cell::Cell::get);
+        assert!(visited > 0 && visited < 200, "visited {visited} cells");
+        // Both shapes are drawn, and the cells between rows were cleared.
+        assert_eq!(buffer.get_pixel(8000, 50).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(8010, 50).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(8005, 50).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(8000, 47).unwrap().alpha(), 0);
     }
 
     #[test]
