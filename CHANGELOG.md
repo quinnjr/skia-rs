@@ -371,6 +371,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Object.setPrototypeOf`) read memory of the wrong type and could crash
   Node. Every class now carries a type tag that is checked before its
   data is read; a mismatch throws `Expected a <Class> object`.
+- `skia-rs-node`: two copies of the addon loaded in one process (two
+  installed versions, or one file loaded from two paths) accepted each
+  other's objects, and an object wrapped by another native addon had 8
+  bytes read behind its native pointer before the class check. Objects are
+  now marked with a Node-API type tag (`napi_type_tag_object`) unique to
+  the class and to the loaded copy, checked with
+  `napi_check_object_type_tag` before anything behind the wrapped pointer
+  is read, for class arguments and for the `this` of every method, getter
+  and setter. Constructors called as functions on an existing object
+  (`Point.call(paint)`) now throw. `Rect.fromXywh`/`fromWh` and the
+  `Matrix` factories are static methods returning tagged instances (same
+  JavaScript API).
 - `skia-rs-paint`: gradients now follow Skia's stop search at hard stops
   (positions `[0, 1, 1]` clamped past the end, or `[0, 0.5, 0.5, 1]` at
   0.5, take the later color), a single-color gradient is that color

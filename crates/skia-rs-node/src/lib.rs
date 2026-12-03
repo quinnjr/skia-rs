@@ -34,9 +34,12 @@
 #![deny(clippy::all)]
 
 use napi::bindgen_prelude::*;
+use napi::{Env, NapiRaw};
 use napi_derive::napi;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 use skia_rs_canvas::Surface as RsSurface;
 use skia_rs_core::cast::f32_to_u8_sat;
@@ -118,18 +121,32 @@ const fn style_from_code(style: u32) -> Option<RsStyle> {
 // =============================================================================
 //
 // `napi_unwrap` returns the native pointer of *any* object wrapped by a
-// native addon, and napi-derive turns it into a `&T` without checking that
-// the object is a `T`. A `Point` passed where a `Paint` is expected, or a
-// `Rect` getter called on a `Point` (V8 checks the receiver of methods, but
-// not of accessors; `Object.setPrototypeOf` defeats `instanceof`), would
-// read one class's fields from another class's allocation.
+// native addon (this one, another copy of it, or an unrelated addon), and
+// napi-derive turns it into a `&T` without checking that the object is a
+// `T`. A `Point` passed where a `Paint` is expected, a `Rect` getter called
+// on a `Point` (V8 checks the receiver of methods, but not of accessors;
+// `Object.setPrototypeOf` defeats `instanceof`), or a `Paint` of another
+// copy of the addon passed to this copy would read one allocation as
+// another type.
 //
-// Every class is therefore a `Native` header of the same layout: a tag
-// naming the class, then a pointer to its data. A `&Rect` formed from a
-// `Point` still points at a valid header, and the data is only reached
-// after the tag has been checked ([`NativeClass::data`]). Class arguments
-// are taken as [`Instance`], which checks the tag before forming any
-// reference.
+// Every object this binding creates is therefore tagged with
+// `napi_type_tag_object`, with a tag naming its class *and this loaded copy
+// of the addon* ([`class_type_tag`]), right after it is created and before
+// any JavaScript can see it. Nothing behind a wrapped pointer is read until
+// the object's tag has been checked with `napi_check_object_type_tag`:
+//
+// - class arguments are taken as [`Instance`], which checks the tag before
+//   it unwraps the object;
+// - every method, getter and setter takes the JavaScript `this` (`env: Env,
+//   this: This`) and reaches its data only through [`NativeClass::data`],
+//   which checks the tag of `this` first. (napi-derive forms the `&self`
+//   from the unwrapped pointer before the method runs, but does not read
+//   through it; neither does the method before the check.)
+// - finalizers only ever see objects this copy wrapped itself.
+//
+// Behind the tag, every class is a `Native` header of the same layout (a
+// class tag, then a pointer to its data), whose own tag is checked again
+// before the data is reached.
 
 /// The tag at the start of every object of this binding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,12 +183,215 @@ impl<D> Drop for Native<D> {
     }
 }
 
+/// A Node-API type tag (`napi_type_tag`): 128 bits that an object can be
+/// marked with once, and that cannot be read, removed or forged from
+/// JavaScript.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct TypeTag {
+    lower: u64,
+    upper: u64,
+}
+
+/// `napi_type_tag_object` and `napi_check_object_type_tag` (Node-API 8),
+/// which napi-sys 2 does not declare.
+#[cfg(not(windows))]
+mod type_tag_sys {
+    use super::{TypeTag, sys};
+
+    unsafe extern "C" {
+        pub fn napi_type_tag_object(
+            env: sys::napi_env,
+            value: sys::napi_value,
+            type_tag: *const TypeTag,
+        ) -> sys::napi_status;
+
+        pub fn napi_check_object_type_tag(
+            env: sys::napi_env,
+            value: sys::napi_value,
+            type_tag: *const TypeTag,
+            result: *mut bool,
+        ) -> sys::napi_status;
+    }
+}
+
+/// As above. On Windows an addon does not link against the host's Node-API
+/// symbols; they are looked up in the host executable at run time, as
+/// napi-sys does for its own.
+#[cfg(windows)]
+mod type_tag_sys {
+    use super::{TypeTag, sys};
+    use std::sync::OnceLock;
+
+    type TagObject =
+        unsafe extern "C" fn(sys::napi_env, sys::napi_value, *const TypeTag) -> sys::napi_status;
+    type CheckObjectTypeTag = unsafe extern "C" fn(
+        sys::napi_env,
+        sys::napi_value,
+        *const TypeTag,
+        *mut bool,
+    ) -> sys::napi_status;
+
+    struct Symbols {
+        tag_object: TagObject,
+        check_object_type_tag: CheckObjectTypeTag,
+    }
+
+    fn symbols() -> Option<&'static Symbols> {
+        static SYMBOLS: OnceLock<Option<Symbols>> = OnceLock::new();
+        SYMBOLS
+            .get_or_init(|| {
+                let host = libloading::os::windows::Library::this().ok()?;
+                // SAFETY: the host exports these Node-API functions with
+                // these signatures. The host executable is never unloaded,
+                // so the function pointers stay valid after `host` drops.
+                unsafe {
+                    Some(Symbols {
+                        tag_object: *host.get::<TagObject>(b"napi_type_tag_object\0").ok()?,
+                        check_object_type_tag: *host
+                            .get::<CheckObjectTypeTag>(b"napi_check_object_type_tag\0")
+                            .ok()?,
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    pub unsafe fn napi_type_tag_object(
+        env: sys::napi_env,
+        value: sys::napi_value,
+        type_tag: *const TypeTag,
+    ) -> sys::napi_status {
+        match symbols() {
+            // SAFETY: forwarded from the caller.
+            Some(s) => unsafe { (s.tag_object)(env, value, type_tag) },
+            None => sys::Status::napi_generic_failure,
+        }
+    }
+
+    pub unsafe fn napi_check_object_type_tag(
+        env: sys::napi_env,
+        value: sys::napi_value,
+        type_tag: *const TypeTag,
+        result: *mut bool,
+    ) -> sys::napi_status {
+        match symbols() {
+            // SAFETY: forwarded from the caller.
+            Some(s) => unsafe { (s.check_object_type_tag)(env, value, type_tag, result) },
+            None => sys::Status::napi_generic_failure,
+        }
+    }
+}
+
+/// 128 bits identifying this loaded copy of the addon.
+///
+/// Two copies of the addon in one process (two installed versions, or one
+/// file loaded from two paths) each have their own statics, at different
+/// addresses: the address of this one tells them apart, and a random
+/// half (seeded from the OS per copy) keeps the tag unpredictable.
+fn copy_seed() -> (u64, u64) {
+    static SEED: OnceLock<(u64, u64)> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let anchor = u64::try_from((&raw const SEED).addr()).unwrap_or(u64::MAX);
+        (anchor, RandomState::new().hash_one(anchor))
+    })
+}
+
+/// The type tag of class `T` of this loaded copy of the addon.
+fn class_type_tag<T: NativeClass>() -> TypeTag {
+    let (lower, upper) = copy_seed();
+    TypeTag {
+        lower,
+        upper: upper ^ T::TAG.0,
+    }
+}
+
+/// Whether `value` is an object tagged as a `T` by this copy of the addon.
+///
+/// Reads nothing behind the object's wrapped pointer.
+///
+/// # Safety
+///
+/// `env` and `value` must be valid for the current napi call.
+unsafe fn has_class_type_tag<T: NativeClass>(env: sys::napi_env, value: sys::napi_value) -> bool {
+    let tag = class_type_tag::<T>();
+    let mut matches = false;
+    // SAFETY: per the caller; `tag` and `matches` outlive the call.
+    let status = unsafe {
+        type_tag_sys::napi_check_object_type_tag(env, value, &raw const tag, &raw mut matches)
+    };
+    status == sys::Status::napi_ok && matches
+}
+
+/// Tag `value`, an object this copy has just wrapped as a `T`.
+///
+/// # Safety
+///
+/// `env` and `value` must be valid for the current napi call, and `value`
+/// must wrap a `T` created by this copy.
+unsafe fn tag_class_object<T: NativeClass>(
+    env: sys::napi_env,
+    value: sys::napi_value,
+) -> Result<()> {
+    let tag = class_type_tag::<T>();
+    // SAFETY: per the caller; `tag` outlives the call.
+    let status = unsafe { type_tag_sys::napi_type_tag_object(env, value, &raw const tag) };
+    if status == sys::Status::napi_ok {
+        Ok(())
+    } else {
+        Err(Error::new(
+            Status::GenericFailure,
+            format!("Failed to tag a {} object", T::NAME),
+        ))
+    }
+}
+
+/// Tag the `this` of a `T` constructor, which napi-derive wraps as a `T`
+/// once the constructor returns.
+///
+/// Refuses an object that is already wrapped (by this or another addon): a
+/// constructor called as a function on an existing object
+/// (`Point.call(paint)`) would otherwise tag it as a `T` without napi-derive
+/// managing to wrap it.
+///
+/// # Errors
+///
+/// An `InvalidArg` error when `this` is already wrapped or tagged.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "napi-derive hands constructors `this` by value; it is consumed here"
+)]
+fn tag_constructed<T: NativeClass>(env: Env, this: This) -> Result<()> {
+    let refused = || {
+        Error::new(
+            Status::InvalidArg,
+            format!(
+                "Class constructor {} cannot be invoked without 'new'",
+                T::NAME
+            ),
+        )
+    };
+    // SAFETY: `env` and `this` come from napi for this constructor call.
+    let value = unsafe { this.raw() };
+    let mut wrapped: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: as above. Only the status is used, never the pointer.
+    if unsafe { sys::napi_unwrap(env.raw(), value, &raw mut wrapped) } == sys::Status::napi_ok {
+        return Err(refused());
+    }
+    // SAFETY: as above; napi-derive wraps a `T` into `this` next. Fails
+    // if `this` is already tagged.
+    unsafe { tag_class_object::<T>(env.raw(), value) }.map_err(|_| refused())
+}
+
 /// A class (`#[napi] struct`) of this binding.
 ///
 /// # Safety
 ///
 /// Implementors must be `#[repr(transparent)]` over a `Native<Self::Data>`
 /// created with [`Self::TAG`], and `TAG` must differ between implementors.
+/// Every JavaScript object wrapping one must be tagged with
+/// [`class_type_tag::<Self>`](class_type_tag) (by [`tag_constructed`] or
+/// [`Self::into_js`]).
 pub unsafe trait NativeClass: Sized + 'static {
     /// The class's data.
     type Data: 'static;
@@ -183,20 +403,30 @@ pub unsafe trait NativeClass: Sized + 'static {
     /// The header.
     fn native(&self) -> &Native<Self::Data>;
 
-    /// The class's data, after checking that `self` really is a `Self`.
+    /// Wrap `self` in a new JavaScript object of its class, tagged as a
+    /// `Self`.
     ///
     /// # Errors
     ///
-    /// An `InvalidArg` error (thrown in JS) when `self` is an object of
-    /// another class.
-    fn data(&self) -> Result<&Self::Data> {
-        let native = self.native();
-        if native.tag != Self::TAG {
+    /// When the object cannot be created or tagged.
+    fn into_js(self, env: Env) -> Result<ClassInstance<Self>>;
+
+    /// The class's data, after checking that `self` really is a `Self`:
+    /// that its JavaScript `this` carries this copy's tag for `Self`.
+    ///
+    /// `self` is not read before that check. `this` must be the
+    /// JavaScript object `self` was unwrapped from (napi-derive's `this`).
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidArg` error (thrown in JS) when `this` is an object of
+    /// another class or of another addon (or another copy of this one).
+    fn data(&self, env: Env, this: This) -> Result<&Self::Data> {
+        // SAFETY: `env` and `this` come from napi for this call.
+        if !unsafe { has_class_type_tag::<Self>(env.raw(), this.raw()) } {
             return Err(wrong_class(Self::NAME));
         }
-        // SAFETY: the tag says this is a `Self`, whose `data` points at a
-        // live `Self::Data` owned by the header.
-        Ok(unsafe { native.data.as_ref() })
+        self.header_data()
     }
 
     /// [`Self::data`], mutably.
@@ -204,14 +434,32 @@ pub unsafe trait NativeClass: Sized + 'static {
     /// # Errors
     ///
     /// As [`Self::data`].
-    fn data_mut(&mut self) -> Result<&mut Self::Data> {
-        self.data()?;
+    fn data_mut(&mut self, env: Env, this: This) -> Result<&mut Self::Data> {
+        self.data(env, this)?;
         // A copy of the owning pointer (not one derived from the shared
         // reference `data` returned), so it may be written through.
         let mut data = self.native().data;
-        // SAFETY: as in `data`; `&mut self` is the only access to the
-        // header, and through it to the data it owns.
+        // SAFETY: as in `header_data`; `&mut self` is the only access to
+        // the header, and through it to the data it owns.
         Ok(unsafe { data.as_mut() })
+    }
+
+    /// The class's data, after checking the header's own tag.
+    ///
+    /// Only for a `self` already known to be one of this copy's objects
+    /// (of any class): the header is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::data`].
+    fn header_data(&self) -> Result<&Self::Data> {
+        let native = self.native();
+        if native.tag != Self::TAG {
+            return Err(wrong_class(Self::NAME));
+        }
+        // SAFETY: the tag says this is a `Self`, whose `data` points at a
+        // live `Self::Data` owned by the header.
+        Ok(unsafe { native.data.as_ref() })
     }
 }
 
@@ -253,24 +501,23 @@ impl<T: NativeClass> TypeName for Instance<T> {
 
 impl<T: NativeClass> FromNapiValue for Instance<T> {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+        // SAFETY: `env` and `napi_val` come from napi for this call. Checks
+        // the tag without unwrapping, so an object wrapped by another addon
+        // (or another copy of this one) is rejected unread.
+        if !unsafe { has_class_type_tag::<T>(env, napi_val) } {
+            return Err(wrong_class(T::NAME));
+        }
         let mut wrapped: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `env` and `napi_val` come from napi for this call.
+        // SAFETY: as above.
         let status = unsafe { sys::napi_unwrap(env, napi_val, &raw mut wrapped) };
         if status != sys::Status::napi_ok || wrapped.is_null() {
             return Err(wrong_class(T::NAME));
         }
-        // SAFETY: this binding wraps only `Native` headers, all of the
-        // same layout, so the tag can be read before the class is known.
-        // (Objects wrapped by another addon are as far outside this check
-        // as they are outside napi-derive's own `&T` arguments.)
-        let tag = unsafe { wrapped.cast::<ClassTag>().read() };
-        if tag != T::TAG {
-            return Err(wrong_class(T::NAME));
-        }
-        // SAFETY: the tag says `wrapped` is a `T`; the JS object (and with
-        // it the data) outlives this call, whose argument it is.
+        // SAFETY: the type tag says this copy wrapped a `T` into the
+        // object; the JS object (and with it the data) outlives this call,
+        // whose argument it is.
         let instance = unsafe { &*wrapped.cast::<T>() };
-        Ok(Self(unsafe { instance.native().data.as_ref() }))
+        Ok(Self(instance.header_data()?))
     }
 }
 
@@ -285,7 +532,8 @@ macro_rules! native_class {
 
         // SAFETY: `#[repr(transparent)]` over `Native<$data>`, created only
         // by `from_data` with `TAG`; tags are unique
-        // (`class_tags_are_unique`).
+        // (`class_tags_are_unique`). Objects are tagged by the constructor
+        // (`tag_constructed`) or by `into_js`, the only ways one is wrapped.
         unsafe impl NativeClass for $ty {
             type Data = $data;
             const TAG: ClassTag = ClassTag($tag);
@@ -293,6 +541,14 @@ macro_rules! native_class {
 
             fn native(&self) -> &Native<$data> {
                 &self.0
+            }
+
+            fn into_js(self, env: Env) -> Result<ClassInstance<Self>> {
+                let instance = self.into_instance(env)?;
+                // SAFETY: `instance` was just created and wrapped as a
+                // `Self` by this copy; no JavaScript has seen it yet.
+                unsafe { tag_class_object::<Self>(env.raw(), instance.value) }?;
+                Ok(instance)
             }
         }
 
@@ -324,10 +580,20 @@ native_class!(
 #[napi]
 impl Point {
     /// Create a new point.
-    #[napi(constructor)]
     #[must_use]
     pub fn new(x: f64, y: f64) -> Self {
         Self::from_data(PointData { x, y })
+    }
+
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(env: Env, this: This, x: f64, y: f64) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new(x, y))
     }
 
     /// Get X coordinate.
@@ -336,8 +602,8 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn x(&self) -> Result<f64> {
-        Ok(self.data()?.x)
+    pub fn x(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.x)
     }
 
     /// Set X coordinate.
@@ -346,8 +612,8 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi(setter)]
-    pub fn set_x(&mut self, x: f64) -> Result<()> {
-        self.data_mut()?.x = x;
+    pub fn set_x(&mut self, env: Env, this: This, x: f64) -> Result<()> {
+        self.data_mut(env, this)?.x = x;
         Ok(())
     }
 
@@ -357,8 +623,8 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn y(&self) -> Result<f64> {
-        Ok(self.data()?.y)
+    pub fn y(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.y)
     }
 
     /// Set Y coordinate.
@@ -367,8 +633,8 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi(setter)]
-    pub fn set_y(&mut self, y: f64) -> Result<()> {
-        self.data_mut()?.y = y;
+    pub fn set_y(&mut self, env: Env, this: This, y: f64) -> Result<()> {
+        self.data_mut(env, this)?.y = y;
         Ok(())
     }
 
@@ -378,8 +644,8 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn length(&self) -> Result<f64> {
-        let p = self.data()?;
+    pub fn length(&self, env: Env, this: This) -> Result<f64> {
+        let p = self.data(env, this)?;
         Ok(p.x.hypot(p.y))
     }
 
@@ -389,14 +655,15 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn normalize(&self) -> Result<Self> {
-        let p = self.data()?;
+    pub fn normalize(&self, env: Env, this: This) -> Result<ClassInstance<Self>> {
+        let p = self.data(env, this)?;
         let len = p.x.hypot(p.y);
-        Ok(if len == 0.0 {
+        if len == 0.0 {
             Self::new(0.0, 0.0)
         } else {
             Self::new(p.x / len, p.y / len)
-        })
+        }
+        .into_js(env)
     }
 
     /// Add two points.
@@ -409,9 +676,9 @@ impl Point {
         clippy::use_self,
         reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Point` must be spelled out here"
     )]
-    pub fn add(&self, other: Instance<Point>) -> Result<Self> {
-        let p = self.data()?;
-        Ok(Self::new(p.x + other.x, p.y + other.y))
+    pub fn add(&self, env: Env, this: This, other: Instance<Point>) -> Result<ClassInstance<Self>> {
+        let p = self.data(env, this)?;
+        Self::new(p.x + other.x, p.y + other.y).into_js(env)
     }
 
     /// Subtract two points.
@@ -424,9 +691,9 @@ impl Point {
         clippy::use_self,
         reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Point` must be spelled out here"
     )]
-    pub fn sub(&self, other: Instance<Point>) -> Result<Self> {
-        let p = self.data()?;
-        Ok(Self::new(p.x - other.x, p.y - other.y))
+    pub fn sub(&self, env: Env, this: This, other: Instance<Point>) -> Result<ClassInstance<Self>> {
+        let p = self.data(env, this)?;
+        Self::new(p.x - other.x, p.y - other.y).into_js(env)
     }
 
     /// Multiply by scalar.
@@ -435,9 +702,9 @@ impl Point {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn mul(&self, scalar: f64) -> Result<Self> {
-        let p = self.data()?;
-        Ok(Self::new(p.x * scalar, p.y * scalar))
+    pub fn mul(&self, env: Env, this: This, scalar: f64) -> Result<ClassInstance<Self>> {
+        let p = self.data(env, this)?;
+        Self::new(p.x * scalar, p.y * scalar).into_js(env)
     }
 }
 
@@ -462,7 +729,6 @@ native_class!(
 #[napi]
 impl Rect {
     /// Create a new rectangle from edges.
-    #[napi(constructor)]
     #[must_use]
     pub fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
         Self::from_data(RectData {
@@ -473,18 +739,48 @@ impl Rect {
         })
     }
 
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(
+        env: Env,
+        this: This,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new(left, top, right, bottom))
+    }
+
     /// Create a rectangle from position and size.
-    #[napi(factory)]
-    #[must_use]
-    pub fn from_xywh(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self::new(x, y, x + width, y + height)
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn from_xywh(
+        env: Env,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<ClassInstance<Self>> {
+        Self::new(x, y, x + width, y + height).into_js(env)
     }
 
     /// Create a rectangle from size (at origin).
-    #[napi(factory)]
-    #[must_use]
-    pub fn from_wh(width: f64, height: f64) -> Self {
-        Self::new(0.0, 0.0, width, height)
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn from_wh(env: Env, width: f64, height: f64) -> Result<ClassInstance<Self>> {
+        Self::new(0.0, 0.0, width, height).into_js(env)
     }
 
     /// The left edge.
@@ -493,8 +789,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn left(&self) -> Result<f64> {
-        Ok(self.data()?.left)
+    pub fn left(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.left)
     }
 
     /// The top edge.
@@ -503,8 +799,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn top(&self) -> Result<f64> {
-        Ok(self.data()?.top)
+    pub fn top(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.top)
     }
 
     /// The right edge.
@@ -513,8 +809,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn right(&self) -> Result<f64> {
-        Ok(self.data()?.right)
+    pub fn right(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.right)
     }
 
     /// The bottom edge.
@@ -523,8 +819,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn bottom(&self) -> Result<f64> {
-        Ok(self.data()?.bottom)
+    pub fn bottom(&self, env: Env, this: This) -> Result<f64> {
+        Ok(self.data(env, this)?.bottom)
     }
 
     /// The width (`right - left`).
@@ -533,8 +829,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn width(&self) -> Result<f64> {
-        let r = self.data()?;
+    pub fn width(&self, env: Env, this: This) -> Result<f64> {
+        let r = self.data(env, this)?;
         Ok(r.right - r.left)
     }
 
@@ -544,8 +840,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn height(&self) -> Result<f64> {
-        let r = self.data()?;
+    pub fn height(&self, env: Env, this: This) -> Result<f64> {
+        let r = self.data(env, this)?;
         Ok(r.bottom - r.top)
     }
 
@@ -555,8 +851,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn is_empty(&self) -> Result<bool> {
-        let r = self.data()?;
+    pub fn is_empty(&self, env: Env, this: This) -> Result<bool> {
+        let r = self.data(env, this)?;
         Ok(r.left >= r.right || r.top >= r.bottom)
     }
 
@@ -566,8 +862,8 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn contains(&self, x: f64, y: f64) -> Result<bool> {
-        let r = self.data()?;
+    pub fn contains(&self, env: Env, this: This, x: f64, y: f64) -> Result<bool> {
+        let r = self.data(env, this)?;
         Ok(x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
@@ -577,12 +873,13 @@ impl Rect {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn center(&self) -> Result<Point> {
-        let r = self.data()?;
-        Ok(Point::new(
+    pub fn center(&self, env: Env, this: This) -> Result<ClassInstance<Point>> {
+        let r = self.data(env, this)?;
+        Point::new(
             f64::midpoint(r.left, r.right),
             f64::midpoint(r.top, r.bottom),
-        ))
+        )
+        .into_js(env)
     }
 }
 
@@ -605,38 +902,60 @@ impl Default for Matrix {
 #[napi]
 impl Matrix {
     /// Create an identity matrix.
-    #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
         Self::from_data(RsMatrix::IDENTITY)
     }
 
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(env: Env, this: This) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new())
+    }
+
     /// Create a translation matrix.
-    #[napi(factory)]
-    #[must_use]
-    pub fn translate(dx: f64, dy: f64) -> Self {
-        Self::from_data(RsMatrix::translate(to_f32(dx), to_f32(dy)))
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn translate(env: Env, dx: f64, dy: f64) -> Result<ClassInstance<Self>> {
+        Self::from_data(RsMatrix::translate(to_f32(dx), to_f32(dy))).into_js(env)
     }
 
     /// Create a scale matrix.
-    #[napi(factory)]
-    #[must_use]
-    pub fn scale(sx: f64, sy: f64) -> Self {
-        Self::from_data(RsMatrix::scale(to_f32(sx), to_f32(sy)))
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn scale(env: Env, sx: f64, sy: f64) -> Result<ClassInstance<Self>> {
+        Self::from_data(RsMatrix::scale(to_f32(sx), to_f32(sy))).into_js(env)
     }
 
     /// Create a rotation matrix (radians).
-    #[napi(factory)]
-    #[must_use]
-    pub fn rotate(radians: f64) -> Self {
-        Self::from_data(RsMatrix::rotate(to_f32(radians)))
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn rotate(env: Env, radians: f64) -> Result<ClassInstance<Self>> {
+        Self::from_data(RsMatrix::rotate(to_f32(radians))).into_js(env)
     }
 
     /// Create a rotation matrix (degrees).
-    #[napi(factory)]
-    #[must_use]
-    pub fn rotate_deg(degrees: f64) -> Self {
-        Self::from_data(RsMatrix::rotate(to_f32(degrees.to_radians())))
+    ///
+    /// # Errors
+    ///
+    /// When the JavaScript object cannot be created.
+    #[napi]
+    pub fn rotate_deg(env: Env, degrees: f64) -> Result<ClassInstance<Self>> {
+        Self::from_data(RsMatrix::rotate(to_f32(degrees.to_radians()))).into_js(env)
     }
 
     /// Concatenate with another matrix.
@@ -649,8 +968,13 @@ impl Matrix {
         clippy::use_self,
         reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Matrix` must be spelled out here"
     )]
-    pub fn concat(&self, other: Instance<Matrix>) -> Result<Self> {
-        Ok(Self::from_data(self.data()?.concat(&other)))
+    pub fn concat(
+        &self,
+        env: Env,
+        this: This,
+        other: Instance<Matrix>,
+    ) -> Result<ClassInstance<Self>> {
+        Self::from_data(self.data(env, this)?.concat(&other)).into_js(env)
     }
 
     /// Invert the matrix.
@@ -663,8 +987,11 @@ impl Matrix {
         clippy::use_self,
         reason = "napi-derive's #[napi] macro cannot resolve `Self` inside a generic return type (`Option<Self>`) in the expanded function signature; `Matrix` must be spelled out here"
     )]
-    pub fn invert(&self) -> Result<Option<Matrix>> {
-        Ok(self.data()?.invert().map(Matrix::from_data))
+    pub fn invert(&self, env: Env, this: This) -> Result<Option<ClassInstance<Matrix>>> {
+        self.data(env, this)?
+            .invert()
+            .map(|m| Matrix::from_data(m).into_js(env))
+            .transpose()
     }
 
     /// Transform a point.
@@ -673,9 +1000,11 @@ impl Matrix {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn map_point(&self, x: f64, y: f64) -> Result<Point> {
-        let p = self.data()?.map_point(RsPoint::new(to_f32(x), to_f32(y)));
-        Ok(Point::new(to_f64(p.x), to_f64(p.y)))
+    pub fn map_point(&self, env: Env, this: This, x: f64, y: f64) -> Result<ClassInstance<Point>> {
+        let p = self
+            .data(env, this)?
+            .map_point(RsPoint::new(to_f32(x), to_f32(y)));
+        Point::new(to_f64(p.x), to_f64(p.y)).into_js(env)
     }
 
     /// Get matrix values as array.
@@ -684,8 +1013,13 @@ impl Matrix {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_values(&self) -> Result<Vec<f64>> {
-        Ok(self.data()?.values.iter().map(|&v| to_f64(v)).collect())
+    pub fn get_values(&self, env: Env, this: This) -> Result<Vec<f64>> {
+        Ok(self
+            .data(env, this)?
+            .values
+            .iter()
+            .map(|&v| to_f64(v))
+            .collect())
     }
 }
 
@@ -708,10 +1042,20 @@ impl Default for Paint {
 #[napi]
 impl Paint {
     /// Create a new paint with default settings.
-    #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
         Self::from_data(RsPaint::new())
+    }
+
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(env: Env, this: This) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new())
     }
 
     /// Get color as ARGB integer.
@@ -720,8 +1064,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_color(&self) -> Result<u32> {
-        Ok(self.data()?.color32().0)
+    pub fn get_color(&self, env: Env, this: This) -> Result<u32> {
+        Ok(self.data(env, this)?.color32().0)
     }
 
     /// Set color as ARGB integer.
@@ -730,8 +1074,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn set_color(&mut self, color: u32) -> Result<()> {
-        self.data_mut()?.set_color32(Color(color));
+    pub fn set_color(&mut self, env: Env, this: This, color: u32) -> Result<()> {
+        self.data_mut(env, this)?.set_color32(Color(color));
         Ok(())
     }
 
@@ -741,8 +1085,9 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn set_argb(&mut self, a: u8, r: u8, g: u8, b: u8) -> Result<()> {
-        self.data_mut()?.set_color32(Color::from_argb(a, r, g, b));
+    pub fn set_argb(&mut self, env: Env, this: This, a: u8, r: u8, g: u8, b: u8) -> Result<()> {
+        self.data_mut(env, this)?
+            .set_color32(Color::from_argb(a, r, g, b));
         Ok(())
     }
 
@@ -752,8 +1097,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_style(&self) -> Result<u32> {
-        Ok(match self.data()?.style() {
+    pub fn get_style(&self, env: Env, this: This) -> Result<u32> {
+        Ok(match self.data(env, this)?.style() {
             RsStyle::Fill => 0,
             RsStyle::Stroke => 1,
             RsStyle::StrokeAndFill => 2,
@@ -768,8 +1113,8 @@ impl Paint {
     /// the paint is left unchanged. Also when called on an object of
     /// another class.
     #[napi]
-    pub fn set_style(&mut self, style: u32) -> Result<()> {
-        let paint = self.data_mut()?;
+    pub fn set_style(&mut self, env: Env, this: This, style: u32) -> Result<()> {
+        let paint = self.data_mut(env, this)?;
         let s = style_from_code(style).ok_or_else(|| {
             Error::new(
                 Status::InvalidArg,
@@ -788,8 +1133,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_stroke_width(&self) -> Result<f64> {
-        Ok(to_f64(self.data()?.stroke_width()))
+    pub fn get_stroke_width(&self, env: Env, this: This) -> Result<f64> {
+        Ok(to_f64(self.data(env, this)?.stroke_width()))
     }
 
     /// Set stroke width.
@@ -798,8 +1143,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn set_stroke_width(&mut self, width: f64) -> Result<()> {
-        self.data_mut()?.set_stroke_width(to_f32(width));
+    pub fn set_stroke_width(&mut self, env: Env, this: This, width: f64) -> Result<()> {
+        self.data_mut(env, this)?.set_stroke_width(to_f32(width));
         Ok(())
     }
 
@@ -809,8 +1154,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_anti_alias(&self) -> Result<bool> {
-        Ok(self.data()?.is_anti_alias())
+    pub fn get_anti_alias(&self, env: Env, this: This) -> Result<bool> {
+        Ok(self.data(env, this)?.is_anti_alias())
     }
 
     /// Set anti-aliasing.
@@ -819,8 +1164,8 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn set_anti_alias(&mut self, aa: bool) -> Result<()> {
-        self.data_mut()?.set_anti_alias(aa);
+    pub fn set_anti_alias(&mut self, env: Env, this: This, aa: bool) -> Result<()> {
+        self.data_mut(env, this)?.set_anti_alias(aa);
         Ok(())
     }
 
@@ -830,8 +1175,10 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn get_alpha(&self) -> Result<u32> {
-        Ok(u32::from(f32_to_u8_sat(self.data()?.alpha() * 255.0)))
+    pub fn get_alpha(&self, env: Env, this: This) -> Result<u32> {
+        Ok(u32::from(f32_to_u8_sat(
+            self.data(env, this)?.alpha() * 255.0,
+        )))
     }
 
     /// Set alpha (0-255).
@@ -840,9 +1187,10 @@ impl Paint {
     ///
     /// When called on an object of another class.
     #[napi]
-    pub fn set_alpha(&mut self, alpha: u32) -> Result<()> {
+    pub fn set_alpha(&mut self, env: Env, this: This, alpha: u32) -> Result<()> {
         let clamped = u8::try_from(alpha.min(255)).unwrap_or(u8::MAX);
-        self.data_mut()?.set_alpha(f32::from(clamped) / 255.0);
+        self.data_mut(env, this)?
+            .set_alpha(f32::from(clamped) / 255.0);
         Ok(())
     }
 }
@@ -866,10 +1214,20 @@ impl Default for PathBuilder {
 #[napi]
 impl PathBuilder {
     /// Create a new path builder.
-    #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
         Self::from_data(RsPathBuilder::new())
+    }
+
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(env: Env, this: This) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new())
     }
 
     /// Move to a point.
@@ -878,8 +1236,8 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn move_to(&mut self, x: f64, y: f64) -> Result<&Self> {
-        self.data_mut()?.move_to(to_f32(x), to_f32(y));
+    pub fn move_to(&mut self, env: Env, this: This, x: f64, y: f64) -> Result<&Self> {
+        self.data_mut(env, this)?.move_to(to_f32(x), to_f32(y));
         Ok(self)
     }
 
@@ -889,8 +1247,8 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn line_to(&mut self, x: f64, y: f64) -> Result<&Self> {
-        self.data_mut()?.line_to(to_f32(x), to_f32(y));
+    pub fn line_to(&mut self, env: Env, this: This, x: f64, y: f64) -> Result<&Self> {
+        self.data_mut(env, this)?.line_to(to_f32(x), to_f32(y));
         Ok(self)
     }
 
@@ -900,8 +1258,16 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) -> Result<&Self> {
-        self.data_mut()?
+    pub fn quad_to(
+        &mut self,
+        env: Env,
+        this: This,
+        cx: f64,
+        cy: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<&Self> {
+        self.data_mut(env, this)?
             .quad_to(to_f32(cx), to_f32(cy), to_f32(x), to_f32(y));
         Ok(self)
     }
@@ -912,8 +1278,14 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the Skia call's parameters, plus the `env` and JS `this` the class check needs"
+    )]
     pub fn cubic_to(
         &mut self,
+        env: Env,
+        this: This,
         c1x: f64,
         c1y: f64,
         c2x: f64,
@@ -921,7 +1293,7 @@ impl PathBuilder {
         x: f64,
         y: f64,
     ) -> Result<&Self> {
-        self.data_mut()?.cubic_to(
+        self.data_mut(env, this)?.cubic_to(
             to_f32(c1x),
             to_f32(c1y),
             to_f32(c2x),
@@ -938,8 +1310,8 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn close(&mut self) -> Result<&Self> {
-        self.data_mut()?.close();
+    pub fn close(&mut self, env: Env, this: This) -> Result<&Self> {
+        self.data_mut(env, this)?.close();
         Ok(self)
     }
 
@@ -949,8 +1321,16 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> Result<&Self> {
-        self.data_mut()?.add_rect(&RsRect::new(
+    pub fn add_rect(
+        &mut self,
+        env: Env,
+        this: This,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Result<&Self> {
+        self.data_mut(env, this)?.add_rect(&RsRect::new(
             to_f32(left),
             to_f32(top),
             to_f32(right),
@@ -965,8 +1345,16 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> Result<&Self> {
-        self.data_mut()?.add_oval(&RsRect::new(
+    pub fn add_oval(
+        &mut self,
+        env: Env,
+        this: This,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Result<&Self> {
+        self.data_mut(env, this)?.add_oval(&RsRect::new(
             to_f32(left),
             to_f32(top),
             to_f32(right),
@@ -981,8 +1369,15 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_circle(&mut self, cx: f64, cy: f64, radius: f64) -> Result<&Self> {
-        self.data_mut()?
+    pub fn add_circle(
+        &mut self,
+        env: Env,
+        this: This,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+    ) -> Result<&Self> {
+        self.data_mut(env, this)?
             .add_circle(to_f32(cx), to_f32(cy), to_f32(radius));
         Ok(self)
     }
@@ -993,8 +1388,14 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the Skia call's parameters, plus the `env` and JS `this` the class check needs"
+    )]
     pub fn add_round_rect(
         &mut self,
+        env: Env,
+        this: This,
         left: f64,
         top: f64,
         right: f64,
@@ -1002,7 +1403,7 @@ impl PathBuilder {
         rx: f64,
         ry: f64,
     ) -> Result<&Self> {
-        self.data_mut()?.add_round_rect(
+        self.data_mut(env, this)?.add_round_rect(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
             to_f32(rx),
             to_f32(ry),
@@ -1016,8 +1417,8 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn build(&self) -> Result<Path> {
-        Ok(Path::from_data(self.data()?.clone().build()))
+    pub fn build(&self, env: Env, this: This) -> Result<ClassInstance<Path>> {
+        Path::from_data(self.data(env, this)?.clone().build()).into_js(env)
     }
 
     /// Reset the builder.
@@ -1026,8 +1427,8 @@ impl PathBuilder {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn reset(&mut self) -> Result<()> {
-        *self.data_mut()? = RsPathBuilder::new();
+    pub fn reset(&mut self, env: Env, this: This) -> Result<()> {
+        *self.data_mut(env, this)? = RsPathBuilder::new();
         Ok(())
     }
 }
@@ -1051,10 +1452,20 @@ impl Default for Path {
 #[napi]
 impl Path {
     /// Create an empty path.
-    #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
         Self::from_data(RsPath::new())
+    }
+
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// When called as a function on an existing object.
+    #[napi(constructor)]
+    pub fn construct(env: Env, this: This) -> Result<Self> {
+        tag_constructed::<Self>(env, this)?;
+        Ok(Self::new())
     }
 
     /// Check if the path is empty.
@@ -1063,8 +1474,8 @@ impl Path {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn is_empty(&self) -> Result<bool> {
-        Ok(self.data()?.is_empty())
+    pub fn is_empty(&self, env: Env, this: This) -> Result<bool> {
+        Ok(self.data(env, this)?.is_empty())
     }
 
     /// Get the bounding box.
@@ -1073,14 +1484,15 @@ impl Path {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn get_bounds(&self) -> Result<Rect> {
-        let b = self.data()?.bounds();
-        Ok(Rect::new(
+    pub fn get_bounds(&self, env: Env, this: This) -> Result<ClassInstance<Rect>> {
+        let b = self.data(env, this)?.bounds();
+        Rect::new(
             to_f64(b.left),
             to_f64(b.top),
             to_f64(b.right),
             to_f64(b.bottom),
-        ))
+        )
+        .into_js(env)
     }
 
     /// Check if a point is inside the path.
@@ -1089,8 +1501,10 @@ impl Path {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn contains(&self, x: f64, y: f64) -> Result<bool> {
-        Ok(self.data()?.contains(RsPoint::new(to_f32(x), to_f32(y))))
+    pub fn contains(&self, env: Env, this: This, x: f64, y: f64) -> Result<bool> {
+        Ok(self
+            .data(env, this)?
+            .contains(RsPoint::new(to_f32(x), to_f32(y))))
     }
 }
 
@@ -1119,7 +1533,6 @@ impl Surface {
     /// would need more than `i32::MAX` bytes of pixels
     /// (`width * height * 4`), or if the underlying raster surface could
     /// not be created.
-    #[napi(constructor, catch_unwind)]
     pub fn new(width: i32, height: i32) -> Result<Self> {
         let (width, height) = checked_surface_dimensions(width, height).ok_or_else(|| {
             Error::new(
@@ -1134,14 +1547,27 @@ impl Surface {
             .ok_or_else(|| Error::from_reason("Failed to create surface"))
     }
 
+    /// The JavaScript constructor: [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], and when called as a function on an existing
+    /// object.
+    #[napi(constructor, catch_unwind)]
+    pub fn construct(env: Env, this: This, width: i32, height: i32) -> Result<Self> {
+        let surface = Self::new(width, height)?;
+        tag_constructed::<Self>(env, this)?;
+        Ok(surface)
+    }
+
     /// Width in pixels.
     ///
     /// # Errors
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn width(&self) -> Result<i32> {
-        Ok(self.data()?.width())
+    pub fn width(&self, env: Env, this: This) -> Result<i32> {
+        Ok(self.data(env, this)?.width())
     }
 
     /// Height in pixels.
@@ -1150,8 +1576,8 @@ impl Surface {
     ///
     /// When called on an object of another class.
     #[napi(getter)]
-    pub fn height(&self) -> Result<i32> {
-        Ok(self.data()?.height())
+    pub fn height(&self, env: Env, this: This) -> Result<i32> {
+        Ok(self.data(env, this)?.height())
     }
 
     /// Clear the surface with a color.
@@ -1160,8 +1586,10 @@ impl Surface {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn clear(&mut self, color: u32) -> Result<()> {
-        self.data_mut()?.raster_canvas().clear(Color(color));
+    pub fn clear(&mut self, env: Env, this: This, color: u32) -> Result<()> {
+        self.data_mut(env, this)?
+            .raster_canvas()
+            .clear(Color(color));
         Ok(())
     }
 
@@ -1171,15 +1599,21 @@ impl Surface {
     ///
     /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the Skia call's parameters, plus the `env` and JS `this` the class check needs"
+    )]
     pub fn draw_rect(
         &mut self,
+        env: Env,
+        this: This,
         left: f64,
         top: f64,
         right: f64,
         bottom: f64,
         paint: Instance<Paint>,
     ) -> Result<()> {
-        self.data_mut()?.raster_canvas().draw_rect(
+        self.data_mut(env, this)?.raster_canvas().draw_rect(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
             &paint,
         );
@@ -1194,12 +1628,14 @@ impl Surface {
     #[napi(catch_unwind)]
     pub fn draw_circle(
         &mut self,
+        env: Env,
+        this: This,
         cx: f64,
         cy: f64,
         radius: f64,
         paint: Instance<Paint>,
     ) -> Result<()> {
-        self.data_mut()?.raster_canvas().draw_circle(
+        self.data_mut(env, this)?.raster_canvas().draw_circle(
             RsPoint::new(to_f32(cx), to_f32(cy)),
             to_f32(radius),
             &paint,
@@ -1213,15 +1649,21 @@ impl Surface {
     ///
     /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the Skia call's parameters, plus the `env` and JS `this` the class check needs"
+    )]
     pub fn draw_oval(
         &mut self,
+        env: Env,
+        this: This,
         left: f64,
         top: f64,
         right: f64,
         bottom: f64,
         paint: Instance<Paint>,
     ) -> Result<()> {
-        self.data_mut()?.raster_canvas().draw_oval(
+        self.data_mut(env, this)?.raster_canvas().draw_oval(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
             &paint,
         );
@@ -1234,15 +1676,21 @@ impl Surface {
     ///
     /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the Skia call's parameters, plus the `env` and JS `this` the class check needs"
+    )]
     pub fn draw_line(
         &mut self,
+        env: Env,
+        this: This,
         x0: f64,
         y0: f64,
         x1: f64,
         y1: f64,
         paint: Instance<Paint>,
     ) -> Result<()> {
-        self.data_mut()?.raster_canvas().draw_line(
+        self.data_mut(env, this)?.raster_canvas().draw_line(
             RsPoint::new(to_f32(x0), to_f32(y0)),
             RsPoint::new(to_f32(x1), to_f32(y1)),
             &paint,
@@ -1256,8 +1704,16 @@ impl Surface {
     ///
     /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_path(&mut self, path: Instance<Path>, paint: Instance<Paint>) -> Result<()> {
-        self.data_mut()?.raster_canvas().draw_path(&path, &paint);
+    pub fn draw_path(
+        &mut self,
+        env: Env,
+        this: This,
+        path: Instance<Path>,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut(env, this)?
+            .raster_canvas()
+            .draw_path(&path, &paint);
         Ok(())
     }
 
@@ -1267,8 +1723,15 @@ impl Surface {
     ///
     /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_point(&mut self, x: f64, y: f64, paint: Instance<Paint>) -> Result<()> {
-        self.data_mut()?
+    pub fn draw_point(
+        &mut self,
+        env: Env,
+        this: This,
+        x: f64,
+        y: f64,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut(env, this)?
             .raster_canvas()
             .draw_point(RsPoint::new(to_f32(x), to_f32(y)), &paint);
         Ok(())
@@ -1284,8 +1747,8 @@ impl Surface {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn get_pixels(&self) -> Result<Buffer> {
-        let mut pixels = self.data()?.pixels().to_vec();
+    pub fn get_pixels(&self, env: Env, this: This) -> Result<Buffer> {
+        let mut pixels = self.data(env, this)?.pixels().to_vec();
         skia_rs_canvas::simd::unpremultiply_span(&mut pixels);
         Ok(Buffer::from(pixels))
     }
@@ -1296,8 +1759,8 @@ impl Surface {
     ///
     /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn get_row_bytes(&self) -> Result<u32> {
-        Ok(u32::try_from(self.data()?.row_bytes()).unwrap_or(u32::MAX))
+    pub fn get_row_bytes(&self, env: Env, this: This) -> Result<u32> {
+        Ok(u32::try_from(self.data(env, this)?.row_bytes()).unwrap_or(u32::MAX))
     }
 }
 
@@ -1347,7 +1810,7 @@ pub mod colors {
 mod tests {
     use super::{
         Matrix, NativeClass, Paint, Path, PathBuilder, Point, Rect, RsStyle, Surface,
-        checked_surface_dimensions, f32_to_u8_sat, style_from_code,
+        checked_surface_dimensions, class_type_tag, copy_seed, f32_to_u8_sat, style_from_code,
     };
 
     #[test]
@@ -1367,15 +1830,42 @@ mod tests {
     }
 
     #[test]
+    fn class_type_tags_are_unique_and_name_this_copy() {
+        let tags = [
+            class_type_tag::<Point>(),
+            class_type_tag::<Rect>(),
+            class_type_tag::<Matrix>(),
+            class_type_tag::<Paint>(),
+            class_type_tag::<PathBuilder>(),
+            class_type_tag::<Path>(),
+            class_type_tag::<Surface>(),
+        ];
+        for (i, a) in tags.iter().enumerate() {
+            assert!(
+                tags[i + 1..].iter().all(|b| a != b),
+                "type tag {i} is reused"
+            );
+        }
+        // Stable within a copy, and derived from this copy's seed (whose
+        // address differs between two loaded copies of the addon).
+        assert_eq!(class_type_tag::<Point>(), tags[0]);
+        assert!(tags.iter().all(|t| t.lower == copy_seed().0));
+        assert_ne!(copy_seed().0, 0);
+    }
+
+    #[test]
     fn data_rejects_an_object_of_another_class() {
         // What napi-derive hands a `Rect` getter called on a `Point`: the
         // Point's header viewed as a Rect's (same layout).
         let point = Point::new(1.0, 2.0);
         let as_rect = std::ptr::from_ref(&point).cast::<Rect>();
         // SAFETY: every class is a `Native` header of the same layout.
-        let err = unsafe { &*as_rect }.data().err().expect("rejected");
+        let err = unsafe { &*as_rect }.header_data().err().expect("rejected");
         assert_eq!(err.reason, "Expected a Rect object");
-        assert_eq!(point.data().map(|p| (p.x, p.y)).ok(), Some((1.0, 2.0)));
+        assert_eq!(
+            point.header_data().map(|p| (p.x, p.y)).ok(),
+            Some((1.0, 2.0))
+        );
     }
 
     #[test]
