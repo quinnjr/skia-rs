@@ -95,24 +95,21 @@ impl FontMetrics {
 /// table's underline center `position` (font units, positive = above
 /// baseline) and optional `thickness`.
 ///
-/// Matches Skia's `SkFontHost_FreeType.cpp`:
-///   underlinePosition = -(`post.underline_position` +
-///                         `post.underline_thickness` / 2) / upem
-/// i.e. the distance to the **top** of the stroke, folding in the
-/// half-thickness. `scale` is `size / units_per_em`.
+/// Matches Skia's net result: `SkFontHost_FreeType.cpp` computes
+/// `-(face->underline_position + face->underline_thickness / 2) / upem`, but
+/// `FreeType` has already set `face->underline_position` to
+/// `post.underlinePosition - post.underlineThickness / 2`, so the two
+/// half-thicknesses cancel and the result is `-post.underlinePosition / upem`
+/// (the Fontations backend reads the same value directly). `scale` is
+/// `size / units_per_em`.
 fn underline_metrics_from_post(
     position: i16,
     thickness: Option<i16>,
     scale: Scalar,
     size: Scalar,
 ) -> (Scalar, Scalar) {
-    let thick = Scalar::from(thickness.unwrap_or(0));
-    let screen_position = -(Scalar::from(position) + thick / 2.0) * scale;
-    let screen_thickness = if thickness.is_some() {
-        thick * scale
-    } else {
-        0.05 * size
-    };
+    let screen_position = -Scalar::from(position) * scale;
+    let screen_thickness = thickness.map_or(0.05 * size, |thick| Scalar::from(thick) * scale);
     (screen_position, screen_thickness)
 }
 
@@ -604,8 +601,8 @@ impl Font {
     /// - `top` / `bottom` ← the font's global bounding box (`-yMax`, `-yMin`)
     /// - `avg_char_width` ← OS/2 `xAvgCharWidth` (fallback bbox width);
     ///   `max_char_width` ← bbox width
-    /// - `underline_position` / `underline_thickness` ← `post` table (position
-    ///   folds in half the thickness)
+    /// - `underline_position` / `underline_thickness` ← `post` table
+    ///   (`-post.underlinePosition / upem`, as Skia reports it)
     /// - `strikeout_position` / `strikeout_thickness` ← OS/2
     ///
     /// Falls back to the previous hardcoded multiples of `size` only for the
@@ -642,13 +639,12 @@ impl Font {
                     .x_height
                     .map_or(-ascent * 0.625, |v| Scalar::from(v) * scale);
 
-                // Underline from `post` (cached). Skia measures the underline
-                // position to the *top* of the stroke, so it folds in half
-                // the thickness:
-                //   underlinePosition = -(post.position + thickness/2) / upem
-                // The font-space position is the stroke centre measured
-                // upward from the baseline (usually negative); negating lands
-                // it in screen space (positive = below baseline).
+                // Underline from `post` (cached). Skia's net position is
+                //   underlinePosition = -post.underlinePosition / upem
+                // (FreeType's half-thickness adjustment and Skia's cancel).
+                // The font-space position is measured upward from the
+                // baseline (usually negative); negating lands it in screen
+                // space (positive = below baseline).
                 let (underline_position, underline_thickness) =
                     raw.underline_position
                         .map_or((0.1 * self.size, 0.05 * self.size), |pos| {
@@ -3967,16 +3963,18 @@ mod tests {
     }
 
     // =========================================================================
-    // Underline half-thickness (SkFontHost_FreeType convention)
+    // Underline position (SkFontHost_FreeType / Fontations convention)
     // =========================================================================
 
     #[test]
-    fn underline_position_folds_in_half_thickness() {
+    fn underline_position_is_post_position_negated() {
         // post.underline_position = -100 (below baseline, y-up), thickness
-        // = 40, upem-scale = 1.0. Skia: position = -(-100 + 40/2) = 80
+        // = 40, upem-scale = 1.0. FreeType stores
+        // face->underline_position = post.pos - thickness/2 and Skia then
+        // adds thickness/2 back, so Skia's net position is -post.pos = 100
         // (screen y-down, positive = below baseline).
         let (pos, thick) = underline_metrics_from_post(-100, Some(40), 1.0, 16.0);
-        assert_eq!(pos, 80.0, "position must fold in half the thickness");
+        assert_eq!(pos, 100.0, "position must be -post.underlinePosition");
         assert_eq!(thick, 40.0);
     }
 

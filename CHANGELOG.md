@@ -374,6 +374,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upstream `sksg::MaskEffect` does (opaque masks that only intersect and
   subtract become a chain of clips instead), and each mask draw is charged
   by its verbs, area and edge rows before it is done.
+- `skia-rs-text`: `FontMetrics::underline_position` added half the `post`
+  underline thickness to the table's position. FreeType already subtracts
+  that half-thickness before Skia adds it back, so Skia reports
+  `-post.underlinePosition / upem`; underlines now sit where Skia draws them.
 
 ## [0.5.1] - 2026-11-25
 
