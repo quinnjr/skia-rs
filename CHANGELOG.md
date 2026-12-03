@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `skia-rs-text`: `ColorGlyphLayer::clip_box` is replaced by `clip_boxes`
+  (every active `ClipList` box as a `ColorClipBox` with its transform), and
+  `ColorGlyphLayer` gains `groups` (the `PaintComposite` groups the layer is
+  drawn into, as `ColorLayerGroup`s).
 - `skia-rs-skottie`: when the frame cannot afford the offscreen layers a
   layer's masks take as coverage, the layer is drawn through an
   approximating chain of clips, and skipped only when it cannot afford even
@@ -141,6 +145,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the line could produce (as wide as the clip in practice); bounds the
   canvas matrix cannot map to a finite rectangle fall back to a clip-sized
   layer.
+- `skia-rs-canvas`: COLR v1 `PaintComposite` is drawn into isolated
+  layers, as in Skia: the backdrop into a group, the source into a nested
+  group composited onto it with the composite mode. The source was blended
+  straight onto the canvas, so `SourceIn` filled the whole source glyph and
+  `Clear` / `Source` / `DestinationOut` / `Xor` erased page content.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `ClipList` box reached through
+  a `PaintColrGlyph` under a `PaintTransform` moves with the glyph instead of
+  staying put and clipping its layers away, and the base glyph's box still
+  clips layers inside a nested glyph with a box of its own.
 - `skia-rs-core`: `Color::from_css` (and so SVG color attributes) follows
   CSS Color 4 for `rgb()` / `rgba()` / `hsl()` / `hsla()`: percentage
   channels (`rgb(100%, 0%, 0%)`), fractional channels, the space syntax with

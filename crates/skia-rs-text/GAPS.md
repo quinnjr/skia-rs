@@ -20,7 +20,16 @@ pipelines). See per-gap `**Status:**` lines below.
   `Canvas::draw_color_glyph`, converting `GlyphPaint` into
   `skia-rs-paint`'s `LinearGradient` / `RadialGradient` / `SweepGradient`
   shaders (with `GradientExtend` → `TileMode` mapping) and routing the
-  layer's `composite_mode` through `BlendMode`. `draw_glyphs` and
+  layer's `composite_mode` through `BlendMode`. (Since corrected:
+  layers record every active `ClipList` box with the transform active
+  where it applied (`clip_boxes`), and the `PaintComposite` groups they
+  are drawn into (`groups`); the canvas draws each group into its own
+  `save_layer` composited with the group's mode, as Skia does, instead
+  of blending each layer straight onto the canvas. Known gap: a
+  `PaintComposite` group that emits no layer at all is not drawn, so an
+  empty source composited with a mode that erases the backdrop without
+  source coverage (`Clear`, `Source`, `SourceIn`, ...) leaves the
+  backdrop in place.) `draw_glyphs` and
   `draw_string` now call `draw_color_glyph` first and fall back to the
   outline path only when the glyph has no color data.
 * **P6A-FOLLOWUP-SVG-GLYPH** — `skia_rs_svg::glyph_svg_to_dom` added;
