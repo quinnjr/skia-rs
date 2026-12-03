@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: `VertexFormat::Unorm8x4.size()` returned 16 bytes for the
+  4-byte packed RGBA8 format, so strides and offsets computed from it were
+  wrong.
 - `skia-rs-core`: `Color::from_css` (and so SVG color attributes) follows
   CSS Color 4 for `rgb()` / `rgba()` / `hsl()` / `hsla()`: percentage
   channels (`rgb(100%, 0%, 0%)`), fractional channels, the space syntax with
