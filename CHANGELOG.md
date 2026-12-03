@@ -126,6 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: the opacity (and mask) layer of an element whose content
+  is an instantiated `<symbol>`, a nested `<svg>`, text or a filtered
+  element was sized to the whole clip, so a few dozen translucent icons on
+  a large canvas exhausted `MAX_LAYER_PIXELS` and the rest were not drawn.
+  Such layers are now bounded by the clipping viewport, the filter region
+  or a band a few ems high along the line of text. An SVG-in-OpenType
+  glyph is clipped to a margin of one em around its cell (two above), so
+  its render no longer opens page-sized layers.
 - `skia-rs-svg`: pretty-printed export indented every element by its full
   depth, so a deeply nested document grew with the square of its depth
   (a 4 MB input produced 510 MB). Indentation is now capped at 32 levels.
