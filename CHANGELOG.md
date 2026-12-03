@@ -166,7 +166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations) failed to parse.
 - `skia-rs-svg`: a deeply nested document overflowed the stack while
   parsing or rendering (from a few hundred elements deep in an unoptimized
-  build), and `<use>` chains could overflow it or take exponential time
+  build; the parser now also fits the deepest accepted document at
+  opt-level 0, as a dependent crate's default `dev` profile builds it,
+  where 180 nested elements used to abort the process), and `<use>` chains could overflow it or take exponential time
   while rendering.
 - `skia-rs-canvas`: anti-aliased path clips with sloped or curved edges were
   misshapen, because the clip mask stepped its edges a full scanline for

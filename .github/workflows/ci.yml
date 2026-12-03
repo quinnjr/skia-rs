@@ -178,6 +178,13 @@ jobs:
       - name: Run serde feature tests
         run: cargo test -p skia-rs-core -p skia-rs-path -p skia-rs-paint --features serde
 
+      # A downstream crate's default `dev` profile builds skia-rs at
+      # opt-level 0, where recursive frames are several times larger than
+      # at the workspace's opt-level 1: the SVG nesting-depth tests must
+      # pass there too.
+      - name: Run SVG tests unoptimized
+        run: cargo test -p skia-rs-svg --profile dev-o0
+
   # ==========================================================================
   # All features (lint + test)
   # ==========================================================================
