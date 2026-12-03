@@ -213,6 +213,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every later anti-aliased clip under it aliased; and the held total is
   kept per save level instead of recounted on every clip, which made deeply
   nested anti-aliased clips quadratic.
+- `skia-rs-svg`: the opacity (and mask) layer of an element whose content
+  is an instantiated `<symbol>`, a nested `<svg>`, text or a filtered
+  element was sized to the whole clip, so a few dozen translucent icons on
+  a large canvas exhausted `MAX_LAYER_PIXELS` and the rest were not drawn.
+  Such layers are now bounded by the clipping viewport, the filter region
+  or a band a few ems high along the line of text. An SVG-in-OpenType
+  glyph is clipped to a margin of one em around its cell (two above), so
+  its render no longer opens page-sized layers.
+- `skia-rs-svg`: pretty-printed export indented every element by its full
+  depth, so a deeply nested document grew with the square of its depth
+  (a 4 MB input produced 510 MB). Indentation is now capped at 32 levels.
+- `skia-rs-svg`: exporting an element without a typed node (`<pattern>`,
+  `<mask>`, `<filter>` primitives, `<a>`, `<foreignObject>`) dropped its
+  `x`/`y`/`width`/`height`/`href` (a re-imported pattern lost its tile and
+  painted nothing), and wrote `xlink:` attributes without declaring the
+  namespace, so the output could not be parsed back. Only the attributes
+  the exporter writes for that element kind are now left to it, and
+  `xlink:` attributes are written under their SVG 2 local name.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader

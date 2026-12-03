@@ -1220,6 +1220,50 @@ fn enter_viewport(
     position: bool,
 ) -> Option<(Scalar, Scalar)> {
     let own = |key: &str| node.attributes.get(key).map(String::as_str);
+    let Viewport {
+        rect: viewport,
+        size: (width, height),
+        clips,
+    } = viewport_rect(node, user, parent, position)?;
+    let (x, y) = (viewport.left, viewport.top);
+
+    if clips && !clip_to_rect(&viewport, canvas, ctx) {
+        return None;
+    }
+
+    let Some(spec) = own("viewBox") else {
+        canvas.translate(x, y);
+        return Some((width, height));
+    };
+    // An unparseable or empty viewBox disables rendering.
+    let view_box = parse_viewbox(spec).filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)?;
+    let par = own("preserveAspectRatio")
+        .map(parse_preserve_aspect_ratio)
+        .unwrap_or_default();
+    canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
+    Some((view_box.width(), view_box.height()))
+}
+
+/// A viewport [`viewport_rect`] resolved.
+struct Viewport {
+    /// The viewport rectangle, in the element's user space.
+    rect: Rect,
+    /// Its width and height as specified (`rect`'s may differ in rounding).
+    size: (Scalar, Scalar),
+    /// Whether its content is clipped to it (`overflow` other than
+    /// `visible`/`auto`).
+    clips: bool,
+}
+
+/// The viewport [`enter_viewport`] establishes for `node`; `None` when it
+/// has no area, so nothing in it is rendered.
+fn viewport_rect(
+    node: &SvgNode,
+    user: Option<&SvgNode>,
+    parent: (Scalar, Scalar),
+    position: bool,
+) -> Option<Viewport> {
+    let own = |key: &str| node.attributes.get(key).map(String::as_str);
     let sized = |key: &str| {
         user.and_then(|u| u.attributes.get(key))
             .map(String::as_str)
@@ -1244,24 +1288,13 @@ fn enter_viewport(
         return None;
     }
     let viewport = Rect::from_xywh(x, y, width, height);
-
     // `overflow` defaults to hidden on elements that establish a viewport.
     let clips = !own("overflow").is_some_and(|v| matches!(v.trim(), "visible" | "auto"));
-    if clips && !clip_to_rect(&viewport, canvas, ctx) {
-        return None;
-    }
-
-    let Some(spec) = own("viewBox") else {
-        canvas.translate(x, y);
-        return Some((width, height));
-    };
-    // An unparseable or empty viewBox disables rendering.
-    let view_box = parse_viewbox(spec).filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)?;
-    let par = own("preserveAspectRatio")
-        .map(parse_preserve_aspect_ratio)
-        .unwrap_or_default();
-    canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
-    Some((view_box.width(), view_box.height()))
+    Some(Viewport {
+        rect: viewport,
+        size: (width, height),
+        clips,
+    })
 }
 
 /// The chain of nodes from `root` down to `target` (inclusive), or `None`
@@ -2114,6 +2147,41 @@ fn open_filter_layer(
     ctx: &RenderContext<'_>,
     state: &PresentationState,
 ) -> Result<Option<u64>, ()> {
+    let Some((filter, passes, region)) = resolve_filter(node, ctx, state.viewport)? else {
+        return Ok(None);
+    };
+    let pixels = (1 + passes).saturating_mul(layer_area(canvas, Some(region)));
+    if !ctx.open_layer(pixels) {
+        return Err(());
+    }
+    canvas.save();
+    if !clip_to_rect(&region, canvas, ctx) {
+        canvas.restore();
+        ctx.close_layer(pixels);
+        return Err(());
+    }
+    let mut filter_paint = Paint::new();
+    filter_paint.set_image_filter(Some(filter));
+    canvas.save_layer(&SaveLayerRec {
+        bounds: Some(&region),
+        paint: Some(&filter_paint),
+        flags: SaveLayerFlags::default(),
+    });
+    Ok(Some(pixels))
+}
+
+/// The filter `node` is drawn through, if it has a supported one (see
+/// [`build_filter`]): the filter, its number of passes and the filter region
+/// (in `node`'s user space; `viewport` is the size percentages resolve
+/// against). `Ok(None)` when no filter applies (the element is drawn
+/// unfiltered); `Err` when the element must not be drawn: its filter region
+/// is empty (`objectBoundingBox` units on an element without a bounding
+/// box).
+fn resolve_filter(
+    node: &SvgNode,
+    ctx: &RenderContext<'_>,
+    viewport: (Scalar, Scalar),
+) -> Result<Option<(ImageFilterRef, u64, Rect)>, ()> {
     let Some(filter_node) = ctx.lookup_unknown(node, "filter", "filter") else {
         return Ok(None);
     };
@@ -2135,30 +2203,13 @@ fn open_filter_layer(
         own_attr(filter_node),
         user_space,
         bbox,
-        state.viewport,
+        viewport,
         ["-10%", "-10%", "120%", "120%"],
     );
     if !(is_positive(region.width()) && is_positive(region.height())) {
         return Err(());
     }
-    let pixels = (1 + passes).saturating_mul(layer_area(canvas, Some(region)));
-    if !ctx.open_layer(pixels) {
-        return Err(());
-    }
-    canvas.save();
-    if !clip_to_rect(&region, canvas, ctx) {
-        canvas.restore();
-        ctx.close_layer(pixels);
-        return Err(());
-    }
-    let mut filter_paint = Paint::new();
-    filter_paint.set_image_filter(Some(filter));
-    canvas.save_layer(&SaveLayerRec {
-        bounds: Some(&region),
-        paint: Some(&filter_paint),
-        flags: SaveLayerFlags::default(),
-    });
-    Ok(Some(pixels))
+    Ok(Some((filter, passes, region)))
 }
 
 /// Open the layer `node` is drawn into for its mask, if it has one: bounded
@@ -2536,9 +2587,14 @@ enum LayerBounds {
 /// its content is drawn in (after the element's own transform and viewport
 /// mapping), for sizing its opacity and mask layers.
 ///
+/// A nested viewport (a nested `<svg>`, or a `<symbol>` or `<svg>`
+/// instantiated by `<use>`) is bounded by its viewport rectangle, a
+/// filtered element by its filter region, and text by a band a few ems
+/// high along its line (see [`text_layer_bounds`]).
+///
 /// [`LayerBounds::Unknown`] when the bounds cannot be computed cheaply and
-/// reliably: the subtree holds text, a nested viewport (also through
-/// `<use>`), a filter, an image with an automatic size, non-finite
+/// reliably: the subtree holds a viewport that does not clip its content
+/// (`overflow="visible"`), an image with an automatic size, non-finite
 /// geometry, or more than [`MAX_LAYER_BOUNDS_NODES`] elements (counting
 /// those `<use>` instantiates).
 ///
@@ -2552,6 +2608,7 @@ fn layer_content_bounds(
 ) -> LayerBounds {
     let mut w = LayerBoundsWalk {
         ctx,
+        viewport: state.viewport,
         count: 0,
         uses: Vec::new(),
     };
@@ -2563,10 +2620,11 @@ fn layer_content_bounds(
 }
 
 /// What [`layer_bounds_walk`] needs besides the node: the render context (for
-/// `<use>` references), the elements visited so far and the `<use>`
-/// targets being walked.
+/// `<use>` references), the size of the viewport the walk is in, the
+/// elements visited so far and the `<use>` targets being walked.
 struct LayerBoundsWalk<'c, 'a> {
     ctx: &'c RenderContext<'a>,
+    viewport: (Scalar, Scalar),
     count: usize,
     uses: Vec<*const SvgNode>,
 }
@@ -2586,18 +2644,66 @@ fn layer_bounds_walk(
     if !node.visible {
         return Ok(None);
     }
-    // A filter draws outside its element's geometry.
-    if node
-        .attributes
-        .get("filter")
-        .is_some_and(|f| extract_url_id(f).is_some())
-    {
-        return Err(());
-    }
     let stroke = node.stroke_width.unwrap_or(inherited_stroke);
     if !stroke.is_finite() {
         return Err(());
     }
+    let local = match &node.kind {
+        // A nested viewport below the top element (whose viewport the
+        // caller has entered): everything in it, filters included, is
+        // clipped to its viewport.
+        SvgNodeKind::Svg if !top => clipped_viewport(viewport_rect(node, None, w.viewport, true))?,
+        // A <symbol> only renders through <use>, which bounds it below.
+        SvgNodeKind::Unknown(tag) if tag == "symbol" && !top => None,
+        // A filter draws outside its element's geometry, but not outside
+        // its filter region.
+        _ if has_filter_reference(node) => match resolve_filter(node, w.ctx, w.viewport) {
+            Ok(Some((_, _, region))) => Some(region),
+            // No filter applies: the element is drawn unfiltered.
+            Ok(None) => layer_content_local(node, stroke, w)?,
+            // The element is not drawn.
+            Err(()) => None,
+        },
+        _ => layer_content_local(node, stroke, w)?,
+    };
+    let bounds = if top {
+        local
+    } else {
+        local.map(|r| node.transform.map_rect(&r))
+    };
+    let finite = |r: &Rect| {
+        r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
+    };
+    if bounds.as_ref().is_some_and(|r| !finite(r)) {
+        return Err(());
+    }
+    Ok(bounds)
+}
+
+/// Whether `node` names a filter (which may or may not apply).
+fn has_filter_reference(node: &SvgNode) -> bool {
+    node.attributes
+        .get("filter")
+        .is_some_and(|f| extract_url_id(f).is_some())
+}
+
+/// The bounds of a viewport's content: its rectangle when it clips (`None`
+/// when it is not rendered at all); `Err` when it does not clip.
+const fn clipped_viewport(viewport: Option<Viewport>) -> Result<Option<Rect>, ()> {
+    match viewport {
+        None => Ok(None),
+        Some(viewport) if viewport.clips => Ok(Some(viewport.rect)),
+        Some(_) => Err(()),
+    }
+}
+
+/// The bounds of what `node` itself draws (its geometry or its children's),
+/// in its user space; see [`layer_bounds_walk`].
+fn layer_content_local(
+    node: &SvgNode,
+    stroke: Scalar,
+    w: &mut LayerBoundsWalk<'_, '_>,
+) -> Result<Option<Rect>, ()> {
     let children = |w: &mut LayerBoundsWalk<'_, '_>| {
         let mut all = None;
         for child in &node.children {
@@ -2605,12 +2711,11 @@ fn layer_bounds_walk(
         }
         Ok(all)
     };
-    let local = match &node.kind {
-        SvgNodeKind::Group => children(w)?,
-        // The top element's viewport has been entered by the caller; a
-        // nested one further down would need its mapping.
-        SvgNodeKind::Svg if top => children(w)?,
-        SvgNodeKind::Unknown(tag) if tag != "symbol" => {
+    Ok(match &node.kind {
+        // Only the top element gets here as a viewport (or a <symbol>):
+        // the caller has entered its viewport.
+        SvgNodeKind::Group | SvgNodeKind::Svg => children(w)?,
+        SvgNodeKind::Unknown(tag) => {
             if NON_RENDERED_ELEMENTS.contains(&tag.as_str()) {
                 None
             } else {
@@ -2627,6 +2732,7 @@ fn layer_bounds_walk(
             }
             Some(Rect::from_xywh(img.x, img.y, img.width, img.height))
         }
+        SvgNodeKind::Text(text) => text_layer_bounds(text, stroke)?,
         SvgNodeKind::Rect(_)
         | SvgNodeKind::Circle(_)
         | SvgNodeKind::Ellipse(_)
@@ -2643,17 +2749,29 @@ fn layer_bounds_walk(
                 b.bottom + outset,
             )
         }),
-        // The referenced element, under its own transform (`walk` maps
-        // it) — unless it establishes a viewport of its own.
         SvgNodeKind::Use(href) => {
             let Some(referenced) = w.ctx.lookup(href) else {
                 return Ok(None);
             };
+            let is_svg = matches!(referenced.kind, SvgNodeKind::Svg);
+            if is_svg || is_unknown(referenced, "symbol") {
+                // An instantiated viewport: its rectangle, under the
+                // referenced element's own transform.
+                if !referenced.visible {
+                    return Ok(None);
+                }
+                return Ok(clipped_viewport(viewport_rect(
+                    referenced,
+                    Some(node),
+                    w.viewport,
+                    is_svg,
+                ))?
+                .map(|r| referenced.transform.map_rect(&r)));
+            }
+            // The referenced element, under its own transform (`walk`
+            // maps it).
             let key = std::ptr::from_ref(referenced);
-            if matches!(referenced.kind, SvgNodeKind::Svg)
-                || is_unknown(referenced, "symbol")
-                || w.uses.contains(&key)
-            {
+            if w.uses.contains(&key) {
                 return Err(());
             }
             w.uses.push(key);
@@ -2661,22 +2779,61 @@ fn layer_bounds_walk(
             w.uses.pop();
             bounds?
         }
-        SvgNodeKind::Svg | SvgNodeKind::Text(_) | SvgNodeKind::Unknown(_) => {
-            return Err(());
-        }
-    };
-    let bounds = if top {
-        local
-    } else {
-        local.map(|r| node.transform.map_rect(&r))
-    };
-    let finite = |r: &Rect| {
-        r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
-    };
-    if bounds.as_ref().is_some_and(|r| !finite(r)) {
+    })
+}
+
+/// How far, in ems, the glyphs of a line of text may reach above or below
+/// its baseline (before stacked combining marks).
+const TEXT_LAYER_EMS: Scalar = 4.0;
+
+/// How far, in user units, a line of text is assumed to reach along its
+/// baseline either side of its position, for layer sizing: its advance is
+/// not known without shaping it, so a layer is as wide as the clip.
+const TEXT_LAYER_REACH: Scalar = 1.0e7;
+
+/// Bounds of what a `<text>` element can draw, for sizing layers: a band
+/// along its baseline [`TEXT_LAYER_EMS`] ems up and down — one more em per
+/// combining mark, which may stack — plus the stroke slack of shapes,
+/// spanning [`TEXT_LAYER_REACH`] horizontally. `None` when it draws
+/// nothing; `Err` for a non-finite position or size.
+fn text_layer_bounds(text: &SvgText, stroke: Scalar) -> Result<Option<Rect>, ()> {
+    if text.content.is_empty() || !is_positive(text.font_size) {
+        return Ok(None);
+    }
+    if !(text.font_size.is_finite() && text.x.is_finite() && text.y.is_finite()) {
         return Err(());
     }
-    Ok(bounds)
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a count of characters; precision loss only makes the band larger or equal"
+    )]
+    let marks = text
+        .content
+        .chars()
+        .filter(|&c| is_combining_mark(c))
+        .count() as Scalar;
+    let reach = stroke
+        .abs()
+        .mul_add(2.5, text.font_size * (TEXT_LAYER_EMS + marks));
+    Ok(Some(Rect::new(
+        text.x - TEXT_LAYER_REACH,
+        text.y - reach,
+        text.x + TEXT_LAYER_REACH,
+        text.y + reach,
+    )))
+}
+
+/// Whether `c` is in one of the Unicode blocks of combining diacritical
+/// marks, which a shaper may stack above or below a base character.
+const fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// The union of two optional rectangles (`None` is no extent; a rectangle
@@ -5527,6 +5684,22 @@ mod tests {
         assert!(is_blue(at(wide, 90, 25)));
     }
 
+    /// Text in a translucent group, whose layer is a band along its line,
+    /// shows all its ink.
+    #[test]
+    fn test_translucent_text_keeps_its_ink() {
+        let options = SvgRenderOptions::new()
+            .with_default_typeface(Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()));
+        let draw =
+            |body: &str| render_svg_string_with_options(&doc(body), 100, 100, &options).unwrap();
+        let text = "<text x=\"-20\" y=\"70\" font-size=\"50\" fill=\"red\" stroke=\"red\" \
+                    stroke-width=\"4\">AWA</text>";
+        let solid = ink(&draw(text));
+        let translucent = ink(&draw(&format!("<g opacity=\"0.5\">{text}</g>")));
+        assert!(solid.0 > 100);
+        assert_eq!(solid, translucent);
+    }
+
     #[test]
     fn test_text_needs_a_font_and_renders_with_one() {
         let options = SvgRenderOptions::new()
@@ -5817,11 +5990,12 @@ mod tests {
             },
         );
 
-        // Content that cannot be bounded cheaply (a <symbol>, which
-        // establishes a viewport) gets a layer the size of the clip — here
-        // the whole canvas — and is charged for it.
+        // Content that cannot be bounded cheaply (a <symbol> whose viewport
+        // does not clip) gets a layer the size of the clip — here the whole
+        // canvas — and is charged for it.
         let unbounded = doc(
-            "<defs><symbol id=\"r\"><rect width=\"30\" height=\"30\" fill=\"red\"/></symbol></defs>\
+            "<defs><symbol id=\"r\" overflow=\"visible\" width=\"30\" height=\"30\">\
+             <rect width=\"30\" height=\"30\" fill=\"red\"/></symbol></defs>\
              <g opacity=\"0.5\"><use href=\"#r\"/><use href=\"#r\" x=\"10\"/></g>",
         );
         let surface = walk_with_context(
@@ -5851,6 +6025,90 @@ mod tests {
             },
         );
         assert!(is_white(pixel_at(&surface, 20, 20).unwrap()));
+    }
+
+    /// Layer pixels spent by a walk of `svg` on a `size`-square canvas, and
+    /// whether it was cut short.
+    fn layer_pixels_spent(svg: &str, size: i32) -> (u64, bool) {
+        let mut out = (0, false);
+        walk_with_context(
+            svg,
+            size,
+            size,
+            |_| {},
+            |ctx, _| {
+                out = (
+                    MAX_LAYER_PIXELS - ctx.layer_pixels.get(),
+                    ctx.cut_short.get(),
+                );
+            },
+        );
+        out
+    }
+
+    /// The opacity layer of an element whose content is an instantiated
+    /// `<symbol>`, a nested `<svg>`, text or a filtered element is bounded
+    /// by the viewport, the line of text or the filter region; it used to
+    /// be the size of the clip, so that 40 small icons on a large canvas
+    /// exhausted [`MAX_LAYER_PIXELS`] and most of them were not drawn.
+    #[test]
+    fn test_viewport_text_and_filter_layers_are_bounded() {
+        use std::fmt::Write;
+        let mut icons = String::new();
+        for i in 0..40 {
+            write!(
+                icons,
+                "<use href=\"#s\" x=\"{}\" width=\"20\" height=\"20\" opacity=\"0.5\"/>",
+                i * 25
+            )
+            .unwrap();
+        }
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2000\" height=\"2000\">\
+             <defs><symbol id=\"s\" viewBox=\"0 0 4 4\"><rect width=\"4\" height=\"4\" fill=\"red\"/>\
+             <rect width=\"2\" height=\"2\" fill=\"red\"/></symbol></defs>{icons}</svg>"
+        );
+        let surface = walk_with_context(
+            &svg,
+            2000,
+            2000,
+            |_| {},
+            |ctx, _| {
+                let spent = MAX_LAYER_PIXELS - ctx.layer_pixels.get();
+                assert!(spent <= 40 * 25 * 25, "{spent} layer pixels");
+                assert!(!ctx.cut_short.get());
+            },
+        );
+        for i in [0, 39] {
+            let c = pixel_at(&surface, i * 25 + 15, 15).unwrap();
+            assert!(
+                (120..=135).contains(&c.green()),
+                "icon {i} drawn at half opacity: {c:?}"
+            );
+        }
+
+        // A nested <svg> in a translucent group: its viewport.
+        let nested = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\">\
+             <g opacity=\"0.5\"><svg x=\"10\" y=\"10\" width=\"20\" height=\"20\" viewBox=\"0 0 1 1\">\
+             <rect width=\"100\" height=\"100\" fill=\"red\"/></svg></g></svg>";
+        let (spent, cut) = layer_pixels_spent(nested, 1000);
+        assert!((20 * 20..=22 * 22).contains(&spent) && !cut, "{spent}");
+
+        // Text: a band a few ems high across the clip, not the whole clip.
+        let text = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\">\
+             <g opacity=\"0.5\"><text x=\"10\" y=\"500\" font-size=\"10\">Hi</text>\
+             <rect y=\"495\" width=\"1\" height=\"1\"/></g></svg>";
+        let (spent, cut) = layer_pixels_spent(text, 1000);
+        assert!(spent > 0 && spent <= 1000 * 100 && !cut, "{spent}");
+
+        // A filtered element: its filter region.
+        let filtered = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\">\
+             <defs><filter id=\"f\" filterUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"40\" height=\"30\">\
+             <feGaussianBlur stdDeviation=\"2\"/></filter></defs>\
+             <g opacity=\"0.5\"><rect width=\"10\" height=\"10\" filter=\"url(#f)\"/>\
+             <rect width=\"1\" height=\"1\"/></g></svg>";
+        let (spent, cut) = layer_pixels_spent(filtered, 1000);
+        assert!((40 * 30..=42 * 32).contains(&spent) && !cut, "{spent}");
     }
 
     /// Dashes are charged by the number the stroke would produce; a stroke

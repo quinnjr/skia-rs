@@ -62,6 +62,12 @@ impl SvgExportOptions {
     }
 }
 
+/// Deepest level of indentation written when pretty printing: a deeper
+/// element is indented like one at this depth, so the indentation of a
+/// deeply nested tree cannot make the output grow with the square of its
+/// depth.
+const MAX_INDENT_DEPTH: usize = 32;
+
 /// Export an SVG DOM to a string.
 #[must_use]
 pub fn export_svg(dom: &SvgDom) -> String {
@@ -155,7 +161,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
     }
 
     let indent = if options.pretty_print {
-        options.indent.repeat(depth)
+        options.indent.repeat(depth.min(MAX_INDENT_DEPTH))
     } else {
         String::new()
     };
@@ -526,7 +532,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                     && !css.is_empty()
                 {
                     if options.pretty_print {
-                        output.push_str(&options.indent.repeat(depth + 1));
+                        output.push_str(&options.indent.repeat((depth + 1).min(MAX_INDENT_DEPTH)));
                     }
                     // A "]]>" inside the CSS would end the CDATA section:
                     // split it across two sections.
@@ -651,22 +657,29 @@ fn export_presentation_attrs(output: &mut String, node: &SvgNode, options: &SvgE
     }
 
     // Custom attributes (except internal ones), in a deterministic order.
-    let mut keys: Vec<&String> = node
+    let mut keys: Vec<(&str, &String)> = node
         .attributes
-        .keys()
-        .filter(|key| !key.starts_with("__") && !is_standard_attr(key) && is_xml_name(key))
+        .iter()
+        .filter(|(key, _)| !key.starts_with("__") && is_xml_name(key))
+        .filter_map(|(key, value)| Some((exported_attr_name(node, key)?, value)))
+        .filter(|(name, _)| !is_standard_attr(&node.kind, name))
         .collect();
-    keys.sort();
-    for key in keys {
-        write!(output, " {}=\"{}\"", key, escape_xml(&node.attributes[key])).unwrap();
+    keys.sort_by_key(|(name, _)| *name);
+    for (name, value) in keys {
+        write!(output, " {name}=\"{}\"", escape_xml(value)).unwrap();
     }
 }
 
-/// Attribute names the exporter writes itself from typed DOM fields; an
-/// entry of the same name in `SvgNode::attributes` must not be written
-/// again (a duplicate attribute is not well-formed XML).
-fn is_standard_attr(key: &str) -> bool {
-    matches!(
+/// Whether the exporter writes the attribute `key` of a node of kind
+/// `kind` itself (from typed DOM fields or a kept-attribute list); an entry
+/// of the same name in `SvgNode::attributes` must not be written again (a
+/// duplicate attribute is not well-formed XML).
+///
+/// Only the names written for *this* kind are excluded: the `x`/`width` of
+/// a `<rect>` come from its typed geometry, but those of a `<pattern>` or a
+/// `<mask>` exist only in its attributes and must be written from there.
+fn is_standard_attr(kind: &SvgNodeKind, key: &str) -> bool {
+    let common = matches!(
         key,
         "id" | "class"
             | "transform"
@@ -679,29 +692,46 @@ fn is_standard_attr(key: &str) -> bool {
             | "opacity"
             | "display"
             | "xmlns"
-            | "viewBox"
-            | "preserveAspectRatio"
-            | "x"
-            | "y"
-            | "width"
-            | "height"
-            | "rx"
-            | "ry"
-            | "cx"
-            | "cy"
-            | "r"
-            | "x1"
-            | "y1"
-            | "x2"
-            | "y2"
-            | "points"
-            | "d"
-            | "href"
             | "font-family"
             | "font-size"
             | "font-weight"
             | "text-anchor"
-    )
+    );
+    let structural: &[&str] = match kind {
+        // The root writes its size, viewBox and preserveAspectRatio from
+        // `SvgDom`; a nested `<svg>` writes VIEWPORT_EXPORT_ATTRS.
+        SvgNodeKind::Svg => VIEWPORT_EXPORT_ATTRS,
+        SvgNodeKind::Unknown(tag) if tag == "symbol" => VIEWPORT_EXPORT_ATTRS,
+        SvgNodeKind::Rect(_) => &["x", "y", "width", "height", "rx", "ry"],
+        SvgNodeKind::Circle(_) => &["cx", "cy", "r"],
+        SvgNodeKind::Ellipse(_) => &["cx", "cy", "rx", "ry"],
+        SvgNodeKind::Line(_) => &["x1", "y1", "x2", "y2"],
+        SvgNodeKind::Polyline(_) | SvgNodeKind::Polygon(_) => &["points"],
+        SvgNodeKind::Path(_) => &["d"],
+        SvgNodeKind::Text(_) => &["x", "y"],
+        SvgNodeKind::Image(_) => &["x", "y", "width", "height", "href", "preserveAspectRatio"],
+        SvgNodeKind::Use(_) => &["href", "width", "height"],
+        SvgNodeKind::LinearGradient(_) => &["x1", "y1", "x2", "y2", "href"],
+        SvgNodeKind::RadialGradient(_) => &["cx", "cy", "r", "fx", "fy", "href"],
+        _ => &[],
+    };
+    common || structural.contains(&key)
+}
+
+/// The name a kept attribute `key` of `node` is written under, or `None`
+/// when it must not be written.
+///
+/// The parser stores an `xlink:` attribute under both its local name and
+/// its prefixed form; the output declares no `xlink` namespace, so the
+/// local (SVG 2) name is written, once. Any other prefix but the
+/// predeclared `xml` would be undeclared too, so such attributes are left
+/// out.
+fn exported_attr_name<'a>(node: &SvgNode, key: &'a str) -> Option<&'a str> {
+    match key.split_once(':') {
+        None | Some(("xml", _)) => Some(key),
+        Some(("xlink", local)) if !node.attributes.contains_key(local) => Some(local),
+        Some(_) => None,
+    }
 }
 
 /// Whether `name` is safe to write as an XML element or attribute name: a
@@ -999,7 +1029,7 @@ fn export_gradient_stop(
     depth: usize,
 ) {
     let indent = if options.pretty_print {
-        options.indent.repeat(depth)
+        options.indent.repeat(depth.min(MAX_INDENT_DEPTH))
     } else {
         String::new()
     };
@@ -1939,5 +1969,79 @@ mod tests {
         assert_eq!(reparsed.stylesheet.rules.len(), 1);
         let attrs = attrs_of_first(&exported, "text");
         assert_eq!(attr(&attrs, "data-note"), Some("tab\there\nline"));
+    }
+
+    /// An `xlink:href` on an element without a typed node (a `<pattern>`, an
+    /// `<a>`) used to be written with its prefix but without an `xmlns:xlink`
+    /// declaration, so the output could not be parsed back.
+    #[test]
+    fn test_export_xlink_attrs_reparse() {
+        use crate::parser::parse_svg;
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <defs><pattern id="base" width="10" height="10"/>
+            <pattern id="derived" xlink:href="#base" xlink:title="t"/></defs>
+            <a xlink:href="https://example.com/"><rect width="1" height="1"/></a>
+        </svg>"##;
+        let exported = export_svg(&parse_svg(svg).unwrap());
+        let reparsed = parse_svg(&exported).expect("exported SVG must re-parse");
+        let derived = reparsed.root.find_by_id("derived").unwrap();
+        assert_eq!(
+            derived.attributes.get("href").map(String::as_str),
+            Some("#base")
+        );
+        assert_eq!(
+            derived.attributes.get("title").map(String::as_str),
+            Some("t")
+        );
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "a"), "href"),
+            Some("https://example.com/")
+        );
+    }
+
+    /// The structural attributes of an element without a typed node (a
+    /// `<pattern>`'s tile size, a `<mask>`'s region) used to be dropped,
+    /// because the same names are written from typed fields of other kinds.
+    #[test]
+    fn test_export_keeps_structural_attrs_of_untyped_elements() {
+        use crate::parser::parse_svg;
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <defs><pattern id="p" x="1" y="2" width="10" height="20" patternUnits="userSpaceOnUse"/>
+            <mask id="m" x="0" y="0" width="5" height="6"/>
+            <filter id="f"><feImage href="#p" x="3" width="4"/></filter></defs>
+        </svg>"##;
+        let exported = export_svg(&parse_svg(svg).unwrap());
+        let pattern = attrs_of_first(&exported, "pattern");
+        for (key, value) in [("x", "1"), ("y", "2"), ("width", "10"), ("height", "20")] {
+            assert_eq!(attr(&pattern, key), Some(value), "pattern {key}");
+        }
+        assert_eq!(
+            attr(&attrs_of_first(&exported, "mask"), "height"),
+            Some("6")
+        );
+        let fe = attrs_of_first(&exported, "feImage");
+        assert_eq!(attr(&fe, "href"), Some("#p"));
+        assert_eq!(attr(&fe, "x"), Some("3"));
+        // Still well-formed: no attribute written twice.
+        parse_svg(&exported).unwrap();
+    }
+
+    /// Indentation is capped, so a deep tree cannot make the output grow with
+    /// the square of its depth.
+    #[test]
+    fn test_export_indentation_is_capped() {
+        let mut node = SvgNode::new(SvgNodeKind::Group);
+        for _ in 0..200 {
+            let mut parent = SvgNode::new(SvgNodeKind::Group);
+            parent.children.push(node);
+            node = parent;
+        }
+        let mut dom = SvgDom::new();
+        dom.width = 10.0;
+        dom.height = 10.0;
+        dom.root.children.push(node);
+        let exported = export_svg(&dom);
+        let widest = exported.lines().map(str::len).max().unwrap();
+        assert!(widest <= 2 * MAX_INDENT_DEPTH + 8, "widest line {widest}");
     }
 }

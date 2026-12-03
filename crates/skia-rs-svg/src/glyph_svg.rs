@@ -31,8 +31,8 @@ use crate::dom::SvgDom;
 use crate::parser::parse_svg;
 use crate::render::{SvgRenderOptions, render_svg_element_in_container_with_options};
 use flate2::read::GzDecoder;
-use skia_rs_canvas::Canvas;
-use skia_rs_core::Point;
+use skia_rs_canvas::{Canvas, ClipOp};
+use skia_rs_core::{Point, Rect};
 use skia_rs_text::Font;
 use std::io::Read;
 
@@ -109,9 +109,21 @@ pub fn draw_glyph_svg(canvas: &mut Canvas<'_>, font: &Font, glyph: u16, origin: 
     let ppem = font.size();
     let scale = ppem / upem;
 
+    // The advance in font units (0 when unknown).
+    let advance = font.glyph_advance(glyph) / scale;
+    let advance = if advance.is_finite() {
+        advance.max(0.0)
+    } else {
+        0.0
+    };
+
     canvas.save();
     canvas.translate(origin.x, origin.y);
     canvas.scale(scale, scale);
+    // A glyph draws in and around its em box, not across the page: clip to
+    // a margin of em boxes around it, which also bounds the layers the
+    // render opens for content it cannot bound otherwise.
+    canvas.clip_rect(&glyph_clip(upem, advance), ClipOp::Intersect, true);
     // One document may describe several glyphs; draw only the element for
     // this one (id `glyph<ID>`, as SkSVGOpenTypeSVGDecoder::render does),
     // falling back to the whole document when there is no such element.
@@ -132,6 +144,16 @@ pub fn draw_glyph_svg(canvas: &mut Canvas<'_>, font: &Font, glyph: u16, origin: 
     );
     canvas.restore();
     true
+}
+
+/// The region an SVG glyph is drawn within, in font units with the origin
+/// on the baseline and y down: from one em before the origin to one em past
+/// the advance `advance`, and from two ems above the baseline to one below.
+///
+/// Skia bounds an SVG glyph by its drawing; content this far outside the
+/// glyph's cell is not drawn here.
+fn glyph_clip(upem: f32, advance: f32) -> Rect {
+    Rect::new(-upem, -2.0 * upem, advance + upem, upem)
 }
 
 /// Least work budget of one SVG glyph render (draw cost and pixel work
@@ -207,6 +229,15 @@ mod tests {
         assert_eq!(glyph_work_budget(1000.0), 64 * 1000 * 1000);
         assert_eq!(glyph_work_budget(f32::INFINITY), MIN_GLYPH_WORK_BUDGET);
         assert!(glyph_work_budget(1e30) <= 64 * 65_535 * 65_535);
+    }
+
+    /// The clip spans the em box and its advance with a margin, so the
+    /// render's fallback layers are glyph-sized rather than page-sized.
+    #[test]
+    fn glyph_clip_surrounds_the_em_box() {
+        let clip = glyph_clip(1000.0, 600.0);
+        assert_eq!(clip, Rect::new(-1000.0, -2000.0, 1600.0, 1000.0));
+        assert!(clip.width() * clip.height() <= 9.0 * 1000.0 * 1000.0);
     }
 
     #[test]
