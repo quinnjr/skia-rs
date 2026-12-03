@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fuzzing: 23 targets with committed seed corpora, built with
   `cargo fuzz run -O` so that debug assertions and overflow checks apply to
   the skia-rs crates only.
+- CI: the `test` job also tests `skia-rs-ffi`, `skia-rs-safe`, `skia-rs`
+  and the Python and Node bindings each on their own, so a missing
+  dependency feature is not hidden by workspace feature unification. The
+  GPU legs of the `Conformance` job are named for what they do (build the
+  backend and run the raster conformance test); the unused
+  `SKIA_RS_BACKEND` variable was removed.
 
 ### Fixed
 

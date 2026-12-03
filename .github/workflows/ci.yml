@@ -172,6 +172,29 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo check --tests --package skia-rs-python --package skia-rs-node
 
+      # `cargo test --workspace` unifies features across every member, which
+      # hides a leaf crate that forgets to enable a dependency feature it
+      # needs (the workspace pins most skia-rs deps with
+      # `default-features = false`). Test each leaf crate on its own too.
+      - name: Run leaf crate tests standalone
+        if: runner.os != 'macOS'
+        run: |
+          for crate in skia-rs-ffi skia-rs-safe skia-rs skia-rs-python skia-rs-node; do
+            cargo test -p "$crate" || exit 1
+          done
+        shell: bash
+
+      - name: Run leaf crate tests standalone (macOS, bindings checked)
+        if: runner.os == 'macOS'
+        run: |
+          for crate in skia-rs-ffi skia-rs-safe skia-rs; do
+            cargo test -p "$crate" || exit 1
+          done
+          for crate in skia-rs-python skia-rs-node; do
+            cargo check --tests -p "$crate" || exit 1
+          done
+        shell: bash
+
       # The serde feature (derives and deserialization validation) is off
       # by default, so test it explicitly on every platform (the
       # `all-features` job covers it on Linux only).
@@ -419,8 +442,14 @@ jobs:
   # ==========================================================================
   # Backend Conformance Testing
   # ==========================================================================
+  # Only the raster backend renders conformance images (skia-rs-gpu has no
+  # canvas renderer yet; see conformance/README.md). Every leg runs the same
+  # raster conformance test; the GPU legs (wgpu, vulkan, opengl, metal) do so
+  # with that backend's feature compiled in, so for them this job checks
+  # that the backend builds and does not change raster output. It does not
+  # render anything through a GPU.
   conformance:
-    name: Conformance (${{ matrix.backend }}, ${{ matrix.os }})
+    name: Conformance (raster, build ${{ matrix.backend }}, ${{ matrix.os }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     # The scripts are POSIX sh; Windows runners default to PowerShell.
@@ -522,18 +551,13 @@ jobs:
         id: build
         run: cargo build --workspace --features "${{ matrix.features }}"
 
-      # Run conformance tests for this backend. This is the gate: the raster
-      # conformance test fails the job when any case exceeds MAX_RMSE
-      # (0.01), on every OS (the tolerance is meant to hold across platforms).
-      - name: Run conformance tests (${{ matrix.backend }})
+      # The raster conformance test, built with this leg's features. This is
+      # the gate: it fails the job when any case exceeds MAX_RMSE (0.01), on
+      # every OS (the tolerance is meant to hold across platforms). There is
+      # no per-backend conformance test yet, so a GPU leg renders nothing
+      # through its backend here.
+      - name: "Run raster conformance tests (features: ${{ matrix.backend }})"
         run: cargo test --workspace --features "${{ matrix.features }}" -- --test-threads=1 conformance
-        env:
-          SKIA_RS_BACKEND: ${{ matrix.backend }}
-          # Use software rendering in CI
-          LIBGL_ALWAYS_SOFTWARE: 1
-          MESA_GL_VERSION_OVERRIDE: 4.5
-          # Disable GPU for WGPU in CI (use CPU adapter)
-          WGPU_BACKEND: ${{ matrix.backend == 'wgpu' && 'gl' || '' }}
 
       # Generate test images. Only the raster backend has a canvas renderer;
       # the GPU backends are covered by the build and test steps above.
@@ -631,7 +655,7 @@ jobs:
           echo "# Backend Conformance Report" > $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Image comparison against the references runs for raster on Ubuntu;" >> $GITHUB_STEP_SUMMARY
-          echo "every row's conformance test gates the job (overall: ${{ needs.conformance.result }})." >> $GITHUB_STEP_SUMMARY
+          echo "every row runs the raster conformance test (GPU rows: with that backend built in), which gates the job (overall: ${{ needs.conformance.result }})." >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Backend | OS | Image comparison |" >> $GITHUB_STEP_SUMMARY
           echo "|---------|-----|------------------|" >> $GITHUB_STEP_SUMMARY
