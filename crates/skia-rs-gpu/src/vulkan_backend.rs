@@ -1411,6 +1411,33 @@ mod tests {
         }
     }
 
+    /// `wait_idle` is safe and the context is `Sync`, so concurrent calls
+    /// must be serialized (`vkDeviceWaitIdle` needs external queue sync).
+    /// Skips when no Vulkan device is available.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_concurrent_wait_idle_is_serialized() {
+        let _device_lock = crate::device_test::lock();
+        let Ok(ctx) = VulkanContext::new() else {
+            eprintln!("skipping: no Vulkan device");
+            return;
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..16 {
+                        assert!(ctx.wait_idle().is_ok());
+                    }
+                });
+            }
+        });
+        // While a caller holds the queue lock, `wait_idle` cannot run.
+        let guard = ctx.lock_queues();
+        assert!(ctx.queue_lock.try_lock().is_none());
+        drop(guard);
+        assert!(ctx.wait_idle().is_ok());
+    }
+
     /// Creating a real context must either succeed -- with only extensions
     /// and layers the loader actually offers -- or fail cleanly; and it must
     /// be repeatable (the error paths destroy what they created).
