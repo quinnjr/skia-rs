@@ -3588,8 +3588,8 @@ mod tests {
         assert!(msl.contains("constant float PI = 3.0;"), "{msl}");
         assert!(msl.contains("float a = 1.0, b = (PI * 2.0);"), "{msl}");
         let wgsl = effect.compile_to(ShaderTarget::Wgsl).unwrap();
-        assert!(wgsl.contains("const PI: f32 = 3.0;"), "{wgsl}");
-        assert!(wgsl.contains("var a: f32 = 1.0;"), "{wgsl}");
+        assert!(wgsl.contains("const PI: f32 = 3.0f;"), "{wgsl}");
+        assert!(wgsl.contains("var a: f32 = 1.0f;"), "{wgsl}");
         assert!(wgsl.contains("var n: i32 = 2i;"), "{wgsl}");
         // Integer literals in float positions used to be rejected by naga
         // ("cannot convert i32 to f32"); such a program now lowers all the

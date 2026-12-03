@@ -193,6 +193,15 @@ fn float_literal(value: f32) -> EmitResult<String> {
     })
 }
 
+/// A finite `f32` literal for WGSL: suffixed `f`, so that it is an `f32`
+/// and not an abstract float (which `i32(2.5)` and the like reject).
+fn wgsl_float_literal(value: f32) -> EmitResult<String> {
+    let text = float_literal(value)?;
+    Ok(text
+        .strip_suffix(')')
+        .map_or_else(|| format!("{text}f"), |inner| format!("{inner}f)")))
+}
+
 /// An `int` literal: parenthesised when negative (`-(-1)` must not read as
 /// `--1`), and spelled without the unrepresentable `2147483648` for
 /// `i32::MIN`.
@@ -1295,13 +1304,14 @@ const fn wgsl_vec(n: usize) -> &'static str {
 /// (or not a value).
 pub fn wgsl_value(value: &Value) -> Option<String> {
     let floats = |ty: &str, values: &[f32]| -> Option<String> {
-        let parts: Option<Vec<String>> = values.iter().map(|v| float_literal(*v).ok()).collect();
+        let parts: Option<Vec<String>> =
+            values.iter().map(|v| wgsl_float_literal(*v).ok()).collect();
         Some(format!("{ty}({})", parts?.join(", ")))
     };
     match value {
         Value::Bool(b) => Some(b.to_string()),
         Value::Int(i) => Some(int_literal(*i, "i")),
-        Value::Float(f) => float_literal(*f).ok(),
+        Value::Float(f) => wgsl_float_literal(*f).ok(),
         Value::Vec2(v) => floats("vec2<f32>", v),
         Value::Vec3(v) => floats("vec3<f32>", v),
         Value::Vec4(v) => floats("vec4<f32>", v),
@@ -2151,7 +2161,7 @@ impl<'a> Wgsl<'a> {
         }
         Ok(match expr {
             Expr::IntLit(n) => int_literal(*n, "i"),
-            Expr::FloatLit(n) => float_literal(*n)?,
+            Expr::FloatLit(n) => wgsl_float_literal(*n)?,
             Expr::BoolLit(b) => b.to_string(),
             Expr::Var(name) => match self.env.lookup(name) {
                 Some((_, Binding::Uniform)) if self.wrapped_uniforms.contains(name) => {
@@ -2932,5 +2942,22 @@ mod tests {
             let [_, wgsl, _] = all_targets(&src);
             assert_eq!(wgsl.matches("f(&").count(), 1, "{src}\n{wgsl}");
         }
+    }
+
+    #[test]
+    fn test_float_to_int_conversions_of_literals_reach_spirv() {
+        let src = "vec4 main(vec2 c) { int k = int(2.5); bool b = bool(0.5);
+                   return vec4(float(k), float(b), 0, 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [2.0, 1.0, 0.0, 1.0]);
+        let [_, wgsl, _] = all_targets(src);
+        // `f32` literals, not abstract floats (which naga will not convert
+        // to integers).
+        assert!(wgsl.contains("i32(2.5f)"), "{wgsl}");
+        assert!(wgsl.contains("bool(0.5f)"), "{wgsl}");
+        #[cfg(feature = "spirv")]
+        naga_validate(&wgsl);
+        // Negative literals keep their grouping.
+        let [_, wgsl, _] = all_targets("vec4 main(vec2 c) { return vec4(-1.5, 0, 0, 1); }");
+        assert!(wgsl.contains("(-1.5f)"), "{wgsl}");
     }
 }

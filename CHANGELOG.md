@@ -126,6 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: WGSL float literals are now `f32` (`2.5f`) instead of
+  abstract floats, which naga refused to convert to integers: `int(2.5)`
+  failed `compile_to_spirv` with "abstract floating-point values cannot be
+  automatically converted to integers".
 - `skia-rs-paint`: the WGSL emitter evaluated an assignment target twice
   when the assignment's value was used (`y = (v[f(i)] = 3.0)`), when a
   compound assignment or increment had to be spelled out, and when an
