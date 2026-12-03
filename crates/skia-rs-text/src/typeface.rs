@@ -306,6 +306,11 @@ struct ParsedFace<'a> {
 
 /// Font file bytes shared with whoever supplied them, such as a memory map
 /// or an embedder's font cache, so that a typeface does not copy them.
+///
+/// A typeface calls `as_ref` once, when it is created, and validates and
+/// parses the slice it gets; every later use of the bytes goes through
+/// that slice. The bytes behind it must not change while the typeface
+/// lives (for a memory map: the file must not be modified).
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 self_cell::self_cell!(
@@ -495,7 +500,10 @@ struct FaceShared {
 impl std::fmt::Debug for FaceShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FaceShared")
-            .field("data_len", &(**self.cell.borrow_owner()).as_ref().len())
+            .field(
+                "data_len",
+                &self.cell.borrow_dependent().tables.data().len(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -597,6 +605,42 @@ pub(crate) mod counters {
         pub(crate) static FACE_PARSES: Cell<u32> = const { Cell::new(0) };
         pub(crate) static SHAPING_FACES: Cell<u32> = const { Cell::new(0) };
         pub(crate) static SHAPE_PLANS: Cell<u32> = const { Cell::new(0) };
+    }
+}
+
+/// The slant of a face as Skia's `FreeType` font scanner
+/// (`SkFontScanner_FreeType::scanFont`) reports it: oblique when
+/// `OS/2.fsSelection` bit 9 is set (whatever the other bits), else
+/// italic when `FreeType`'s italic style flag is — `fsSelection` bit 0,
+/// or `head.macStyle` bit 1 for a face without a usable `OS/2` — else
+/// upright. `post.italicAngle` plays no part (unlike in
+/// `ttf_parser::Face::is_italic`).
+fn font_slant(tables: &TableDirectory<'_>, face: &ttf_parser::Face<'_>) -> FontSlant {
+    let be_u16 = |table: &[u8], at: usize| {
+        table
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    if face.tables().os2.is_some() {
+        let fs_selection = tables
+            .table(b"OS/2")
+            .and_then(|os2| be_u16(os2, 62))
+            .unwrap_or(0);
+        if fs_selection & (1 << 9) != 0 {
+            FontSlant::Oblique
+        } else if fs_selection & 1 != 0 {
+            FontSlant::Italic
+        } else {
+            FontSlant::Upright
+        }
+    } else if tables
+        .table(b"head")
+        .and_then(|head| be_u16(head, 44))
+        .is_some_and(|mac_style| mac_style & 2 != 0)
+    {
+        FontSlant::Italic
+    } else {
+        FontSlant::Upright
     }
 }
 
@@ -1035,18 +1079,22 @@ impl Typeface {
     /// [`Self::from_data_with_index`]; the typeface is untrusted.
     #[must_use]
     pub fn from_shared_data(data: FontBytes, index: u32) -> Option<Self> {
-        // Validate the container before any parser sees the bytes.
-        validate_font_container((*data).as_ref(), index)?;
-
         // Last resort behind the validation above: `ttf-parser` carries
         // debug assertions on length arithmetic that hostile table headers
         // can still trip in builds with debug assertions enabled. A panic
         // while parsing means "not a usable font", not a crashed caller.
         let (cell, units_per_em, glyph_count, family_name, weight, slant, width) =
             guard_parser(|| {
-                let cell =
-                    FaceCell::try_new(data, |data| parse_face((**data).as_ref(), index).ok_or(()))
-                        .ok()?;
+                // `as_ref` is called exactly once: the slice validated and
+                // parsed here is the one every later use goes through
+                // (see `FontBytes`).
+                let cell = FaceCell::try_new(data, |data| {
+                    let bytes = (**data).as_ref();
+                    // Validate the container before any parser sees the bytes.
+                    validate_font_container(bytes, index).ok_or(())?;
+                    parse_face(bytes, index).ok_or(())
+                })
+                .ok()?;
                 let face = &cell.borrow_dependent().face;
 
                 // Pull the first English family name from the name table if
@@ -1059,13 +1107,7 @@ impl Typeface {
                     .unwrap_or_else(|| "Unknown".to_string());
 
                 let weight = FontWeight(face.weight().to_number());
-                let slant = if face.is_italic() {
-                    FontSlant::Italic
-                } else if face.is_oblique() {
-                    FontSlant::Oblique
-                } else {
-                    FontSlant::Upright
-                };
+                let slant = font_slant(&cell.borrow_dependent().tables, face);
                 let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
                 let (units_per_em, glyph_count) = (face.units_per_em(), face.number_of_glyphs());
                 Some((
@@ -1746,9 +1788,13 @@ impl Typeface {
                 #[cfg(test)]
                 counters::SHAPING_FACES.with(|count| count.set(count.get() + 1));
                 guard_parser(|| {
+                    // The bytes validated and parsed when the typeface was
+                    // created; the shaping face must see exactly these.
+                    let validated = shared.cell.borrow_dependent().tables.data();
+                    let (validated_at, validated_len) = (validated.as_ptr(), validated.len());
                     let data = Arc::clone(shared.cell.borrow_owner());
                     let patched = |tag: &[u8; 4]| {
-                        TableDirectory::parse((*data).as_ref(), index)
+                        TableDirectory::parse(validated, index)
                             .and_then(|tables| tables.table(tag))
                             .and_then(layout_without_stch)
                     };
@@ -1760,8 +1806,17 @@ impl Typeface {
                         gpos_without_stch,
                     };
                     ShapingCell::try_new(owner, |owner| {
-                        let tables =
-                            TableDirectory::parse((*owner.data).as_ref(), index).ok_or(())?;
+                        // The face must borrow from the owner, so `as_ref`
+                        // is asked again; anything but the validated slice
+                        // (same address, same length: in safe code, the
+                        // same bytes) is refused.
+                        let bytes = (*owner.data).as_ref();
+                        if !std::ptr::eq(bytes.as_ptr(), validated_at)
+                            || bytes.len() != validated_len
+                        {
+                            return Err(());
+                        }
+                        let tables = TableDirectory::parse(bytes, index).ok_or(())?;
                         let mut raw = shaping_tables(&tables, capabilities);
                         if let Some(gsub) = owner.gsub_without_stch.as_deref() {
                             raw.gsub = Some(gsub);
@@ -1949,7 +2004,7 @@ impl Typeface {
     pub fn font_data(&self) -> Option<&[u8]> {
         self.shared
             .as_deref()
-            .map(|shared| (**shared.cell.borrow_owner()).as_ref())
+            .map(|shared| shared.cell.borrow_dependent().tables.data())
     }
 
     /// The `SVG ` document of `glyph`, found through the per-typeface
@@ -2238,5 +2293,124 @@ mod tests {
         // rather than panic, so callers use the bbox fallback.
         assert_eq!(os2_avg_char_width(&[0x00, 0x04, 0x02]), None);
         assert_eq!(os2_avg_char_width(&[]), None);
+    }
+
+    /// Font bytes whose `as_ref` answers `benign` the first time and
+    /// `hostile` after that: a safe (if perverse) `AsRef`.
+    struct FlipBytes {
+        calls: std::sync::atomic::AtomicUsize,
+        benign: Vec<u8>,
+        hostile: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for FlipBytes {
+        fn as_ref(&self) -> &[u8] {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                &self.benign
+            } else {
+                &self.hostile
+            }
+        }
+    }
+
+    #[test]
+    fn shared_bytes_are_read_once_and_only_the_validated_bytes_are_used() {
+        // Regression: `as_ref` was called separately for validation, for
+        // parsing, for the shaping face and for `font_data`, so bytes that
+        // changed between calls reached the shaper without the admission
+        // checks or the layout budget ever seeing them.
+        use crate::test_fonts::{aliased_lookup, layout_table_of, mapped_font, single_subst};
+        let benign = mapped_font(2, &[(u32::from('A'), 1)], vec![]);
+        let gsub = layout_table_of(&[aliased_lookup(1, 1, &single_subst(&[1]))], *b"liga");
+        let hostile = mapped_font(2, &[(u32::from('A'), 1)], vec![(b"GSUB", gsub)]);
+        let bytes = Arc::new(FlipBytes {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            benign: benign.clone(),
+            hostile,
+        });
+        let tf = Typeface::from_shared_data(bytes, 0).expect("benign bytes parse");
+        assert!(
+            tf.font_data() == Some(benign.as_slice()),
+            "font_data must be the validated bytes"
+        );
+        assert!(tf.table(b"GSUB").is_none());
+        #[cfg(feature = "shaping")]
+        assert!(
+            tf.shaping_face()
+                .is_none_or(|face| face.tables().gsub.is_none()),
+            "the shaping face must not be built from bytes that were never validated"
+        );
+    }
+
+    /// An `OS/2` table of `version` with the given `fsSelection`.
+    fn os2_with_selection(version: u16, fs_selection: u16) -> Vec<u8> {
+        let mut t = vec![0u8; 96];
+        t[0..2].copy_from_slice(&version.to_be_bytes());
+        t[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        t[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+        t[62..64].copy_from_slice(&fs_selection.to_be_bytes());
+        t
+    }
+
+    /// A version 3 `post` table with the given `italicAngle` in degrees.
+    fn post_with_italic_angle(degrees: i16) -> Vec<u8> {
+        let mut t = vec![0u8; 32];
+        t[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        t[4..6].copy_from_slice(&degrees.to_be_bytes());
+        t
+    }
+
+    #[test]
+    fn slant_comes_from_the_style_bits_not_the_italic_angle() {
+        // Regression: `ttf_parser::Face::is_italic` also answers `true` for
+        // a nonzero `post.italicAngle`, which made every oblique font (and
+        // upright fonts with a slanted angle) report `Italic`. Skia takes
+        // the slant from `OS/2.fsSelection` (bit 9 oblique, which wins;
+        // bit 0 italic) and ignores the angle.
+        use crate::test_fonts::mapped_font;
+        let slant = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            Typeface::from_data(mapped_font(2, &[(u32::from('A'), 1)], extra))
+                .expect("font parses")
+                .style()
+                .slant
+        };
+        let oblique = 1 << 9;
+        let italic = 1;
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, oblique)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Oblique
+        );
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, oblique | italic)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Oblique
+        );
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, 0)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Upright
+        );
+        assert_eq!(
+            slant(vec![(b"OS/2", os2_with_selection(4, italic))]),
+            FontSlant::Italic
+        );
+        assert_eq!(slant(vec![]), FontSlant::Upright);
+
+        // Without `OS/2`, FreeType's italic flag comes from `head.macStyle`.
+        let mut font = mapped_font(2, &[(u32::from('A'), 1)], vec![]);
+        let head = TableDirectory::parse(&font, 0)
+            .and_then(|tables| tables.table(b"head"))
+            .map(|head| head.as_ptr() as usize - font.as_ptr() as usize)
+            .expect("head");
+        font[head + 45] |= 2; // macStyle: italic
+        let tf = Typeface::from_data(font).expect("font parses");
+        assert_eq!(tf.style().slant, FontSlant::Italic);
     }
 }
