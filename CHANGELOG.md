@@ -117,6 +117,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
+  filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
+  rect is now drawn through the mask filter with a clamped image shader
+  mapping `src` onto `dst`, so a blurred image fades out like a blurred
+  rect. Nine-patch, lattice and atlas draws ignore the mask filter, as
+  `SkCanvas` does (rather than blurring each cell on its own).
 - `skia-rs-path`: `PathBuilder::add_circle` with a negative radius added a
   reversed circle; like `SkPathBuilder::addCircle` it now adds nothing.
 - `skia-rs-path`: `PathBuilder::add_arc` with a full sweep at a multiple of
@@ -247,9 +253,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignored the paint's color, mask and image filters; only layers applied
   them. As in Skia, the color filter now runs on the paint's source color,
   the mask filter on the shape's coverage (before the clip), and an image
-  filter on the whole draw through an implicit layer. (Image draws do not
-  apply a mask filter yet.) `MaskFilter::map_params` (default: no change)
-  maps a mask filter by the CTM: a blur's sigma follows the matrix.
+  filter on the whole draw through an implicit layer.
+  `MaskFilter::map_params` (default: no change) maps a mask filter by the
+  CTM: a blur's sigma follows the matrix.
 - `skia-rs-canvas`: COLR v1 gradients were placed in canvas space instead of
   the glyph's: they did not move with the glyph's origin or a
   `PaintTransform`. Colour glyph layers' `ClipList` boxes are now applied.

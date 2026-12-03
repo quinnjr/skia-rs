@@ -1889,6 +1889,8 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
+        let paint = paint.map(without_mask_filter);
+        let paint = paint.as_ref();
 
         let src_w = scalar_from_i32(image.width());
         let src_h = scalar_from_i32(image.height());
@@ -2010,6 +2012,8 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
+        let paint = paint.map(without_mask_filter);
+        let paint = paint.as_ref();
         // Truncate-toward-zero-then-saturate, matching the previous `as i32`
         // cast exactly for all finite inputs (only differs from `as i32` on
         // NaN, which cannot arise from finite sprite-rect coordinates here).
@@ -2916,9 +2920,11 @@ impl Canvas<'_> {
 
     /// Draw an image with source and destination rectangles.
     ///
-    /// The paint's alpha, blend mode, color filter and image filter apply;
-    /// its mask filter does not yet (Skia blurs the destination rectangle's
-    /// coverage, filled with the image).
+    /// The paint's alpha, blend mode, color filter, mask filter and image
+    /// filter apply. With a mask filter, as in Skia's
+    /// `SkBitmapDevice::drawImageRect`, the destination rectangle is drawn
+    /// (through the mask filter) with a clamped image shader mapping `src`
+    /// onto `dst`.
     #[cfg(feature = "codec")]
     #[allow(
         clippy::too_many_lines,
@@ -2952,6 +2958,14 @@ impl Canvas<'_> {
             .copied()
             .unwrap_or_else(|| skia_rs_core::IRect::new(0, 0, image.width(), image.height()));
         if dst.is_empty() || src_rect.width() <= 0 || src_rect.height() <= 0 {
+            return;
+        }
+        if let Some(paint) = paint
+            && paint.mask_filter().is_some()
+        {
+            if matches!(self.backing, Backing::Raster(_)) {
+                self.draw_image_rect_with_mask_filter(image, src_rect, dst, paint);
+            }
             return;
         }
 
@@ -3107,6 +3121,91 @@ impl Canvas<'_> {
         }
     }
 
+    /// `draw_image_rect` for a paint with a mask filter, as Skia's
+    /// `SkBitmapDevice::drawImageRect` does it: `src` is clipped to the
+    /// image (and `dst` with it), and `dst` is drawn as a rect whose paint
+    /// shades it with the `src` pixels, clamped at their edges, so the mask
+    /// filter runs on the rect's coverage.
+    #[cfg(feature = "codec")]
+    fn draw_image_rect_with_mask_filter(
+        &mut self,
+        image: &skia_rs_codec::Image,
+        src: skia_rs_core::IRect,
+        dst: &Rect,
+        paint: &Paint,
+    ) {
+        use skia_rs_core::cast::{f32_to_u8_sat, scalar_from_i32};
+        use skia_rs_paint::shader::{ImageShader, SamplingOptions, TileMode};
+
+        let Some(subset) = src.intersect(&skia_rs_core::IRect::new(
+            0,
+            0,
+            image.width(),
+            image.height(),
+        )) else {
+            return;
+        };
+        let scale_x = dst.width() / scalar_from_i32(src.width());
+        let scale_y = dst.height() / scalar_from_i32(src.height());
+        let dst = Rect::new(
+            scalar_from_i32(subset.left - src.left).mul_add(scale_x, dst.left),
+            scalar_from_i32(subset.top - src.top).mul_add(scale_y, dst.top),
+            scalar_from_i32(subset.right - src.left).mul_add(scale_x, dst.left),
+            scalar_from_i32(subset.bottom - src.top).mul_add(scale_y, dst.top),
+        );
+        let Ok(info) = skia_rs_core::pixel::ImageInfo::new_rgba8888(
+            subset.width(),
+            subset.height(),
+            skia_rs_core::AlphaType::Premul,
+        ) else {
+            return;
+        };
+        // The subset as tightly packed premultiplied RGBA, converted as the
+        // unfiltered image draw converts each pixel.
+        let len = usize::try_from(subset.width())
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(subset.height()).unwrap_or(0))
+            .saturating_mul(4);
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(len).is_err() {
+            return;
+        }
+        let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+        for y in subset.top..subset.bottom {
+            for x in subset.left..subset.right {
+                let color = image.read_pixel(x, y).unwrap_or_default();
+                let color = if image_is_premul {
+                    color
+                } else {
+                    color.premul()
+                };
+                let a = f32_to_u8_sat(color.a * 255.0);
+                pixels.extend_from_slice(&[
+                    f32_to_u8_sat(color.r * 255.0).min(a),
+                    f32_to_u8_sat(color.g * 255.0).min(a),
+                    f32_to_u8_sat(color.b * 255.0).min(a),
+                    a,
+                ]);
+            }
+        }
+        let shader = ImageShader::with_pixels(
+            std::sync::Arc::new(pixels),
+            info,
+            TileMode::Clamp,
+            TileMode::Clamp,
+            SamplingOptions::NEAREST,
+        )
+        .with_local_matrix(
+            Matrix::translate(dst.left, dst.top).concat(&Matrix::scale(scale_x, scale_y)),
+        );
+        // SkCanvas's clean_paint_for_drawImage: images are always filled.
+        let mut image_paint = paint.clone();
+        image_paint.set_shader(Some(std::sync::Arc::new(shader)));
+        image_paint.set_style(skia_rs_paint::Style::Fill);
+        image_paint.set_path_effect(None);
+        self.draw_rect(&dst, &image_paint);
+    }
+
     /// Draw an image with nine-patch stretching.
     #[cfg(feature = "codec")]
     #[allow(
@@ -3146,6 +3245,8 @@ impl Canvas<'_> {
             self.draw_image_rect(image, None, dst, paint);
             return;
         }
+        let paint = paint.map(without_mask_filter);
+        let paint = paint.as_ref();
 
         let left_w = scalar_from_i32(center.left);
         let right_w = scalar_from_i32(img_w - center.right);
@@ -7384,6 +7485,16 @@ mod tests {
     }
 }
 
+/// `SkCanvas`'s `clean_paint_for_lattice` / `clean_paint_for_drawVertices`:
+/// nine-patch, lattice and atlas draws ignore the paint's mask filter
+/// (each cell would otherwise be blurred on its own).
+#[cfg(feature = "codec")]
+fn without_mask_filter(paint: &Paint) -> Paint {
+    let mut paint = paint.clone();
+    paint.set_mask_filter(None);
+    paint
+}
+
 /// The paint's color, mask and image filters on ordinary (non-layer) draws.
 #[cfg(test)]
 mod paint_filter_tests {
@@ -7479,6 +7590,178 @@ mod paint_filter_tests {
             );
         }
         assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    /// A premultiplied RGBA image `width` x `height` whose pixel at column
+    /// `x` is `color(x)`.
+    #[cfg(feature = "codec")]
+    fn columns_image(
+        width: i32,
+        height: i32,
+        color: impl Fn(i32) -> [u8; 4],
+    ) -> skia_rs_codec::Image {
+        let info = skia_rs_codec::ImageInfo::new(
+            width,
+            height,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let pixels = (0..height)
+            .flat_map(|_| (0..width).flat_map(&color))
+            .collect();
+        let row_bytes = usize::try_from(width).unwrap() * 4;
+        skia_rs_codec::Image::from_raster_data_owned(info, pixels, row_bytes).unwrap()
+    }
+
+    #[cfg(feature = "codec")]
+    fn blur_paint() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+        paint
+    }
+
+    #[cfg(feature = "codec")]
+    fn all_pixels(buffer: &PixelBuffer) -> Vec<(u8, u8, u8, u8)> {
+        (0..buffer.height)
+            .flat_map(|y| (0..buffer.width).map(move |x| (x, y)))
+            .map(|(x, y)| rgba(buffer.get_pixel(x, y).unwrap()))
+            .collect()
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_blurs_an_image_like_a_rect() {
+        // SkBitmapDevice::drawImageRect: with a mask filter, the dst rect is
+        // drawn with an image shader, so a solid image blurs exactly like a
+        // rect filled with its color.
+        let image = columns_image(4, 4, |_| [255, 0, 0, 255]);
+        let draw = |draw: &dyn Fn(&mut Canvas<'_>)| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            draw(&mut Canvas::new_raster(&mut buffer));
+            all_pixels(&buffer)
+        };
+        let dst = Rect::from_xywh(10.0, 12.0, 16.0, 12.0);
+        let rect = draw(&|c| {
+            let mut paint = red_paint();
+            paint.set_mask_filter(blur_paint().mask_filter().cloned());
+            c.draw_rect(&dst, &paint);
+        });
+        let image_rect = draw(&|c| c.draw_image_rect(&image, None, &dst, Some(&blur_paint())));
+        assert_eq!(image_rect, rect);
+        assert!(rect[8 + 40 * 18].3 > 0, "the blur spreads");
+
+        let at = Rect::from_xywh(10.0, 12.0, 4.0, 4.0);
+        let rect = draw(&|c| {
+            let mut paint = red_paint();
+            paint.set_mask_filter(blur_paint().mask_filter().cloned());
+            c.draw_rect(&at, &paint);
+        });
+        let image = draw(&|c| c.draw_image(&image, 10.0, 12.0, Some(&blur_paint())));
+        assert_eq!(image, rect);
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_image_shader_maps_src_to_dst() {
+        // Columns 0..2 red, 2..4 blue; draw src columns 1..3 (red, blue)
+        // stretched over a 40-wide dst: red on the left half, blue on the
+        // right, and the blur's spill outside the dst clamps to the edges.
+        let image = columns_image(4, 4, |x| {
+            if x < 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let mut buffer = PixelBuffer::new(60, 40);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.draw_image_rect(
+                &image,
+                Some(&skia_rs_core::IRect::new(1, 0, 3, 4)),
+                &Rect::from_xywh(10.0, 5.0, 40.0, 30.0),
+                Some(&blur_paint()),
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(20, 20).unwrap()), (255, 0, 0, 255));
+        assert_eq!(rgba(buffer.get_pixel(29, 20).unwrap()), (255, 0, 0, 255));
+        assert_eq!(rgba(buffer.get_pixel(30, 20).unwrap()), (0, 0, 255, 255));
+        assert_eq!(rgba(buffer.get_pixel(40, 20).unwrap()), (0, 0, 255, 255));
+        let left = buffer.get_pixel(8, 20).unwrap();
+        assert!(left.alpha() > 0 && left.blue() == 0, "{left:?}");
+        let right = buffer.get_pixel(51, 20).unwrap();
+        assert!(right.alpha() > 0 && right.red() == 0, "{right:?}");
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_image_respects_paint_alpha_and_clip() {
+        let image = columns_image(4, 4, |_| [255, 0, 0, 255]);
+        let mut buffer = PixelBuffer::new(40, 40);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(
+                &Rect::from_xywh(0.0, 0.0, 20.0, 40.0),
+                ClipOp::Intersect,
+                false,
+            );
+            let mut paint = blur_paint();
+            paint.set_alpha(0.5);
+            canvas.draw_image_rect(
+                &image,
+                None,
+                &Rect::from_xywh(5.0, 5.0, 30.0, 30.0),
+                Some(&paint),
+            );
+        }
+        let inside = buffer.get_pixel(12, 20).unwrap().alpha();
+        assert!((126..=129).contains(&inside), "half alpha: {inside}");
+        assert_eq!(buffer.get_pixel(25, 20).unwrap().alpha(), 0, "clipped");
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn nine_lattice_and_atlas_ignore_the_mask_filter() {
+        // SkCanvas strips the mask filter from drawImageLattice/Nine
+        // (clean_paint_for_lattice) and drawAtlas
+        // (clean_paint_for_drawVertices): no per-cell blur.
+        let image = columns_image(6, 6, |x| [0, 40 * u8::try_from(x).unwrap(), 0, 255]);
+        let draw = |paint: &Paint| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                let dst = Rect::from_xywh(5.0, 5.0, 30.0, 30.0);
+                canvas.draw_image_nine(
+                    &image,
+                    &skia_rs_core::IRect::new(2, 2, 4, 4),
+                    &dst,
+                    Some(paint),
+                );
+                canvas.draw_image_lattice(
+                    &image,
+                    &ImageLattice::new(vec![3], vec![3]),
+                    &dst,
+                    FilterMode::Nearest,
+                    Some(paint),
+                );
+                canvas.draw_atlas(
+                    &image,
+                    &[RSXform {
+                        scos: 1.0,
+                        ssin: 0.0,
+                        tx: 2.0,
+                        ty: 2.0,
+                    }],
+                    &[Rect::from_xywh(0.0, 0.0, 6.0, 6.0)],
+                    None,
+                    skia_rs_paint::BlendMode::SrcOver,
+                    FilterMode::Nearest,
+                    Some(paint),
+                );
+            }
+            all_pixels(&buffer)
+        };
+        assert_eq!(draw(&blur_paint()), draw(&Paint::new()));
     }
 
     #[test]
