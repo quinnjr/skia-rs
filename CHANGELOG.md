@@ -131,6 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
   `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
   (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-ffi`: a hard-edged rectangle intersection clip that followed a
+  difference or anti-aliased rectangle clip in the same save replaced it
+  instead of intersecting with it, so `sk_canvas_clip_rect` with
+  `Difference` was lost.
 
 ## [0.5.1] - 2026-11-25
 

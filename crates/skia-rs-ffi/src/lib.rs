@@ -2238,7 +2238,14 @@ impl CanvasState {
             } else {
                 None
             };
-            if let Some(ClipEntry::Rect { rect, matrix, .. }) = previous
+            // Only fold into a hard-edged rectangle *intersection*: a
+            // difference or anti-aliased entry must be replayed as is.
+            if let Some(ClipEntry::Rect {
+                rect,
+                matrix,
+                op: ClipOp::Intersect,
+                anti_alias: false,
+            }) = previous
                 && let Some(existing) = previous_device_rect(rect, matrix)
             {
                 // An empty intersection stays an (empty) rectangle, which
@@ -7288,6 +7295,60 @@ mod tests {
             sk_paint_unref(white);
             sk_canvas_release(canvas);
             sk_surface_unref(surface);
+            assert!(!sk_last_call_panicked());
+        }
+    }
+
+    #[test]
+    fn test_rect_clip_is_not_merged_into_difference_or_aa_clip() {
+        unsafe {
+            let big = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            };
+            let left = sk_rect_t {
+                left: 0.0,
+                top: 0.0,
+                right: 5.0,
+                bottom: 10.0,
+            };
+            let right = sk_rect_t {
+                left: 3.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 10.0,
+            };
+            for (first_op, first_aa) in [(0, false), (1, true)] {
+                let surface = sk_surface_new_raster(10, 10);
+                let canvas = sk_surface_lock_canvas(surface);
+                sk_canvas_clear(canvas, 0xFF00_0000);
+                let white = paint_with_color(0xFFFF_FFFF);
+                assert!(sk_canvas_clip_rect(
+                    canvas,
+                    &raw const left,
+                    first_op,
+                    first_aa
+                ));
+                assert!(sk_canvas_clip_rect(canvas, &raw const right, 1, false));
+                assert_eq!((*canvas).state.clips.len(), 2);
+                sk_canvas_draw_rect(canvas, &raw const big, white);
+                let px = read_rgba(surface, 10, 10);
+                if first_op == 0 {
+                    // Outside [0, 5) and inside [3, 10): x in 5..10.
+                    assert_eq!(px(4, 5), BLACK, "difference clip was dropped");
+                    assert_eq!(px(6, 5), WHITE);
+                } else {
+                    // Inside [0, 5) and inside [3, 10): x in 3..5.
+                    assert_eq!(px(2, 5), BLACK);
+                    assert_eq!(px(4, 5), WHITE);
+                    assert_eq!(px(6, 5), BLACK);
+                }
+                sk_paint_unref(white);
+                sk_canvas_release(canvas);
+                sk_surface_unref(surface);
+            }
             assert!(!sk_last_call_panicked());
         }
     }
