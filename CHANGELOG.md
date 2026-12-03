@@ -110,6 +110,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: `PathTessellator::classify_fill` and
+  `tessellate_fill_convex` routed a convex path with an inverse fill type
+  (`InverseWinding` / `InverseEvenOdd`) to direct triangulation, which
+  filled the inside instead of the outside. Inverse fills now always go
+  through stencil-then-cover.
+- `skia-rs-gpu`: filling a convex contour ear-clipped it in quadratic time
+  (a 100k-point circle took about 20 s). Convex contours are now fanned in
+  linear time.
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.
