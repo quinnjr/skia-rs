@@ -181,3 +181,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+
+# Unoptimized build of everything, as a downstream crate's default `dev`
+# profile compiles skia-rs: recursion that fits the stack at opt-level 1
+# may not at opt-level 0. CI runs the stack-depth tests under it.
+[profile.dev-o0]
+inherits = "dev"
+opt-level = 0
+
+[profile.dev-o0.package."*"]
+opt-level = 0

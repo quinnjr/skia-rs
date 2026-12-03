@@ -78,11 +78,12 @@ pub fn parse_svg(svg: &str) -> Result<SvgDom, SvgError> {
     parse_document_guarded(svg, malformed)
 }
 
-/// Stack reserved per element nesting level for the XML parser thread. One
-/// level costs two small `roxmltree` tokenizer frames; this is several times
-/// what an optimised or unoptimised build needs.
+/// Stack reserved per element nesting level for the XML parser thread: two
+/// `roxmltree` tokenizer frames and one `build_node` frame. An unoptimized
+/// build (a dependent crate's default `dev` profile compiles this crate at
+/// opt-level 0) needs about 5 KiB a level, an optimized one far less.
 #[cfg(not(target_family = "wasm"))]
-const PARSER_STACK_PER_LEVEL: usize = 2048;
+const PARSER_STACK_PER_LEVEL: usize = 8 * 1024;
 
 /// Fixed part of the XML parser thread's stack (DOM construction, CSS
 /// parsing and everything else that does not grow with the nesting depth).
@@ -92,7 +93,7 @@ const PARSER_STACK_BASE: usize = 1024 * 1024;
 /// Upper bound on the nesting levels the parser thread's stack is sized for
 /// (64 MiB of stack at [`PARSER_STACK_PER_LEVEL`]).
 #[cfg(not(target_family = "wasm"))]
-const PARSER_STACK_MAX_LEVELS: usize = 32 * 1024;
+const PARSER_STACK_MAX_LEVELS: usize = 8 * 1024;
 
 /// Stack size for the thread that runs the XML parser over `svg`.
 ///
@@ -860,7 +861,50 @@ fn build_node(
     if depth > MAX_NESTING_DEPTH {
         return Err(nesting_error());
     }
+    let Some((mut node, child_lctx, recurse)) = build_element(xml_node, stylesheet, lctx, in_text)
+    else {
+        return Ok(None);
+    };
+    if !recurse {
+        return Ok(Some(node));
+    }
 
+    // Recurse into children.
+    let child_in_text = in_text || xml_node.tag_name().name() == "text";
+    for child in xml_node.children() {
+        if let Some(child_node) =
+            build_node(child, stylesheet, child_lctx, depth + 1, child_in_text)?
+        {
+            node.add_child(child_node);
+        }
+    }
+
+    Ok(Some(node))
+}
+
+/// The element `xml_node` without its children, the length context its
+/// children resolve against, and whether its children are to be built.
+/// `None` for an element that is not part of the DOM.
+///
+/// Kept out of line, apart from the recursion in [`build_node`]: its
+/// locals take kilobytes of stack in an unoptimized build, and the
+/// recursive frame must stay small for the deepest documents accepted
+/// (see `PARSER_STACK_PER_LEVEL`).
+#[inline(never)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per SVG element kind; splitting would scatter closely related parsing logic and harm readability"
+)]
+#[allow(
+    clippy::similar_names,
+    reason = "fx/fy mirror the SVG `fx`/`fy` attribute names; renaming would obscure the correspondence"
+)]
+fn build_element(
+    xml_node: roxmltree::Node,
+    stylesheet: &mut Stylesheet,
+    lctx: LengthContext,
+    in_text: bool,
+) -> Option<(SvgNode, LengthContext, bool)> {
     let tag = xml_node.tag_name().name();
     let attrs = attrs_of(xml_node);
 
@@ -895,7 +939,7 @@ fn build_node(
         apply_common_attrs(&mut node, &attrs);
         node.attributes
             .insert("__text_content".to_string(), css_text);
-        return Ok(Some(node));
+        return Some((node, lctx, false));
     }
 
     let mut node = match tag {
@@ -1070,7 +1114,7 @@ fn build_node(
         }
         // Stops are consumed by their parent gradient; drop them here so
         // they don't appear as Unknown nodes in the rendered tree.
-        "stop" => return Ok(None),
+        "stop" => return None,
         _ => {
             // Elements without a typed node (`<mask>`, `<pattern>`,
             // `<filter>` and its primitives, `<symbol>`…) keep every
@@ -1099,13 +1143,15 @@ fn build_node(
     // known: a nested `<svg>` and a `<symbol>` their position, size and
     // viewBox; a `<use>` the size it gives an instantiated `<symbol>`; an
     // `<image>` how its picture is fitted into its rectangle.
-    let viewport_keys: &[&str] = match tag {
+    let kept_keys: &[&str] = match tag {
         "svg" | "symbol" => VIEWPORT_ATTRS,
         "use" => &["width", "height"],
         "image" => &["preserveAspectRatio"],
+        // A `<clipPath>` the units its geometry is in.
+        "clipPath" => &["clipPathUnits"],
         _ => &[],
     };
-    for key in viewport_keys {
+    for key in kept_keys {
         if let Some(v) = attrs.get(*key) {
             node.attributes.insert((*key).to_string(), v.clone());
         }
@@ -1137,17 +1183,7 @@ fn build_node(
         }
     }
 
-    // Recurse into children.
-    for child in xml_node.children() {
-        let child_in_text = in_text || tag == "text";
-        if let Some(child_node) =
-            build_node(child, stylesheet, child_lctx, depth + 1, child_in_text)?
-        {
-            node.add_child(child_node);
-        }
-    }
-
-    Ok(Some(node))
+    Some((node, child_lctx, true))
 }
 
 /// Apply common presentation attributes to a node.
@@ -2120,6 +2156,25 @@ mod tests {
         // The rect sits at depth n + 1; the limit itself is accepted.
         assert!(parse_svg(&nest(MAX_NESTING_DEPTH - 1)).is_ok());
         assert!(parse_svg(&nest(MAX_NESTING_DEPTH)).is_err());
+    }
+
+    #[test]
+    fn test_deepest_accepted_nesting_fits_the_parser_stack() {
+        // Every level of the deepest document accepted fits the parser
+        // thread's stack, for any element kind and in an unoptimized build
+        // (CI runs this under the `dev-o0` profile): a dependent crate's
+        // default `dev` profile compiles this crate at opt-level 0, where
+        // the per-element locals used to make each level ~12 KiB and 180
+        // levels aborted the process.
+        let n = MAX_NESTING_DEPTH - 1;
+        for tag in ["g", "svg", "text", "mask", "a"] {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\">{}<rect width=\"1\" height=\"1\"/>{}</svg>",
+                format!("<{tag} x=\"1\" width=\"50%\" fill=\"red\" opacity=\"0.5\">").repeat(n),
+                format!("</{tag}>").repeat(n)
+            );
+            assert!(parse_svg(&svg).is_ok(), "{tag}");
+        }
     }
 
     #[test]

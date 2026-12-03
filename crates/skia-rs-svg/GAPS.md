@@ -170,9 +170,11 @@ Rendering a hostile document is bounded by budgets, all documented on the public
 
 - `MAX_RENDER_NODES`: elements visited, with `<use>` instances and clip-path geometry reached through `<use>` charged by size.
 - `MAX_RENDER_DRAW_COST`: rasterization work. Every fill, stroke, glyph, image and anti-aliased clip is charged by the device area it covers (gradients and images at a higher rate), the scanline crossings and points of its geometry, and a small per-draw cost that grows with the canvas height. This constant is the default; `SvgRenderOptions::with_draw_cost_budget` sets another (a unit is roughly one device pixel of solid fill, and the default 2^29 is on the order of ten seconds of work). Callers rendering untrusted input should lower it; callers with trusted heavy documents may raise it. `render_svg_with_options` and `render_svg_to_surface_with_options` return an `SvgRenderOutcome` whose `budget_exceeded` says whether the node or draw budget, the deadline or the pixel work left part of the document undrawn.
-- `SvgRenderOptions::max_pixel_work` (default `DEFAULT_MAX_PIXEL_WORK`, 2^28): the second measure of the same work budget. Shapes, text and images are charged the device pixels they cover as well as their draw cost, through the same charge; so are decoded images, pattern tiles, filter passes and the layers of mask and pattern content (where content is redrawn exponentially). An operation that does not fit the remaining pixel work is skipped and the render goes on.
+- `SvgRenderOptions::max_pixel_work` (default `DEFAULT_MAX_PIXEL_WORK`, 2^28): the second measure of the same work budget. Shapes, text and images are charged the device pixels they cover as well as their draw cost, through the same charge; so are decoded images, pattern tiles, filter passes and every opacity, mask and filter layer (also charged the same draw cost). Layers are bounded by what can show of them — the element's content (computed through `<use>`; text, nested viewports and filters in the content make it the clip), the mask region, the filter region — so that their cost follows the element rather than the canvas. An operation that does not fit the remaining pixel work is skipped and the render goes on.
 - `SvgRenderOptions::deadline`: elements reached after it are not drawn.
-- The layers open at once (group opacity, masks, filters) may together cost at most a quarter of the pixel work, or eight canvases; an element whose mask or translucent group cannot get its layer is not drawn, and a filter that does not fit is not applied. Masks and pattern tiles nest at most `MAX_RESOURCE_DEPTH` deep.
+- The layers open at once (group opacity, masks, filters) may together cost at most a quarter of the pixel work, or eight canvases; an element whose translucent group, mask or filter cannot get its layer is not drawn, and the render reports it. So is a translucent group over `MAX_LAYER_PIXELS` or nested in 16 others. Masks and pattern tiles nest at most `MAX_RESOURCE_DEPTH` deep.
+- The container entry points (`render_svg_in_container`, `render_svg_element_in_container`) have `*_with_options` variants; `draw_glyph_svg` renders a glyph (from an untrusted font) with a glyph-sized work budget (64 repaints of the em box, at least 2^22).
+- Applying a stylesheet charges selector matching and every declaration applied to `MAX_SELECTOR_EVALUATIONS`; only SVG presentation properties are stored on elements.
 - `MAX_CLIP_PATH_POINTS`: points in one clip path; a larger one clips everything.
 - `MAX_IMAGE_PIXELS`: decoded `<image>` pixels per render, charged with the size the decoder actually produced (never only the announced one), which also bounds the per-render image cache.
 
@@ -183,4 +185,15 @@ Other behaviour worth knowing:
 - `font-size` of zero or less draws nothing. A gradient without stops paints nothing (its fallback color, if one is given).
 - `<image>` with only one of `width`/`height` keeps the image's aspect ratio. `<use width height>` sizes a referenced `<svg>` as it does a `<symbol>`.
 - The exporter drops characters XML 1.0 cannot represent.
+
+## Filter effects: what is and is not supported
+
+A `<filter>` is applied when it is a chain of `feGaussianBlur`, `feOffset` and `feDropShadow`, each reading the previous primitive's result (no `in`, `in="SourceGraphic"` on the first primitive, or `in` naming the previous primitive's `result`). The filter region (`x`/`y`/`width`/`height`, default -10%/-10%/120%/120%, in `filterUnits`) crops the filter's input and output; an `objectBoundingBox` region on an element without a bounding box hides the element. `primitiveUnits="objectBoundingBox"` scales `stdDeviation`, `dx` and `dy` by the bounding box.
+
+Remaining gaps (a filter using any of these leaves its element unfiltered, as an unsupported primitive does):
+
+- Filter graphs: `in="SourceAlpha"`, `BackgroundImage`, `FillPaint`/`StrokePaint`, a reference to a result other than the previous primitive's, and the two-input primitives (`feMerge`, `feBlend`, `feComposite`, `feDisplacementMap`). `skia-rs-paint` has the image filters for most of them; what is missing is building a DAG of named results instead of a chain.
+- Every other primitive (`feColorMatrix`, `feComponentTransfer`, `feFlood`, `feImage`, `feMorphology`, `feTile`, `feTurbulence`, `feConvolveMatrix`, the lighting primitives).
+- Primitive subregions (`x`/`y`/`width`/`height` on a primitive) are ignored, as are `color-interpolation-filters` (filters run in sRGB rather than the default linearRGB) and `edgeMode`.
+- Percentages in `primitiveUnits="objectBoundingBox"` values and the `href` template chain of `<filter>` are not resolved.
 - `SvgNode::find_by_id` and `SvgNode::bounds` are iterative; dropping or cloning a tree nested hundreds of thousands deep still recurses (the parser limits depth, so only hand-built trees get there).

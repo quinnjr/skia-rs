@@ -1481,13 +1481,17 @@ mod tests {
             height: 5.0,
             ..SvgRect::default()
         }));
-        // Hostile / colliding keys, as CSS property names can produce after
-        // `apply_stylesheet`.
-        crate::css::apply_style_property(&mut rect, r#"a="1" onload="x" b"#, "v");
+        // Hostile / colliding keys in the (public) attribute map; CSS only
+        // stores presentation properties there.
+        for (key, value) in [
+            (r#"a="1" onload="x" b"#, "v"),
+            ("zeta", "1"),
+            ("alpha", "<2>"),
+        ] {
+            rect.attributes.insert(key.to_string(), value.to_string());
+        }
         crate::css::apply_style_property(&mut rect, "x", "99");
-        crate::css::apply_style_property(&mut rect, "zeta", "1");
         crate::css::apply_style_property(&mut rect, "stroke-linecap", "round");
-        crate::css::apply_style_property(&mut rect, "alpha", "<2>");
         crate::css::apply_style_property(&mut rect, "fill-rule", "evenodd");
         dom.root.add_child(rect);
         // An element whose tag is not an XML name is dropped.

@@ -132,6 +132,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mapping `src` onto `dst`, so a blurred image fades out like a blurred
   rect. Nine-patch, lattice and atlas draws ignore the mask filter, as
   `SkCanvas` does (rather than blurring each cell on its own).
+- `skia-rs-svg`: the layers of translucent, masked and filtered elements
+  are charged to the work budget (`max_pixel_work` and the draw cost)
+  wherever they are, not only inside mask and pattern content, and mask
+  and filter layers are bounded by the mask or filter region and the
+  element instead of covering the whole clip. A thousand 1x1 masked or
+  blurred rects reached through `<use>` on a 1000x1000 canvas took a
+  minute with no budget reporting it; a group's opacity layer is now also
+  sized to content reached through `<use>`.
+- `skia-rs-svg`: `render_svg_in_container_with_options` and
+  `render_svg_element_in_container_with_options` take render options and
+  report the outcome; `draw_glyph_svg` renders a glyph with a work budget
+  sized to the glyph.
+- `skia-rs-svg`: filters honour their filter region (the blur of a shape is
+  cropped to its bounding box plus 10% by default, as in browsers),
+  `filterUnits` and `primitiveUnits="objectBoundingBox"`. A primitive that
+  reads anything but the previous result (`in="SourceAlpha"`, an earlier
+  `result`) leaves the element unfiltered, like an unsupported primitive,
+  instead of being applied to the wrong input. Filter graphs remain
+  unsupported (see the crate's `GAPS.md`).
+- `skia-rs-svg`: a translucent group whose layer does not fit
+  `MAX_LAYER_PIXELS`, or that is nested in 16 other translucent groups, is
+  not drawn and sets `SvgRenderOutcome::budget_exceeded`; it was drawn at
+  full opacity.
+- `skia-rs-svg`: percentages in the `x`/`y`/`width`/`height` of a
+  `userSpaceOnUse` mask or pattern resolve against the viewport; they were
+  read as fractions of a user unit, so the default mask region was
+  1.2 units wide and hid the masked element.
+- `skia-rs-svg`: the object bounding box of a group (for masks, clip paths
+  and filters in `objectBoundingBox` units) includes its descendants'
+  transforms and the content of its `<use>` elements.
+- `skia-rs-svg`: `clipPathUnits="objectBoundingBox"` is honoured: the clip
+  geometry is mapped onto each clipped element's bounding box.
+- `skia-rs-svg`: a `<pattern>` inherits the attributes and content it does
+  not specify from the pattern its `href` (or `xlink:href`) names, as
+  Inkscape writes them; such patterns painted nothing.
+- `skia-rs-svg`: a `<symbol>` without a `viewBox` instantiated by `<use>`
+  establishes a viewport and clips to it.
+- `skia-rs-svg`: applying a stylesheet charges each matching rule's
+  declarations to `MAX_SELECTOR_EVALUATIONS`, and CSS properties that are
+  not SVG presentation properties are no longer stored in
+  `SvgNode::attributes`. A 47 KB document with one universal rule of
+  thousands of made-up properties took seconds and gigabytes of memory to
+  style, whatever deadline the render had.
 - `skia-rs-path`: `PathBuilder::add_circle` with a negative radius added a
   reversed circle; like `SkPathBuilder::addCircle` it now adds nothing.
 - `skia-rs-path`: `PathBuilder::add_arc` with a full sweep at a multiple of
@@ -188,7 +231,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations) failed to parse.
 - `skia-rs-svg`: a deeply nested document overflowed the stack while
   parsing or rendering (from a few hundred elements deep in an unoptimized
-  build), and `<use>` chains could overflow it or take exponential time
+  build; the parser now also fits the deepest accepted document at
+  opt-level 0, as a dependent crate's default `dev` profile builds it,
+  where 180 nested elements used to abort the process), and `<use>` chains could overflow it or take exponential time
   while rendering.
 - `skia-rs-canvas`: anti-aliased path clips with sloped or curved edges were
   misshapen, because the clip mask stepped its edges a full scanline for
