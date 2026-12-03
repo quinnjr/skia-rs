@@ -128,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: the opacity or mask layer of an element holding text
+  reached a fixed 10^7 user units along the baseline, so in large user units
+  (CAD or GIS exports, or a far `text-anchor="end"`) a long line was cut at
+  the layer's edge. The reach now covers the longest advance any shaping of
+  the line could produce (as wide as the clip in practice); bounds the
+  canvas matrix cannot map to a finite rectangle fall back to a clip-sized
+  layer.
 - `skia-rs-core`: `Color::from_css` (and so SVG color attributes) follows
   CSS Color 4 for `rgb()` / `rgba()` / `hsl()` / `hsla()`: percentage
   channels (`rgb(100%, 0%, 0%)`), fractional channels, the space syntax with
