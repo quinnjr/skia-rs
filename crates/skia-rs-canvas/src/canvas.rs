@@ -1202,12 +1202,10 @@ impl<'a> Canvas<'a> {
         };
         let scaled = pixels > budget;
         #[allow(clippy::cast_possible_truncation, reason = "scale factors in (0, 1]")]
-        let to_mask = Matrix::scale(scale_x as Scalar, scale_y as Scalar)
-            .concat(&Matrix::translate(
-                -scalar_from_i32(area.left),
-                -scalar_from_i32(area.top),
-            ))
-            .concat(&ctm);
+        let device_to_mask = Matrix::scale(scale_x as Scalar, scale_y as Scalar).concat(
+            &Matrix::translate(-scalar_from_i32(area.left), -scalar_from_i32(area.top)),
+        );
+        let to_mask = device_to_mask.concat(&ctm);
         {
             // The shape's coverage: opaque white, no source effects.
             let mut shape = paint.clone();
@@ -1246,10 +1244,8 @@ impl<'a> Canvas<'a> {
             })
             .collect();
         drop(coverage);
-        mask_filter
-            .map_params(&to_mask)
-            .unwrap_or_else(|| mask_filter.clone())
-            .apply_mask(&mut mask, width, height);
+        let filter = mask_filter_for_mask(mask_filter, &ctm, &device_to_mask, scaled);
+        filter.apply_mask(&mut mask, width, height);
         if !scaled {
             self.with_rasterizer(|raster| {
                 raster.blit_mask(&mask, width, (area.left, area.top), paint);
@@ -4012,6 +4008,32 @@ impl Canvas<'_> {
                 }
             }
         }
+    }
+}
+
+/// `mask_filter` with its parameters mapped into the pixels of a mask
+/// `device_to_mask` maps device space into (see
+/// [`MaskFilter::map_params`](skia_rs_paint::filter::MaskFilter::map_params)).
+///
+/// A `scaled` (reduced-resolution) mask maps into device space first, where
+/// Skia clamps a blur's sigma (`SkBlurMaskFilterImpl::computeXformedSigma`),
+/// then down to the mask without clamping again; clamping after the
+/// downscale would let the device sigma pass the clamp.
+fn mask_filter_for_mask(
+    mask_filter: &skia_rs_paint::filter::MaskFilterRef,
+    ctm: &Matrix,
+    device_to_mask: &Matrix,
+    scaled: bool,
+) -> skia_rs_paint::filter::MaskFilterRef {
+    if scaled {
+        let device = mask_filter
+            .map_params(ctm)
+            .unwrap_or_else(|| mask_filter.clone());
+        device.map_params(device_to_mask).unwrap_or(device)
+    } else {
+        mask_filter
+            .map_params(&device_to_mask.concat(ctm))
+            .unwrap_or_else(|| mask_filter.clone())
     }
 }
 
@@ -8644,6 +8666,34 @@ mod pass4_tests {
         assert!((125..=129).contains(&alpha(1000)), "{}", alpha(1000));
         assert!(alpha(1999) <= 10, "{}", alpha(1999));
         assert!(alpha(500) > alpha(1000) && alpha(1000) > alpha(1500));
+    }
+
+    #[test]
+    fn over_budget_masks_clamp_sigma_in_device_space() {
+        // SkBlurMaskFilterImpl clamps the device sigma to 532; the reduced-
+        // resolution path clamped the sigma after scaling it down to the
+        // mask, so past 532 the blur came out wider than Skia's.
+        let row = |sigma: f32| {
+            let mut buffer = PixelBuffer::new(2000, 2000);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.draw_rect(&Rect::new(-1e5, -1e5, 1000.0, 1e5), &blurred(sigma));
+            drop(canvas);
+            (0..2000)
+                .step_by(50)
+                .map(|x| buffer.get_pixel(x, 1000).unwrap().alpha())
+                .collect::<Vec<_>>()
+        };
+        let clamped = row(532.0);
+        for sigma in [2000.0, 1e6] {
+            let wide = row(sigma);
+            for (i, (a, b)) in clamped.iter().zip(&wide).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 2,
+                    "sigma {sigma}, x {}: {a} vs {b}",
+                    i * 50
+                );
+            }
+        }
     }
 
     #[test]
