@@ -378,6 +378,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   underline thickness to the table's position. FreeType already subtracts
   that half-thickness before Skia adds it back, so Skia reports
   `-post.underlinePosition / upem`; underlines now sit where Skia draws them.
+- `skia-rs-text`: `Font::glyph_image` reported the bitmap's bottom edge as
+  `top` for `sbix`, `CBDT` and `EBDT` glyphs, so emoji bitmaps were placed
+  a full image height too low. `top` is now the image's top edge.
 
 ## [0.5.1] - 2026-11-25
 

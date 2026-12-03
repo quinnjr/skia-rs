@@ -1474,10 +1474,12 @@ impl Font {
             pixels: raster.data.to_vec(),
             format,
             left: Scalar::from(raster.x) * scale,
-            // `raster.y` is the bitmap-top bearing measured upward (y-up)
-            // from the glyph origin. Screen space is y-down, so negate it
-            // (matches Skia's `-bearingY` convention for bitmap strikes).
-            top: -Scalar::from(raster.y) * scale,
+            // ttf-parser reports `raster.y` as the bitmap's *bottom* edge,
+            // measured upward (y-up) from the glyph origin: `sbix`'s
+            // `originOffsetY`, and `CBDT`/`EBDT`'s `bearingY - height`.
+            // The top edge is `y + height`; screen space is y-down, so
+            // negate it (Skia's `-bearingY` for bitmap strikes).
+            top: -(Scalar::from(raster.y) + Scalar::from(raster.height)) * scale,
         })
     }
 
@@ -2442,7 +2444,9 @@ pub struct GlyphImage {
     /// Left offset from glyph origin, in display pixels (scaled from the
     /// strike's native ppem to the font's current size).
     pub left: Scalar,
-    /// Top offset from glyph origin, in display pixels.
+    /// Offset of the image's top edge from the glyph origin, in display
+    /// pixels, y-down (negative = above the baseline). Like `left`, scaled
+    /// from the strike's ppem; `width`/`height` stay in strike pixels.
     pub top: Scalar,
 }
 
@@ -3976,6 +3980,60 @@ mod tests {
         let (pos, thick) = underline_metrics_from_post(-100, Some(40), 1.0, 16.0);
         assert_eq!(pos, 100.0, "position must be -post.underlinePosition");
         assert_eq!(thick, 40.0);
+    }
+
+    // =========================================================================
+    // Bitmap glyph placement (sbix / CBDT bottom-origin offsets)
+    // =========================================================================
+
+    /// One-strike `sbix` table for a 3-glyph font: glyph 1 is an 8x10 PNG
+    /// whose bottom-left corner sits at (`x`, `y`) in y-up strike pixels.
+    fn sbix_table(ppem: u16, x: i16, y: i16) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&8u32.to_be_bytes()); // width
+        png.extend_from_slice(&10u32.to_be_bytes()); // height
+        let mut glyph = Vec::new();
+        glyph.extend_from_slice(&x.to_be_bytes());
+        glyph.extend_from_slice(&y.to_be_bytes());
+        glyph.extend_from_slice(b"png ");
+        glyph.extend_from_slice(&png);
+
+        let mut sbix = Vec::new();
+        sbix.extend_from_slice(&1u16.to_be_bytes()); // version
+        sbix.extend_from_slice(&0u16.to_be_bytes()); // flags
+        sbix.extend_from_slice(&1u32.to_be_bytes()); // numStrikes
+        sbix.extend_from_slice(&12u32.to_be_bytes()); // strike offset
+        // Strike: ppem, ppi, then numGlyphs + 1 glyph data offsets.
+        sbix.extend_from_slice(&ppem.to_be_bytes());
+        sbix.extend_from_slice(&72u16.to_be_bytes());
+        let data_start = 4 + 4 * 4u32;
+        let glyph_end = data_start + u32::try_from(glyph.len()).unwrap();
+        for offset in [data_start, data_start, glyph_end, glyph_end] {
+            sbix.extend_from_slice(&offset.to_be_bytes());
+        }
+        sbix.extend_from_slice(&glyph);
+        sbix
+    }
+
+    #[test]
+    fn glyph_image_top_is_bitmap_top_not_bottom() {
+        use crate::test_fonts::mapped_font;
+        // Bottom-left corner 2 px below the baseline: the 10 px tall image
+        // spans y-up [-2, 8], so its top is 8 px above the origin.
+        let data = mapped_font(3, &[(0x41, 1)], vec![(b"sbix", sbix_table(20, 3, -2))]);
+        let typeface = Arc::new(Typeface::from_data(data).expect("font is accepted"));
+
+        let image = Font::new(typeface.clone(), 20.0).glyph_image(1).unwrap();
+        assert_eq!((image.width, image.height), (8, 10));
+        assert_eq!(image.left, 3.0);
+        assert_eq!(image.top, -8.0, "top must be -(y + height)");
+
+        // Drawn at twice the strike size, the offsets scale with it.
+        let image = Font::new(typeface, 40.0).glyph_image(1).unwrap();
+        assert_eq!(image.left, 6.0);
+        assert_eq!(image.top, -16.0);
     }
 
     #[test]
