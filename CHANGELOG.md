@@ -110,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-core`: a tabulated ICC `curv` tag was reported as sRGB for
+  nearly every table, including the linear identity table and gamma 1.8
+  tables. Only tables that track the sRGB curve are sRGB now; others become
+  a pure power curve estimated from the table (identity is `Linear`).
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.

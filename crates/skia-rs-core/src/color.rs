@@ -1661,25 +1661,71 @@ mod icc {
             return Some(gamma_to_transfer(gamma));
         }
         // Tabulated curve. We don't store arbitrary LUTs in
-        // TransferFunction, so approximate: if the curve spans roughly
-        // [0, 1] we treat it as sRGB (the overwhelmingly common case for
-        // tabulated TRCs on display profiles); otherwise fall back to a
-        // gamma 2.2 approximation. Callers needing exact evaluation can
-        // parse the raw bytes from raw_data().
+        // TransferFunction, so approximate it (upstream skcms fits a
+        // parametric curve to the table): a table that tracks the sRGB curve
+        // is sRGB, anything else becomes a pure power whose exponent is
+        // estimated from the table's midpoint (a straight ramp, e.g. the
+        // two-entry identity table, collapses to Linear). Callers needing
+        // exact evaluation can parse the raw bytes from raw_data().
         // `count` comes from the file: on 32-bit targets `count * 2` can
         // overflow `usize`, so every offset is computed with checked math.
         let table_end = count.checked_mul(2)?.checked_add(12)?;
         if data.len() < table_end {
             return None;
         }
-        let first = read_u16_be(data, 12)?;
-        let last = read_u16_be(data, table_end - 2)?;
-        if first <= 8 && last >= 0xFF00 {
-            Some(TransferFunction::Srgb)
+        let table = &data[12..table_end];
+        let entry =
+            |i: usize| f32::from(u16::from_be_bytes([table[2 * i], table[2 * i + 1]])) / 65535.0;
+        // Entry `i` of an n-entry table samples the curve at i / (n - 1).
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "table positions only need f32 precision"
+        )]
+        let last_index = (count - 1) as f32;
+        // Linearly interpolate the table at x in [0, 1].
+        let eval = |x: f32| {
+            let pos = last_index * x;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "pos is a non-negative table position below count"
+            )]
+            let lo = (pos.floor() as usize).min(count - 1);
+            let hi = (lo + 1).min(count - 1);
+            (entry(hi) - entry(lo)).mul_add(pos - pos.floor(), entry(lo))
+        };
+        let near_srgb =
+            |x: f32, y: f32| (y - crate::srgb_to_linear(x)).abs() <= SRGB_TABLE_TOLERANCE;
+        // Check every entry, and the interpolated curve between sparse ones.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "table positions only need f32 precision"
+        )]
+        let matches_srgb = (0..count).all(|i| near_srgb(i as f32 / last_index, entry(i)))
+            && (0..=SRGB_TABLE_SAMPLES).all(|i| {
+                let x = f32::from(i) / f32::from(SRGB_TABLE_SAMPLES);
+                near_srgb(x, eval(x))
+            });
+        if matches_srgb {
+            return Some(TransferFunction::Srgb);
+        }
+        let mid = eval(0.5);
+        let gamma = mid.ln() / 0.5_f32.ln();
+        if mid > 0.0 && mid < 1.0 && gamma.is_finite() {
+            Some(gamma_to_transfer(gamma))
         } else {
             Some(gamma_to_transfer(2.2))
         }
     }
+
+    /// Largest deviation (in normalized output units, about half an 8-bit
+    /// step) at which a tabulated `curv` still counts as the sRGB curve. A
+    /// pure 2.2 power deviates from sRGB by more than this.
+    const SRGB_TABLE_TOLERANCE: f32 = 0.002;
+
+    /// Points at which a tabulated `curv` is interpolated and compared with
+    /// the sRGB curve (in addition to its own entries).
+    const SRGB_TABLE_SAMPLES: u16 = 256;
 
     /// Parse a `para` tag body.
     ///
@@ -1897,11 +1943,71 @@ mod icc {
 
         #[test]
         fn test_parse_curv_reads_first_and_last_table_entries() {
+            // A straight ramp is the identity curve, not sRGB.
             assert_eq!(
                 parse_curv(&curv(3, &[0, 0x8000, 0xFFFF])),
-                Some(TransferFunction::Srgb)
+                Some(TransferFunction::Linear)
             );
             assert_eq!(parse_curv(&curv(0, &[])), Some(TransferFunction::Linear));
+        }
+
+        /// A `count`-entry table sampling `f` on [0, 1].
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test tables are small and their values are clamped to [0, 65535]"
+        )]
+        fn table(count: u32, f: impl Fn(f32) -> f32) -> Vec<u8> {
+            let n = count as usize;
+            let values: Vec<u16> = (0..n)
+                .map(|i| {
+                    let x = i as f32 / (n - 1) as f32;
+                    (f(x).clamp(0.0, 1.0) * 65535.0).round() as u16
+                })
+                .collect();
+            curv(count, &values)
+        }
+
+        fn gamma_of(tf: Option<TransferFunction>) -> f32 {
+            match tf {
+                Some(TransferFunction::Parametric { g, a, b, .. }) => {
+                    assert!((a - 1.0).abs() < 1e-6 && b == 0.0, "pure power: {tf:?}");
+                    g
+                }
+                other => panic!("expected a pure power curve, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn test_parse_curv_tabulated_identity_is_linear() {
+            assert_eq!(
+                parse_curv(&curv(2, &[0, 0xFFFF])),
+                Some(TransferFunction::Linear)
+            );
+            assert_eq!(
+                parse_curv(&table(256, |x| x)),
+                Some(TransferFunction::Linear)
+            );
+        }
+
+        #[test]
+        fn test_parse_curv_tabulated_gamma_is_estimated() {
+            let g = gamma_of(parse_curv(&table(1024, |x| x.powf(1.8))));
+            assert!((g - 1.8).abs() < 0.02, "gamma 1.8 table -> {g}");
+            let g = gamma_of(parse_curv(&table(256, |x| x.powf(2.2))));
+            assert!((g - 2.2).abs() < 0.02, "gamma 2.2 table -> {g}");
+        }
+
+        #[test]
+        fn test_parse_curv_tabulated_srgb_is_srgb() {
+            for count in [26, 1024, 4096] {
+                assert_eq!(
+                    parse_curv(&table(count, crate::srgb_to_linear)),
+                    Some(TransferFunction::Srgb),
+                    "{count}-entry sRGB table"
+                );
+            }
         }
     }
 }
