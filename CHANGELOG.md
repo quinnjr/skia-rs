@@ -144,6 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-python`: built on its own (outside the workspace), the `png`
   feature compiled skia-rs-codec without its PNG encoder, so
   `Surface.save_png` and `encode_png` always failed.
+- `skia-rs-safe` / `skia-rs`: the `svg` feature (on by default) rendered
+  SVG `<text>` without shaping or system font fallback, because only the
+  `text` feature turned on `skia-rs-text`'s `shaping` and `system-fonts`
+  features. `svg` now turns them on too.
 
 ## [0.5.1] - 2026-11-25
 

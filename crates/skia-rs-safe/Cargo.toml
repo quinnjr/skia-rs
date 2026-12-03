@@ -36,8 +36,9 @@ codec-avif = ["codec", "skia-rs-codec?/avif"]
 codec-raw = ["codec", "skia-rs-codec?/raw"]
 codec-all = ["codec-png", "codec-jpeg", "codec-webp", "codec-gif", "codec-avif", "codec-raw"]
 
-# SVG support
-svg = ["dep:skia-rs-svg"]
+# SVG support. skia-rs-svg leaves text shaping and system font fallback to
+# the embedder; this crate's dependency on skia-rs-text turns both on.
+svg = ["dep:skia-rs-svg", "dep:skia-rs-text"]
 
 # PDF generation
 pdf = ["dep:skia-rs-pdf"]
@@ -74,6 +75,9 @@ bitflags = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# No features: the svg_text_features test checks what the `svg` feature
+# itself turns on.
+skia-rs-text = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
