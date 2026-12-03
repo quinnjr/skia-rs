@@ -380,7 +380,9 @@ pub struct PaintPlan {
 /// and runtime (`SkSL`) shaders; a gradient with more than
 /// [`MAX_GRADIENT_STOPS`] stops; a local matrix with perspective; a chain
 /// of more than 64 local-matrix wrappers; and any shader that is not one of
-/// `skia_rs_paint`'s own types, whatever kind it reports.
+/// `skia_rs_paint`'s own types, whatever kind it reports. A paint with a
+/// color filter, mask filter, image filter or path effect is `Unsupported`
+/// whatever its shader, since none of the built-ins applies those.
 #[must_use]
 pub fn paint_to_pipeline(paint: &Paint) -> PaintPlan {
     let (blend, blend_class) = blend_mode_to_state(paint.blend_mode());
@@ -537,6 +539,16 @@ pub fn build_pipeline_descriptor_with_target(
 }
 
 fn classify_paint_shader(paint: &Paint) -> (BuiltinShader, PaintUniforms) {
+    // The built-in pipelines draw only the shader (or color). Effects that
+    // change the geometry, the coverage or the color are not applied, so
+    // such a paint cannot be drawn faithfully by any built-in.
+    if paint.has_color_filter()
+        || paint.has_mask_filter()
+        || paint.has_image_filter()
+        || paint.has_path_effect()
+    {
+        return unsupported(paint);
+    }
     paint.shader().map_or_else(
         || {
             // Solid color from `paint.color()`.
@@ -1263,6 +1275,59 @@ mod tests {
         LinearGradient as LG, RadialGradient as RG, ShaderRef, SweepGradient as SG,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn test_paint_effects_are_unsupported() {
+        // Regression (G3): the plan only draws the shader, so a paint whose
+        // color filter, mask filter, image filter or path effect changes the
+        // result must not be reported as a faithful solid-color plan.
+        use skia_rs_paint::filter::{
+            BlurImageFilter, BlurMaskFilter, BlurStyle, ColorMatrixFilter,
+        };
+        use skia_rs_path::effects::DashEffect;
+        use std::sync::Arc;
+
+        let mut base = Paint::default();
+        base.set_color(Color4f::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(
+            paint_to_pipeline(&base).selection.shader,
+            BuiltinShader::SolidColor
+        );
+
+        let mut p = base.clone();
+        p.set_color_filter(Some(Arc::new(ColorMatrixFilter::grayscale())));
+        assert_eq!(
+            paint_to_pipeline(&p).selection.shader,
+            BuiltinShader::Unsupported
+        );
+
+        let mut p = base.clone();
+        p.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+        assert_eq!(
+            paint_to_pipeline(&p).selection.shader,
+            BuiltinShader::Unsupported
+        );
+
+        let mut p = base.clone();
+        p.set_image_filter(Some(Arc::new(BlurImageFilter::new(
+            2.0,
+            2.0,
+            TileMode::Decal,
+        ))));
+        assert_eq!(
+            paint_to_pipeline(&p).selection.shader,
+            BuiltinShader::Unsupported
+        );
+
+        let mut p = base.clone();
+        p.set_path_effect(Some(Arc::new(
+            DashEffect::new(vec![4.0, 2.0], 0.0).unwrap(),
+        )));
+        let plan = paint_to_pipeline(&p);
+        assert_eq!(plan.selection.shader, BuiltinShader::Unsupported);
+        // The fallback still carries the paint's own color.
+        assert_eq!(plan.uniforms.bytes, paint_to_pipeline(&base).uniforms.bytes);
+    }
 
     #[test]
     fn test_srgb_target_fragment_shaders_are_valid_and_converted() {
