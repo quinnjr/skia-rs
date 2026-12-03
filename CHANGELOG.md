@@ -110,6 +110,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-path`: `PathBuilder::add_circle` with a negative radius added a
+  reversed circle; like `SkPathBuilder::addCircle` it now adds nothing.
+- `skia-rs-path`: `PathBuilder::add_arc` with a full sweep at a multiple of
+  90 degrees always started at 3 o'clock (and drew negative sweeps as real
+  arcs); it now starts at the start angle's oval point and follows the
+  sweep direction, like `SkPathBuilder::addArc`.
+- `skia-rs-path`: SVG arcs with radii above ~1e19 overflowed while finding
+  the ellipse centre and drew an arc of the full radius instead of a
+  near-flat one. The centre is now computed in f64, and a minor arc too
+  flat to resolve in f32 is drawn as its chord.
+- `skia-rs-path`: boolean ops (`op`, `simplify`) flattened curves with a
+  fixed 0.5-unit tolerance, turning small operands such as unit circles into
+  diamonds. The tolerance now scales with each operand's size.
+- `skia-rs-core`: a tabulated ICC `curv` tag was reported as sRGB for
+  nearly every table, including the linear identity table and gamma 1.8
+  tables. Only tables that track the sRGB curve are sRGB now; others become
+  a pure power curve estimated from the table (identity is `Linear`).
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.

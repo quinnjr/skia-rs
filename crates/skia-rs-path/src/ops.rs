@@ -20,8 +20,27 @@ use geo::algorithm::bool_ops::FillRule;
 use geo::{BooleanOps, Coord, LineString, MultiPolygon, Polygon as GeoPolygon};
 use skia_rs_core::{Point, Rect, Scalar};
 
-/// Tolerance (in path units) used when flattening curves for boolean ops.
+/// Largest tolerance (in path units) used when flattening curves for
+/// boolean ops.
 const OPS_FLATTEN_TOLERANCE: Scalar = 0.5;
+
+/// Curve-flattening tolerance for a boolean-op operand with the given bounds.
+///
+/// Scales with the operand's size (capped at [`OPS_FLATTEN_TOLERANCE`]): a
+/// fixed tolerance in path units collapses the curves of small-coordinate
+/// paths (e.g. a unit circle, or a Skottie mask later scaled up) into a few
+/// chords.
+fn ops_flatten_tolerance(bounds: &Rect) -> Scalar {
+    /// Flattening tolerance as a fraction of the operand's larger extent.
+    const RELATIVE_TOL: Scalar = 1e-3;
+
+    let extent = bounds.width().max(bounds.height());
+    if extent > 0.0 {
+        (extent * RELATIVE_TOL).min(OPS_FLATTEN_TOLERANCE)
+    } else {
+        OPS_FLATTEN_TOLERANCE
+    }
+}
 
 /// Operation type for path boolean operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -418,7 +437,7 @@ fn path_to_polygons(path: &Path, tolerance: Scalar) -> Vec<Polygon> {
 /// backend requires finite coordinates: it asserts on NaN in debug builds and
 /// silently collapses the geometry otherwise.
 fn path_to_region(path: &Path) -> Option<MultiPolygon<f64>> {
-    let polygons = path_to_polygons(path, OPS_FLATTEN_TOLERANCE);
+    let polygons = path_to_polygons(path, ops_flatten_tolerance(&path.bounds()));
     if !polygons
         .iter()
         .all(|poly| poly.points.iter().all(Point::is_finite))
@@ -522,6 +541,23 @@ mod tests {
         std::panic::set_hook(hook);
         assert_eq!(failed, None);
         assert_eq!(guard_backend(|| 7), Some(7));
+    }
+
+    #[test]
+    fn test_small_operands_keep_their_curves() {
+        // A fixed 0.5-unit tolerance flattened unit circles into diamonds.
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.0);
+        let c1 = b.build();
+        let mut b = PathBuilder::new();
+        b.add_circle(0.5, 0.0, 1.0);
+        let c2 = b.build();
+        let u = op(&c1, &c2, PathOp::Union).unwrap();
+        assert!(u.contains(Point::new(-0.3, 0.9)), "{:?}", u.points());
+        assert!(u.contains(Point::new(1.45, 0.0)));
+        assert!(!u.contains(Point::new(-0.75, 0.7)));
+        let bounds = u.bounds();
+        assert!((bounds.top + 1.0).abs() < 0.01 && (bounds.bottom - 1.0).abs() < 0.01);
     }
 
     #[test]
