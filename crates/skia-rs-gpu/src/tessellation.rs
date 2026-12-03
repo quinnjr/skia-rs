@@ -1098,8 +1098,9 @@ pub enum FillStrategy {
 /// the boundary winds around exactly once. The second condition matters: a
 /// self-intersecting star such as a pentagram turns the same way at every
 /// vertex but winds twice (total turning `4*PI`), and direct triangulation of
-/// it is wrong. Collinear (zero-cross) triples are ignored. Fewer than 3
-/// points is not a fillable polygon and returns false.
+/// it is wrong. Collinear (zero-cross) triples that continue forward are
+/// ignored; one that reverses direction (a zero-area spike) is not convex.
+/// Fewer than 3 points is not a fillable polygon and returns false.
 #[allow(
     clippy::many_single_char_names,
     reason = "a/b/c are triangle vertices in the standard geometry naming convention"
@@ -1139,7 +1140,14 @@ fn polygon_is_convex(raw: &[Point]) -> bool {
         let dot = e0.x.mul_add(e1.x, e0.y * e1.y);
         total_turn += cross.atan2(dot);
         if cross.abs() < 1e-9 {
-            continue; // collinear — does not affect the turn-sign test
+            if dot < 0.0 {
+                // The boundary doubles back on itself (a zero-area spike).
+                // Its +PI/-PI turns can cancel in the sum below, so reject
+                // it outright, as Skia's convexity check does for a
+                // backwards direction change.
+                return false;
+            }
+            continue; // collinear and forward — does not affect the sign test
         }
         let s = if cross > 0.0 { 1 } else { -1 };
         if sign == 0 {
@@ -2086,6 +2094,33 @@ mod tests {
             FillStrategy::StencilCover
         );
         assert!(t.tessellate_fill_convex(&pentagram_path()).is_none());
+    }
+
+    #[test]
+    fn test_classify_fill_collinear_spike_is_not_convex() {
+        // Regression: a zero-area spike that doubles back on itself has two
+        // reversal vertices whose +PI/-PI turns cancel, so the turn sum came
+        // out at 2*PI and the contour was fanned from the spike tip, painting
+        // outside the square. Skia treats a direction reversal as concave.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 15.0)
+            .line_to(0.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(10.0, 10.0)
+            .line_to(0.0, 10.0)
+            .line_to(0.0, 5.0)
+            .close();
+        let mut t = PathTessellator::new();
+        assert_eq!(t.classify_fill(&b.build()), FillStrategy::StencilCover);
+        // A collinear point that continues forward is still convex.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0)
+            .line_to(5.0, 0.0)
+            .line_to(10.0, 0.0)
+            .line_to(10.0, 10.0)
+            .line_to(0.0, 10.0)
+            .close();
+        assert_eq!(t.classify_fill(&b.build()), FillStrategy::DirectConvex);
     }
 
     #[test]

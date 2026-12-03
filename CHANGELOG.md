@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: a contour with a zero-area spike that doubles back on
+  itself (e.g. `M0,15 L0,0 L10,0 L10,10 L0,10 L0,5 Z`) was judged convex,
+  because the spike's two reversal turns cancelled, and was fanned from the
+  spike tip, painting outside the fill. A direction reversal now makes the
+  contour non-convex, as in Skia, so it goes through stencil-then-cover.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
