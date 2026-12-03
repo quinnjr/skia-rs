@@ -121,6 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-gpu`: `paint_to_pipeline` ignored a paint's color filter, mask
   filter, image filter and path effect and reported a supported plan that
   drew without them. Such paints now plan as `BuiltinShader::Unsupported`.
+- `skia-rs-gpu`: `ScissorRect::from_rect` truncated the origin and the
+  size separately, so a fractional rect could lose a pixel it covers
+  (`[0.6, 2.4]` kept only pixel 0). It now rounds out to every touched
+  pixel, like `SkRect::roundOut`.
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.
