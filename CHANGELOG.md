@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fills and strokes, `<filter>` with `feGaussianBlur`, `feOffset` and
   `feDropShadow`, nested `<svg>` viewports, and `<symbol>` instantiated by
   `<use>`.
+- `skia-rs-paint`: `RuntimeEffect::uniform_layout`, `RuntimeEffect::pack_uniforms`,
+  `UniformLayout` and `TargetUniform`: the layout of the WGSL / SPIR-V / MSL
+  `Uniforms` struct and the uniform data repacked into it.
 - `skia-rs-svg`: `SvgFontProvider`, `SvgFontQuery`, `SvgRenderOptions` and
   `render_svg_with_options`, so an embedder can supply the typefaces
   `<text>` is drawn with.
@@ -227,9 +230,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `RuntimeEffect::compile_to` emitted WGSL and MSL
   `Uniforms` structs whose members sat at other offsets than the tightly
   packed uniform data (`uniform float a; uniform vec4 b;`, `mat3`, arrays
-  of `vec3`), so a shader bound with that data read the wrong bytes. A
-  block the target's layout rules cannot match is now a `CompileError`
-  naming the uniform (reorder the uniforms, largest alignment first).
+  of `vec3`), so a shader bound with that data read the wrong bytes, and
+  refused WGSL uniform arrays of `float`, `vec2` and `int`. The structs now
+  follow each target's own layout rules (WGSL wraps the elements of those
+  arrays in a 16-byte struct), and the new
+  `RuntimeEffect::uniform_layout(target)` and
+  `RuntimeEffect::pack_uniforms(target, data)` give the struct's offsets
+  and repack the tightly packed uniform data into it for binding, as
+  Skia's GPU backends do. `uniforms()` and `UniformData` keep Skia's
+  tightly packed layout.
 - `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
   integers are 32-bit like the interpreter's instead of defaulting to
   mediump.
