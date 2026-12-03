@@ -284,9 +284,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so an Add of outlines wound in opposite directions left a hole where they
   overlap and a later Add or Difference could be lost. As upstream
   `AttachMask` does, they are now combined exactly into one clip with path
-  boolean operations, each flattened first and charged by its worst case
-  (every pair of segments crossing) before it runs, and refused past 1,024
-  segments or when it would cost more than the coverage it replaces.
+  boolean operations, each flattened first and charged before it runs by
+  its segment count times the pairs of segments that touch (a crossing costs
+  the sweep up to about the segment count, so a self-intersecting star
+  polygon costs about the cube of its size), and refused past 512 segments
+  or when it would cost more than the coverage it replaces. A layer of 30
+  self-intersecting 511-point star masks took about 30 s for one frame when
+  the operations were charged by the square of their size; the worst frame
+  now stays under about a second.
 - `skia-rs-skottie`: masks in Lighten or Darken mode, or in a mode that is
   not recognised, took part in rendering (an unknown mode read as Add): they
   seeded the mask region and counted towards the per-layer mask cap. As in

@@ -297,8 +297,9 @@ const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
 ///   the pixel rows its edges cross ([`EDGE_ROWS_PER_WORK`]);
 /// - every mask, as the clip or the coverage draw it renders as, by its
 ///   verbs, area and edge rows like a shape paint, and every boolean
-///   operation combining opaque masks into one clip by the worst case of
-///   its flattened operands (see `mask::combined_clip`);
+///   operation combining opaque masks into one clip by its flattened
+///   operands' segments and the pairs of them that touch (see
+///   `mask::combined_clip`);
 /// - every piece of geometry work done to resolve what is drawn, before it
 ///   is done: building shape and mask paths, transforming and merging them,
 ///   trimming, dashing and resolving gradient stops, in
