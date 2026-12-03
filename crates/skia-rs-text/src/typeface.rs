@@ -608,6 +608,42 @@ pub(crate) mod counters {
     }
 }
 
+/// The slant of a face as Skia's `FreeType` font scanner
+/// (`SkFontScanner_FreeType::scanFont`) reports it: oblique when
+/// `OS/2.fsSelection` bit 9 is set (whatever the other bits), else
+/// italic when `FreeType`'s italic style flag is — `fsSelection` bit 0,
+/// or `head.macStyle` bit 1 for a face without a usable `OS/2` — else
+/// upright. `post.italicAngle` plays no part (unlike in
+/// `ttf_parser::Face::is_italic`).
+fn font_slant(tables: &TableDirectory<'_>, face: &ttf_parser::Face<'_>) -> FontSlant {
+    let be_u16 = |table: &[u8], at: usize| {
+        table
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    if face.tables().os2.is_some() {
+        let fs_selection = tables
+            .table(b"OS/2")
+            .and_then(|os2| be_u16(os2, 62))
+            .unwrap_or(0);
+        if fs_selection & (1 << 9) != 0 {
+            FontSlant::Oblique
+        } else if fs_selection & 1 != 0 {
+            FontSlant::Italic
+        } else {
+            FontSlant::Upright
+        }
+    } else if tables
+        .table(b"head")
+        .and_then(|head| be_u16(head, 44))
+        .is_some_and(|mac_style| mac_style & 2 != 0)
+    {
+        FontSlant::Italic
+    } else {
+        FontSlant::Upright
+    }
+}
+
 /// Parse face `index` of `data` after running the admission checks.
 ///
 /// The parser never resolves a table itself: it is handed the slices the
@@ -1071,13 +1107,7 @@ impl Typeface {
                     .unwrap_or_else(|| "Unknown".to_string());
 
                 let weight = FontWeight(face.weight().to_number());
-                let slant = if face.is_italic() {
-                    FontSlant::Italic
-                } else if face.is_oblique() {
-                    FontSlant::Oblique
-                } else {
-                    FontSlant::Upright
-                };
+                let slant = font_slant(&cell.borrow_dependent().tables, face);
                 let width = FontWidth(u8::try_from(face.width().to_number()).unwrap_or(u8::MAX));
                 let (units_per_em, glyph_count) = (face.units_per_em(), face.number_of_glyphs());
                 Some((
@@ -2310,5 +2340,77 @@ mod tests {
                 .is_none_or(|face| face.tables().gsub.is_none()),
             "the shaping face must not be built from bytes that were never validated"
         );
+    }
+
+    /// An `OS/2` table of `version` with the given `fsSelection`.
+    fn os2_with_selection(version: u16, fs_selection: u16) -> Vec<u8> {
+        let mut t = vec![0u8; 96];
+        t[0..2].copy_from_slice(&version.to_be_bytes());
+        t[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        t[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+        t[62..64].copy_from_slice(&fs_selection.to_be_bytes());
+        t
+    }
+
+    /// A version 3 `post` table with the given `italicAngle` in degrees.
+    fn post_with_italic_angle(degrees: i16) -> Vec<u8> {
+        let mut t = vec![0u8; 32];
+        t[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        t[4..6].copy_from_slice(&degrees.to_be_bytes());
+        t
+    }
+
+    #[test]
+    fn slant_comes_from_the_style_bits_not_the_italic_angle() {
+        // Regression: `ttf_parser::Face::is_italic` also answers `true` for
+        // a nonzero `post.italicAngle`, which made every oblique font (and
+        // upright fonts with a slanted angle) report `Italic`. Skia takes
+        // the slant from `OS/2.fsSelection` (bit 9 oblique, which wins;
+        // bit 0 italic) and ignores the angle.
+        use crate::test_fonts::mapped_font;
+        let slant = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            Typeface::from_data(mapped_font(2, &[(u32::from('A'), 1)], extra))
+                .expect("font parses")
+                .style()
+                .slant
+        };
+        let oblique = 1 << 9;
+        let italic = 1;
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, oblique)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Oblique
+        );
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, oblique | italic)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Oblique
+        );
+        assert_eq!(
+            slant(vec![
+                (b"OS/2", os2_with_selection(4, 0)),
+                (b"post", post_with_italic_angle(-12)),
+            ]),
+            FontSlant::Upright
+        );
+        assert_eq!(
+            slant(vec![(b"OS/2", os2_with_selection(4, italic))]),
+            FontSlant::Italic
+        );
+        assert_eq!(slant(vec![]), FontSlant::Upright);
+
+        // Without `OS/2`, FreeType's italic flag comes from `head.macStyle`.
+        let mut font = mapped_font(2, &[(u32::from('A'), 1)], vec![]);
+        let head = TableDirectory::parse(&font, 0)
+            .and_then(|tables| tables.table(b"head"))
+            .map(|head| head.as_ptr() as usize - font.as_ptr() as usize)
+            .expect("head");
+        font[head + 45] |= 2; // macStyle: italic
+        let tf = Typeface::from_data(font).expect("font parses");
+        assert_eq!(tf.style().slant, FontSlant::Italic);
     }
 }
