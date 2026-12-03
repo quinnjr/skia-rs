@@ -513,6 +513,14 @@ pub struct VulkanContext {
     enabled_layers: Vec<String>,
     /// Device extensions that were actually enabled.
     enabled_device_extensions: Vec<String>,
+    /// Serializes host access to the device's queues.
+    ///
+    /// `vkDeviceWaitIdle` (and `vkQueueSubmit` / `vkQueueWaitIdle`) require
+    /// host access to the queues to be externally synchronized. The context
+    /// is `Send + Sync`, so the safe [`Self::wait_idle`] takes this lock;
+    /// callers submitting through the raw queue handles should hold
+    /// [`Self::lock_queues`] too.
+    queue_lock: parking_lot::Mutex<()>,
 }
 
 /// Owns a `VkInstance` (and its debug messenger) until context construction
@@ -984,6 +992,7 @@ impl VulkanContext {
                 enabled_instance_extensions,
                 enabled_layers,
                 enabled_device_extensions,
+                queue_lock: parking_lot::Mutex::new(()),
             })
         }
     }
@@ -1070,6 +1079,17 @@ impl VulkanContext {
     #[must_use]
     pub const fn instance(&self) -> &ash::Instance {
         &self.instance
+    }
+
+    /// Lock host access to the device's queues.
+    ///
+    /// Vulkan requires queue access (`vkQueueSubmit`, `vkQueueWaitIdle`,
+    /// `vkDeviceWaitIdle`, ...) to be externally synchronized. Hold the
+    /// returned guard while using the raw handles from
+    /// [`Self::graphics_queue`], [`Self::transfer_queue`] or
+    /// [`Self::compute_queue`]; [`Self::wait_idle`] takes the same lock.
+    pub fn lock_queues(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.queue_lock.lock()
     }
 
     /// Get the graphics queue.
@@ -1172,6 +1192,10 @@ impl VulkanContext {
     /// Returns [`GpuError::OperationFailed`] if `vkDeviceWaitIdle` fails (for
     /// example because the device was lost).
     pub fn wait_idle(&self) -> GpuResult<()> {
+        let _queues = self.queue_lock.lock();
+        // SAFETY: `vkDeviceWaitIdle` requires external synchronization of
+        // every queue of the device; `queue_lock` serializes it with other
+        // `wait_idle` calls and with callers holding `lock_queues`.
         unsafe {
             self.device
                 .device_wait_idle()

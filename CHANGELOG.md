@@ -125,6 +125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size separately, so a fractional rect could lose a pixel it covers
   (`[0.6, 2.4]` kept only pixel 0). It now rounds out to every touched
   pixel, like `SkRect::roundOut`.
+- `skia-rs-gpu` (`vulkan`): `VulkanContext::wait_idle` (and
+  `GpuContext::submit_and_wait`) could run `vkDeviceWaitIdle` on two
+  threads at once, which Vulkan forbids (queue access must be externally
+  synchronized). Calls are now serialized; the new
+  `VulkanContext::lock_queues` lets callers using the raw queue handles
+  take the same lock.
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.
