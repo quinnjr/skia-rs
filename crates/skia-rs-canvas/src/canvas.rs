@@ -8516,7 +8516,7 @@ mod colr_layer_tests {
             (0, 0, 255, 255),
             "draw_string draws the colour layer"
         );
-        assert!(blob_pixels.pixels == string_pixels.pixels);
+        assert_eq!(blob_pixels.pixels, string_pixels.pixels);
     }
 
     fn rgba_at(buffer: &PixelBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {

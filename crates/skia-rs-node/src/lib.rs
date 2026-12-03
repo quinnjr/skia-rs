@@ -390,7 +390,7 @@ fn tag_constructed<T: NativeClass>(env: Env, this: This) -> Result<()> {
 /// Implementors must be `#[repr(transparent)]` over a `Native<Self::Data>`
 /// created with [`Self::TAG`], and `TAG` must differ between implementors.
 /// Every JavaScript object wrapping one must be tagged with
-/// [`class_type_tag::<Self>`](class_type_tag) (by [`tag_constructed`] or
+/// `class_type_tag::<Self>` (by `tag_constructed` or
 /// [`Self::into_js`]).
 pub unsafe trait NativeClass: Sized + 'static {
     /// The class's data.

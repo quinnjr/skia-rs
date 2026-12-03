@@ -1588,7 +1588,7 @@ fn collect_calls_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
 ///
 /// Recursive itself, so only for programs already bounded by
 /// [`MAX_AST_HEIGHT`] (everything [`elaborate_program`] accepted).
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(feature = "spirv", target_arch = "wasm32")))]
 pub(crate) fn program_height(program: &SkslProgram) -> usize {
     let functions = program.functions.iter().map(|f| stmt_height(&f.body));
     let globals = program.globals.iter().map(|g| expr_height(&g.init));
