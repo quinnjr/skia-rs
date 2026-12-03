@@ -581,7 +581,9 @@ fn many_opacity_groups_and_masks_all_draw() {
     // Like a drawing exported from an editor: hundreds of small translucent
     // groups and masked shapes on a large canvas.
     let mut body = String::from(
-        r#"<mask id="m" maskUnits="userSpaceOnUse" width="600" height="600"><rect width="600" height="600" fill="white"/></mask>"#,
+        // (Its region starts at the origin: with the default x/y of -10% of
+        // the viewport it would end 60 units short of the canvas edge.)
+        r#"<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="600" height="600"><rect width="600" height="600" fill="white"/></mask>"#,
     );
     for n in 0..144 {
         let (x, y) = ((n % 12) * 50, (n / 12) * 50);

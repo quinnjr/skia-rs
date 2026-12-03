@@ -110,6 +110,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: percentages in the `x`/`y`/`width`/`height` of a
+  `userSpaceOnUse` mask or pattern resolve against the viewport; they were
+  read as fractions of a user unit, so the default mask region was
+  1.2 units wide and hid the masked element.
+- `skia-rs-svg`: the object bounding box of a group (for masks, clip paths
+  and filters in `objectBoundingBox` units) includes its descendants'
+  transforms and the content of its `<use>` elements.
+- `skia-rs-svg`: `clipPathUnits="objectBoundingBox"` is honoured: the clip
+  geometry is mapped onto each clipped element's bounding box.
+- `skia-rs-svg`: a `<pattern>` inherits the attributes and content it does
+  not specify from the pattern its `href` (or `xlink:href`) names, as
+  Inkscape writes them; such patterns painted nothing.
+- `skia-rs-svg`: a `<symbol>` without a `viewBox` instantiated by `<use>`
+  establishes a viewport and clips to it.
 - `skia-rs-svg`: applying a stylesheet charges each matching rule's
   declarations to `MAX_SELECTOR_EVALUATIONS`, and CSS properties that are
   not SVG presentation properties are no longer stored in

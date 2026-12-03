@@ -4,7 +4,7 @@
 //! parsed CSS stylesheet, and decodes `<image>` data URIs through
 //! skia-rs-codec. Clip paths are applied via `Canvas::clip_path` using the
 //! union of geometry inside the referenced `<clipPath>` element. Nested
-//! `<svg>` elements and `<symbol>`s with a `viewBox` establish their own
+//! `<svg>` elements and instantiated `<symbol>`s establish their own
 //! viewport (position, size, viewBox mapping, clip). Luminance and alpha
 //! `<mask>`s, `<pattern>` fills and `<filter>`s made of `feGaussianBlur`,
 //! `feOffset` and `feDropShadow` are rendered through offscreen layers.
@@ -1762,45 +1762,27 @@ fn render_node_inner(
     canvas.concat(&node.transform);
 
     // clip-path reference applied before drawing the node contents.
-    let clip_node = node
-        .attributes
-        .get("clip-path")
-        .and_then(|href| extract_url_id(href))
-        .and_then(|id| ctx.lookup(id))
-        .filter(|n| matches!(n.kind, SvgNodeKind::ClipPath(_)));
-    if let Some(clip_node) = clip_node {
-        let path = ctx.clip_path_for(clip_node);
-        if path.is_empty() {
-            // A clip path with no geometry clips everything away.
-            return;
-        }
-        // Applying a clip path is rasterization work too.
-        if !clip_to_path(&path, canvas, ctx) {
-            return;
-        }
+    if !apply_clip_path(node, canvas, ctx) {
+        return;
     }
 
     // A nested `<svg>` (anything but the document root, which the caller
-    // has mapped already) and an instantiated `<symbol>` with a `viewBox`
-    // establish a new viewport for their content.
+    // has mapped already) and an instantiated `<symbol>` (with or without a
+    // `viewBox`) establish a new viewport for their content.
     let new_viewport = match &node.kind {
         // (A `<use>` referencing the `<svg>` directly sizes it with its own
         // `width`/`height`, as it does a `<symbol>`.)
         SvgNodeKind::Svg if depth > 0 => {
             Some(enter_viewport(node, via, canvas, ctx, state.viewport, true))
         }
-        SvgNodeKind::Unknown(tag)
-            if tag == "symbol" && via.is_some() && node.attributes.contains_key("viewBox") =>
-        {
-            Some(enter_viewport(
-                node,
-                via,
-                canvas,
-                ctx,
-                state.viewport,
-                false,
-            ))
-        }
+        SvgNodeKind::Unknown(tag) if tag == "symbol" && via.is_some() => Some(enter_viewport(
+            node,
+            via,
+            canvas,
+            ctx,
+            state.viewport,
+            false,
+        )),
         _ => None,
     };
     match new_viewport {
@@ -1874,6 +1856,44 @@ fn render_node_inner(
     }
 
     close_effect_layers(&layers, node, canvas, ctx, &state, depth);
+}
+
+/// Intersect the clip with `node`'s `clip-path`, if it has one. `false`
+/// when nothing of the element can show: the clip path is empty, it is in
+/// bounding-box units and the element has no bounding box, or the draw
+/// budget does not cover it. Kept out of line so that its locals do not
+/// enlarge the recursive [`render_node_inner`] frame.
+#[inline(never)]
+fn apply_clip_path(node: &SvgNode, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -> bool {
+    let clip_node = node
+        .attributes
+        .get("clip-path")
+        .and_then(|href| extract_url_id(href))
+        .and_then(|id| ctx.lookup(id))
+        .filter(|n| matches!(n.kind, SvgNodeKind::ClipPath(_)));
+    let Some(clip_node) = clip_node else {
+        return true;
+    };
+    let path = ctx.clip_path_for(clip_node);
+    if path.is_empty() {
+        // A clip path with no geometry clips everything away.
+        return false;
+    }
+    // In bounding-box units the (cached, unit-square) geometry is mapped
+    // onto this element's bounding box; an element without one has
+    // nothing to clip to and is not drawn.
+    let bbox_units = clip_node
+        .attributes
+        .get("clipPathUnits")
+        .is_some_and(|units| units.trim() == "objectBoundingBox");
+    if !bbox_units {
+        // Applying a clip path is rasterization work too.
+        return clip_to_path(&path, canvas, ctx);
+    }
+    let bbox = object_bounds(node, ctx);
+    is_positive(bbox.width())
+        && is_positive(bbox.height())
+        && clip_to_path(&path.transformed(&obb_matrix(bbox)), canvas, ctx)
 }
 
 /// The layers [`open_effect_layers`] opened for an element.
@@ -2105,12 +2125,18 @@ fn composite_mask(
     // Nothing shows outside the mask region. An element without a bounding
     // box (text, <use>) has no region in bounding-box units; leave it
     // unclipped rather than hide the element.
-    let bbox = node.bounds();
+    let bbox = object_bounds(node, ctx);
     let has_bbox = is_positive(bbox.width()) && is_positive(bbox.height());
     let user_space = is_user_space(mask, "maskUnits", false);
     let clip_mask = ctx.mask_pixels.get();
     let clipped = !(user_space || has_bbox) || {
-        let region = unit_rect(mask, user_space, bbox, ["-10%", "-10%", "120%", "120%"]);
+        let region = unit_rect(
+            own_attr(mask),
+            user_space,
+            bbox,
+            state.viewport,
+            ["-10%", "-10%", "120%", "120%"],
+        );
         clip_to_rect(&region, canvas, ctx)
     };
     if clipped {
@@ -2245,34 +2271,59 @@ fn is_unknown(node: &SvgNode, tag: &str) -> bool {
     matches!(&node.kind, SvgNodeKind::Unknown(name) if name == tag)
 }
 
-/// Whether the units attribute `key` of a mask or pattern is
-/// `userSpaceOnUse`, given what it defaults to.
-fn is_user_space(node: &SvgNode, key: &str, default: bool) -> bool {
-    match node.attributes.get(key).map(|v| v.trim()) {
+/// Whether the units attribute value `value` (of a mask, pattern or filter)
+/// is `userSpaceOnUse`, given what an absent or invalid value defaults to.
+fn is_user_space_value(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
         Some("userSpaceOnUse") => true,
         Some("objectBoundingBox") => false,
         _ => default,
     }
 }
 
-/// The `x`/`y`/`width`/`height` rectangle of a mask or pattern in user space.
-/// In object-bounding-box units the values are fractions of `bbox`.
-fn unit_rect(node: &SvgNode, user_space: bool, bbox: Rect, defaults: [&str; 4]) -> Rect {
-    let get = |key: &str, default: &str| {
-        crate::parser::parse_length(node.attributes.get(key).map_or(default, String::as_str))
-    };
+/// Whether the units attribute `key` of a mask or filter is
+/// `userSpaceOnUse`, given what it defaults to.
+fn is_user_space(node: &SvgNode, key: &str, default: bool) -> bool {
+    is_user_space_value(node.attributes.get(key).map(String::as_str), default)
+}
+
+/// The `x`/`y`/`width`/`height` rectangle of a mask, pattern or filter in
+/// user space, its attributes read through `attr`. In user-space units
+/// percentages resolve against `viewport` (the size of the viewport the
+/// referencing element is in); in object-bounding-box units the values (and
+/// percentages) are fractions of `bbox`.
+fn unit_rect<'a>(
+    attr: impl Fn(&str) -> Option<&'a str>,
+    user_space: bool,
+    bbox: Rect,
+    viewport: (Scalar, Scalar),
+    defaults: [&'a str; 4],
+) -> Rect {
+    let raw = |key: &str, default: &'a str| attr(key).unwrap_or(default);
+    if user_space {
+        let lengths = LengthContext::new(viewport.0, viewport.1);
+        let get = |key: &str, default, axis| lengths.resolve(raw(key, default), axis);
+        return Rect::from_xywh(
+            get("x", defaults[0], LengthType::Horizontal),
+            get("y", defaults[1], LengthType::Vertical),
+            get("width", defaults[2], LengthType::Horizontal),
+            get("height", defaults[3], LengthType::Vertical),
+        );
+    }
+    let get = |key: &str, default| crate::parser::parse_length(raw(key, default));
     let (x, y) = (get("x", defaults[0]), get("y", defaults[1]));
     let (w, h) = (get("width", defaults[2]), get("height", defaults[3]));
-    if user_space {
-        Rect::from_xywh(x, y, w, h)
-    } else {
-        Rect::from_xywh(
-            x.mul_add(bbox.width(), bbox.left),
-            y.mul_add(bbox.height(), bbox.top),
-            w * bbox.width(),
-            h * bbox.height(),
-        )
-    }
+    Rect::from_xywh(
+        x.mul_add(bbox.width(), bbox.left),
+        y.mul_add(bbox.height(), bbox.top),
+        w * bbox.width(),
+        h * bbox.height(),
+    )
+}
+
+/// The attribute reader of a node's own attributes, for [`unit_rect`].
+fn own_attr<'a>(node: &'a SvgNode) -> impl Fn(&str) -> Option<&'a str> {
+    move |key| node.attributes.get(key).map(String::as_str)
 }
 
 /// The device rectangle drawing on `canvas` can reach: the clip, within
@@ -2458,6 +2509,93 @@ fn layer_content_bounds(node: &SvgNode, state: &PresentationState) -> LayerBound
         Ok(None) => LayerBounds::Empty,
         Err(()) => LayerBounds::Unknown,
     }
+}
+
+/// The union of two optional rectangles (`None` is no extent; a rectangle
+/// with zero width or height, such as a line's, still counts).
+fn union_bounds(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Rect::new(
+            a.left.min(b.left),
+            a.top.min(b.top),
+            a.right.max(b.right),
+            a.bottom.max(b.bottom),
+        )),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The object bounding box of `node` (`getBBox()`, Skia's
+/// `objectBoundingBox`): the bounds of its geometry in its own user space —
+/// after its descendants' transforms, not its own — including what its
+/// `<use>` elements instantiate. Used for `objectBoundingBox` units of
+/// masks, clip paths and filters on any element, groups included.
+///
+/// `Rect::EMPTY` when the element has no geometry. A nested viewport's
+/// `viewBox` mapping is not applied (its content is measured as if mapped
+/// 1:1), and text is measured by its approximate extent. Each element
+/// visited is charged to the node budget; `<use>` references are followed
+/// at most [`MAX_USE_DEPTH`] deep and never into themselves.
+fn object_bounds(node: &SvgNode, ctx: &RenderContext<'_>) -> Rect {
+    fn walk(
+        node: &SvgNode,
+        ctx: &RenderContext<'_>,
+        depth: usize,
+        uses: &mut Vec<*const SvgNode>,
+        via_use: bool,
+    ) -> Option<Rect> {
+        if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() {
+            return None;
+        }
+        let children = |uses: &mut Vec<*const SvgNode>| {
+            let mut all = None;
+            for child in &node.children {
+                let child_bounds =
+                    walk(child, ctx, depth + 1, uses, false).map(|r| child.transform.map_rect(&r));
+                all = union_bounds(all, child_bounds);
+            }
+            all
+        };
+        match &node.kind {
+            SvgNodeKind::Group | SvgNodeKind::Svg => children(uses),
+            // A `<symbol>` only renders through `<use>`.
+            SvgNodeKind::Unknown(tag) => {
+                if NON_RENDERED_ELEMENTS.contains(&tag.as_str()) || (tag == "symbol" && !via_use) {
+                    None
+                } else {
+                    children(uses)
+                }
+            }
+            SvgNodeKind::Defs
+            | SvgNodeKind::ClipPath(_)
+            | SvgNodeKind::LinearGradient(_)
+            | SvgNodeKind::RadialGradient(_) => None,
+            SvgNodeKind::Use(href) => {
+                let referenced = ctx.lookup(href)?;
+                let key = std::ptr::from_ref(referenced);
+                if uses.len() >= MAX_USE_DEPTH as usize || uses.contains(&key) {
+                    return None;
+                }
+                uses.push(key);
+                let bounds = walk(referenced, ctx, depth + 1, uses, true);
+                uses.pop();
+                bounds.map(|r| referenced.transform.map_rect(&r))
+            }
+            SvgNodeKind::Image(img) => Some(Rect::from_xywh(img.x, img.y, img.width, img.height)),
+            SvgNodeKind::Rect(_)
+            | SvgNodeKind::Circle(_)
+            | SvgNodeKind::Ellipse(_)
+            | SvgNodeKind::Line(_)
+            | SvgNodeKind::Polyline(_)
+            | SvgNodeKind::Polygon(_)
+            | SvgNodeKind::Path(_)
+            | SvgNodeKind::Text(_) => Some(node.bounds()),
+        }
+        .filter(|r| {
+            r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
+        })
+    }
+    walk(node, ctx, 0, &mut Vec::new(), false).unwrap_or(Rect::EMPTY)
 }
 
 /// Draw a graphics element (shape, path, text or image). Kept out of line
@@ -3243,14 +3381,27 @@ struct PaintEnv<'a, 'dom> {
 /// both directions. The tile's pixels are charged to the work budget first.
 /// `None` when the tile is empty, does not fit the budget, or the pattern is
 /// used inside its own content (a reference cycle).
-fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<ShaderRef> {
+fn build_pattern_shader<'dom>(
+    pattern: &'dom SvgNode,
+    env: &PaintEnv<'_, 'dom>,
+) -> Option<ShaderRef> {
     let ctx = env.ctx;
-    if ctx.is_active(pattern) {
+    // The element whose children are the tile's content: the pattern's own,
+    // or its nearest template's.
+    let content = pattern_content(pattern, ctx);
+    if ctx.is_active(pattern) || ctx.is_active(content) {
         return None;
     }
+    let attr = |key: &str| pattern_attr(pattern, key, ctx);
     let bbox = env.node_bounds;
-    let user_space = is_user_space(pattern, "patternUnits", false);
-    let tile = unit_rect(pattern, user_space, bbox, ["0", "0", "0", "0"]);
+    let user_space = is_user_space_value(attr("patternUnits"), false);
+    let tile = unit_rect(
+        attr,
+        user_space,
+        bbox,
+        env.state.viewport,
+        ["0", "0", "0", "0"],
+    );
     let (tile_w, tile_h) = (tile.width(), tile.height());
     if !(is_positive(tile_w)
         && is_positive(tile_h)
@@ -3260,10 +3411,8 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
         return None;
     }
 
-    let pattern_transform = pattern
-        .attributes
-        .get("patternTransform")
-        .map_or(Matrix::IDENTITY, |t| crate::parser::parse_transform_str(t));
+    let pattern_transform =
+        attr("patternTransform").map_or(Matrix::IDENTITY, crate::parser::parse_transform_str);
 
     // Tile pixels per user unit on each axis, from the device transform.
     let device = env.ctm.concat(&pattern_transform).values;
@@ -3296,27 +3445,23 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
     {
         let mut canvas = surface.canvas();
         canvas.concat(&Matrix::scale(px_w / tile_w, px_h / tile_h));
-        let view_box = pattern
-            .attributes
-            .get("viewBox")
-            .and_then(|vb| parse_viewbox(vb))
+        let view_box = attr("viewBox")
+            .and_then(parse_viewbox)
             .filter(|vb| is_positive(vb.width()) && is_positive(vb.height()));
         if let Some(view_box) = view_box {
-            let par = pattern
-                .attributes
-                .get("preserveAspectRatio")
-                .map(|par| parse_preserve_aspect_ratio(par))
+            let par = attr("preserveAspectRatio")
+                .map(parse_preserve_aspect_ratio)
                 .unwrap_or_default();
             let viewport = Rect::from_xywh(0.0, 0.0, tile_w, tile_h);
             canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
-        } else if !is_user_space(pattern, "patternContentUnits", true) {
+        } else if !is_user_space_value(attr("patternContentUnits"), true) {
             canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
         }
         let state = PresentationState::initial(env.state.viewport).resolve(pattern);
         // The tile canvas has no clip mask of its own.
         let clip_mask = ctx.mask_pixels.replace(0);
-        ctx.with_resource(pattern, || {
-            for child in &pattern.children {
+        ctx.with_resource(content, || {
+            for child in &content.children {
                 render_node(child, &mut canvas, ctx, &state, env.depth + 1, None);
             }
         });
@@ -3336,6 +3481,47 @@ fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<Sha
     )
     .with_local_matrix(local);
     Some(Arc::new(shader) as ShaderRef)
+}
+
+/// The pattern `pattern`'s `href` names as its template (SVG 1.1 §13.3:
+/// attributes and content it does not specify itself are inherited from
+/// it), if that is a `<pattern>` other than itself.
+fn pattern_template<'a>(pattern: &SvgNode, ctx: &RenderContext<'a>) -> Option<&'a SvgNode> {
+    // `xlink:href` is also kept under its local name.
+    let href = pattern.attributes.get("href")?;
+    let next = ctx.lookup(href)?;
+    (is_unknown(next, "pattern") && !std::ptr::eq(next, pattern)).then_some(next)
+}
+
+/// The value of attribute `key` for `pattern`: its own, or else the
+/// nearest template's (see [`pattern_template`]). The chain is cut after
+/// [`MAX_GRADIENT_HREF_DEPTH`] links, which also ends a cycle.
+fn pattern_attr<'a>(pattern: &'a SvgNode, key: &str, ctx: &RenderContext<'a>) -> Option<&'a str> {
+    let mut current = pattern;
+    for _ in 0..=MAX_GRADIENT_HREF_DEPTH {
+        if let Some(value) = current.attributes.get(key) {
+            return Some(value);
+        }
+        current = pattern_template(current, ctx)?;
+    }
+    None
+}
+
+/// The element whose children are `pattern`'s content: the first in its
+/// template chain (see [`pattern_attr`]) that has element children, or
+/// `pattern` itself when none has.
+fn pattern_content<'a>(pattern: &'a SvgNode, ctx: &RenderContext<'a>) -> &'a SvgNode {
+    let mut current = pattern;
+    for _ in 0..=MAX_GRADIENT_HREF_DEPTH {
+        if !current.children.is_empty() {
+            return current;
+        }
+        match pattern_template(current, ctx) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    pattern
 }
 
 /// What a gradient paint server resolves to for one element.
@@ -6099,5 +6285,158 @@ mod tests {
         let (outcome, pixel) = render(&SvgRenderOptions::new().with_draw_cost_budget(1 << 31));
         assert!(!outcome.budget_exceeded);
         assert_eq!(pixel, Color::from_argb(255, 0, 0, 255));
+    }
+
+    /// Whether the pixel at (`x`, `y`) of `surface` is red / white.
+    fn red_at(surface: &Surface, x: i32, y: i32) -> bool {
+        is_red(pixel_at(surface, x, y).unwrap())
+    }
+    fn white_at(surface: &Surface, x: i32, y: i32) -> bool {
+        is_white(pixel_at(surface, x, y).unwrap())
+    }
+
+    /// In user space, percentage mask and pattern rectangles resolve
+    /// against the viewport (they were read as fractions of a user unit,
+    /// which hid every element masked with the default region).
+    #[test]
+    fn test_user_space_mask_and_pattern_percentages_use_the_viewport() {
+        // The default mask region, -10% .. 120% of the viewport.
+        let surface = render_svg_string(
+            &doc(r#"<mask id="m" maskUnits="userSpaceOnUse"><rect width="100" height="100" fill="white"/></mask>
+                <rect x="50" y="50" width="40" height="40" fill="red" mask="url(#m)"/>"#),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(red_at(&surface, 70, 70));
+
+        // An explicit percentage region: the right half only.
+        let surface = render_svg_string(
+            &doc(
+                r#"<mask id="m" maskUnits="userSpaceOnUse" x="50%" y="0" width="50%" height="100%">
+                    <rect width="100" height="100" fill="white"/></mask>
+                <rect width="100" height="100" fill="red" mask="url(#m)"/>"#,
+            ),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(white_at(&surface, 25, 50));
+        assert!(red_at(&surface, 75, 50));
+
+        // A pattern tile half the viewport wide and high.
+        let surface = render_svg_string(
+            &doc(
+                r#"<pattern id="p" patternUnits="userSpaceOnUse" width="50%" height="50%">
+                    <rect width="25" height="25" fill="red"/></pattern>
+                <rect width="100" height="100" fill="url(#p)"/>"#,
+            ),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(red_at(&surface, 10, 10));
+        assert!(red_at(&surface, 60, 60), "the tile repeats every 50 units");
+        assert!(white_at(&surface, 35, 35));
+    }
+
+    /// A `<symbol>` without a `viewBox` still establishes a viewport, sized
+    /// by its `<use>`, and clips to it.
+    #[test]
+    fn test_symbol_without_view_box_clips_to_its_use_size() {
+        let surface = render_svg_string(
+            &doc(
+                r##"<symbol id="s"><rect width="100" height="100" fill="red"/></symbol>
+                <use href="#s" width="50" height="50"/>"##,
+            ),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(red_at(&surface, 25, 25));
+        assert!(white_at(&surface, 75, 75));
+        assert!(white_at(&surface, 75, 25));
+    }
+
+    /// `clipPathUnits="objectBoundingBox"` maps the clip geometry through
+    /// each element's own bounding box (the round-avatar idiom).
+    #[test]
+    fn test_object_bounding_box_clip_path_follows_each_element() {
+        let surface = render_svg_string(
+            &doc(r#"<clipPath id="c" clipPathUnits="objectBoundingBox"><circle cx="0.5" cy="0.5" r="0.5"/></clipPath>
+                <rect x="20" y="20" width="60" height="60" fill="red" clip-path="url(#c)"/>
+                <rect x="85" y="85" width="14" height="14" fill="red" clip-path="url(#c)"/>"#),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(red_at(&surface, 50, 50));
+        assert!(red_at(&surface, 25, 50), "the circle spans the whole bbox");
+        assert!(white_at(&surface, 22, 22), "corner outside the circle");
+        // The same clip path on a second element, at its own bbox.
+        assert!(red_at(&surface, 92, 92));
+        assert!(white_at(&surface, 86, 86));
+    }
+
+    /// A `<pattern>` takes what it does not specify itself — content,
+    /// units, size — from the pattern its `href` names, transitively.
+    #[test]
+    fn test_pattern_inherits_from_its_href_template() {
+        for href in ["href", "xlink:href"] {
+            let surface = render_svg_string(
+                &format!(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">
+                    <pattern id="base" width="10" height="10" patternUnits="userSpaceOnUse">
+                        <rect width="5" height="10" fill="red"/></pattern>
+                    <pattern id="mid" {href}="#base"/>
+                    <pattern id="p" {href}="#mid" x="5"/>
+                    <rect width="50" height="100" fill="url(#mid)"/>
+                    <rect x="50" width="50" height="100" fill="url(#p)"/></svg>"##
+                ),
+                100,
+                100,
+            )
+            .unwrap();
+            assert!(red_at(&surface, 2, 50), "{href}");
+            assert!(white_at(&surface, 7, 50), "{href}");
+            // `x` is the referencing pattern's own: the tile shifts by 5.
+            assert!(white_at(&surface, 52, 50), "{href}");
+            assert!(red_at(&surface, 57, 50), "{href}");
+        }
+
+        // A cycle of templates terminates and paints nothing.
+        let surface = render_svg_string(
+            &doc(r##"<pattern id="a" href="#b"/><pattern id="b" href="#a"/>
+                <rect width="100" height="100" fill="url(#a)"/>"##),
+            100,
+            100,
+        )
+        .unwrap();
+        assert!(white_at(&surface, 50, 50));
+    }
+
+    /// The bounding box of a group includes its children's transforms and
+    /// the content of `<use>` elements, so an object-bounding-box mask
+    /// region covers it.
+    #[test]
+    fn test_group_bounding_box_includes_transforms_and_use() {
+        for content in [
+            r#"<rect width="20" height="20" fill="red" transform="translate(50 50)"/>"#,
+            r##"<use href="#r" x="50" y="50"/>"##,
+            r##"<g transform="translate(25 25)"><use href="#r" x="25" y="25"/></g>"##,
+        ] {
+            let surface = render_svg_string(
+                &doc(&format!(
+                    r#"<defs><rect id="r" width="20" height="20" fill="red"/></defs>
+                    <mask id="m"><rect width="100" height="100" fill="white"/></mask>
+                    <g mask="url(#m)">{content}</g>"#
+                )),
+                100,
+                100,
+            )
+            .unwrap();
+            assert!(red_at(&surface, 60, 60), "{content}");
+            assert!(white_at(&surface, 10, 10), "{content}");
+        }
     }
 }
