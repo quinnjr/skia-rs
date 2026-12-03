@@ -932,6 +932,14 @@ impl<'a> CLike<'a> {
 
     /// An expression (also used for constant initializers).
     pub fn expr(&mut self, expr: &Expr) -> EmitResult<String> {
+        if matches!(expr, Expr::Binary { .. } | Expr::Unary { .. })
+            && let Some(value) = self.env.fold_int(expr)
+        {
+            // Constant integer arithmetic, folded with the
+            // interpreter's wrapping (overflowing constant expressions
+            // are errors or undefined in the targets).
+            return Ok(int_literal(value, ""));
+        }
         Ok(match expr {
             Expr::IntLit(n) => int_literal(*n, ""),
             Expr::FloatLit(n) => float_literal(*n)?,
@@ -942,14 +950,6 @@ impl<'a> CLike<'a> {
                 }
                 _ => name.clone(),
             },
-            Expr::Binary { .. } | Expr::Unary { .. }
-                if let Some(value) = self.env.fold_int(expr) =>
-            {
-                // Constant integer arithmetic, folded with the
-                // interpreter's wrapping (overflowing constant expressions
-                // are errors or undefined in the targets).
-                int_literal(value, "")
-            }
             Expr::Binary { left, op, right } => self.binary(left, *op, right)?,
             Expr::Unary { op, expr } => format!("({}{})", op.glsl_str(), self.expr(expr)?),
             Expr::Call { name, args } => {
@@ -2111,16 +2111,16 @@ impl<'a> Wgsl<'a> {
         reason = "one match arm per Expr variant; splitting would obscure the pairing with the other generators"
     )]
     pub fn expr(&mut self, expr: &Expr, pre: &mut Vec<String>) -> EmitResult<String> {
+        if matches!(expr, Expr::Binary { .. } | Expr::Unary { .. })
+            && let Some(value) = self.env.fold_int(expr)
+        {
+            // Constant integer arithmetic, folded with the
+            // interpreter's wrapping: WGSL rejects a constant
+            // expression that overflows or divides by zero.
+            return Ok(int_literal(value, "i"));
+        }
         Ok(match expr {
             Expr::IntLit(n) => int_literal(*n, "i"),
-            Expr::Binary { .. } | Expr::Unary { .. }
-                if let Some(value) = self.env.fold_int(expr) =>
-            {
-                // Constant integer arithmetic, folded with the
-                // interpreter's wrapping: WGSL rejects a constant
-                // expression that overflows or divides by zero.
-                int_literal(value, "i")
-            }
             Expr::FloatLit(n) => float_literal(*n)?,
             Expr::BoolLit(b) => b.to_string(),
             Expr::Var(name) => match self.env.lookup(name) {
@@ -2206,16 +2206,15 @@ impl<'a> Wgsl<'a> {
             Expr::Field { expr, field } => {
                 format!("{}.{}", self.expr(expr, pre)?, xyzw(field))
             }
-            Expr::Index { expr, index }
-                if let Expr::Var(name) = expr.as_ref()
-                    && self.is_wrapped_uniform(expr) =>
-            {
-                format!("uniforms.{name}[{}].v", self.expr(index, pre)?)
-            }
-            Expr::Index { expr, index } => {
-                let base = self.expr(expr, pre)?;
-                format!("{base}[{}]", self.expr(index, pre)?)
-            }
+            Expr::Index { expr, index } => match expr.as_ref() {
+                Expr::Var(name) if self.is_wrapped_uniform(expr) => {
+                    format!("uniforms.{name}[{}].v", self.expr(index, pre)?)
+                }
+                _ => {
+                    let base = self.expr(expr, pre)?;
+                    format!("{base}[{}]", self.expr(index, pre)?)
+                }
+            },
             Expr::Ternary {
                 cond,
                 then_expr,
