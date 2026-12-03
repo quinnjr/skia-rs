@@ -36,12 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `skia-rs-skottie`: when the frame cannot afford a layer's masks, the layer
-  is skipped instead of drawn through its opaque clip. On a canvas without
-  offscreen layers (`Canvas::supports_layers` is `false`) masks are
-  approximated by clips: an Add merges its outline into the region while
-  that is a single outline, and an Add or Difference that cannot be
-  expressed as a clip is ignored.
+- `skia-rs-skottie`: when the frame cannot afford the offscreen layers a
+  layer's masks take as coverage, the layer is drawn through an
+  approximating chain of clips, and skipped only when it cannot afford even
+  that. On a canvas without offscreen layers (`Canvas::supports_layers` is
+  `false`) translucent or expanded masks, and opaque masks too large to
+  combine within their bound, are approximated by clips the same way: an
+  Add merges its outline into the region while that is a single outline,
+  and an Add or Difference that cannot be expressed as a clip is ignored.
 - **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
   `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
   error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
@@ -126,6 +128,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-skottie`: opaque masks that add or take a difference were drawn
+  as coverage (one offscreen layer per mask, plus three), so a few hundred
+  layers with two opaque Add masks each exhausted the frame and about half
+  of them were not drawn; on a canvas without layers they were approximated,
+  so an Add of outlines wound in opposite directions left a hole where they
+  overlap and a later Add or Difference could be lost. As upstream
+  `AttachMask` does, they are now combined exactly into one clip with path
+  boolean operations, each flattened first and charged by its worst case
+  (every pair of segments crossing) before it runs, and refused past 1,024
+  segments or when it would cost more than the coverage it replaces.
 - `skia-rs-skottie`: masks in Lighten or Darken mode, or in a mode that is
   not recognised, took part in rendering (an unknown mode read as Add): they
   seeded the mask region and counted towards the per-layer mask cap. As in

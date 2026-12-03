@@ -296,9 +296,9 @@ const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
 ///   paints, its path verbs ([`FILL_VERB_WORK`], [`STROKE_VERB_WORK`]) and
 ///   the pixel rows its edges cross ([`EDGE_ROWS_PER_WORK`]);
 /// - every mask, as the clip or the coverage draw it renders as, by its
-///   verbs, area and edge rows like a shape paint (masks are never
-///   combined with path boolean operations, whose cost cannot be known
-///   before they run);
+///   verbs, area and edge rows like a shape paint, and every boolean
+///   operation combining opaque masks into one clip by the worst case of
+///   its flattened operands (see `mask::combined_clip`);
 /// - every piece of geometry work done to resolve what is drawn, before it
 ///   is done: building shape and mask paths, transforming and merging them,
 ///   trimming, dashing and resolving gradient stops, in
@@ -308,7 +308,9 @@ const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
 ///
 /// What the frame can no longer afford is not drawn: layers, solids and
 /// shape paints are skipped, opacity and blend modes use their
-/// layer-free fallbacks, and masked and matted layers are skipped. That keeps
+/// layer-free fallbacks, masks fall back to an approximating chain of
+/// clips (and the layer is skipped when it cannot afford even that), and
+/// matted layers are skipped. That keeps
 /// the worst frame to a few seconds at 500 x 500 (the time grows with the
 /// frame's pixel count). Ordinary animations use a small fraction of it: a
 /// frame of 200 layers, 50 offscreen layers and 300 paints over 30,000
@@ -941,27 +943,31 @@ impl<'a> RenderContext<'a> {
     /// Apply a layer's masks, in the layer's local space (`matrix`, the
     /// layer's world matrix, is already concatenated).
     ///
-    /// Mask outlines are never combined with path boolean operations,
-    /// whose cost grows with how many edges cross and cannot be charged
-    /// before they run. Instead:
+    /// In order of preference:
     ///
     /// - when the masks reduce exactly to a chain of clips (opaque masks
     ///   that only intersect and subtract, see `mask::clip_chain`), the
     ///   clips are applied here;
+    /// - opaque masks that also add or take a difference are combined
+    ///   into one clip with path boolean operations, as upstream
+    ///   `AttachMask` merges them, when every operation fits in its bound
+    ///   (see `mask::combined_clip`) and costs no more than the coverage
+    ///   below;
     /// - otherwise they are returned as coverage steps, for the caller to
     ///   composite the content through (see
     ///   [`render_mask_coverage`](Self::render_mask_coverage)), as
     ///   upstream `sksg::MaskEffect` does with the mask stack `AttachMask`
     ///   builds;
-    /// - a canvas without layers gets the clip chain's approximation.
+    /// - a canvas without layers, or a frame that cannot afford the
+    ///   coverage layers, gets the clip chain's approximation.
     ///
     /// Everything is charged before it is done: building the mask paths to
     /// the frame's geometry budget (see [`GeometryBudget`]), and each clip,
-    /// each mask draw (its verbs, area and edge rows) and the offscreen
-    /// layers coverage takes to its work budget. `None` when the frame
-    /// cannot afford them, in which case nothing is applied and the layer
-    /// must not be drawn: drawing it unmasked would show what the masks
-    /// hide.
+    /// each mask draw (its verbs, area and edge rows), each boolean
+    /// operation and the offscreen layers coverage takes to its work
+    /// budget. `None` when the frame cannot afford even the approximating
+    /// clips, in which case nothing is applied and the layer must not be
+    /// drawn: drawing it unmasked would show what the masks hide.
     fn apply_layer_masks(
         &mut self,
         layer: &Layer,
@@ -994,38 +1000,80 @@ impl<'a> RenderContext<'a> {
             })
             .unwrap_or(self.bounds);
 
-        if chain.exact || !self.canvas.supports_layers() {
-            let work = chain.clips.iter().fold(0_u64, |work, clip| {
-                let mut cost = self.path_work(clip, &Matrix::IDENTITY, false);
-                if clip.fill_type().is_inverse() {
-                    cost = cost.saturating_add(self.fill_work(&local_bounds, &Matrix::IDENTITY));
-                }
-                work.saturating_add(cost)
-            });
-            if !self.charge(work) {
-                return None;
-            }
-            for clip in &chain.clips {
-                self.clip_path(clip);
-            }
-            return Some(Vec::new());
+        if chain.exact {
+            return self.apply_mask_clips(&chain.clips, &local_bounds);
         }
 
-        let steps = mask::coverage_steps(&layer.masks, frame, local_bounds);
         // One layer per mask, plus the coverage layer, the content layer
         // and the layer that isolates both.
-        let layers = u64::try_from(steps.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(3);
-        let work = steps
-            .iter()
-            .fold(layers.saturating_mul(OFFSCREEN_LAYER_WORK), |work, step| {
-                work.saturating_add(self.mask_step_work(step))
-            });
+        let coverage = self.canvas.supports_layers().then(|| {
+            let steps = mask::coverage_steps(&layer.masks, frame, local_bounds);
+            let layers = u64::try_from(steps.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(3);
+            let work = steps
+                .iter()
+                .fold(layers.saturating_mul(OFFSCREEN_LAYER_WORK), |work, step| {
+                    work.saturating_add(self.mask_step_work(step))
+                });
+            (steps, work)
+        });
+
+        // Opaque masks combine exactly into one clip with bounded boolean
+        // operations, when that costs no more than their coverage would
+        // (or there is no coverage to fall back on).
+        if !self.geometry_exhausted {
+            let limit = match &coverage {
+                Some((_, work)) if *work <= self.work_budget => *work,
+                _ => self.work_budget,
+            };
+            let (clip, spent) = mask::combined_clip(
+                &layer.masks,
+                frame,
+                limit.saturating_mul(GEOMETRY_UNITS_PER_WORK),
+            );
+            // Within `limit`, so within the budget.
+            self.work_budget -= spent.div_ceil(GEOMETRY_UNITS_PER_WORK).min(limit);
+            if let Some(clip) = clip {
+                return self.apply_mask_clips(std::slice::from_ref(&clip), &local_bounds);
+            }
+        }
+
+        if let Some((steps, work)) = coverage
+            && self.charge(work)
+        {
+            return Some(steps);
+        }
+
+        // Without layers, or when the frame cannot afford them: the clip
+        // chain's approximation (see `mask::clip_chain`).
+        self.apply_mask_clips(&chain.clips, &local_bounds)
+    }
+
+    /// Charge and apply a layer's mask clips (see
+    /// [`apply_layer_masks`](Self::apply_layer_masks)): each clip by its
+    /// verbs, area and edge rows, plus the frame area an inverse clip
+    /// keeps. `None`, with nothing applied, when the frame cannot afford
+    /// them.
+    fn apply_mask_clips(
+        &mut self,
+        clips: &[Path],
+        local_bounds: &Rect,
+    ) -> Option<Vec<mask::CoverageStep>> {
+        let work = clips.iter().fold(0_u64, |work, clip| {
+            let mut cost = self.path_work(clip, &Matrix::IDENTITY, false);
+            if clip.fill_type().is_inverse() {
+                cost = cost.saturating_add(self.fill_work(local_bounds, &Matrix::IDENTITY));
+            }
+            work.saturating_add(cost)
+        });
         if !self.charge(work) {
             return None;
         }
-        Some(steps)
+        for clip in clips {
+            self.clip_path(clip);
+        }
+        Some(Vec::new())
     }
 
     /// Work units for drawing one mask's coverage (see
@@ -1718,7 +1766,8 @@ fn apply_group_opacity(output: &mut ShapeOutput, first_draw: usize, opacity: Sca
 }
 
 /// Geometry units for resolving a layer's masks at `frame`: building each
-/// mask path, twice (once for the clip chain, once for coverage). Drawing
+/// mask path three times (for the clip chain, the combined clip and
+/// coverage). Drawing
 /// them is charged separately, by what each draw costs.
 fn mask_units(masks: &[mask::Mask], frame: Scalar) -> u64 {
     masks
@@ -1728,7 +1777,7 @@ fn mask_units(masks: &[mask::Mask], frame: Scalar) -> u64 {
         .fold(0_u64, |vertices, m| {
             vertices.saturating_add(units(m.path.resolution_bound()))
         })
-        .saturating_mul(2)
+        .saturating_mul(3)
 }
 
 /// Merge geometry into a single path (upstream `sksg::Merge` in `kMerge`
@@ -4062,6 +4111,79 @@ mod tests {
         assert_eq!(canvas.clip_paths.len(), 1);
     }
 
+    /// Opaque masks that add or take a difference are combined exactly
+    /// into one clip, on a canvas without layers too: opposite windings
+    /// leave no hole in the overlap, and a later Add or Difference is not
+    /// lost.
+    #[test]
+    fn test_opaque_mask_unions_are_one_exact_clip() {
+        // Square 60..140 wound the other way from `square_mask`.
+        let reversed = r#"{"mode":"a","pt":{"a":0,"k":{"v":[[60,60],[60,140],[140,140],[140,60]],
+            "i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"c":true}},
+            "o":{"a":0,"k":100}}"#;
+        let a = square_mask("a", "", 20.0, 100.0, 100.0);
+        let inside = |masks: &[&str], x: Scalar, y: Scalar| {
+            let json = comp200(&[&masked_red_layer(masks)], "");
+            let canvas = RecordingCanvas::render(&json, 0.0);
+            assert_eq!(canvas.clip_paths.len(), 1);
+            canvas.clip_paths[0].0.contains(Point::new(x, y))
+        };
+
+        assert!(inside(&[&a, reversed], 80.0, 80.0), "overlap of A + B");
+        assert!(inside(&[&a, reversed], 120.0, 120.0), "B");
+        let hole = square_mask("s", "", 30.0, 50.0, 100.0);
+        assert!(
+            inside(&[&a, &hole, reversed], 120.0, 120.0),
+            "B after a Subtract"
+        );
+        assert!(!inside(&[&a, &hole, reversed], 40.0, 40.0), "the hole");
+        let difference = square_mask("f", "", 60.0, 140.0, 100.0);
+        assert!(!inside(&[&a, &difference], 80.0, 80.0), "A xor B");
+        assert!(inside(&[&a, &difference], 120.0, 120.0), "A xor B");
+
+        // On a raster canvas: one clip, no offscreen layer.
+        let json = comp200(&[&masked_red_layer(&[&a, reversed])], "");
+        assert_eq!(WorkCanvas::render(&json).layers, 0);
+        let buffer = rasterize(&json, 0.0, 200, 200);
+        assert_rgba(&buffer, 80, 80, RED_PX, "overlap");
+        assert_rgba(&buffer, 40, 40, RED_PX, "A");
+        assert_rgba(&buffer, 120, 120, RED_PX, "B");
+        assert_rgba(&buffer, 120, 40, CLEAR_PX, "neither");
+    }
+
+    /// Many layers with opaque Add masks are all drawn: their masks are
+    /// cheap exact clips, not coverage layers that exhaust the frame.
+    #[test]
+    fn test_many_layers_with_opaque_mask_unions_are_all_drawn() {
+        let layers: Vec<String> = (0..196_u16)
+            .map(|i| {
+                let x = Scalar::from(i % 14) * 14.0;
+                let y = Scalar::from(i / 14) * 14.0;
+                let mask = |dx: Scalar| {
+                    format!(
+                        r#"{{"mode":"a","pt":{{"a":0,"k":{{"v":[[{l},{t}],[{r},{t}],[{r},{b}],[{l},{b}]],
+                        "i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"c":true}}}},
+                        "o":{{"a":0,"k":100}}}}"#,
+                        l = x + dx,
+                        r = x + dx + 8.0,
+                        t = y + 1.0,
+                        b = y + 9.0,
+                    )
+                };
+                let (first, second) = (mask(1.0), mask(3.0));
+                shape_layer_with(
+                    &format!(r#""masksProperties":[{first},{second}],"#),
+                    "",
+                    &[&rc(x + 7.0, y + 7.0, 14.0, 14.0, ""), RED],
+                )
+            })
+            .collect();
+        let layers: Vec<&str> = layers.iter().map(String::as_str).collect();
+        let canvas = WorkCanvas::render(&comp200(&layers, ""));
+        assert_eq!(canvas.layers, 0);
+        assert_eq!(canvas.fill_verbs, 196 * 5);
+    }
+
     #[test]
     fn test_gradient_stroke_honours_dashes_and_stroke_settings() {
         // Dash 20 / gap 20 along the line from x = 20.
@@ -4755,11 +4877,17 @@ mod tests {
         );
         assert!(eight < MAX_WORK_PER_FRAME / 4, "{eight}");
 
-        // Not enough left for the masks: nothing is drawn, and the budget
-        // is not spent on a layer that does not show.
-        let (refused, canvas) = spend(&eight_stars, eight / 2);
+        // Not enough left for the coverage layers: the layer is drawn
+        // through the clip chain's approximation, with no offscreen layer.
+        let (fallback, canvas) = spend(&eight_stars, eight / 2);
+        assert_eq!((canvas.layers, canvas.fill_verbs, canvas.rects), (0, 5, 0));
+        assert!(fallback < eight / 2, "{fallback}");
+
+        // Not enough for even that: nothing is drawn, and the budget is
+        // not spent on a layer that does not show.
+        let (refused, canvas) = spend(&eight_stars, fallback / 2);
         assert_eq!((canvas.layers, canvas.fill_verbs, canvas.rects), (0, 0, 0));
-        assert!(refused < eight / 4, "{refused}");
+        assert!(refused < fallback / 2, "{refused}");
     }
 
     /// Each mask mode composited from two overlapping squares, checked

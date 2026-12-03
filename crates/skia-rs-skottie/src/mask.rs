@@ -385,6 +385,180 @@ pub(crate) fn clip_chain(masks: &[Mask], frame: Scalar) -> Option<ClipChain> {
     clips.map(|clips| ClipChain { clips, exact })
 }
 
+/// Most line segments the two operands of one boolean operation on mask
+/// outlines may flatten to together (see [`combined_clip`]). Past it the
+/// masks are not combined.
+pub(crate) const MAX_COMBINED_SEGMENTS: u64 = 1024;
+
+/// Most line segments one curve flattens to (the flattener's subdivision
+/// depth limit, `2^12`).
+const MAX_SEGMENTS_PER_CURVE: u64 = 4096;
+
+/// Geometry units charged for one boolean operation per pair of flattened
+/// segments of its operands (together). The sweep's cost grows with the
+/// number of crossings, which is at most about the square of the segment
+/// count; each costs about 0.1 us in an optimized build, or 20 units.
+const UNITS_PER_SEGMENT_PAIR: u64 = 20;
+
+/// Geometry units reserved for flattening both operands of one boolean
+/// operation: up to [`MAX_COMBINED_SEGMENTS`] for each, plus the curve
+/// that crosses the limit.
+const FLATTEN_UNITS: u64 = 2 * (MAX_COMBINED_SEGMENTS + MAX_SEGMENTS_PER_CURVE);
+
+/// Flatten `path` into line segments at the tolerance the boolean
+/// operations use, keeping its fill type. `None` once it takes more than
+/// `max_segments` segments (or for a conic, which mask outlines never have).
+fn flatten_for_op(path: &Path, max_segments: u64) -> Option<(Path, u64)> {
+    use skia_rs_path::PathElement;
+    use skia_rs_path::flatten::{flatten_cubic_adaptive, flatten_quad_adaptive};
+
+    // As `skia_rs_path::ops` does: a thousandth of the outline's extent,
+    // at most half a unit.
+    let bounds = path.bounds();
+    let extent = bounds.width().max(bounds.height());
+    let tolerance = if extent > 0.0 {
+        (extent * 1e-3).min(0.5)
+    } else {
+        0.5
+    };
+
+    let mut builder = PathBuilder::with_fill_type(path.fill_type());
+    let mut points = Vec::new();
+    let mut current = skia_rs_core::Point::new(0.0, 0.0);
+    let mut segments = 0_u64;
+    for element in path {
+        points.clear();
+        match element {
+            PathElement::Move(p) => {
+                builder.move_to(p.x, p.y);
+                current = p;
+                continue;
+            }
+            PathElement::Close => {
+                builder.close();
+                segments += 1;
+                continue;
+            }
+            PathElement::Line(p) => points.push(p),
+            PathElement::Quad(c, p) => flatten_quad_adaptive(&mut points, current, c, p, tolerance),
+            PathElement::Cubic(c1, c2, p) => {
+                flatten_cubic_adaptive(&mut points, current, c1, c2, p, tolerance);
+            }
+            PathElement::Conic(..) => return None,
+        }
+        segments += units(points.len());
+        if segments > max_segments {
+            return None;
+        }
+        for p in &points {
+            builder.line_to(p.x, p.y);
+        }
+        current = points.last().copied().unwrap_or(current);
+    }
+    Some((builder.build(), segments))
+}
+
+/// `count` as a charge.
+fn units(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// `a` combined with `b` by `operation`, if that fits in `limit` geometry
+/// units: both are flattened first (so the sweep's input size is known),
+/// and the operation is refused when its operands have more than
+/// [`MAX_COMBINED_SEGMENTS`] segments together or its worst case (every
+/// pair of segments crossing) costs more than is left. Adds what it spends
+/// to `spent`, before doing it.
+fn bounded_op(a: &Path, b: &Path, operation: PathOp, limit: u64, spent: &mut u64) -> Option<Path> {
+    if limit.saturating_sub(*spent) < FLATTEN_UNITS {
+        return None;
+    }
+    *spent += FLATTEN_UNITS;
+    let (a, a_segments) = flatten_for_op(a, MAX_COMBINED_SEGMENTS)?;
+    let (b, b_segments) = flatten_for_op(b, MAX_COMBINED_SEGMENTS - a_segments)?;
+    let segments = a_segments + b_segments;
+    let cost = segments * segments * UNITS_PER_SEGMENT_PAIR;
+    if limit.saturating_sub(*spent) < cost {
+        return None;
+    }
+    *spent += cost;
+    op(&a, &b, operation)
+}
+
+/// Combine a layer's masks into one clip with path boolean operations,
+/// exactly as upstream `AttachMask` (`Layer.cpp`) merges opaque masks
+/// (Add is a union, Subtract a difference, Intersect an intersection and
+/// Difference an exclusive or; `inv` and a first Subtract complement the
+/// outline, here as an inverse fill type).
+///
+/// Only for masks that are all fully opaque (or at exactly 0%, see
+/// [`build_clip`]) with no expansion: otherwise `None` straight away.
+/// Every operation is bounded and charged before it runs (see
+/// [`bounded_op`]); `None` when one does not fit in `limit` geometry units
+/// or cannot be computed. Returns the clip and the geometry units spent,
+/// which are never more than `limit`.
+pub(crate) fn combined_clip(masks: &[Mask], frame: Scalar, limit: u64) -> (Option<Path>, u64) {
+    let translucent = masks
+        .iter()
+        .filter(|m| m.is_active(frame))
+        .take(MAX_MASKS_PER_LAYER)
+        .any(|m| {
+            let opacity = m.opacity_at(frame);
+            opacity > 0.0 && (opacity < 1.0 || finite_expansion(m, frame) != 0.0)
+        });
+    if translucent {
+        return (None, 0);
+    }
+
+    let mut spent = 0;
+    let mut region: Option<Path> = None;
+    for (mask, path) in effective_masks(masks, frame) {
+        let zero = mask.opacity_at(frame) <= 0.0;
+        let Some(current) = region.take() else {
+            // The first mask seeds the region in "source" mode.
+            let subtract = mask.mode == MaskMode::Subtract;
+            region = Some(if zero {
+                // Nothing, or everything for a Subtract (which then
+                // removes nothing).
+                if subtract {
+                    inverse(Path::default())
+                } else {
+                    Path::default()
+                }
+            } else if mask.inverted == subtract {
+                path
+            } else {
+                inverse(path)
+            });
+            continue;
+        };
+        let operation = match mask.mode {
+            MaskMode::Intersect if zero => {
+                region = Some(Path::default());
+                continue;
+            }
+            MaskMode::Add => PathOp::Union,
+            MaskMode::Subtract => PathOp::Difference,
+            MaskMode::Intersect => PathOp::Intersect,
+            MaskMode::Difference => PathOp::Xor,
+            MaskMode::None | MaskMode::Lighten | MaskMode::Darken => {
+                region = Some(current);
+                continue;
+            }
+        };
+        if zero {
+            region = Some(current);
+            continue;
+        }
+        let operand = if mask.inverted { inverse(path) } else { path };
+        let Some(combined) = bounded_op(&current, &operand, operation, limit, &mut spent) else {
+            return (None, spent);
+        };
+        region = Some(combined);
+    }
+    (region, spent)
+}
+
 /// One mask of a layer, resolved for coverage rendering: its outline is
 /// drawn (grown or shrunk by `expansion`, complemented within `bounds` when
 /// `inverted`) and composited onto the coverage accumulated by the previous
@@ -757,6 +931,102 @@ mod tests {
                 (BlendMode::Xor, false, 1.0, 0.0),
             ]
         );
+    }
+
+    /// `rect_mask` with its outline wound the other way.
+    fn reversed_rect_mask(mode: MaskMode, x: Scalar, y: Scalar, w: Scalar, h: Scalar) -> Mask {
+        let mut mask = rect_mask(mode, x, y, w, h, false);
+        if let KeyframeValue::Path(data) = mask.path.value_at(0.0) {
+            mask.path = AnimatedProperty::static_value(KeyframeValue::Path(data.reversed()));
+        }
+        mask
+    }
+
+    /// Opaque masks that add or take a difference combine exactly into one
+    /// clip, whatever way their outlines wind.
+    #[test]
+    fn test_combined_clip_is_exact_for_opaque_masks() {
+        let at = |clip: &Path, x: Scalar, y: Scalar| clip.contains(skia_rs_core::Point::new(x, y));
+        let combine = |masks: &[Mask]| {
+            let (clip, spent) = combined_clip(masks, 0.0, u64::MAX);
+            assert!(spent > 0);
+            clip.unwrap()
+        };
+        let a = rect_mask(MaskMode::Add, 0.0, 0.0, 100.0, 100.0, false);
+
+        // Opposite windings: the overlap is not a hole.
+        let b = reversed_rect_mask(MaskMode::Add, 50.0, 50.0, 100.0, 100.0);
+        let clip = combine(&[a.clone(), b]);
+        assert!(at(&clip, 75.0, 75.0) && at(&clip, 25.0, 25.0) && at(&clip, 125.0, 125.0));
+        assert!(!at(&clip, 125.0, 25.0));
+
+        // Add A, Subtract C, Add B: B's own part is kept, C's hole in A
+        // stays where B does not cover it.
+        let clip = combine(&[
+            a.clone(),
+            rect_mask(MaskMode::Subtract, 10.0, 10.0, 30.0, 30.0, false),
+            rect_mask(MaskMode::Add, 30.0, 30.0, 100.0, 100.0, false),
+        ]);
+        assert!(at(&clip, 120.0, 120.0) && at(&clip, 35.0, 35.0));
+        assert!(!at(&clip, 20.0, 20.0) && at(&clip, 5.0, 5.0));
+
+        // Add A, Difference B: the overlap is removed.
+        let clip = combine(&[
+            a.clone(),
+            rect_mask(MaskMode::Difference, 50.0, 50.0, 100.0, 100.0, false),
+        ]);
+        assert!(at(&clip, 25.0, 25.0) && at(&clip, 125.0, 125.0));
+        assert!(!at(&clip, 75.0, 75.0));
+
+        // A first Subtract and an inverted Add complement their outlines.
+        let clip = combine(&[
+            rect_mask(MaskMode::Subtract, 0.0, 0.0, 100.0, 100.0, false),
+            rect_mask(MaskMode::Add, 50.0, 50.0, 100.0, 100.0, true),
+        ]);
+        assert!(at(&clip, 500.0, 500.0) && at(&clip, 125.0, 25.0));
+        assert!(!at(&clip, 75.0, 75.0));
+
+        // Translucent or expanded masks are coverage, not a clip.
+        let mut half = rect_mask(MaskMode::Add, 50.0, 50.0, 100.0, 100.0, false);
+        half.opacity = AnimatedProperty::static_value(KeyframeValue::Scalar(50.0));
+        assert!(matches!(
+            combined_clip(&[a, half], 0.0, u64::MAX),
+            (None, 0)
+        ));
+    }
+
+    /// Every boolean operation is charged by the worst case of its
+    /// flattened operands before it runs, and refused past the limit or
+    /// past `MAX_COMBINED_SEGMENTS`.
+    #[test]
+    fn test_combined_clip_is_bounded() {
+        let a = rect_mask(MaskMode::Add, 0.0, 0.0, 100.0, 100.0, false);
+        let b = rect_mask(MaskMode::Add, 50.0, 50.0, 100.0, 100.0, false);
+        let masks = [a.clone(), b];
+        let (_, needed) = combined_clip(&masks, 0.0, u64::MAX);
+        // Two closed squares, four segments each.
+        assert_eq!(needed, FLATTEN_UNITS + 8 * 8 * UNITS_PER_SEGMENT_PAIR);
+        let (clip, spent) = combined_clip(&masks, 0.0, needed - 1);
+        assert!(clip.is_none() && spent < needed);
+
+        // An outline with more segments than the cap is never combined.
+        let vertices: Vec<[Scalar; 2]> = (0..u16::try_from(MAX_COMBINED_SEGMENTS).unwrap())
+            .map(|i| {
+                let x = Scalar::from(i);
+                [x, if i % 2 == 0 { 0.0 } else { 100.0 }]
+            })
+            .collect();
+        let zig = PathData {
+            in_tangents: vec![[0.0, 0.0]; vertices.len()],
+            out_tangents: vec![[0.0, 0.0]; vertices.len()],
+            vertices,
+            closed: true,
+        };
+        let mut zigzag = Mask::new(MaskMode::Add);
+        zigzag.path = AnimatedProperty::static_value(KeyframeValue::Path(zig));
+        let (clip, spent) = combined_clip(&[a, zigzag], 0.0, u64::MAX);
+        assert!(clip.is_none());
+        assert_eq!(spent, FLATTEN_UNITS);
     }
 
     /// Which mask stacks are exactly a chain of clips, and what the clips
