@@ -131,6 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
   `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
   (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-canvas`: ordinary draws (shapes, paths, text, images, vertices)
+  ignored the paint's color, mask and image filters; only layers applied
+  them. As in Skia, the color filter now runs on the paint's source color,
+  the mask filter on the shape's coverage (before the clip), and an image
+  filter on the whole draw through an implicit layer. (Image draws do not
+  apply a mask filter yet.) `MaskFilter::map_params` (default: no change)
+  maps a mask filter by the CTM: a blur's sigma follows the matrix.
 
 ## [0.5.1] - 2026-11-25
 

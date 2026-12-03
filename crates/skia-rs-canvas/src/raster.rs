@@ -353,7 +353,33 @@ enum PixelSource<'p> {
         shader: &'p dyn skia_rs_paint::Shader,
         inv: Matrix,
         alpha: u8,
+        /// The paint's color filter, run on each shaded color.
+        color_filter: Option<&'p dyn skia_rs_paint::ColorFilter>,
     },
+}
+
+/// Runs premultiplied `color` through color filter `filter` the way Skia's
+/// pipeline does: on the unpremultiplied color, clamped, then premultiplied
+/// again.
+pub(crate) fn filter_premul_color(filter: &dyn skia_rs_paint::ColorFilter, color: Color) -> Color {
+    let unpremul = skia_rs_core::unpremultiply_color(color);
+    filter_color(filter, Color4f::from_color(unpremul))
+}
+
+/// Runs unpremultiplied `color` through `filter`; the result is clamped and
+/// premultiplied.
+pub(crate) fn filter_color(filter: &dyn skia_rs_paint::ColorFilter, color: Color4f) -> Color {
+    let filtered = filter.filter_color(color);
+    let clamp = |v: Scalar| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    premultiply_color(
+        Color4f::new(
+            clamp(filtered.r),
+            clamp(filtered.g),
+            clamp(filtered.b),
+            clamp(filtered.a),
+        )
+        .to_color(),
+    )
 }
 
 /// Sample the source at device pixel (x, y). Returns a PREMULTIPLIED color.
@@ -365,7 +391,12 @@ enum PixelSource<'p> {
 fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
     match source {
         PixelSource::Solid(c) => *c,
-        PixelSource::Shader { shader, inv, alpha } => {
+        PixelSource::Shader {
+            shader,
+            inv,
+            alpha,
+            color_filter,
+        } => {
             let local = inv.map_point(Point::new(
                 skia_rs_core::cast::scalar_from_i32(x) + 0.5,
                 skia_rs_core::cast::scalar_from_i32(y) + 0.5,
@@ -375,7 +406,10 @@ fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
             // shaders that hand back unpremultiplied colors.
             let a = c.alpha();
             let c = Color::from_argb(a, c.red().min(a), c.green().min(a), c.blue().min(a));
-            apply_coverage(c, *alpha)
+            let c = apply_coverage(c, *alpha);
+            // SkRasterPipelineBlitter: shader, paint alpha, then the color
+            // filter.
+            color_filter.map_or(c, |cf| filter_premul_color(cf, c))
         }
     }
 }
@@ -850,9 +884,21 @@ impl<'a> Rasterizer<'a> {
     /// the paint's shader with the inverse of (CTM x shader local matrix)
     /// for local-space sampling (`Shader::sample` expects coordinates in the
     /// shader's own space; the caller applies the local matrix).
+    ///
+    /// The paint's color filter is folded in as Skia's pipeline runs it on
+    /// the source color: on the paint color once (`SkPaint` color filtered
+    /// up front), or on every shaded color (after the paint alpha).
     fn make_source<'p>(&self, paint: &'p Paint) -> PixelSource<'p> {
+        let color_filter = paint
+            .color_filter()
+            .map(|cf| -> &dyn skia_rs_paint::ColorFilter { cf.as_ref() });
         paint.shader().map_or_else(
-            || PixelSource::Solid(premultiply_color(paint.color32())),
+            || {
+                PixelSource::Solid(color_filter.map_or_else(
+                    || premultiply_color(paint.color32()),
+                    |cf| filter_color(cf, paint.color32().to_color4f()),
+                ))
+            },
             |shader| {
                 let total = shader
                     .local_matrix()
@@ -864,6 +910,7 @@ impl<'a> Rasterizer<'a> {
                     shader: shader.as_ref(),
                     inv,
                     alpha,
+                    color_filter,
                 }
             },
         )
@@ -944,6 +991,36 @@ impl<'a> Rasterizer<'a> {
         let color = source_color_at(source, x, y);
         self.buffer
             .blend_pixel_coverage(x, y, color, combined, blend_mode);
+    }
+
+    /// Blends `paint`'s source (shader or color, color filter included)
+    /// with its blend mode through the 8-bit coverage `mask`, `width`
+    /// pixels per row, whose pixel (0, 0) sits at **device** pixel
+    /// `origin`, and through the clip, like `SkBlitter::blitMask` after a
+    /// mask filter has run.
+    pub fn blit_mask(&mut self, mask: &[u8], width: usize, origin: (i32, i32), paint: &Paint) {
+        if width == 0 {
+            return;
+        }
+        let source = self.make_source(paint);
+        let blend_mode = paint.blend_mode();
+        let to_i32 = |v: usize| i32::try_from(v).unwrap_or(i32::MAX);
+        for (row, line) in mask.chunks_exact(width).enumerate() {
+            let y = origin
+                .1
+                .saturating_add(to_i32(row))
+                .saturating_sub(self.origin.1);
+            if y < 0 || y >= self.buffer.height {
+                continue;
+            }
+            for (column, &coverage) in line.iter().enumerate() {
+                let x = origin
+                    .0
+                    .saturating_add(to_i32(column))
+                    .saturating_sub(self.origin.0);
+                self.blit_pixel_cov(x, y, coverage, &source, blend_mode);
+            }
+        }
     }
 
     /// Blend a full-coverage horizontal span `[x0, x1)` at row `y` through

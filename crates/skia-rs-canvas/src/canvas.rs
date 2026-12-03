@@ -831,15 +831,7 @@ impl<'a> Canvas<'a> {
 
                 // Color filters operate on unpremultiplied color.
                 if let Some(cf) = &color_filter {
-                    let unpremul = skia_rs_core::unpremultiply_color(src);
-                    let filtered = cf.filter_color(skia_rs_core::Color4f::from_color(unpremul));
-                    let clamped = skia_rs_core::Color4f::new(
-                        filtered.r.clamp(0.0, 1.0),
-                        filtered.g.clamp(0.0, 1.0),
-                        filtered.b.clamp(0.0, 1.0),
-                        filtered.a.clamp(0.0, 1.0),
-                    );
-                    src = skia_rs_core::premultiply_color(clamped.to_color());
+                    src = crate::raster::filter_premul_color(cf.as_ref(), src);
                 }
 
                 // Scale all four premultiplied channels by the paint alpha;
@@ -1075,6 +1067,137 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// The device rect of the pixels draws currently land in: the top
+    /// layer's buffer, or the raster backing. `None` without pixels.
+    fn target_device_bounds(&self) -> Option<IRect> {
+        if let Some(layer) = self.layer_stack.last() {
+            let (x, y) = layer.device_origin;
+            return Some(IRect::new(
+                x,
+                y,
+                x.saturating_add(layer.buffer.width),
+                y.saturating_add(layer.buffer.height),
+            ));
+        }
+        match &self.backing {
+            Backing::Raster(buffer) => Some(IRect::new(0, 0, buffer.width, buffer.height)),
+            _ => None,
+        }
+    }
+
+    /// Runs the rasterizer draw `draw` of `paint`, applying the paint's mask
+    /// filter as Skia's `SkMaskFilterBase::filterPath` does: the shape's
+    /// coverage is drawn into a mask covering the clip bounds outset by the
+    /// filter's reach (so shape parts just outside the clip can spread into
+    /// view), the filter (its parameters mapped by the CTM) runs on the
+    /// mask, and the paint's source is blended through the filtered mask
+    /// and then the clip.
+    fn raster_draw(&mut self, paint: &Paint, draw: impl FnOnce(&mut Rasterizer<'_>, &Paint)) {
+        use skia_rs_core::cast::{ceil_to_i32, scalar_from_i32};
+
+        let Some(mask_filter) = paint.mask_filter() else {
+            self.with_rasterizer(|raster| draw(raster, paint));
+            return;
+        };
+        let Some(target) = self.target_device_bounds() else {
+            return;
+        };
+        let Some(clip) = self.clip_stack.bounds().round_out().intersect(&target) else {
+            return;
+        };
+        let ctm = *self.total_matrix();
+        // How far the filter can spread coverage, in device pixels (a
+        // Gaussian is negligible past 3 sigma). Capped at the target's size,
+        // which bounds the mask; a shape crossing the mask's edge is
+        // continued by the blur's edge clamping.
+        let reach = mask_filter
+            .map_params(&ctm)
+            .unwrap_or_else(|| mask_filter.clone())
+            .blur_radius()
+            .map_or(0, |sigma| ceil_to_i32(sigma * 3.0).max(0))
+            .min(target.width().max(target.height()));
+        let area = IRect::new(
+            clip.left.saturating_sub(reach),
+            clip.top.saturating_sub(reach),
+            clip.right.saturating_add(reach),
+            clip.bottom.saturating_add(reach),
+        );
+        let Some(mut coverage) = PixelBuffer::try_new(area.width(), area.height()) else {
+            return;
+        };
+        let to_mask =
+            Matrix::translate(-scalar_from_i32(area.left), -scalar_from_i32(area.top)).concat(&ctm);
+        {
+            // The shape's coverage: opaque white, no source effects.
+            let mut shape = paint.clone();
+            shape.set_shader(None);
+            shape.set_color_filter(None);
+            shape.set_mask_filter(None);
+            shape.set_color32(Color::WHITE);
+            shape.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+            let mut raster = Rasterizer::new(&mut coverage);
+            raster.set_matrix(&to_mask);
+            raster.set_origin(area.left, area.top);
+            raster.set_clip(Rect::new(
+                scalar_from_i32(area.left),
+                scalar_from_i32(area.top),
+                scalar_from_i32(area.right),
+                scalar_from_i32(area.bottom),
+            ));
+            draw(&mut raster, &shape);
+        }
+        let width = usize::try_from(coverage.width).unwrap_or(0);
+        let height = usize::try_from(coverage.height).unwrap_or(0);
+        let mut mask: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                let row = &coverage.pixels[y * coverage.stride..y * coverage.stride + width * 4];
+                row.as_chunks::<4>().0.iter().map(|px| px[3])
+            })
+            .collect();
+        drop(coverage);
+        mask_filter
+            .map_params(&to_mask)
+            .unwrap_or_else(|| mask_filter.clone())
+            .apply_mask(&mut mask, width, height);
+        self.with_rasterizer(|raster| {
+            raster.blit_mask(&mask, width, (area.left, area.top), paint);
+        });
+    }
+
+    /// Skia's `AutoLayerForImageFilter`: when `paint` has an image filter
+    /// and this canvas draws pixels, runs `draw` with the filter (and the
+    /// blend mode) taken off the paint, inside an implicit layer whose paint
+    /// carries them, so the filter runs once over the whole draw's output
+    /// and the result is blended through the current clip on restore.
+    /// Returns `false` (doing nothing) otherwise; recordings keep the
+    /// filter on the recorded paint for playback.
+    fn draw_with_image_filter(
+        &mut self,
+        paint: &Paint,
+        draw: impl FnOnce(&mut Self, &Paint),
+    ) -> bool {
+        let Some(filter) = paint.image_filter() else {
+            return false;
+        };
+        if !matches!(self.backing, Backing::Raster(_)) {
+            return false;
+        }
+        let mut restore_paint = Paint::new();
+        restore_paint.set_image_filter(Some(filter.clone()));
+        restore_paint.set_blend_mode(paint.blend_mode());
+        let mut draw_paint = paint.clone();
+        draw_paint.set_image_filter(None);
+        draw_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+        let count = self.save_layer(&SaveLayerRec {
+            bounds: None,
+            paint: Some(&restore_paint),
+            flags: SaveLayerFlags::NONE,
+        });
+        draw(self, &draw_paint);
+        self.restore_to_count(count);
+        true
+    }
+
     // =========================================================================
     // Draw methods
     // =========================================================================
@@ -1153,6 +1276,10 @@ impl<'a> Canvas<'a> {
     /// like `SkCanvas::drawPaint`. The clip is honored per pixel; the CTM
     /// only affects shader sampling, not the filled geometry.
     pub fn draw_paint(&mut self, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, Self::draw_paint) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) => self.fill_device_clip(paint),
             Backing::Recording(commands) => {
@@ -1170,6 +1297,10 @@ impl<'a> Canvas<'a> {
     /// positive stroke width the point is a width-sized square (butt or
     /// square cap) or circle (round cap); width 0 is a one-pixel hairline.
     pub fn draw_point(&mut self, pt: Point, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_point(pt, p)) {
+            return;
+        }
         match &mut self.backing {
             // SkCanvas::drawPoint is drawPoints(kPoints, 1): a positive
             // stroke width, a path effect or a mask filter draws a
@@ -1182,7 +1313,7 @@ impl<'a> Canvas<'a> {
                 self.draw_points(PointMode::Points, &[pt], paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_point(pt, paint));
+                self.raster_draw(paint, |raster, p| raster.draw_point(pt, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawPoint {
@@ -1199,6 +1330,10 @@ impl<'a> Canvas<'a> {
     /// Empty input produces no output. Odd-count input in `Lines` mode
     /// drops the orphan trailing point.
     pub fn draw_points(&mut self, mode: PointMode, points: &[Point], paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_points(mode, points, p)) {
+            return;
+        }
         if points.is_empty() {
             return;
         }
@@ -1256,6 +1391,10 @@ impl<'a> Canvas<'a> {
     /// segment is always stroked, and the paint's path effect (e.g. a dash)
     /// is applied to it.
     pub fn draw_line(&mut self, p0: Point, p1: Point, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_line(p0, p1, p)) {
+            return;
+        }
         if paint.path_effect().is_some() && matches!(self.backing, Backing::Raster(_)) {
             let mut builder = skia_rs_path::PathBuilder::new();
             builder.move_to(p0.x, p0.y).line_to(p1.x, p1.y);
@@ -1267,7 +1406,7 @@ impl<'a> Canvas<'a> {
 
         match &mut self.backing {
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_line(p0, p1, paint));
+                self.raster_draw(paint, |raster, p| raster.draw_line(p0, p1, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawLine {
@@ -1354,7 +1493,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let Some(effect) = paint.path_effect() else {
-            self.with_rasterizer(|raster| raster.draw_path(path, paint));
+            self.raster_draw(paint, |raster, p| raster.draw_path(path, p));
             return;
         };
         let mut rec = stroke_rec_from_paint(paint);
@@ -1363,7 +1502,7 @@ impl<'a> Canvas<'a> {
         let final_path = filtered.as_ref().unwrap_or(path);
         let styled = paint_with_stroke_rec(paint, rec);
         let styled = styled.as_ref().unwrap_or(paint);
-        self.with_rasterizer(|raster| raster.draw_path(final_path, styled));
+        self.raster_draw(styled, |raster, p| raster.draw_path(final_path, p));
     }
 
     /// Draw a rectangle.
@@ -1372,6 +1511,10 @@ impl<'a> Canvas<'a> {
     /// top-left corner, clockwise, like `SkPath::addRect`) so the effect
     /// applies, as in Skia.
     pub fn draw_rect(&mut self, rect: &Rect, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_rect(rect, p)) {
+            return;
+        }
         // SkCanvas quick-rejects non-finite rects (sorting would otherwise
         // drop a NaN edge and draw a degenerate rect).
         if !rect.is_finite() {
@@ -1386,7 +1529,7 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_rect(rect, paint));
+                self.raster_draw(paint, |raster, p| raster.draw_rect(rect, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawRect {
@@ -1403,6 +1546,10 @@ impl<'a> Canvas<'a> {
     /// With a path effect, the oval is drawn as a path (starting at 3
     /// o'clock, clockwise, like `SkPath::addOval`) so the effect applies.
     pub fn draw_oval(&mut self, rect: &Rect, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_oval(rect, p)) {
+            return;
+        }
         // SkCanvas quick-rejects non-finite rects, then sorts the rest
         // (f32::min/max would drop a NaN edge and draw a degenerate oval).
         if !rect.is_finite() {
@@ -1416,7 +1563,7 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_oval(&rect, paint));
+                self.raster_draw(paint, |raster, p| raster.draw_oval(&rect, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawOval {
@@ -1433,6 +1580,10 @@ impl<'a> Canvas<'a> {
     /// With a path effect, the circle is drawn as a path (starting at 3
     /// o'clock, clockwise, like `SkPath::addCircle`) so the effect applies.
     pub fn draw_circle(&mut self, center: Point, radius: Scalar, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_circle(center, radius, p)) {
+            return;
+        }
         // SkCanvas::drawCircle quick-rejects non-finite bounds (before the
         // radius clamp below would turn a NaN radius into a dot).
         if !(center.x.is_finite() && center.y.is_finite() && radius.is_finite()) {
@@ -1456,7 +1607,7 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_circle(center, radius, paint));
+                self.raster_draw(paint, |raster, p| raster.draw_circle(center, radius, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawCircle {
@@ -1487,6 +1638,12 @@ impl<'a> Canvas<'a> {
         use_center: bool,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| {
+            c.draw_arc(oval, start_angle, sweep_angle, use_center, p);
+        }) {
+            return;
+        }
         // SkCanvas::drawArc returns on oval.isEmpty() (true for an inverted
         // oval: unlike drawOval it does not sort) or a zero sweep;
         // non-finite values have no arc to draw.
@@ -1525,6 +1682,10 @@ impl<'a> Canvas<'a> {
 
     /// Draw a rounded rectangle.
     pub fn draw_round_rect(&mut self, rect: &Rect, rx: Scalar, ry: Scalar, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_round_rect(rect, rx, ry, p)) {
+            return;
+        }
         if !rect.is_finite() {
             return;
         }
@@ -1575,6 +1736,10 @@ impl<'a> Canvas<'a> {
     /// [`PathEffect`]: skia_rs_path::PathEffect
     /// [`StrokeRec`]: skia_rs_path::StrokeRec
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_path(path, p)) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) => self.rasterize_path(path, paint),
             Backing::Recording(commands) => {
@@ -1703,15 +1868,27 @@ impl<'a> Canvas<'a> {
         clippy::similar_names,
         reason = "src_x_edges/src_y_edges and dst_x_edges/dst_y_edges are paired coordinate arrays; the x/y naming is the clearest option"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_image_lattice(
         &mut self,
         image: &skia_rs_codec::Image,
         lattice: &ImageLattice,
         dst: &Rect,
-        _filter_mode: FilterMode,
+        filter_mode: FilterMode,
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::{floor_to_i32, scalar_from_i32};
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, |c, p| {
+                c.draw_image_lattice(image, lattice, dst, filter_mode, Some(p));
+            })
+        {
+            return;
+        }
 
         let src_w = scalar_from_i32(image.width());
         let src_h = scalar_from_i32(image.height());
@@ -1802,17 +1979,37 @@ impl<'a> Canvas<'a> {
         clippy::too_many_arguments,
         reason = "mirrors SkCanvas::drawAtlas's parameter shape (atlas, xforms, tex rects, colors, blend mode, sampling, paint); bundling would break parity with the upstream API"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_atlas(
         &mut self,
         atlas: &skia_rs_codec::Image,
         xforms: &[RSXform],
         sprites: &[Rect],
-        _colors: Option<&[Color]>,
-        _blend_mode: skia_rs_paint::BlendMode,
-        _sampling: FilterMode,
+        colors: Option<&[Color]>,
+        blend_mode: skia_rs_paint::BlendMode,
+        sampling: FilterMode,
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::saturate_to_i32;
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, |c, p| {
+                c.draw_atlas(
+                    atlas,
+                    xforms,
+                    sprites,
+                    colors,
+                    blend_mode,
+                    sampling,
+                    Some(p),
+                );
+            })
+        {
+            return;
+        }
         // Truncate-toward-zero-then-saturate, matching the previous `as i32`
         // cast exactly for all finite inputs (only differs from `as i32` on
         // NaN, which cannot arise from finite sprite-rect coordinates here).
@@ -1868,12 +2065,16 @@ impl<'a> Canvas<'a> {
         clippy::many_single_char_names,
         reason = "u/v (patch parameters) and r/g/b/a (color channels) plus idx_tl/idx_tr/idx_bl/idx_br (quad corner indices) are the standard names for Coons-patch and per-pixel color math"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_patch(
         &mut self,
         cubic_points: &[Point; 12],
         colors: Option<&[Color; 4]>,
-        _tex_coords: Option<&[Point; 4]>,
-        _blend_mode: skia_rs_paint::BlendMode,
+        tex_coords: Option<&[Point; 4]>,
+        blend_mode: skia_rs_paint::BlendMode,
         paint: &Paint,
     ) {
         // Subdivide the patch into an N×N grid
@@ -1937,6 +2138,13 @@ impl<'a> Canvas<'a> {
         }
 
         use skia_rs_core::cast::{f32_to_u8_sat, scalar_from_i32};
+
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| {
+            c.draw_patch(cubic_points, colors, tex_coords, blend_mode, p);
+        }) {
+            return;
+        }
 
         // Build a grid of vertices
         let n_scalar = scalar_from_i32(i32::try_from(N).unwrap_or(i32::MAX));
@@ -2088,6 +2296,12 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| {
+            c.draw_glyphs(glyph_ids, positions, origin, font, p);
+        }) {
+            return;
+        }
         let mut budget = font.work_budget();
         for (i, &glyph) in glyph_ids.iter().enumerate() {
             if budget.is_exhausted() {
@@ -2321,6 +2535,12 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| {
+            c.draw_text_aligned(text, x, y, align, font, p);
+        }) {
+            return;
+        }
         let text_width = font.measure_text(text);
         let adjusted_x = match align {
             TextAlign::Left => x,
@@ -2374,6 +2594,13 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
     ) -> bool {
+        // SkCanvas's AutoLayerForImageFilter.
+        let mut finished = true;
+        if self.draw_with_image_filter(paint, |c, p| {
+            finished = c.draw_string_with_budget(text, x, y, font, p, budget);
+        }) {
+            return finished;
+        }
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
         let shaper = skia_rs_text::Shaper::new();
@@ -2440,6 +2667,16 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) -> bool {
+        // SkCanvas's AutoLayerForImageFilter (only around a glyph this
+        // draws: a plain one is left to the caller).
+        if font.glyph_is_color(glyph) {
+            let mut drawn = false;
+            if self.draw_with_image_filter(paint, |c, p| {
+                drawn = c.draw_color_glyph(glyph, origin, font, p);
+            }) {
+                return drawn;
+            }
+        }
         let mut budget = skia_rs_text::GlyphWorkBudget::new();
         self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget)
     }
@@ -2646,6 +2883,10 @@ impl Canvas<'_> {
     }
 
     /// Draw an image with source and destination rectangles.
+    ///
+    /// The paint's alpha, blend mode, color filter and image filter apply;
+    /// its mask filter does not yet (Skia blurs the destination rectangle's
+    /// coverage, filled with the image).
     #[cfg(feature = "codec")]
     #[allow(
         clippy::too_many_lines,
@@ -2667,6 +2908,13 @@ impl Canvas<'_> {
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, saturate_to_i32, scalar_from_i32};
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self
+                .draw_with_image_filter(paint, |c, p| c.draw_image_rect(image, src, dst, Some(p)))
+        {
+            return;
+        }
 
         let src_rect = src
             .copied()
@@ -2698,6 +2946,9 @@ impl Canvas<'_> {
         // Paint alpha is applied exactly ONCE (to all four premultiplied
         // channels).
         let alpha = paint.map_or(1.0, |p| p.alpha().clamp(0.0, 1.0));
+        // The color filter runs on each image color after the paint alpha,
+        // as on any shaded draw.
+        let color_filter = paint.and_then(Paint::color_filter).map(AsRef::as_ref);
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
 
         let dst_x_start = floor_to_i32(visible_dst.left);
@@ -2809,6 +3060,8 @@ impl Canvas<'_> {
                         to_byte(premul4.g).min(a),
                         to_byte(premul4.b).min(a),
                     );
+                    let color = color_filter
+                        .map_or(color, |cf| crate::raster::filter_premul_color(cf, color));
 
                     buffer.blend_pixel_coverage(
                         dst_x - buf_offset_x,
@@ -2836,6 +3089,14 @@ impl Canvas<'_> {
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::scalar_from_i32;
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, |c, p| {
+                c.draw_image_nine(image, center, dst, Some(p));
+            })
+        {
+            return;
+        }
 
         let img_w = image.width();
         let img_h = image.height();
@@ -2965,6 +3226,10 @@ impl Canvas<'_> {
 
     /// Draw a region.
     pub fn draw_region(&mut self, region: &skia_rs_core::Region, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_region(region, p)) {
+            return;
+        }
         // Recorded as a region: playback picks rect-by-rect or the outline
         // for its own matrix and paint (and the union is not computed now).
         if let Backing::Recording(commands) = &mut self.backing {
@@ -3025,6 +3290,12 @@ impl Canvas<'_> {
         colors: Option<&[Color]>,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| {
+            c.draw_vertices(mode, positions, colors, p);
+        }) {
+            return;
+        }
         if positions.len() < 3 {
             return;
         }
@@ -3213,7 +3484,16 @@ impl Canvas<'_> {
         let col1 = c1.map_or(default_color, |c| modulate(c.to_color4f()));
         let col2 = c2.map_or(default_color, |c| modulate(c.to_color4f()));
         let uniform = c0 == c1 && c1 == c2;
-        let uniform_color = skia_rs_core::premultiply_color(col0.to_color());
+        // The paint's color filter runs on the final (modulated) color.
+        let color_filter = paint.color_filter().map(AsRef::as_ref);
+        let finish = |c: skia_rs_core::Color4f| {
+            let c = c.to_color();
+            color_filter.map_or_else(
+                || skia_rs_core::premultiply_color(c),
+                |cf| crate::raster::filter_color(cf, c.to_color4f()),
+            )
+        };
+        let uniform_color = finish(col0);
 
         // Bounding box.
         let min_x = floor_to_i32(p0.x.min(p1.x).min(p2.x));
@@ -3301,15 +3581,7 @@ impl Canvas<'_> {
                     let g = col0.g.mul_add(w0, col1.g.mul_add(w1, col2.g * w2));
                     let b = col0.b.mul_add(w0, col1.b.mul_add(w1, col2.b * w2));
                     let a = col0.a.mul_add(w0, col1.a.mul_add(w1, col2.a * w2));
-                    skia_rs_core::premultiply_color(
-                        skia_rs_core::Color4f::new(
-                            r.clamp(0.0, 1.0),
-                            g.clamp(0.0, 1.0),
-                            b.clamp(0.0, 1.0),
-                            a.clamp(0.0, 1.0),
-                        )
-                        .to_color(),
-                    )
+                    finish(skia_rs_core::Color4f::new(r, g, b, a))
                 };
 
                 // Partial coverage lerps toward the blend result, as for
@@ -3344,6 +3616,10 @@ impl Canvas<'_> {
         y: Scalar,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, |c, p| c.draw_text_blob(blob, x, y, p)) {
+            return;
+        }
         // Unlimited when every font of the blob is trusted.
         let trusted = |run: &skia_rs_text::GlyphRun| {
             run.font
@@ -7045,5 +7321,248 @@ mod tests {
         // (5, 15) lies outside it in any case (below its diagonal edge).
         assert_eq!(buffer.get_pixel(5, 15).unwrap().alpha(), 0);
         assert_eq!(buffer.get_pixel(15, 5).unwrap().alpha(), 0);
+    }
+}
+
+/// The paint's color, mask and image filters on ordinary (non-layer) draws.
+#[cfg(test)]
+mod paint_filter_tests {
+    use super::*;
+    use skia_rs_paint::filter::{
+        BlurImageFilter, BlurMaskFilter, BlurStyle, ColorMatrixFilter, OffsetImageFilter,
+    };
+    use std::sync::Arc;
+
+    fn red_paint() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    fn rgba(c: Color) -> (u8, u8, u8, u8) {
+        (c.red(), c.green(), c.blue(), c.alpha())
+    }
+
+    #[test]
+    fn color_filter_applies_to_solid_draws() {
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &paint);
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[test]
+    fn color_filter_applies_to_shader_draws() {
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_shader(Some(Arc::new(skia_rs_paint::shader::ColorShader::new(
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+            ))));
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_path(
+                &{
+                    let mut b = skia_rs_path::PathBuilder::new();
+                    b.add_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+                    b.build()
+                },
+                &paint,
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[test]
+    fn color_filter_applies_to_vertices() {
+        let mut buffer = PixelBuffer::new(20, 20);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            let positions = [
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 0.0),
+                Point::new(0.0, 20.0),
+            ];
+            canvas.draw_vertices(VertexMode::Triangles, &positions, None, &paint);
+        }
+        assert_eq!(rgba(buffer.get_pixel(3, 3).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn color_filter_applies_to_images() {
+        let info = skia_rs_codec::ImageInfo::new(
+            2,
+            2,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let image =
+            skia_rs_codec::Image::from_raster_data_owned(info, [255, 0, 0, 255].repeat(4), 8)
+                .unwrap();
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_image_rect(
+                &image,
+                None,
+                &Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+                Some(&paint),
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[test]
+    fn mask_filter_blurs_the_coverage() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+            canvas.draw_rect(&Rect::from_xywh(10.0, 10.0, 10.0, 10.0), &paint);
+        }
+        let outside = buffer.get_pixel(8, 15).unwrap();
+        assert!(
+            outside.alpha() > 0,
+            "blur spreads past the rect: {outside:?}"
+        );
+        assert_eq!(outside.green(), 0);
+        let edge = buffer.get_pixel(10, 15).unwrap().alpha();
+        assert!((100..=180).contains(&edge), "edge is about half: {edge}");
+        assert_eq!(buffer.get_pixel(0, 0).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn mask_filter_output_goes_through_the_clip() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(
+                &Rect::from_xywh(0.0, 0.0, 15.0, 30.0),
+                ClipOp::Intersect,
+                false,
+            );
+            let mut paint = red_paint();
+            paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+            // The shape lies outside the clip; its blur reaches into it.
+            canvas.draw_rect(&Rect::from_xywh(16.0, 10.0, 10.0, 10.0), &paint);
+        }
+        assert!(buffer.get_pixel(14, 15).unwrap().alpha() > 0);
+        assert_eq!(buffer.get_pixel(16, 15).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn mask_filter_sigma_follows_the_matrix() {
+        // SkBlurMaskFilter respects the CTM: sigma 1 under scale(4) blurs
+        // like sigma 4 at identity.
+        let draw = |scale: Scalar, sigma: Scalar| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.scale(scale, scale);
+                let mut paint = red_paint();
+                paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(
+                    BlurStyle::Normal,
+                    sigma,
+                ))));
+                let s = 10.0 / scale;
+                canvas.draw_rect(&Rect::from_xywh(s, s, 2.0 * s, 2.0 * s), &paint);
+            }
+            (0..40)
+                .map(|x| buffer.get_pixel(x, 20).unwrap().alpha())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(4.0, 1.0), draw(1.0, 4.0));
+    }
+
+    #[test]
+    fn image_filter_applies_to_a_draw() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(Arc::new(OffsetImageFilter::new(5.0, 0.0, None))));
+            canvas.draw_rect(&Rect::from_xywh(5.0, 5.0, 10.0, 10.0), &paint);
+        }
+        assert_eq!(buffer.get_pixel(7, 10).unwrap().alpha(), 0, "moved away");
+        assert_eq!(rgba(buffer.get_pixel(17, 10).unwrap()), (255, 0, 0, 255));
+        assert_eq!(buffer.get_pixel(17, 20).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn image_filter_runs_once_over_the_whole_draw() {
+        // A blurred draw with an image filter matches the same draw in an
+        // explicit filtered layer (AutoLayerForImageFilter).
+        let filter: skia_rs_paint::filter::ImageFilterRef = Arc::new(BlurImageFilter::new(
+            2.0,
+            2.0,
+            skia_rs_paint::shader::TileMode::Decal,
+        ));
+        let mut implicit = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut implicit);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(filter.clone()));
+            paint.set_blend_mode(skia_rs_paint::BlendMode::Src);
+            canvas.draw_points(
+                PointMode::Points,
+                &[Point::new(10.0, 10.0), Point::new(13.0, 10.0)],
+                &{
+                    let mut p = paint.clone();
+                    p.set_stroke_width(4.0);
+                    p
+                },
+            );
+        }
+        let mut explicit = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut explicit);
+            let mut layer = Paint::new();
+            layer.set_image_filter(Some(filter));
+            layer.set_blend_mode(skia_rs_paint::BlendMode::Src);
+            canvas.save_layer(&SaveLayerRec {
+                bounds: None,
+                paint: Some(&layer),
+                flags: SaveLayerFlags::NONE,
+            });
+            let mut paint = red_paint();
+            paint.set_stroke_width(4.0);
+            canvas.draw_points(
+                PointMode::Points,
+                &[Point::new(10.0, 10.0), Point::new(13.0, 10.0)],
+                &paint,
+            );
+            canvas.restore();
+        }
+        assert!(
+            implicit.pixels == explicit.pixels,
+            "the implicit layer must match an explicit one"
+        );
+        assert!(implicit.get_pixel(5, 10).unwrap().alpha() > 0);
+    }
+
+    #[test]
+    fn recorded_draws_keep_their_filters() {
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 10, 10);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(Arc::new(OffsetImageFilter::new(1.0, 0.0, None))));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 5.0, 5.0), &paint);
+        }
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            DrawCommand::DrawRect { paint, .. } if paint.image_filter().is_some()
+        ));
     }
 }
