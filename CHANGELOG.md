@@ -206,6 +206,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Object.setPrototypeOf`) read memory of the wrong type and could crash
   Node. Every class now carries a type tag that is checked before its
   data is read; a mismatch throws `Expected a <Class> object`.
+- `skia-rs-paint`: gradients now follow Skia's stop search at hard stops
+  (positions `[0, 1, 1]` clamped past the end, or `[0, 0.5, 0.5, 1]` at
+  0.5, take the later color), a single-color gradient is that color
+  everywhere (no Decal transparency, nothing outside a conical cone), a
+  linear gradient whose ends coincide, a sweep with equal angles and a
+  two-point conical gradient with the same circle twice are degenerate as
+  in `SkGradientShader` (Clamp: last color, or the first color inside the
+  circle / up to the angle; Repeat and Mirror: the average; Decal:
+  nothing), and a sweep with a start after its end or non-finite angles
+  draws nothing, like the null shader `MakeSweep` returns.
+- `skia-rs-paint`: `TileImageFilter` kept the input outside its destination
+  rect (and everything when a rect was empty); like `SkTileImageFilter`,
+  its output is now transparent outside the destination rect.
+- `skia-rs-paint`: `BlurMaskFilter::apply_mask` extended the mask's edge
+  pixels outward, so a mask filling its buffer did not fall off at the
+  edges; outside the mask is now empty, as in `SkBlurMask`. A non-finite
+  or non-positive sigma (for which `SkMaskFilter::MakeBlur` makes no
+  filter) leaves the mask unchanged instead of erasing it for `Outer`.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` emitted WGSL and MSL
+  `Uniforms` structs whose members sat at other offsets than the tightly
+  packed uniform data (`uniform float a; uniform vec4 b;`, `mat3`, arrays
+  of `vec3`), so a shader bound with that data read the wrong bytes. A
+  block the target's layout rules cannot match is now a `CompileError`
+  naming the uniform (reorder the uniforms, largest alignment first).
+- `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
+  integers are 32-bit like the interpreter's instead of defaulting to
+  mediump.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` output disagreed with the
+  interpreter on integer edge cases: WGSL divided by zero to the dividend
+  (the interpreter yields 0), GLSL and MSL left division by zero, shifts
+  by 32 or more and negative shift counts undefined, and `2147483647 + 1`
+  (also on `int` constants) produced WGSL that fails to compile. Constant
+  integer arithmetic is now folded with wrapping, integer `/` and `%` go
+  through helpers (`sk_idiv` / `sk_imod` in GLSL and MSL, `select` in
+  WGSL), and shift counts are masked to 0..32 on every target. GLSL now
+  also refuses user identifiers starting with `sk_`.
+
 
 ## [0.5.1] - 2026-11-25
 

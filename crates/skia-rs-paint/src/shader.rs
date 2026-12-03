@@ -264,23 +264,22 @@ impl GradientStops {
         if let Some(pinned) = self.pinned.as_deref().filter(|p| p.len() == colors.len()) {
             // Implicit stop at t=0: everything below the first explicit stop
             // takes the first color.
-            if t <= pinned[0] {
+            if t < pinned[0] {
                 return colors[0];
             }
-            // The segment containing t is the first one whose end is not
-            // below t. The positions are sorted, so count the stops after
-            // the first that lie below t.
-            let i = pinned[1..].partition_point(|&p| p < t);
+            // The segment containing t is the last one that starts at or
+            // before t, as in Skia's stop search (`t >= ts[i]`): at a hard
+            // stop (two equal positions) t takes the later color. The
+            // positions are sorted, so count the stops after the first
+            // that are not above t.
+            let i = pinned[1..].partition_point(|&p| p <= t);
             if i + 1 >= pinned.len() {
                 // Implicit stop at t=1: everything past the last explicit
                 // stop takes the last color.
                 return last;
             }
-            let segment_t = if pinned[i + 1] > pinned[i] {
-                (t - pinned[i]) / (pinned[i + 1] - pinned[i])
-            } else {
-                0.0
-            };
+            // pinned[i] <= t < pinned[i + 1], so the segment is not empty.
+            let segment_t = (t - pinned[i]) / (pinned[i + 1] - pinned[i]);
             return colors[i].lerp(&colors[i + 1], segment_t);
         }
 
@@ -324,6 +323,56 @@ fn interpolate_gradient_color_with_flags(
     } else {
         stops.interpolate(colors, t).premul()
     }
+}
+
+/// The color of a gradient made from a single color: every
+/// `SkGradientShader::Make*` returns `SkShaders::Color(colors[0])` for one
+/// color, so no tiling (and no conical cone) applies. Premultiplied.
+fn single_color(colors: &[Color4f]) -> Option<Color4f> {
+    match colors {
+        [only] => Some(only.premul()),
+        _ => None,
+    }
+}
+
+/// `is_opaque` of a linear, radial or sweep gradient: Decal tiling is
+/// transparent outside [0, 1] (`SkGradientBaseShader`), but a single color
+/// is a solid color shader.
+fn gradient_is_opaque(colors: &[Color4f], tile_mode: TileMode) -> bool {
+    if let [only] = colors {
+        return only.a >= 1.0;
+    }
+    tile_mode != TileMode::Decal && colors.iter().all(|c| c.a >= 1.0)
+}
+
+/// The one color of a degenerate gradient (`MakeDegenerateGradient` in
+/// `SkGradientShader.cpp`): Clamp shows the last color, Repeat and Mirror
+/// the average color of the gradient, Decal nothing. Premultiplied.
+fn degenerate_gradient_color(
+    prepared: &std::sync::OnceLock<GradientStops>,
+    colors: &[Color4f],
+    positions: Option<&[Scalar]>,
+    tile_mode: TileMode,
+    flags: GradientFlags,
+) -> Color4f {
+    let stops = prepared.get_or_init(|| GradientStops::new(colors, positions));
+    let premul = flags.contains(GradientFlags::INTERPOLATE_PREMUL);
+    match tile_mode {
+        TileMode::Decal => Color4f::transparent(),
+        TileMode::Clamp => stops
+            .premul
+            .last()
+            .copied()
+            .unwrap_or(Color4f::transparent()),
+        TileMode::Repeat | TileMode::Mirror if premul => stops.average_premul,
+        TileMode::Repeat | TileMode::Mirror => stops.average.premul(),
+    }
+}
+
+/// Whether two scalars are within `DEGENERATE_GRADIENT_THRESHOLD` of each
+/// other (`SkScalarNearlyEqual(a, b, kDegenerateThreshold)`); false for NaN.
+fn nearly_equal_for_gradient(a: Scalar, b: Scalar) -> bool {
+    (a - b).abs() <= DEGENERATE_GRADIENT_THRESHOLD
 }
 
 // =============================================================================
@@ -758,8 +807,7 @@ impl Shader for LinearGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
-        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
+        gradient_is_opaque(&self.colors, self.tile_mode)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -771,19 +819,26 @@ impl Shader for LinearGradient {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
+        if let Some(color) = single_color(&self.colors) {
+            return color;
+        }
         // Calculate the projection of the point onto the gradient line
         let dx = self.end.x - self.start.x;
         let dy = self.end.y - self.start.y;
         let len_sq = dx.mul_add(dx, dy * dy);
 
-        if len_sq < 1e-10 {
-            // Degenerate gradient (start == end)
-            return self
-                .colors
-                .first()
-                .copied()
-                .unwrap_or(Color4f::transparent())
-                .premul();
+        // Start and end (nearly) the same point: `SkGradientShader::MakeLinear`
+        // makes a degenerate gradient. Non-finite points, for which Skia
+        // makes no shader at all, are treated the same way.
+        let length = dx.hypot(dy);
+        if !length.is_finite() || length <= DEGENERATE_GRADIENT_THRESHOLD {
+            return degenerate_gradient_color(
+                &self.stops,
+                &self.colors,
+                self.positions.as_deref(),
+                self.tile_mode,
+                self.flags,
+            );
         }
 
         // Project point onto gradient line
@@ -932,8 +987,7 @@ impl Shader for RadialGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
-        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
+        gradient_is_opaque(&self.colors, self.tile_mode)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -951,22 +1005,18 @@ impl Shader for RadialGradient {
         // Mirror the average color of the gradient, Decal nothing. A
         // negative or NaN radius, for which Skia makes no shader at all, is
         // treated the same way.
+        if let Some(color) = single_color(&self.colors) {
+            return color;
+        }
         let degenerate = self.radius.is_nan() || self.radius <= DEGENERATE_GRADIENT_THRESHOLD;
         if degenerate {
-            let stops = self
-                .stops
-                .get_or_init(|| GradientStops::new(&self.colors, self.positions.as_deref()));
-            let premul = self.flags.contains(GradientFlags::INTERPOLATE_PREMUL);
-            return match self.tile_mode {
-                TileMode::Decal => Color4f::transparent(),
-                TileMode::Clamp => stops
-                    .premul
-                    .last()
-                    .copied()
-                    .unwrap_or(Color4f::transparent()),
-                TileMode::Repeat | TileMode::Mirror if premul => stops.average_premul,
-                TileMode::Repeat | TileMode::Mirror => stops.average.premul(),
-            };
+            return degenerate_gradient_color(
+                &self.stops,
+                &self.colors,
+                self.positions.as_deref(),
+                self.tile_mode,
+                self.flags,
+            );
         }
 
         // Calculate distance from center
@@ -1066,6 +1116,14 @@ impl SweepGradient {
         Self::new(center, 0.0, 360.0, colors, positions, TileMode::Clamp)
     }
 
+    /// Whether `SkGradientShader::MakeSweep` accepts the angles: both
+    /// finite, and the start not after the end.
+    fn angles_are_valid(&self) -> bool {
+        self.start_angle.is_finite()
+            && self.end_angle.is_finite()
+            && self.start_angle <= self.end_angle
+    }
+
     /// Set the local matrix.
     #[must_use]
     pub const fn with_local_matrix(mut self, matrix: Matrix) -> Self {
@@ -1137,8 +1195,9 @@ impl Shader for SweepGradient {
     }
 
     fn is_opaque(&self) -> bool {
-        // Decal tiling is transparent outside [0, 1] (`SkGradientBaseShader`).
-        self.tile_mode != TileMode::Decal && self.colors.iter().all(|c| c.a >= 1.0)
+        // A reversed or non-finite sweep draws nothing (see `sample`).
+        gradient_is_opaque(&self.colors, self.tile_mode)
+            && (self.colors.len() == 1 || self.angles_are_valid())
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -1150,6 +1209,15 @@ impl Shader for SweepGradient {
     }
 
     fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
+        if let Some(color) = single_color(&self.colors) {
+            return color;
+        }
+        // `SkGradientShader::MakeSweep` makes no shader for non-finite
+        // angles or a start after the end: nothing is drawn.
+        if !self.angles_are_valid() {
+            return Color4f::transparent();
+        }
+
         // Calculate angle from center
         let dx = x - self.center.x;
         let dy = y - self.center.y;
@@ -1160,13 +1228,32 @@ impl Shader for SweepGradient {
             angle += 360.0;
         }
 
+        if nearly_equal_for_gradient(self.start_angle, self.end_angle) {
+            // Degenerate sweep. Clamped with a positive angle, Skia makes
+            // the sweep from 0 to that angle with stops {c0, c0, cLast} at
+            // {0, 1, 1}: the first color up to the angle, then the last.
+            if self.tile_mode == TileMode::Clamp && self.end_angle > DEGENERATE_GRADIENT_THRESHOLD {
+                let first = self.colors.first();
+                let color = if angle < self.end_angle {
+                    first
+                } else {
+                    self.colors.last()
+                };
+                // Premultiplying a stop gives the same color whether or
+                // not the gradient interpolates in premul.
+                return color.map_or(Color4f::transparent(), Color4f::premul);
+            }
+            return degenerate_gradient_color(
+                &self.stops,
+                &self.colors,
+                self.positions.as_deref(),
+                self.tile_mode,
+                self.flags,
+            );
+        }
+
         // Map angle to t value
-        let sweep = self.end_angle - self.start_angle;
-        let mut t = if sweep.abs() < 1e-10 {
-            0.0
-        } else {
-            (angle - self.start_angle) / sweep
-        };
+        let mut t = (angle - self.start_angle) / (self.end_angle - self.start_angle);
 
         // Apply tile mode
         t = apply_tile_mode(t, self.tile_mode);
@@ -1331,8 +1418,9 @@ impl Shader for TwoPointConicalGradient {
 
     fn is_opaque(&self) -> bool {
         // Areas outside the cone are left transparent, so a conical gradient
-        // is never opaque even with opaque stops (`SkConicalGradient`).
-        false
+        // is never opaque even with opaque stops (`SkConicalGradient`),
+        // unless its single color makes it a solid color shader.
+        matches!(self.colors.as_slice(), [only] if only.a >= 1.0)
     }
 
     fn shader_kind(&self) -> ShaderKind {
@@ -1369,12 +1457,44 @@ impl Shader for TwoPointConicalGradient {
         //
         // Pick the larger root (Skia convention for non-degenerate case).
 
+        if let Some(color) = single_color(&self.colors) {
+            return color;
+        }
+
         let dx = self.end_center.x - self.start_center.x;
         let dy = self.end_center.y - self.start_center.y;
         let dr = self.end_radius - self.start_radius;
 
         let ex = x - self.start_center.x;
         let ey = y - self.start_center.y;
+
+        // `SkGradientShader::MakeTwoPointConical` with (nearly) the same
+        // circle twice: the area between them vanishes.
+        if dx.hypot(dy) <= DEGENERATE_GRADIENT_THRESHOLD
+            && nearly_equal_for_gradient(self.start_radius, self.end_radius)
+        {
+            if self.tile_mode == TileMode::Clamp && self.end_radius > DEGENERATE_GRADIENT_THRESHOLD
+            {
+                // An infinitely thin ring at the radius: Skia makes a
+                // radial gradient with stops {c0, c0, cLast} at {0, 1, 1},
+                // the first color inside the circle and the last outside.
+                // (Premultiplying a stop gives the same color whether or
+                // not the gradient interpolates in premul.)
+                let color = if ex.hypot(ey) < self.end_radius {
+                    self.colors.first()
+                } else {
+                    self.colors.last()
+                };
+                return color.map_or(Color4f::transparent(), Color4f::premul);
+            }
+            return degenerate_gradient_color(
+                &self.stops,
+                &self.colors,
+                self.positions.as_deref(),
+                self.tile_mode,
+                self.flags,
+            );
+        }
 
         let a = dr.mul_add(-dr, dx.mul_add(dx, dy * dy));
         let b = -2.0 * self.start_radius.mul_add(dr, ex.mul_add(dx, ey * dy));
@@ -4149,7 +4269,8 @@ mod tests {
     #[test]
     fn test_gradient_with_many_stops_matches_a_linear_scan() {
         // The prepared stops are searched by bisection; compare with the
-        // definition (first segment whose end is not below t).
+        // definition (Skia's stop search, `t >= ts[i]`: the last segment
+        // that starts at or before t).
         let n = 257usize;
         let colors: Vec<Color4f> = (0..n)
             .map(|i| {
@@ -4177,16 +4298,12 @@ mod tests {
             prev = cur;
         }
         let reference = |t: Scalar| -> Color4f {
-            if t <= pinned[0] {
+            if t < pinned[0] {
                 return colors[0];
             }
-            for i in 0..n - 1 {
-                if t <= pinned[i + 1] {
-                    let f = if pinned[i + 1] > pinned[i] {
-                        (t - pinned[i]) / (pinned[i + 1] - pinned[i])
-                    } else {
-                        0.0
-                    };
+            for i in (0..n - 1).rev() {
+                if pinned[i] <= t && t < pinned[i + 1] {
+                    let f = (t - pinned[i]) / (pinned[i + 1] - pinned[i]);
                     return colors[i].lerp(&colors[i + 1], f);
                 }
             }
@@ -5444,7 +5561,7 @@ mod tests {
     }
 
     #[test]
-    fn test_single_color_decal_gradient_is_transparent_outside() {
+    fn test_single_color_decal_gradient_is_the_color_everywhere() {
         let red = Color4f::new(1.0, 0.0, 0.0, 1.0);
         let decal = LinearGradient::new(
             Point::new(0.0, 0.0),
@@ -5453,9 +5570,12 @@ mod tests {
             None,
             TileMode::Decal,
         );
+        // `SkGradientShader::Make*` with one color is
+        // `SkShaders::Color(colors[0])`: no tiling applies.
         assert_eq!(decal.sample(5.0, 0.0), red);
-        assert_eq!(decal.sample(-1.0, 0.0), Color4f::transparent());
-        assert_eq!(decal.sample(11.0, 0.0), Color4f::transparent());
+        assert_eq!(decal.sample(-1.0, 0.0), red);
+        assert_eq!(decal.sample(11.0, 0.0), red);
+        assert!(decal.is_opaque());
         let clamp = LinearGradient::new(
             Point::new(0.0, 0.0),
             Point::new(10.0, 0.0),
@@ -5488,5 +5608,165 @@ mod tests {
         // test is about `is_opaque`, so the chain is leaked instead.
         drop(clear);
         std::mem::forget(shader);
+    }
+
+    fn rgb3() -> Vec<Color4f> {
+        vec![
+            Color4f::new(1.0, 0.0, 0.0, 1.0),
+            Color4f::new(0.0, 1.0, 0.0, 1.0),
+            Color4f::new(0.0, 0.0, 1.0, 1.0),
+        ]
+    }
+
+    #[test]
+    fn test_gradient_hard_stop_takes_the_later_color_at_the_stop() {
+        let [red, green, blue] = [rgb3()[0], rgb3()[1], rgb3()[2]];
+        // [0, 1, 1]: clamped past the end is t = 1, which Skia's stop
+        // search (`t >= ts[i]`) puts in the last interval.
+        let g = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            rgb3(),
+            Some(vec![0.0, 1.0, 1.0]),
+            TileMode::Clamp,
+        );
+        assert_eq!(g.sample(15.0, 0.0), blue);
+        assert_eq!(g.sample(10.0, 0.0), blue);
+        assert_eq!(g.sample(0.0, 0.0), red);
+        // A hard stop in the middle: t = 0.5 is already the later color.
+        let g = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            vec![red, green, blue, blue],
+            Some(vec![0.0, 0.5, 0.5, 1.0]),
+            TileMode::Clamp,
+        );
+        assert_eq!(g.sample(5.0, 0.0), blue);
+        // A hard stop at 0: t = 0 is the second color.
+        let g = LinearGradient::new(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            rgb3(),
+            Some(vec![0.0, 0.0, 1.0]),
+            TileMode::Clamp,
+        );
+        assert_eq!(g.sample(0.0, 0.0), green);
+        assert_eq!(g.sample(-5.0, 0.0), green);
+    }
+
+    #[test]
+    fn test_degenerate_linear_gradient_follows_make_degenerate_gradient() {
+        let make =
+            |tile, end: Point| LinearGradient::new(Point::new(5.0, 5.0), end, rgb3(), None, tile);
+        let same = Point::new(5.0, 5.0);
+        assert_eq!(make(TileMode::Clamp, same).sample(0.0, 0.0), rgb3()[2]);
+        assert_eq!(
+            make(TileMode::Decal, same).sample(5.0, 5.0),
+            Color4f::transparent()
+        );
+        let average = Color4f::new(0.25, 0.5, 0.25, 1.0);
+        assert_eq!(make(TileMode::Repeat, same).sample(0.0, 0.0), average);
+        assert_eq!(make(TileMode::Mirror, same).sample(9.0, 1.0), average);
+        // Within 1/32768 counts as the same point.
+        let near = Point::new(5.0 + 1.0 / 65536.0, 5.0);
+        assert_eq!(make(TileMode::Clamp, near).sample(0.0, 0.0), rgb3()[2]);
+        let nan = Point::new(Scalar::NAN, 5.0);
+        assert_eq!(make(TileMode::Clamp, nan).sample(0.0, 0.0), rgb3()[2]);
+    }
+
+    #[test]
+    fn test_conical_gradient_with_equal_circles_is_degenerate() {
+        let make = |tile, r: Scalar| {
+            TwoPointConicalGradient::new(
+                Point::new(50.0, 50.0),
+                r,
+                Point::new(50.0, 50.0),
+                r,
+                rgb3(),
+                None,
+                tile,
+            )
+        };
+        // Clamp, r > 0: the first color inside the circle, the last outside.
+        let clamp = make(TileMode::Clamp, 20.0);
+        assert_eq!(clamp.sample(50.0, 50.0), rgb3()[0]);
+        assert_eq!(clamp.sample(60.0, 50.0), rgb3()[0]);
+        assert_eq!(clamp.sample(80.0, 50.0), rgb3()[2]);
+        // Otherwise the default degenerate gradient.
+        let average = Color4f::new(0.25, 0.5, 0.25, 1.0);
+        assert_eq!(make(TileMode::Repeat, 20.0).sample(60.0, 50.0), average);
+        assert_eq!(
+            make(TileMode::Decal, 20.0).sample(60.0, 50.0),
+            Color4f::transparent()
+        );
+        assert_eq!(make(TileMode::Clamp, 0.0).sample(60.0, 50.0), rgb3()[2]);
+    }
+
+    #[test]
+    fn test_sweep_gradient_follows_make_sweep() {
+        let make = |start: Scalar, end: Scalar, tile| {
+            SweepGradient::new(Point::new(0.0, 0.0), start, end, rgb3(), None, tile)
+        };
+        // Equal angles, Clamp: the first color from 0 up to the angle,
+        // the last color past it.
+        let g = make(90.0, 90.0, TileMode::Clamp);
+        assert_eq!(g.sample(-10.0, 0.0), rgb3()[2]); // 180 degrees
+        assert_eq!(g.sample(10.0, 10.0), rgb3()[0]); // 45 degrees
+        // Equal angles otherwise: the default degenerate gradient.
+        let average = Color4f::new(0.25, 0.5, 0.25, 1.0);
+        assert_eq!(
+            make(90.0, 90.0, TileMode::Repeat).sample(-10.0, 0.0),
+            average
+        );
+        assert_eq!(
+            make(0.0, 0.0, TileMode::Clamp).sample(-10.0, 0.0),
+            rgb3()[2]
+        );
+        assert_eq!(
+            make(90.0, 90.0, TileMode::Decal).sample(-10.0, 0.0),
+            Color4f::transparent()
+        );
+        // A reversed or non-finite sweep makes no shader in Skia.
+        for (start, end) in [(270.0, 90.0), (Scalar::NAN, 90.0), (0.0, Scalar::INFINITY)] {
+            let g = make(start, end, TileMode::Clamp);
+            assert_eq!(g.sample(-10.0, 0.0), Color4f::transparent());
+            assert!(!g.is_opaque());
+        }
+    }
+
+    #[test]
+    fn test_single_color_gradients_are_solid_colors() {
+        let red = Color4f::new(1.0, 0.0, 0.0, 1.0);
+        let shaders: Vec<ShaderRef> = vec![
+            Arc::new(RadialGradient::new(
+                Point::new(0.0, 0.0),
+                10.0,
+                vec![red],
+                None,
+                TileMode::Decal,
+            )),
+            Arc::new(SweepGradient::new(
+                Point::new(0.0, 0.0),
+                0.0,
+                90.0,
+                vec![red],
+                None,
+                TileMode::Decal,
+            )),
+            Arc::new(TwoPointConicalGradient::new(
+                Point::new(0.0, 0.0),
+                1.0,
+                Point::new(10.0, 0.0),
+                2.0,
+                vec![red],
+                None,
+                TileMode::Decal,
+            )),
+        ];
+        for shader in shaders {
+            // Far outside, and outside the cone of the conical gradient.
+            assert_eq!(shader.sample(-100.0, 37.0), red);
+            assert!(shader.is_opaque());
+        }
     }
 }

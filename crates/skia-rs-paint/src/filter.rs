@@ -376,6 +376,11 @@ impl MaskFilter for BlurMaskFilter {
         let Some(mask) = checked_buffer(mask, width, height, 1) else {
             return;
         };
+        // SkMaskFilter::MakeBlur makes no filter for a non-finite or
+        // non-positive sigma: the mask is left as it is.
+        if !self.sigma.is_finite() || self.sigma <= 0.0 {
+            return;
+        }
         let window = gaussian_box_window(self.sigma);
         if window <= 1 {
             // No effective blur. Per SkBlurMask::BoxBlur, Outer style then
@@ -389,9 +394,11 @@ impl MaskFilter for BlurMaskFilter {
         // Keep the source mask for style composition.
         let src: Vec<u8> = mask.to_vec();
 
-        // Separable three-pass box approximation of the Gaussian.
-        gaussian_blur_axis(mask, width, height, 1, true, window, TileMode::Clamp);
-        gaussian_blur_axis(mask, width, height, 1, false, window, TileMode::Clamp);
+        // Separable three-pass box approximation of the Gaussian. SkBlurMask
+        // blurs into a margin of zeros, so outside the mask is empty
+        // (Decal), not a copy of its edge.
+        gaussian_blur_axis(mask, width, height, 1, true, window, TileMode::Decal);
+        gaussian_blur_axis(mask, width, height, 1, false, window, TileMode::Decal);
 
         // Compose the blur with the source per SkBlurMask's style handling.
         match self.style {
@@ -2477,28 +2484,28 @@ impl ImageFilter for TileImageFilter {
         if let Some(ref input) = self.input {
             input.apply(pixels, width, height);
         }
-        // Tile the src_rect region across dst_rect only (SkTileImageFilter
-        // fills its destination rect, not the whole buffer).
+        // Tile the src_rect region across dst_rect. The output is the dst
+        // rect (`filter_bounds`): SkTileImageFilter leaves everything
+        // outside it transparent, and an empty source or destination
+        // makes the whole output transparent.
         let to_usize = |v: Scalar| usize::try_from(saturate_to_i32(v.max(0.0))).unwrap_or(0);
         let sx0 = to_usize(self.src_rect.left).min(width);
         let sy0 = to_usize(self.src_rect.top).min(height);
         let sx1 = to_usize(self.src_rect.right).min(width);
         let sy1 = to_usize(self.src_rect.bottom).min(height);
-        if sx1 <= sx0 || sy1 <= sy0 {
+        let dx0 = to_usize(self.dst_rect.left).min(width);
+        let dy0 = to_usize(self.dst_rect.top).min(height);
+        let dx1 = to_usize(self.dst_rect.right).min(width);
+        let dy1 = to_usize(self.dst_rect.bottom).min(height);
+        if sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0 {
+            pixels.fill(0);
             return;
         }
         let sw = sx1 - sx0;
         let sh = sy1 - sy0;
 
-        let dx0 = to_usize(self.dst_rect.left).min(width);
-        let dy0 = to_usize(self.dst_rect.top).min(height);
-        let dx1 = to_usize(self.dst_rect.right).min(width);
-        let dy1 = to_usize(self.dst_rect.bottom).min(height);
-        if dx1 <= dx0 || dy1 <= dy0 {
-            return;
-        }
-
         let src = pixels.to_vec();
+        pixels.fill(0);
         for y in dy0..dy1 {
             for x in dx0..dx1 {
                 // The pattern is anchored at the source rect's origin, so the
@@ -4461,7 +4468,8 @@ mod tests {
     fn test_tile_image_filter_fills_only_dst_rect() {
         // 4x4 blue buffer with a red pixel at (0,0). src_rect = unit square at
         // origin, dst_rect = 2x2 at origin. Only dst_rect gets tiled red;
-        // pixels outside dst_rect are untouched.
+        // the output is the dst rect (`filter_bounds`), so pixels outside
+        // it are transparent, as in `SkTileImageFilter`.
         let filter = TileImageFilter::new(
             Rect::from_xywh(0.0, 0.0, 1.0, 1.0),
             Rect::from_xywh(0.0, 0.0, 2.0, 2.0),
@@ -4481,15 +4489,65 @@ mod tests {
             let idx = (y * 4 + x) * 4;
             assert_eq!(pixels[idx], 255, "({x}, {y}) inside dst_rect is red");
         }
-        // Outside dst_rect: untouched blue.
+        // Outside dst_rect: transparent.
         for (x, y) in [(2usize, 0usize), (3, 3), (0, 2), (2, 2)] {
             let idx = (y * 4 + x) * 4;
             assert_eq!(
-                pixels[idx + 2],
-                255,
-                "({x}, {y}) outside dst_rect stays blue"
+                pixels[idx..idx + 4],
+                [0, 0, 0, 0],
+                "({x}, {y}) outside dst_rect is transparent"
             );
         }
+    }
+
+    #[test]
+    fn test_tile_image_filter_with_an_empty_rect_is_transparent() {
+        for (src, dst) in [
+            (
+                Rect::from_xywh(0.0, 0.0, 0.0, 1.0),
+                Rect::from_xywh(0.0, 0.0, 2.0, 2.0),
+            ),
+            (
+                Rect::from_xywh(0.0, 0.0, 1.0, 1.0),
+                Rect::from_xywh(1.0, 1.0, 0.0, 0.0),
+            ),
+            (
+                Rect::from_xywh(9.0, 9.0, 1.0, 1.0),
+                Rect::from_xywh(0.0, 0.0, 2.0, 2.0),
+            ),
+        ] {
+            let mut pixels = vec![200u8; 4 * 4 * 4];
+            TileImageFilter::new(src, dst, None).apply(&mut pixels, 4, 4);
+            assert!(pixels.iter().all(|&p| p == 0), "{src:?} -> {dst:?}");
+        }
+    }
+
+    #[test]
+    fn test_blur_mask_filter_treats_outside_the_mask_as_empty() {
+        // SkBlurMask blurs into a margin of zeros: a full mask falls off at
+        // its edges.
+        for style in [BlurStyle::Normal, BlurStyle::Inner] {
+            let mut mask = vec![255u8; 10];
+            BlurMaskFilter::new(style, 2.0).apply_mask(&mut mask, 10, 1);
+            assert!(mask[0] < 200, "{style:?}: edge {mask:?}");
+            assert!(mask[0] < mask[5], "{style:?}: {mask:?}");
+        }
+    }
+
+    #[test]
+    fn test_blur_mask_filter_with_an_invalid_sigma_is_no_filter() {
+        // SkMaskFilter::MakeBlur makes no filter for these sigmas.
+        for sigma in [0.0, -1.0, Scalar::NAN, Scalar::INFINITY] {
+            for style in [BlurStyle::Outer, BlurStyle::Normal] {
+                let mut mask = vec![255u8; 4];
+                BlurMaskFilter::new(style, sigma).apply_mask(&mut mask, 2, 2);
+                assert_eq!(mask, [255; 4], "{style:?} sigma {sigma}");
+            }
+        }
+        // A positive sigma too small to blur still empties an Outer mask.
+        let mut mask = vec![255u8; 4];
+        BlurMaskFilter::new(BlurStyle::Outer, 0.1).apply_mask(&mut mask, 2, 2);
+        assert_eq!(mask, [0; 4]);
     }
 
     #[test]
@@ -4992,10 +5050,17 @@ mod tests {
         // the three-box approximation must be close to the requested one.
         for sigma in [4.0f32, 10.0, 25.0] {
             let width = 401usize;
-            let mut mask = vec![0u8; width];
-            mask[width / 2..].fill(255);
-            BlurMaskFilter::new(BlurStyle::Normal, sigma).apply_mask(&mut mask, width, 1);
-            let measured = edge_response_sigma(&mask);
+            // The mask blur treats outside the mask as empty, so its ends
+            // fall off too: give the step room on every side (a tall mask,
+            // a long plateau) and measure the middle row up to the far end.
+            let (long, tall) = (2 * width, 321usize);
+            let mut mask = vec![0u8; long * tall];
+            for row in mask.chunks_exact_mut(long) {
+                row[width / 2..].fill(255);
+            }
+            BlurMaskFilter::new(BlurStyle::Normal, sigma).apply_mask(&mut mask, long, tall);
+            let middle = &mask[long * (tall / 2)..][..width];
+            let measured = edge_response_sigma(middle);
             assert!(
                 (measured / sigma - 1.0).abs() < 0.15,
                 "mask blur sigma {sigma} measured {measured}"
@@ -5021,10 +5086,20 @@ mod tests {
         for sigma in [1.0e7f32, 1.0e9, 1.0e30, f32::INFINITY] {
             let mut mask = vec![255u8; 64 * 64];
             BlurMaskFilter::new(BlurStyle::Normal, sigma).apply_mask(&mut mask, 64, 64);
-            assert!(
-                mask.iter().all(|&v| v == 255),
-                "clamped blur of a constant mask stays constant (sigma {sigma})"
-            );
+            if sigma.is_finite() {
+                // Outside the mask is empty: a blur far wider than the
+                // mask spreads it to nothing.
+                assert!(
+                    mask.iter().all(|&v| v == 0),
+                    "a mask blur far wider than the mask fades to nothing (sigma {sigma})"
+                );
+            } else {
+                // SkMaskFilter::MakeBlur rejects a non-finite sigma.
+                assert!(
+                    mask.iter().all(|&v| v == 255),
+                    "a non-finite sigma does not blur"
+                );
+            }
 
             let mut pixels = vec![255u8; 16 * 16 * 4];
             BlurImageFilter::new(sigma, sigma, TileMode::Decal).apply(&mut pixels, 16, 16);
@@ -5306,7 +5381,8 @@ mod tests {
         ];
         let mut pixels = p.concat();
         filter.apply(&mut pixels, 4, 1);
-        assert_eq!(pixels, [p[0], p[1], p[0], p[1]].concat());
+        // Column 0 is outside dst: transparent.
+        assert_eq!(pixels, [[0; 4], p[1], p[0], p[1]].concat());
 
         // dst starting left of src exercises the negative phase.
         let filter = TileImageFilter::new(
