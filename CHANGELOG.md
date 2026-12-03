@@ -127,6 +127,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nearly every table, including the linear identity table and gamma 1.8
   tables. Only tables that track the sRGB curve are sRGB now; others become
   a pure power curve estimated from the table (identity is `Linear`).
+- `skia-rs-gpu`: `PathTessellator::classify_fill` and
+  `tessellate_fill_convex` routed a convex path with an inverse fill type
+  (`InverseWinding` / `InverseEvenOdd`) to direct triangulation, which
+  filled the inside instead of the outside. Inverse fills now always go
+  through stencil-then-cover.
+- `skia-rs-gpu`: filling a convex contour ear-clipped it in quadratic time
+  (a 100k-point circle took about 20 s). Convex contours are now fanned in
+  linear time.
+- `skia-rs-gpu`: `paint_to_pipeline` ignored a paint's color filter, mask
+  filter, image filter and path effect and reported a supported plan that
+  drew without them. Such paints now plan as `BuiltinShader::Unsupported`.
+- `skia-rs-gpu`: `ScissorRect::from_rect` truncated the origin and the
+  size separately, so a fractional rect could lose a pixel it covers
+  (`[0.6, 2.4]` kept only pixel 0). It now rounds out to every touched
+  pixel, like `SkRect::roundOut`.
+- `skia-rs-gpu` (`vulkan`): `VulkanContext::wait_idle` (and
+  `GpuContext::submit_and_wait`) could run `vkDeviceWaitIdle` on two
+  threads at once, which Vulkan forbids (queue access must be externally
+  synchronized). Calls are now serialized; the new
+  `VulkanContext::lock_queues` lets callers using the raw queue handles
+  take the same lock.
+- `skia-rs-gpu`: `tiling::generate_tiles` stretched the source over the
+  whole destination on a `Clamp` or `Decal` axis (a 64px image over 200px
+  was drawn 3x too large). Like `SkImageShader`, the source is now drawn at
+  its native size from the destination origin; `Decal` leaves the rest
+  empty and `Clamp` adds edge strips that sample only the edge texel.
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.

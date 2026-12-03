@@ -448,7 +448,14 @@ impl PathTessellator {
     /// express (it would fill holes solid). Those must be routed through
     /// stencil-then-cover, so this returns [`FillStrategy::StencilCover`] for
     /// them. Matches the brief's minimum conforming approach.
+    ///
+    /// Inverse fill types always need stencil-then-cover: they paint the
+    /// area *outside* the path, which a triangulation of the inside cannot
+    /// express.
     pub fn classify_fill(&mut self, path: &Path) -> FillStrategy {
+        if path.fill_type().is_inverse() {
+            return FillStrategy::StencilCover;
+        }
         let contours = self.flatten_contours(path);
         if contours.len() == 1 && polygon_is_convex(&contours[0]) {
             FillStrategy::DirectConvex
@@ -691,7 +698,7 @@ impl PathTessellator {
             .collect();
         mesh.vertices.extend(vertices);
 
-        ear_clip_triangulate(&self.contour_points, base_idx, mesh);
+        triangulate_contour(&self.contour_points, base_idx, mesh);
         self.contour_points.clear();
     }
 
@@ -1181,6 +1188,41 @@ fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
     !(has_neg && has_pos)
 }
 
+/// Triangulate one flattened, de-duplicated contour into `mesh`.
+///
+/// Returns the number of ear tests performed (vertex-in-triangle checks),
+/// a work counter used to bound the cost of large inputs in tests.
+///
+/// A convex contour is fanned from its first vertex in O(n): every fan
+/// triangle of a convex polygon turns the polygon's way, so the orientation
+/// rule of [`ear_clip_triangulate`] holds. Only non-convex contours pay for
+/// ear clipping, which is quadratic in the vertex count; callers that can
+/// route those through stencil-then-cover (see
+/// [`PathTessellator::classify_fill`]) never ear-clip at all.
+fn triangulate_contour(points: &[Point], base_idx: TessIndex, mesh: &mut TessMesh) -> usize {
+    if polygon_is_convex(points) {
+        fan_triangulate(points, base_idx, mesh);
+        return 0;
+    }
+    ear_clip_triangulate(points, base_idx, mesh)
+}
+
+/// Fan-triangulate a convex polygon from its first vertex.
+///
+/// Zero-area triangles (from collinear runs) are skipped.
+fn fan_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMesh) {
+    for i in 1..points.len().saturating_sub(1) {
+        if triangle_cross(points[0], points[i], points[i + 1]).abs() <= 1e-12 {
+            continue;
+        }
+        mesh.add_triangle(
+            base_idx,
+            base_idx + u32_from_usize(i),
+            base_idx + u32_from_usize(i + 1),
+        );
+    }
+}
+
 /// Ear-clip triangulation for an arbitrary simple polygon.
 ///
 /// Writes triangles into `mesh` as indices offset by `base_idx`. The
@@ -1195,10 +1237,11 @@ fn point_in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
     clippy::too_many_lines,
     reason = "ear-clipping is a single cohesive algorithm; splitting it up would obscure the control flow"
 )]
-fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMesh) {
+fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMesh) -> usize {
     let n = points.len();
+    let mut work = 0usize;
     if n < 3 {
-        return;
+        return work;
     }
 
     // Determine polygon orientation. Ears are the convex vertices relative
@@ -1254,6 +1297,7 @@ fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMe
                 if q == a || q == b || q == c {
                     continue;
                 }
+                work += 1;
                 if point_in_triangle(q, a, b, c) {
                     is_ear = false;
                     break;
@@ -1335,6 +1379,7 @@ fn ear_clip_triangulate(points: &[Point], base_idx: TessIndex, mesh: &mut TessMe
             );
         }
     }
+    work
 }
 
 /// Tessellate a rectangle.
@@ -1468,7 +1513,7 @@ pub fn tessellate_circle(center: Point, radius: Scalar, quality: TessQuality) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skia_rs_path::PathBuilder;
+    use skia_rs_path::{FillType, PathBuilder};
 
     #[test]
     #[allow(
@@ -1597,6 +1642,50 @@ mod tests {
         let mut t = PathTessellator::new();
         assert_eq!(t.classify_fill(&path), FillStrategy::StencilCover);
         assert!(t.tessellate_fill_convex(&path).is_none());
+    }
+
+    #[test]
+    fn test_classify_fill_inverse_convex_is_stencil() {
+        // Regression (G1): an inverse fill covers everything *outside* the
+        // path. Direct triangulation only covers the inside, so even a
+        // single convex contour must go through stencil-then-cover.
+        for ft in [FillType::InverseWinding, FillType::InverseEvenOdd] {
+            let mut path = rect_path();
+            path.set_fill_type(ft);
+            let mut t = PathTessellator::new();
+            assert_eq!(t.classify_fill(&path), FillStrategy::StencilCover, "{ft:?}");
+            assert!(t.tessellate_fill_convex(&path).is_none(), "{ft:?}");
+        }
+    }
+
+    fn regular_polygon(n: usize, r: Scalar) -> Vec<Point> {
+        (0..n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss, reason = "test polygon index")]
+                let a = std::f32::consts::TAU * i as Scalar / n as Scalar;
+                Point::new(r * a.cos(), r * a.sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_convex_contour_triangulation_is_linear() {
+        // Regression (G2): ear clipping re-tests every remaining vertex for
+        // every ear, which is quadratic even for a convex contour (a 100k
+        // point circle took ~20 s). A convex contour is fanned in O(n).
+        let n = 4000;
+        let pts = regular_polygon(n, 1000.0);
+        let mut mesh = TessMesh::new();
+        mesh.vertices
+            .extend(pts.iter().map(|p| TessVertex::from_point(*p)));
+        let work = triangulate_contour(&pts, 0, &mut mesh);
+        assert!(work <= 4 * n, "convex triangulation did {work} ear tests");
+        assert_eq!(mesh.indices.len(), 3 * (n - 2));
+        // Every triangle keeps the polygon's (CCW) orientation.
+        for tri in mesh.indices.chunks(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| pts[i as usize]);
+            assert!(triangle_cross(a, b, c) > 0.0);
+        }
     }
 
     #[test]

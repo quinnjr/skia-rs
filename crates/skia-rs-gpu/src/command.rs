@@ -229,21 +229,24 @@ impl ScissorRect {
 
     /// Create from a rect, clamping the box into the non-negative quadrant.
     ///
-    /// When `left`/`top` are negative the origin is clamped to 0 **and** the
-    /// width/height shrink by the clipped-off amount, so the box's right/
-    /// bottom edges stay put (rather than sliding right as they would if the
-    /// original width were kept). Fully off-screen boxes collapse to zero.
+    /// The box is rounded out to whole pixels (`SkRect::roundOut`): every
+    /// pixel the rect touches is kept, so a fractional rect never loses a
+    /// pixel it covers. When `left`/`top` are negative the origin is clamped
+    /// to 0 **and** the width/height shrink by the clipped-off amount, so the
+    /// box's right/bottom edges stay put (rather than sliding right as they
+    /// would if the original width were kept). Fully off-screen boxes
+    /// collapse to zero.
     #[must_use]
     pub fn from_rect(rect: &Rect) -> Self {
-        let left = rect.left.max(0.0);
-        let top = rect.top.max(0.0);
-        let right = rect.right.max(left);
-        let bottom = rect.bottom.max(top);
+        let x = u32_from_scalar_sat(rect.left.floor());
+        let y = u32_from_scalar_sat(rect.top.floor());
+        let right = u32_from_scalar_sat(rect.right.ceil());
+        let bottom = u32_from_scalar_sat(rect.bottom.ceil());
         Self {
-            x: u32_from_scalar_sat(left),
-            y: u32_from_scalar_sat(top),
-            width: u32_from_scalar_sat(right - left),
-            height: u32_from_scalar_sat(bottom - top),
+            x,
+            y,
+            width: right.saturating_sub(x),
+            height: bottom.saturating_sub(y),
         }
     }
 
@@ -899,6 +902,22 @@ mod tests {
         assert_eq!(scissor.y, 20);
         assert_eq!(scissor.width, 100);
         assert_eq!(scissor.height, 200);
+    }
+
+    #[test]
+    fn test_scissor_rect_rounds_out_fractional_rect() {
+        // Regression (G5): truncating the origin and the width separately
+        // turned [0.6, 2.4] into pixel 0 only, dropping pixel 1 (centre 1.5)
+        // which the rect covers. Round out to every touched pixel.
+        let s = ScissorRect::from_rect(&Rect::new(0.6, 0.0, 2.4, 10.0));
+        assert_eq!((s.x, s.width), (0, 3));
+        let s = ScissorRect::from_rect(&Rect::new(1.5, 2.25, 3.5, 2.75));
+        assert_eq!((s.x, s.width, s.y, s.height), (1, 3, 2, 1));
+        // Negative / NaN / empty input still collapses sanely.
+        let s = ScissorRect::from_rect(&Rect::new(-5.5, -1.0, -0.5, 4.0));
+        assert_eq!((s.x, s.width, s.y, s.height), (0, 0, 0, 4));
+        let s = ScissorRect::from_rect(&Rect::new(f32::NAN, 0.0, f32::NAN, 1.0));
+        assert_eq!((s.x, s.width), (0, 0));
     }
 
     #[test]
