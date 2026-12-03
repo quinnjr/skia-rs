@@ -126,6 +126,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-core`: `Color::from_css` (and so SVG color attributes) follows
+  CSS Color 4 for `rgb()` / `rgba()` / `hsl()` / `hsla()`: percentage
+  channels (`rgb(100%, 0%, 0%)`), fractional channels, the space syntax with
+  `/ alpha`, percentage alpha and case-insensitive function names are
+  accepted; out-of-range channels clamp (`rgb(300, 0, 0)` is red, where it
+  was `None`); hue takes `deg` / `grad` / `rad` / `turn`; and `hsl()`
+  saturation / lightness and `hwb()` whiteness / blackness clamp to
+  `[0%, 100%]` (`hsl(0, 200%, 25%)` was `#bf0000`, now `#800000`). The
+  legacy comma syntax still rejects mixed numbers and percentages.
+- `skia-rs-core`: CSS Color 4 percentages in `oklab()` / `oklch()` (a, b,
+  C: 100% = 0.4), `lab()` (a, b: 100% = 125) and `lch()` (C: 100% = 150)
+  used the wrong reference (`oklch(70% 50% 30)` parsed as pure red), and a
+  malformed `/ alpha` in a Level 4 color function gave an opaque color
+  instead of `None`. Non-finite components (`inf`, `NaN`) are rejected.
 - `skia-rs-path`: boolean ops and `Path::contains` on a very small path
   (extent below ~1e-16) split every curve into 4096 segments: the
   size-relative flattening tolerance squared underflowed `f32` to zero, so

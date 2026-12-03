@@ -570,7 +570,11 @@ mod tests {
         }
         // Straight (degenerate) curves at ordinary scale with a zero
         // tolerance stop at once as well.
-        let (a, m, b) = (Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(2.0, 0.0));
+        let (a, m, b) = (
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(2.0, 0.0),
+        );
         let mut pts = Vec::new();
         flatten_quad_adaptive(&mut pts, a, m, b, 0.0);
         assert_eq!(pts, vec![b]);

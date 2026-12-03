@@ -35,6 +35,27 @@ use bytemuck::{Pod, Zeroable};
 #[repr(transparent)]
 pub struct Color(pub u32);
 
+/// A CSS `<number> | <percentage>` color-function argument.
+#[derive(Debug, Clone, Copy)]
+enum CssComponent {
+    Number(f32),
+    Percentage(f32),
+}
+
+impl CssComponent {
+    const fn is_percentage(self) -> bool {
+        matches!(self, Self::Percentage(_))
+    }
+
+    /// The component's value, with `100%` mapping to `hundred_pct`.
+    fn resolve(self, hundred_pct: f32) -> f32 {
+        match self {
+            Self::Number(v) => v,
+            Self::Percentage(p) => p / 100.0 * hundred_pct,
+        }
+    }
+}
+
 impl Color {
     // Standard colors (matching Skia's SK_Color* constants)
     /// Transparent black.
@@ -129,8 +150,10 @@ impl Color {
     ///
     /// Supports:
     /// - Hex: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`
-    /// - Functional: `rgb(r, g, b)`, `rgba(r, g, b, a)`,
-    ///   `hsl(h, s%, l%)`, `hsla(h, s%, l%, a)`
+    /// - Functional: `rgb()`, `rgba()`, `hsl()`, `hsla()` in the legacy comma
+    ///   syntax (`rgb(255, 0, 0)`, `rgb(100%, 0%, 0%)`, `rgba(255, 0, 0, 0.5)`)
+    ///   or the CSS Color 4 space syntax (`rgb(255 0 0 / 50%)`); function
+    ///   names are case-insensitive and out-of-range components are clamped
     /// - Named: all CSS Color Level 3 names (transparent, red, aliceblue, …)
     /// - CSS Color Level 4: `lab()`, `lch()`, `oklab()`, `oklch()`, `hwb()`,
     ///   `color(srgb|srgb-linear|display-p3 ...)`
@@ -145,37 +168,29 @@ impl Color {
             return Self::parse_hex_color(hex);
         }
 
-        if let Some(inner) = s.strip_prefix("rgba(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_rgba_inner(inner);
-        }
-        if let Some(inner) = s.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_rgb_inner(inner);
-        }
-        if let Some(inner) = s.strip_prefix("hsla(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_hsl_inner(inner, true);
-        }
-        if let Some(inner) = s.strip_prefix("hsl(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_hsl_inner(inner, false);
-        }
-
-        // CSS Color Level 4
-        if let Some(inner) = s.strip_prefix("lab(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_lab(inner);
-        }
-        if let Some(inner) = s.strip_prefix("lch(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_lch(inner);
-        }
-        if let Some(inner) = s.strip_prefix("oklab(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_oklab(inner);
-        }
-        if let Some(inner) = s.strip_prefix("oklch(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_oklch(inner);
-        }
-        if let Some(inner) = s.strip_prefix("hwb(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_hwb(inner);
-        }
-        if let Some(inner) = s.strip_prefix("color(").and_then(|r| r.strip_suffix(')')) {
-            return Self::parse_color_function(inner);
+        if let Some((name, inner)) = Self::split_function(s) {
+            let is = |n: &str| name.eq_ignore_ascii_case(n);
+            // CSS Color 4 makes `rgba()` / `hsla()` plain aliases of
+            // `rgb()` / `hsl()`: either takes an optional alpha.
+            return if is("rgb") || is("rgba") {
+                Self::parse_rgb_args(inner)
+            } else if is("hsl") || is("hsla") {
+                Self::parse_hsl_args(inner)
+            } else if is("lab") {
+                Self::parse_lab(inner)
+            } else if is("lch") {
+                Self::parse_lch(inner)
+            } else if is("oklab") {
+                Self::parse_oklab(inner)
+            } else if is("oklch") {
+                Self::parse_oklch(inner)
+            } else if is("hwb") {
+                Self::parse_hwb(inner)
+            } else if is("color") {
+                Self::parse_color_function(inner)
+            } else {
+                None
+            };
         }
 
         Self::named_color(s)
@@ -219,63 +234,140 @@ impl Color {
         }
     }
 
-    fn parse_rgb_inner(inner: &str) -> Option<Self> {
-        let mut it = inner.split(',');
-        let r: u8 = it.next()?.trim().parse().ok()?;
-        let g: u8 = it.next()?.trim().parse().ok()?;
-        let b: u8 = it.next()?.trim().parse().ok()?;
-        if it.next().is_some() {
-            return None;
-        }
-        Some(Self::from_rgb(r, g, b))
+    /// Split `name(args)` into the function name and its arguments.
+    fn split_function(s: &str) -> Option<(&str, &str)> {
+        let (name, rest) = s.split_once('(')?;
+        let inner = rest.strip_suffix(')')?;
+        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())).then_some((name, inner))
     }
 
-    fn parse_rgba_inner(inner: &str) -> Option<Self> {
-        let mut it = inner.split(',');
-        let r: u8 = it.next()?.trim().parse().ok()?;
-        let g: u8 = it.next()?.trim().parse().ok()?;
-        let b: u8 = it.next()?.trim().parse().ok()?;
-        let a: f32 = it.next()?.trim().parse().ok()?;
-        if it.next().is_some() {
+    /// Parse a CSS `<number>`: finite, and no `inf` / `NaN` spellings
+    /// (which Rust's float parser would otherwise accept).
+    fn parse_css_number(s: &str) -> Option<f32> {
+        let s = s.trim();
+        if s.is_empty()
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
             return None;
         }
-        Some(Self::from_argb(f32_to_u8_sat(a * 255.0), r, g, b))
+        s.parse::<f32>().ok().filter(|v| v.is_finite())
     }
 
-    fn parse_hsl_inner(inner: &str, with_alpha: bool) -> Option<Self> {
-        let mut it = inner.split(',');
-        let h: f32 = it.next()?.trim().trim_end_matches("deg").parse().ok()?;
-        let s: f32 = it
-            .next()?
-            .trim()
-            .trim_end_matches('%')
-            .parse::<f32>()
-            .ok()?
-            / 100.0;
-        let l: f32 = it
-            .next()?
-            .trim()
-            .trim_end_matches('%')
-            .parse::<f32>()
-            .ok()?
-            / 100.0;
-        let a: f32 = if with_alpha {
-            it.next()?.trim().parse().ok()?
+    /// Parse a CSS `<number> | <percentage>` component.
+    fn parse_css_component(s: &str) -> Option<CssComponent> {
+        let s = s.trim();
+        s.strip_suffix('%').map_or_else(
+            || Self::parse_css_number(s).map(CssComponent::Number),
+            |pct| Self::parse_css_number(pct).map(CssComponent::Percentage),
+        )
+    }
+
+    /// Parse a CSS `<hue>`: a number (degrees) or a `deg` / `grad` / `rad`
+    /// / `turn` angle. Returns degrees.
+    fn parse_hue(s: &str) -> Option<f32> {
+        let s = s.trim();
+        let unit_start = s
+            .bytes()
+            .rposition(|b| !b.is_ascii_alphabetic())
+            .map_or(0, |i| i + 1);
+        let (num, unit) = s.split_at(unit_start);
+        let v = Self::parse_css_number(num)?;
+        let is = |u: &str| unit.eq_ignore_ascii_case(u);
+        if unit.is_empty() || is("deg") {
+            Some(v)
+        } else if is("grad") {
+            Some(v * 0.9)
+        } else if is("rad") {
+            Some(v.to_degrees())
+        } else if is("turn") {
+            Some(v * 360.0)
         } else {
-            if it.next().is_some() {
+            None
+        }
+    }
+
+    /// Split `rgb()` / `hsl()` arguments.
+    ///
+    /// Accepts the legacy comma syntax (`r, g, b[, a]`) and the CSS Color 4
+    /// space syntax (`r g b[ / a]`), but not a mix. Returns the three
+    /// components, the alpha (if any), and whether the legacy syntax was
+    /// used.
+    fn split_rgb_hsl_args(inner: &str) -> Option<([&str; 3], Option<&str>, bool)> {
+        let inner = inner.trim();
+        if inner.contains(',') {
+            if inner.contains('/') {
                 return None;
             }
-            1.0
-        };
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if !(3..=4).contains(&parts.len())
+                || parts
+                    .iter()
+                    .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+            {
+                return None;
+            }
+            Some(([parts[0], parts[1], parts[2]], parts.get(3).copied(), true))
+        } else {
+            let (main, alpha) = match inner.split_once('/') {
+                Some((main, alpha)) => (main, Some(alpha)),
+                None => (inner, None),
+            };
+            let parts: Vec<&str> = main.split_whitespace().collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            Some(([parts[0], parts[1], parts[2]], alpha, false))
+        }
+    }
 
-        let (rf, gf, bf) = hsl_to_rgb(h, s, l);
+    /// Resolve an optional alpha argument: absent is opaque, present but
+    /// malformed fails the whole color.
+    fn parse_optional_alpha(alpha: Option<&str>) -> Option<u8> {
+        alpha.map_or(Some(255), Self::parse_alpha)
+    }
+
+    /// `rgb()` / `rgba()` arguments (CSS Color 4).
+    ///
+    /// Each channel is a number (0..255) or a percentage, clamped to range;
+    /// the legacy comma syntax needs all three of one kind.
+    fn parse_rgb_args(inner: &str) -> Option<Self> {
+        let (parts, alpha, legacy) = Self::split_rgb_hsl_args(inner)?;
+        let [r, g, b] = parts.map(Self::parse_css_component);
+        let (r, g, b) = (r?, g?, b?);
+        if legacy
+            && [g, b]
+                .iter()
+                .any(|c| c.is_percentage() != r.is_percentage())
+        {
+            return None;
+        }
+        let channel = |c: CssComponent| f32_to_u8_sat(c.resolve(255.0));
+        let a = Self::parse_optional_alpha(alpha)?;
+        Some(Self::from_argb(a, channel(r), channel(g), channel(b)))
+    }
+
+    /// `hsl()` / `hsla()` arguments (CSS Color 4).
+    ///
+    /// Saturation and lightness are percentages (the space syntax also
+    /// takes plain numbers, meaning the same), clamped to `[0%, 100%]`.
+    fn parse_hsl_args(inner: &str) -> Option<Self> {
+        let ([h, sat, light], alpha, legacy) = Self::split_rgb_hsl_args(inner)?;
+        let h = Self::parse_hue(h)?;
+        let unit = |part: &str| -> Option<f32> {
+            let c = Self::parse_css_component(part)?;
+            if legacy && !c.is_percentage() {
+                return None;
+            }
+            Some((c.resolve(100.0) / 100.0).clamp(0.0, 1.0))
+        };
+        let (sat, light) = (unit(sat)?, unit(light)?);
+        let a = Self::parse_optional_alpha(alpha)?;
+
+        let (rf, gf, bf) = hsl_to_rgb(h, sat, light);
         let to_u8 = |x: f32| f32_to_u8_sat(x * 255.0);
-        Some(Self::from_argb(
-            f32_to_u8_sat(a * 255.0),
-            to_u8(rf),
-            to_u8(gf),
-            to_u8(bf),
-        ))
+        Some(Self::from_argb(a, to_u8(rf), to_u8(gf), to_u8(bf)))
     }
 
     // -------------------------------------------------------------------------
@@ -293,16 +385,10 @@ impl Color {
         }
     }
 
-    /// Parse alpha component (number 0..1 or percentage 0..100%).
+    /// Parse alpha component (number 0..1 or percentage 0..100%), clamped.
     fn parse_alpha(s: &str) -> Option<u8> {
-        let s = s.trim();
-        if let Some(pct) = s.strip_suffix('%') {
-            let v: f32 = pct.parse().ok()?;
-            Some(f32_to_u8_sat(v * 2.55))
-        } else {
-            let v: f32 = s.parse().ok()?;
-            Some(f32_to_u8_sat(v * 255.0))
-        }
+        let a = Self::parse_css_component(s)?.resolve(1.0).clamp(0.0, 1.0);
+        Some(f32_to_u8_sat(a * 255.0))
     }
 
     /// Convert linear sRGB component to sRGB u8.
@@ -322,12 +408,13 @@ impl Color {
     /// Shared plumbing for CSS Color Level 4 functional notations.
     /// Takes linear RGB components and optional alpha string, converts to
     /// sRGB u8, and assembles the final Color.
-    fn compose_level4(linear_rgb: (f32, f32, f32), alpha: Option<&str>) -> Self {
-        let alpha_u8 = alpha.and_then(Self::parse_alpha).unwrap_or(255);
+    /// Returns `None` for a present but malformed alpha.
+    fn compose_level4(linear_rgb: (f32, f32, f32), alpha: Option<&str>) -> Option<Self> {
+        let alpha_u8 = Self::parse_optional_alpha(alpha)?;
         let r = Self::linear_to_srgb_u8(linear_rgb.0);
         let g = Self::linear_to_srgb_u8(linear_rgb.1);
         let b = Self::linear_to_srgb_u8(linear_rgb.2);
-        Self::from_argb(alpha_u8, r, g, b)
+        Some(Self::from_argb(alpha_u8, r, g, b))
     }
 
     /// Convert Oklab to linear sRGB.
@@ -393,25 +480,25 @@ impl Color {
         (l, c * h_rad.cos(), c * h_rad.sin())
     }
 
+    /// A Level 4 component: a number, or a percentage of `hundred_pct`.
+    fn parse_level4(s: &str, hundred_pct: f32) -> Option<f32> {
+        Some(Self::parse_css_component(s)?.resolve(hundred_pct))
+    }
+
+    // Percentage reference ranges from CSS Color 4: oklab L 100% = 1,
+    // a/b 100% = 0.4, oklch C 100% = 0.4; lab L 100% = 100, a/b 100% = 125,
+    // lch C 100% = 150. Lightness clamps to its range and chroma to >= 0.
+
     fn parse_oklab(s: &str) -> Option<Self> {
         let (parts, alpha) = Self::split_components(s);
         if parts.len() != 3 {
             return None;
         }
-        let l = Self::parse_oklab_l(parts[0])?;
-        let a: f32 = parts[1].trim().parse().ok()?;
-        let b: f32 = parts[2].trim().parse().ok()?;
+        let l = Self::parse_level4(parts[0], 1.0)?.clamp(0.0, 1.0);
+        let a = Self::parse_level4(parts[1], 0.4)?;
+        let b = Self::parse_level4(parts[2], 0.4)?;
         let rgb = Self::oklab_to_linear_srgb(l, a, b);
-        Some(Self::compose_level4(rgb, alpha))
-    }
-
-    fn parse_oklab_l(s: &str) -> Option<f32> {
-        let s = s.trim();
-        if let Some(pct) = s.strip_suffix('%') {
-            Some(pct.parse::<f32>().ok()? / 100.0)
-        } else {
-            s.parse::<f32>().ok()
-        }
+        Self::compose_level4(rgb, alpha)
     }
 
     fn parse_oklch(s: &str) -> Option<Self> {
@@ -419,16 +506,12 @@ impl Color {
         if parts.len() != 3 {
             return None;
         }
-        let l = Self::parse_oklab_l(parts[0])?;
-        let c: f32 = if let Some(pct) = parts[1].trim().strip_suffix('%') {
-            pct.parse::<f32>().ok()? / 100.0
-        } else {
-            parts[1].trim().parse().ok()?
-        };
-        let h: f32 = parts[2].trim().trim_end_matches("deg").parse().ok()?;
+        let l = Self::parse_level4(parts[0], 1.0)?.clamp(0.0, 1.0);
+        let c = Self::parse_level4(parts[1], 0.4)?.max(0.0);
+        let h = Self::parse_hue(parts[2])?;
         let (l, a, b) = Self::lch_to_lab(l, c, h);
         let rgb = Self::oklab_to_linear_srgb(l, a, b);
-        Some(Self::compose_level4(rgb, alpha))
+        Self::compose_level4(rgb, alpha)
     }
 
     fn parse_lab(s: &str) -> Option<Self> {
@@ -436,20 +519,11 @@ impl Color {
         if parts.len() != 3 {
             return None;
         }
-        let l = Self::parse_lab_l(parts[0])?;
-        let a: f32 = parts[1].trim().parse().ok()?;
-        let b: f32 = parts[2].trim().parse().ok()?;
+        let l = Self::parse_level4(parts[0], 100.0)?.clamp(0.0, 100.0);
+        let a = Self::parse_level4(parts[1], 125.0)?;
+        let b = Self::parse_level4(parts[2], 125.0)?;
         let rgb = Self::lab_to_linear_srgb(l, a, b);
-        Some(Self::compose_level4(rgb, alpha))
-    }
-
-    fn parse_lab_l(s: &str) -> Option<f32> {
-        let s = s.trim();
-        if let Some(pct) = s.strip_suffix('%') {
-            Some(pct.parse::<f32>().ok()?)
-        } else {
-            s.parse::<f32>().ok()
-        }
+        Self::compose_level4(rgb, alpha)
     }
 
     fn parse_lch(s: &str) -> Option<Self> {
@@ -457,12 +531,12 @@ impl Color {
         if parts.len() != 3 {
             return None;
         }
-        let l = Self::parse_lab_l(parts[0])?;
-        let c: f32 = parts[1].trim().parse().ok()?;
-        let h: f32 = parts[2].trim().trim_end_matches("deg").parse().ok()?;
+        let l = Self::parse_level4(parts[0], 100.0)?.clamp(0.0, 100.0);
+        let c = Self::parse_level4(parts[1], 150.0)?.max(0.0);
+        let h = Self::parse_hue(parts[2])?;
         let (l, a, b) = Self::lch_to_lab(l, c, h);
         let rgb = Self::lab_to_linear_srgb(l, a, b);
-        Some(Self::compose_level4(rgb, alpha))
+        Self::compose_level4(rgb, alpha)
     }
 
     fn parse_hwb(s: &str) -> Option<Self> {
@@ -470,10 +544,12 @@ impl Color {
         if parts.len() != 3 {
             return None;
         }
-        let h: f32 = parts[0].trim().trim_end_matches("deg").parse().ok()?;
-        let w: f32 = parts[1].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
-        let b: f32 = parts[2].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
-        let alpha_u8 = alpha.and_then(Self::parse_alpha).unwrap_or(255);
+        let h = Self::parse_hue(parts[0])?;
+        // Whiteness and blackness clamp to [0%, 100%] before the
+        // `w + b >= 1` normalisation.
+        let w = (Self::parse_level4(parts[1], 100.0)? / 100.0).clamp(0.0, 1.0);
+        let b = (Self::parse_level4(parts[2], 100.0)? / 100.0).clamp(0.0, 1.0);
+        let alpha_u8 = Self::parse_optional_alpha(alpha)?;
 
         // If w + b >= 1, return gray
         let sum = w + b;
@@ -500,9 +576,9 @@ impl Color {
             return None;
         }
         let space = parts[0];
-        let r: f32 = parts[1].trim().parse().ok()?;
-        let g: f32 = parts[2].trim().parse().ok()?;
-        let b: f32 = parts[3].trim().parse().ok()?;
+        let r = Self::parse_level4(parts[1], 1.0)?;
+        let g = Self::parse_level4(parts[2], 1.0)?;
+        let b = Self::parse_level4(parts[3], 1.0)?;
 
         let rgb = match space {
             "srgb" => {
@@ -542,7 +618,7 @@ impl Color {
             _ => return None,
         };
 
-        Some(Self::compose_level4(rgb, alpha))
+        Self::compose_level4(rgb, alpha)
     }
 
     #[allow(
@@ -2466,7 +2542,144 @@ mod tests {
         assert!(Color::from_css("banana").is_none());
         assert!(Color::from_css("#gg0000").is_none());
         assert!(Color::from_css("").is_none());
-        assert!(Color::from_css("rgb(999, 0, 0)").is_none());
+        // Out-of-range components clamp (CSS Color 4), they don't reject.
+        assert_eq!(
+            Color::from_css("rgb(999, 0, 0)"),
+            Some(Color::from_rgb(255, 0, 0))
+        );
+        for bad in [
+            "rgb(255, 0)",
+            "rgb(255, 0, 0, 1, 1)",
+            "rgb(255 0 0, 1)",
+            "rgb(100%, 0, 0)",
+            "rgb(255, 0, 0 / 1)",
+            "rgb(inf, 0, 0)",
+            "rgb(NaN 0 0)",
+            "rgb(255 0 0 /)",
+            "rgb(255 0 0 / x)",
+            "hsl(0, 100, 50)",
+            "hsl(0 100% 50% / 1 2)",
+        ] {
+            assert!(Color::from_css(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_color_from_css_rgb_css4_forms() {
+        let red = Some(Color::from_rgb(255, 0, 0));
+        for s in [
+            "rgb(100%,0%,0%)",
+            "rgb(100%, 0%, 0%)",
+            "rgb(300,0,0)",
+            "rgb(255,-1,0)",
+            "rgb(255 0 0)",
+            "RGB(255,0,0)",
+            "Rgba(255, 0, 0)",
+            "rgb(255 0 0 / 1)",
+            "rgb(100% 0 0)",
+            "hsl(0 100% 50%)",
+            "HSL(0, 100%, 50%)",
+            "hsl(0deg 100 50)",
+            "hsl(0.5turn 100% 50% / 1)",
+        ] {
+            let got = Color::from_css(s);
+            if s.starts_with("hsl(0.5turn") {
+                assert_eq!(got, Some(Color::from_rgb(0, 255, 255)), "{s}");
+            } else {
+                assert_eq!(got, red, "{s}");
+            }
+        }
+        assert_eq!(
+            Color::from_css("rgb(127.5,0,0)"),
+            Some(Color::from_rgb(128, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("rgba(255,0,0,50%)"),
+            Some(Color::from_argb(128, 255, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("rgb(255 0 0 / 50%)"),
+            Some(Color::from_argb(128, 255, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("rgba(255,0,0,2)"),
+            Some(Color::from_argb(255, 255, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("rgb(50%, 0%, 0%)"),
+            Some(Color::from_rgb(128, 0, 0))
+        );
+    }
+
+    #[test]
+    fn test_color_from_css_hsl_hwb_clamp() {
+        // Saturation and lightness clamp to [0%, 100%].
+        assert_eq!(
+            Color::from_css("hsl(0,200%,25%)"),
+            Some(Color::from_rgb(128, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("hsl(0,100%,150%)"),
+            Some(Color::from_rgb(255, 255, 255))
+        );
+        assert_eq!(
+            Color::from_css("hsl(0,-50%,50%)"),
+            Some(Color::from_rgb(128, 128, 128))
+        );
+        // Whiteness / blackness clamp before the w + b > 1 normalisation.
+        assert_eq!(
+            Color::from_css("hwb(0 -50% 0%)"),
+            Some(Color::from_rgb(255, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("hwb(0 200% 0%)"),
+            Some(Color::from_rgb(255, 255, 255))
+        );
+        assert_eq!(
+            Color::from_css("hwb(0 150% 150%)"),
+            Some(Color::from_rgb(128, 128, 128))
+        );
+    }
+
+    #[test]
+    fn test_color_from_css_level4_percent_chroma_scales() {
+        // CSS Color 4: oklch C and oklab a/b 100% = 0.4, lab a/b 100% = 125,
+        // lch C 100% = 150.
+        assert_eq!(
+            Color::from_css("oklch(70% 50% 30)"),
+            Color::from_css("oklch(70% 0.2 30)")
+        );
+        assert_eq!(
+            Color::from_css("oklab(60% 50% -25%)"),
+            Color::from_css("oklab(60% 0.2 -0.1)")
+        );
+        assert_eq!(
+            Color::from_css("lab(50% 40% -20%)"),
+            Color::from_css("lab(50 50 -25)")
+        );
+        assert_eq!(
+            Color::from_css("lch(50% 20% 40)"),
+            Color::from_css("lch(50 30 40)")
+        );
+        assert!(Color::from_css("oklch(70% 50% 30)").is_some());
+    }
+
+    #[test]
+    fn test_color_from_css_level4_invalid_alpha_is_none() {
+        for bad in [
+            "lab(50 0 0 / junk)",
+            "oklab(0.5 0 0 / )",
+            "oklch(0.5 0.1 30 / 1x)",
+            "lch(50 30 40 / inf)",
+            "hwb(0 0% 0% / junk)",
+            "color(srgb 1 0 0 / nope)",
+        ] {
+            assert!(Color::from_css(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            Color::from_css("hwb(0 0% 0% / 0.5)"),
+            Some(Color::from_argb(128, 255, 0, 0))
+        );
     }
 
     #[test]
