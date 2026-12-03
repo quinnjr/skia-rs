@@ -135,6 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   difference or anti-aliased rectangle clip in the same save replaced it
   instead of intersecting with it, so `sk_canvas_clip_rect` with
   `Difference` was lost.
+- `skia-rs-python`: built on its own (outside the workspace), the `png`
+  feature compiled skia-rs-codec without its PNG encoder, so
+  `Surface.save_png` and `encode_png` always failed.
 
 ## [0.5.1] - 2026-11-25
 
