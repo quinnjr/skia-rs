@@ -110,6 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-path`: boolean ops (`op`, `simplify`) flattened curves with a
+  fixed 0.5-unit tolerance, turning small operands such as unit circles into
+  diamonds. The tolerance now scales with each operand's size.
 - `skia-rs-core`: a tabulated ICC `curv` tag was reported as sRGB for
   nearly every table, including the linear identity table and gamma 1.8
   tables. Only tables that track the sRGB curve are sRGB now; others become
