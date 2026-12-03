@@ -107,6 +107,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fuzzing: 23 targets with committed seed corpora, built with
   `cargo fuzz run -O` so that debug assertions and overflow checks apply to
   the skia-rs crates only.
+- CI: the `test` job also tests `skia-rs-ffi`, `skia-rs-safe`, `skia-rs`
+  and the Python and Node bindings each on their own, so a missing
+  dependency feature is not hidden by workspace feature unification. The
+  GPU legs of the `Conformance` job are named for what they do (build the
+  backend and run the raster conformance test); the unused
+  `SKIA_RS_BACKEND` variable was removed. The Node binding's `test.js` now
+  runs in CI (Linux).
 
 ### Fixed
 
@@ -182,6 +189,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `post.italicAngle`, reported `FontSlant::Italic`. The slant now comes
   from `OS/2.fsSelection` (oblique, then italic) or `head.macStyle`, as in
   Skia.
+- `skia-rs-ffi`: a hard-edged rectangle intersection clip that followed a
+  difference or anti-aliased rectangle clip in the same save replaced it
+  instead of intersecting with it, so `sk_canvas_clip_rect` with
+  `Difference` was lost.
+- `skia-rs-python`: built on its own (outside the workspace), the `png`
+  feature compiled skia-rs-codec without its PNG encoder, so
+  `Surface.save_png` and `encode_png` always failed.
+- `skia-rs-safe` / `skia-rs`: the `svg` feature (on by default) rendered
+  SVG `<text>` without shaping or system font fallback, because only the
+  `text` feature turned on `skia-rs-text`'s `shaping` and `system-fonts`
+  features. `svg` now turns them on too.
+- `skia-rs-node`: passing an object of the wrong class (a `Point` where a
+  `Paint` is expected, a `Point` to `Matrix.concat`) or reading a getter
+  of one class on an object of another (also after
+  `Object.setPrototypeOf`) read memory of the wrong type and could crash
+  Node. Every class now carries a type tag that is checked before its
+  data is read; a mismatch throws `Expected a <Class> object`.
 
 ## [0.5.1] - 2026-11-25
 

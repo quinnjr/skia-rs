@@ -35,6 +35,8 @@
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use std::ops::Deref;
+use std::ptr::NonNull;
 
 use skia_rs_canvas::Surface as RsSurface;
 use skia_rs_core::cast::f32_to_u8_sat;
@@ -112,97 +114,330 @@ const fn style_from_code(style: u32) -> Option<RsStyle> {
 }
 
 // =============================================================================
+// Class checks
+// =============================================================================
+//
+// `napi_unwrap` returns the native pointer of *any* object wrapped by a
+// native addon, and napi-derive turns it into a `&T` without checking that
+// the object is a `T`. A `Point` passed where a `Paint` is expected, or a
+// `Rect` getter called on a `Point` (V8 checks the receiver of methods, but
+// not of accessors; `Object.setPrototypeOf` defeats `instanceof`), would
+// read one class's fields from another class's allocation.
+//
+// Every class is therefore a `Native` header of the same layout: a tag
+// naming the class, then a pointer to its data. A `&Rect` formed from a
+// `Point` still points at a valid header, and the data is only reached
+// after the tag has been checked ([`NativeClass::data`]). Class arguments
+// are taken as [`Instance`], which checks the tag before forming any
+// reference.
+
+/// The tag at the start of every object of this binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct ClassTag(u64);
+
+/// The layout of every class: a tag, then the class's boxed data.
+///
+/// Any two `Native<_>` have the same size, alignment and field layout, and
+/// every bit pattern napi-derive can find there is valid for any of them
+/// (a `u64` and a non-null raw pointer), so viewing one class's header as
+/// another's is sound as long as the pointer is not followed.
+#[repr(C)]
+pub struct Native<D> {
+    tag: ClassTag,
+    data: NonNull<D>,
+}
+
+impl<D> Native<D> {
+    fn new(tag: ClassTag, data: D) -> Self {
+        Self {
+            tag,
+            data: NonNull::from(Box::leak(Box::new(data))),
+        }
+    }
+}
+
+impl<D> Drop for Native<D> {
+    fn drop(&mut self) {
+        // SAFETY: `data` came from `Box::leak` in `new` and is freed only
+        // here. napi runs an object's finalizer with its own type, so the
+        // header is never dropped as another class's.
+        drop(unsafe { Box::from_raw(self.data.as_ptr()) });
+    }
+}
+
+/// A class (`#[napi] struct`) of this binding.
+///
+/// # Safety
+///
+/// Implementors must be `#[repr(transparent)]` over a `Native<Self::Data>`
+/// created with [`Self::TAG`], and `TAG` must differ between implementors.
+pub unsafe trait NativeClass: Sized + 'static {
+    /// The class's data.
+    type Data: 'static;
+    /// This class's tag.
+    const TAG: ClassTag;
+    /// The JavaScript class name, for error messages.
+    const NAME: &'static str;
+
+    /// The header.
+    fn native(&self) -> &Native<Self::Data>;
+
+    /// The class's data, after checking that `self` really is a `Self`.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidArg` error (thrown in JS) when `self` is an object of
+    /// another class.
+    fn data(&self) -> Result<&Self::Data> {
+        let native = self.native();
+        if native.tag != Self::TAG {
+            return Err(wrong_class(Self::NAME));
+        }
+        // SAFETY: the tag says this is a `Self`, whose `data` points at a
+        // live `Self::Data` owned by the header.
+        Ok(unsafe { native.data.as_ref() })
+    }
+
+    /// [`Self::data`], mutably.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::data`].
+    fn data_mut(&mut self) -> Result<&mut Self::Data> {
+        self.data()?;
+        // A copy of the owning pointer (not one derived from the shared
+        // reference `data` returned), so it may be written through.
+        let mut data = self.native().data;
+        // SAFETY: as in `data`; `&mut self` is the only access to the
+        // header, and through it to the data it owns.
+        Ok(unsafe { data.as_mut() })
+    }
+}
+
+/// The error for an object that is not an instance of `expected`.
+fn wrong_class(expected: &str) -> Error {
+    Error::new(Status::InvalidArg, format!("Expected a {expected} object"))
+}
+
+/// A class argument, checked to be an instance of `T` before it is read.
+///
+/// Dereferences to the class's data.
+pub struct Instance<T: NativeClass>(&'static T::Data);
+
+impl<T: NativeClass> Clone for Instance<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: NativeClass> Copy for Instance<T> {}
+
+impl<T: NativeClass> Deref for Instance<T> {
+    type Target = T::Data;
+
+    fn deref(&self) -> &T::Data {
+        self.0
+    }
+}
+
+impl<T: NativeClass> TypeName for Instance<T> {
+    fn type_name() -> &'static str {
+        T::NAME
+    }
+
+    fn value_type() -> ValueType {
+        ValueType::Object
+    }
+}
+
+impl<T: NativeClass> FromNapiValue for Instance<T> {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+        let mut wrapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `env` and `napi_val` come from napi for this call.
+        let status = unsafe { sys::napi_unwrap(env, napi_val, &raw mut wrapped) };
+        if status != sys::Status::napi_ok || wrapped.is_null() {
+            return Err(wrong_class(T::NAME));
+        }
+        // SAFETY: this binding wraps only `Native` headers, all of the
+        // same layout, so the tag can be read before the class is known.
+        // (Objects wrapped by another addon are as far outside this check
+        // as they are outside napi-derive's own `&T` arguments.)
+        let tag = unsafe { wrapped.cast::<ClassTag>().read() };
+        if tag != T::TAG {
+            return Err(wrong_class(T::NAME));
+        }
+        // SAFETY: the tag says `wrapped` is a `T`; the JS object (and with
+        // it the data) outlives this call, whose argument it is.
+        let instance = unsafe { &*wrapped.cast::<T>() };
+        Ok(Self(unsafe { instance.native().data.as_ref() }))
+    }
+}
+
+/// Declare a class: a `#[napi]` struct over a [`Native`] header for
+/// `$data`, and its [`NativeClass`] implementation.
+macro_rules! native_class {
+    ($(#[$attr:meta])* $ty:ident($data:ty), $tag:expr) => {
+        $(#[$attr])*
+        #[napi]
+        #[repr(transparent)]
+        pub struct $ty(Native<$data>);
+
+        // SAFETY: `#[repr(transparent)]` over `Native<$data>`, created only
+        // by `from_data` with `TAG`; tags are unique
+        // (`class_tags_are_unique`).
+        unsafe impl NativeClass for $ty {
+            type Data = $data;
+            const TAG: ClassTag = ClassTag($tag);
+            const NAME: &'static str = stringify!($ty);
+
+            fn native(&self) -> &Native<$data> {
+                &self.0
+            }
+        }
+
+        impl $ty {
+            fn from_data(data: $data) -> Self {
+                Self(Native::new(<Self as NativeClass>::TAG, data))
+            }
+        }
+    };
+}
+
+// =============================================================================
 // Point
 // =============================================================================
 
-/// A 2D point with x and y coordinates.
-#[napi]
-pub struct Point {
+/// The data of a [`Point`].
+pub struct PointData {
     x: f64,
     y: f64,
 }
+
+// "skia-rs" followed by a class number.
+native_class!(
+    /// A 2D point with x and y coordinates.
+    Point(PointData),
+    0x736b_6961_2d72_7301
+);
 
 #[napi]
 impl Point {
     /// Create a new point.
     #[napi(constructor)]
     #[must_use]
-    pub const fn new(x: f64, y: f64) -> Self {
-        Self { x, y }
+    pub fn new(x: f64, y: f64) -> Self {
+        Self::from_data(PointData { x, y })
     }
 
     /// Get X coordinate.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn x(&self) -> f64 {
-        self.x
+    pub fn x(&self) -> Result<f64> {
+        Ok(self.data()?.x)
     }
 
     /// Set X coordinate.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(setter)]
-    pub const fn set_x(&mut self, x: f64) {
-        self.x = x;
+    pub fn set_x(&mut self, x: f64) -> Result<()> {
+        self.data_mut()?.x = x;
+        Ok(())
     }
 
     /// Get Y coordinate.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn y(&self) -> f64 {
-        self.y
+    pub fn y(&self) -> Result<f64> {
+        Ok(self.data()?.y)
     }
 
     /// Set Y coordinate.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(setter)]
-    pub const fn set_y(&mut self, y: f64) {
-        self.y = y;
+    pub fn set_y(&mut self, y: f64) -> Result<()> {
+        self.data_mut()?.y = y;
+        Ok(())
     }
 
     /// Calculate the length of the vector from origin.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn length(&self) -> f64 {
-        self.x.hypot(self.y)
+    pub fn length(&self) -> Result<f64> {
+        let p = self.data()?;
+        Ok(p.x.hypot(p.y))
     }
 
     /// Normalize the point (unit vector).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn normalize(&self) -> Self {
-        let len = self.length();
-        if len == 0.0 {
+    pub fn normalize(&self) -> Result<Self> {
+        let p = self.data()?;
+        let len = p.x.hypot(p.y);
+        Ok(if len == 0.0 {
             Self::new(0.0, 0.0)
         } else {
-            Self::new(self.x / len, self.y / len)
-        }
+            Self::new(p.x / len, p.y / len)
+        })
     }
 
     /// Add two points.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi]
-    #[must_use]
     #[allow(
         clippy::use_self,
-        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a by-reference parameter type in the expanded function signature; `Point` must be spelled out here"
+        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Point` must be spelled out here"
     )]
-    pub fn add(&self, other: &Point) -> Self {
-        Self::new(self.x + other.x, self.y + other.y)
+    pub fn add(&self, other: Instance<Point>) -> Result<Self> {
+        let p = self.data()?;
+        Ok(Self::new(p.x + other.x, p.y + other.y))
     }
 
     /// Subtract two points.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi]
-    #[must_use]
     #[allow(
         clippy::use_self,
-        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a by-reference parameter type in the expanded function signature; `Point` must be spelled out here"
+        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Point` must be spelled out here"
     )]
-    pub fn sub(&self, other: &Point) -> Self {
-        Self::new(self.x - other.x, self.y - other.y)
+    pub fn sub(&self, other: Instance<Point>) -> Result<Self> {
+        let p = self.data()?;
+        Ok(Self::new(p.x - other.x, p.y - other.y))
     }
 
     /// Multiply by scalar.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn mul(&self, scalar: f64) -> Self {
-        Self::new(self.x * scalar, self.y * scalar)
+    pub fn mul(&self, scalar: f64) -> Result<Self> {
+        let p = self.data()?;
+        Ok(Self::new(p.x * scalar, p.y * scalar))
     }
 }
 
@@ -210,111 +445,144 @@ impl Point {
 // Rect
 // =============================================================================
 
-/// A rectangle defined by left, top, right, bottom edges.
-#[napi]
-pub struct Rect {
+/// The data of a [`Rect`].
+pub struct RectData {
     left: f64,
     top: f64,
     right: f64,
     bottom: f64,
 }
 
+native_class!(
+    /// A rectangle defined by left, top, right, bottom edges.
+    Rect(RectData),
+    0x736b_6961_2d72_7302
+);
+
 #[napi]
 impl Rect {
     /// Create a new rectangle from edges.
     #[napi(constructor)]
     #[must_use]
-    pub const fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
-        Self {
+    pub fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self::from_data(RectData {
             left,
             top,
             right,
             bottom,
-        }
+        })
     }
 
     /// Create a rectangle from position and size.
     #[napi(factory)]
     #[must_use]
     pub fn from_xywh(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-        }
+        Self::new(x, y, x + width, y + height)
     }
 
     /// Create a rectangle from size (at origin).
     #[napi(factory)]
     #[must_use]
-    pub const fn from_wh(width: f64, height: f64) -> Self {
-        Self {
-            left: 0.0,
-            top: 0.0,
-            right: width,
-            bottom: height,
-        }
+    pub fn from_wh(width: f64, height: f64) -> Self {
+        Self::new(0.0, 0.0, width, height)
     }
 
+    /// The left edge.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn left(&self) -> f64 {
-        self.left
+    pub fn left(&self) -> Result<f64> {
+        Ok(self.data()?.left)
     }
 
+    /// The top edge.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn top(&self) -> f64 {
-        self.top
+    pub fn top(&self) -> Result<f64> {
+        Ok(self.data()?.top)
     }
 
+    /// The right edge.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn right(&self) -> f64 {
-        self.right
+    pub fn right(&self) -> Result<f64> {
+        Ok(self.data()?.right)
     }
 
+    /// The bottom edge.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn bottom(&self) -> f64 {
-        self.bottom
+    pub fn bottom(&self) -> Result<f64> {
+        Ok(self.data()?.bottom)
     }
 
+    /// The width (`right - left`).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub fn width(&self) -> f64 {
-        self.right - self.left
+    pub fn width(&self) -> Result<f64> {
+        let r = self.data()?;
+        Ok(r.right - r.left)
     }
 
+    /// The height (`bottom - top`).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub fn height(&self) -> f64 {
-        self.bottom - self.top
+    pub fn height(&self) -> Result<f64> {
+        let r = self.data()?;
+        Ok(r.bottom - r.top)
     }
 
     /// Check if the rectangle is empty.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.left >= self.right || self.top >= self.bottom
+    pub fn is_empty(&self) -> Result<bool> {
+        let r = self.data()?;
+        Ok(r.left >= r.right || r.top >= r.bottom)
     }
 
     /// Check if a point is inside the rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    pub fn contains(&self, x: f64, y: f64) -> Result<bool> {
+        let r = self.data()?;
+        Ok(x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
     /// Get the center of the rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub const fn center(&self) -> Point {
-        Point::new(
-            f64::midpoint(self.left, self.right),
-            f64::midpoint(self.top, self.bottom),
-        )
+    pub fn center(&self) -> Result<Point> {
+        let r = self.data()?;
+        Ok(Point::new(
+            f64::midpoint(r.left, r.right),
+            f64::midpoint(r.top, r.bottom),
+        ))
     }
 }
 
@@ -322,11 +590,11 @@ impl Rect {
 // Matrix
 // =============================================================================
 
-/// A 3x3 transformation matrix.
-#[napi]
-pub struct Matrix {
-    inner: RsMatrix,
-}
+native_class!(
+    /// A 3x3 transformation matrix.
+    Matrix(RsMatrix),
+    0x736b_6961_2d72_7303
+);
 
 impl Default for Matrix {
     fn default() -> Self {
@@ -339,86 +607,85 @@ impl Matrix {
     /// Create an identity matrix.
     #[napi(constructor)]
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            inner: RsMatrix::IDENTITY,
-        }
+    pub fn new() -> Self {
+        Self::from_data(RsMatrix::IDENTITY)
     }
 
     /// Create a translation matrix.
     #[napi(factory)]
     #[must_use]
-    pub const fn translate(dx: f64, dy: f64) -> Self {
-        Self {
-            inner: RsMatrix::translate(to_f32(dx), to_f32(dy)),
-        }
+    pub fn translate(dx: f64, dy: f64) -> Self {
+        Self::from_data(RsMatrix::translate(to_f32(dx), to_f32(dy)))
     }
 
     /// Create a scale matrix.
     #[napi(factory)]
     #[must_use]
-    pub const fn scale(sx: f64, sy: f64) -> Self {
-        Self {
-            inner: RsMatrix::scale(to_f32(sx), to_f32(sy)),
-        }
+    pub fn scale(sx: f64, sy: f64) -> Self {
+        Self::from_data(RsMatrix::scale(to_f32(sx), to_f32(sy)))
     }
 
     /// Create a rotation matrix (radians).
     #[napi(factory)]
     #[must_use]
     pub fn rotate(radians: f64) -> Self {
-        Self {
-            inner: RsMatrix::rotate(to_f32(radians)),
-        }
+        Self::from_data(RsMatrix::rotate(to_f32(radians)))
     }
 
     /// Create a rotation matrix (degrees).
     #[napi(factory)]
     #[must_use]
     pub fn rotate_deg(degrees: f64) -> Self {
-        let radians = degrees.to_radians();
-        Self {
-            inner: RsMatrix::rotate(to_f32(radians)),
-        }
+        Self::from_data(RsMatrix::rotate(to_f32(degrees.to_radians())))
     }
 
     /// Concatenate with another matrix.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi]
-    #[must_use]
     #[allow(
         clippy::use_self,
-        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a by-reference parameter type in the expanded function signature; `Matrix` must be spelled out here"
+        reason = "napi-derive's #[napi] macro cannot resolve `Self` in a generic parameter type in the expanded function signature; `Matrix` must be spelled out here"
     )]
-    pub fn concat(&self, other: &Matrix) -> Self {
-        Self {
-            inner: self.inner.concat(&other.inner),
-        }
+    pub fn concat(&self, other: Instance<Matrix>) -> Result<Self> {
+        Ok(Self::from_data(self.data()?.concat(&other)))
     }
 
     /// Invert the matrix.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
     #[allow(
         clippy::use_self,
         reason = "napi-derive's #[napi] macro cannot resolve `Self` inside a generic return type (`Option<Self>`) in the expanded function signature; `Matrix` must be spelled out here"
     )]
-    pub fn invert(&self) -> Option<Matrix> {
-        self.inner.invert().map(|inner| Matrix { inner })
+    pub fn invert(&self) -> Result<Option<Matrix>> {
+        Ok(self.data()?.invert().map(Matrix::from_data))
     }
 
     /// Transform a point.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn map_point(&self, x: f64, y: f64) -> Point {
-        let p = self.inner.map_point(RsPoint::new(to_f32(x), to_f32(y)));
-        Point::new(to_f64(p.x), to_f64(p.y))
+    pub fn map_point(&self, x: f64, y: f64) -> Result<Point> {
+        let p = self.data()?.map_point(RsPoint::new(to_f32(x), to_f32(y)));
+        Ok(Point::new(to_f64(p.x), to_f64(p.y)))
     }
 
     /// Get matrix values as array.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn get_values(&self) -> Vec<f64> {
-        self.inner.values.iter().map(|&v| to_f64(v)).collect()
+    pub fn get_values(&self) -> Result<Vec<f64>> {
+        Ok(self.data()?.values.iter().map(|&v| to_f64(v)).collect())
     }
 }
 
@@ -426,11 +693,11 @@ impl Matrix {
 // Paint
 // =============================================================================
 
-/// Paint controls styling for drawing operations.
-#[napi]
-pub struct Paint {
-    inner: RsPaint,
-}
+native_class!(
+    /// Paint controls styling for drawing operations.
+    Paint(RsPaint),
+    0x736b_6961_2d72_7304
+);
 
 impl Default for Paint {
     fn default() -> Self {
@@ -444,39 +711,53 @@ impl Paint {
     #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: RsPaint::new(),
-        }
+        Self::from_data(RsPaint::new())
     }
 
     /// Get color as ARGB integer.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn get_color(&self) -> u32 {
-        self.inner.color32().0
+    pub fn get_color(&self) -> Result<u32> {
+        Ok(self.data()?.color32().0)
     }
 
     /// Set color as ARGB integer.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    pub fn set_color(&mut self, color: u32) {
-        self.inner.set_color32(Color(color));
+    pub fn set_color(&mut self, color: u32) -> Result<()> {
+        self.data_mut()?.set_color32(Color(color));
+        Ok(())
     }
 
     /// Set color from ARGB components (0-255).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    pub fn set_argb(&mut self, a: u8, r: u8, g: u8, b: u8) {
-        self.inner.set_color32(Color::from_argb(a, r, g, b));
+    pub fn set_argb(&mut self, a: u8, r: u8, g: u8, b: u8) -> Result<()> {
+        self.data_mut()?.set_color32(Color::from_argb(a, r, g, b));
+        Ok(())
     }
 
     /// Get style: 0=fill, 1=stroke, `2=stroke_and_fill`.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub const fn get_style(&self) -> u32 {
-        match self.inner.style() {
+    pub fn get_style(&self) -> Result<u32> {
+        Ok(match self.data()?.style() {
             RsStyle::Fill => 0,
             RsStyle::Stroke => 1,
             RsStyle::StrokeAndFill => 2,
-        }
+        })
     }
 
     /// Set style: 0=fill, 1=stroke, `2=stroke_and_fill`.
@@ -484,9 +765,11 @@ impl Paint {
     /// # Errors
     ///
     /// Returns an `InvalidArg` error (thrown in JS) for any other value;
-    /// the paint is left unchanged.
+    /// the paint is left unchanged. Also when called on an object of
+    /// another class.
     #[napi]
     pub fn set_style(&mut self, style: u32) -> Result<()> {
+        let paint = self.data_mut()?;
         let s = style_from_code(style).ok_or_else(|| {
             Error::new(
                 Status::InvalidArg,
@@ -495,48 +778,72 @@ impl Paint {
                 ),
             )
         })?;
-        self.inner.set_style(s);
+        paint.set_style(s);
         Ok(())
     }
 
     /// Get stroke width.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub const fn get_stroke_width(&self) -> f64 {
-        to_f64(self.inner.stroke_width())
+    pub fn get_stroke_width(&self) -> Result<f64> {
+        Ok(to_f64(self.data()?.stroke_width()))
     }
 
     /// Set stroke width.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    pub const fn set_stroke_width(&mut self, width: f64) {
-        self.inner.set_stroke_width(to_f32(width));
+    pub fn set_stroke_width(&mut self, width: f64) -> Result<()> {
+        self.data_mut()?.set_stroke_width(to_f32(width));
+        Ok(())
     }
 
     /// Get anti-aliasing state.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub const fn get_anti_alias(&self) -> bool {
-        self.inner.is_anti_alias()
+    pub fn get_anti_alias(&self) -> Result<bool> {
+        Ok(self.data()?.is_anti_alias())
     }
 
     /// Set anti-aliasing.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    pub const fn set_anti_alias(&mut self, aa: bool) {
-        self.inner.set_anti_alias(aa);
+    pub fn set_anti_alias(&mut self, aa: bool) -> Result<()> {
+        self.data_mut()?.set_anti_alias(aa);
+        Ok(())
     }
 
     /// Get alpha (0-255).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    #[must_use]
-    pub fn get_alpha(&self) -> u32 {
-        u32::from(f32_to_u8_sat(self.inner.alpha() * 255.0))
+    pub fn get_alpha(&self) -> Result<u32> {
+        Ok(u32::from(f32_to_u8_sat(self.data()?.alpha() * 255.0)))
     }
 
     /// Set alpha (0-255).
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi]
-    pub fn set_alpha(&mut self, alpha: u32) {
+    pub fn set_alpha(&mut self, alpha: u32) -> Result<()> {
         let clamped = u8::try_from(alpha.min(255)).unwrap_or(u8::MAX);
-        self.inner.set_alpha(f32::from(clamped) / 255.0);
+        self.data_mut()?.set_alpha(f32::from(clamped) / 255.0);
+        Ok(())
     }
 }
 
@@ -544,11 +851,11 @@ impl Paint {
 // PathBuilder
 // =============================================================================
 
-/// Builder for constructing paths.
-#[napi]
-pub struct PathBuilder {
-    inner: RsPathBuilder,
-}
+native_class!(
+    /// Builder for constructing paths.
+    PathBuilder(RsPathBuilder),
+    0x736b_6961_2d72_7305
+);
 
 impl Default for PathBuilder {
     fn default() -> Self {
@@ -562,37 +869,59 @@ impl PathBuilder {
     #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: RsPathBuilder::new(),
-        }
+        Self::from_data(RsPathBuilder::new())
     }
 
     /// Move to a point.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn move_to(&mut self, x: f64, y: f64) -> &Self {
-        self.inner.move_to(to_f32(x), to_f32(y));
-        self
+    pub fn move_to(&mut self, x: f64, y: f64) -> Result<&Self> {
+        self.data_mut()?.move_to(to_f32(x), to_f32(y));
+        Ok(self)
     }
 
     /// Line to a point.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn line_to(&mut self, x: f64, y: f64) -> &Self {
-        self.inner.line_to(to_f32(x), to_f32(y));
-        self
+    pub fn line_to(&mut self, x: f64, y: f64) -> Result<&Self> {
+        self.data_mut()?.line_to(to_f32(x), to_f32(y));
+        Ok(self)
     }
 
     /// Quadratic bezier curve.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) -> &Self {
-        self.inner
+    pub fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) -> Result<&Self> {
+        self.data_mut()?
             .quad_to(to_f32(cx), to_f32(cy), to_f32(x), to_f32(y));
-        self
+        Ok(self)
     }
 
     /// Cubic bezier curve.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) -> &Self {
-        self.inner.cubic_to(
+    pub fn cubic_to(
+        &mut self,
+        c1x: f64,
+        c1y: f64,
+        c2x: f64,
+        c2y: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<&Self> {
+        self.data_mut()?.cubic_to(
             to_f32(c1x),
             to_f32(c1y),
             to_f32(c2x),
@@ -600,49 +929,69 @@ impl PathBuilder {
             to_f32(x),
             to_f32(y),
         );
-        self
+        Ok(self)
     }
 
     /// Close the current contour.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn close(&mut self) -> &Self {
-        self.inner.close();
-        self
+    pub fn close(&mut self) -> Result<&Self> {
+        self.data_mut()?.close();
+        Ok(self)
     }
 
     /// Add a rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> &Self {
-        self.inner.add_rect(&RsRect::new(
+    pub fn add_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> Result<&Self> {
+        self.data_mut()?.add_rect(&RsRect::new(
             to_f32(left),
             to_f32(top),
             to_f32(right),
             to_f32(bottom),
         ));
-        self
+        Ok(self)
     }
 
     /// Add an oval inscribed in a rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> &Self {
-        self.inner.add_oval(&RsRect::new(
+    pub fn add_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64) -> Result<&Self> {
+        self.data_mut()?.add_oval(&RsRect::new(
             to_f32(left),
             to_f32(top),
             to_f32(right),
             to_f32(bottom),
         ));
-        self
+        Ok(self)
     }
 
     /// Add a circle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn add_circle(&mut self, cx: f64, cy: f64, radius: f64) -> &Self {
-        self.inner
+    pub fn add_circle(&mut self, cx: f64, cy: f64, radius: f64) -> Result<&Self> {
+        self.data_mut()?
             .add_circle(to_f32(cx), to_f32(cy), to_f32(radius));
-        self
+        Ok(self)
     }
 
     /// Add a rounded rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
     pub fn add_round_rect(
         &mut self,
@@ -652,28 +1001,34 @@ impl PathBuilder {
         bottom: f64,
         rx: f64,
         ry: f64,
-    ) -> &Self {
-        self.inner.add_round_rect(
+    ) -> Result<&Self> {
+        self.data_mut()?.add_round_rect(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
             to_f32(rx),
             to_f32(ry),
         );
-        self
+        Ok(self)
     }
 
     /// Build the path.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn build(&self) -> Path {
-        Path {
-            inner: self.inner.clone().build(),
-        }
+    pub fn build(&self) -> Result<Path> {
+        Ok(Path::from_data(self.data()?.clone().build()))
     }
 
     /// Reset the builder.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn reset(&mut self) {
-        self.inner = RsPathBuilder::new();
+    pub fn reset(&mut self) -> Result<()> {
+        *self.data_mut()? = RsPathBuilder::new();
+        Ok(())
     }
 }
 
@@ -681,11 +1036,11 @@ impl PathBuilder {
 // Path
 // =============================================================================
 
-/// An immutable path containing geometry.
-#[napi]
-pub struct Path {
-    inner: RsPath,
-}
+native_class!(
+    /// An immutable path containing geometry.
+    Path(RsPath),
+    0x736b_6961_2d72_7306
+);
 
 impl Default for Path {
     fn default() -> Self {
@@ -699,36 +1054,43 @@ impl Path {
     #[napi(constructor)]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: RsPath::new(),
-        }
+        Self::from_data(RsPath::new())
     }
 
     /// Check if the path is empty.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.data()?.is_empty())
     }
 
     /// Get the bounding box.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn get_bounds(&self) -> Rect {
-        let b = self.inner.bounds();
-        Rect::new(
+    pub fn get_bounds(&self) -> Result<Rect> {
+        let b = self.data()?.bounds();
+        Ok(Rect::new(
             to_f64(b.left),
             to_f64(b.top),
             to_f64(b.right),
             to_f64(b.bottom),
-        )
+        ))
     }
 
     /// Check if a point is inside the path.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        self.inner.contains(RsPoint::new(to_f32(x), to_f32(y)))
+    pub fn contains(&self, x: f64, y: f64) -> Result<bool> {
+        Ok(self.data()?.contains(RsPoint::new(to_f32(x), to_f32(y))))
     }
 }
 
@@ -736,16 +1098,16 @@ impl Path {
 // Surface
 // =============================================================================
 
-/// A drawing surface backed by pixels.
-///
-/// Every method that reaches the rasterizer is declared
-/// `#[napi(catch_unwind)]`: a Rust panic cannot unwind out of the
-/// `extern "C"` napi callback (it would abort the Node process), so it is
-/// caught and rethrown as a JavaScript `Error` instead.
-#[napi]
-pub struct Surface {
-    inner: RsSurface,
-}
+native_class!(
+    /// A drawing surface backed by pixels.
+    ///
+    /// Every method that reaches the rasterizer is declared
+    /// `#[napi(catch_unwind)]`: a Rust panic cannot unwind out of the
+    /// `extern "C"` napi callback (it would abort the Node process), so it is
+    /// caught and rethrown as a JavaScript `Error` instead.
+    Surface(RsSurface),
+    0x736b_6961_2d72_7307
+);
 
 #[napi]
 impl Surface {
@@ -768,85 +1130,148 @@ impl Surface {
             )
         })?;
         RsSurface::new_raster_n32_premul(width, height)
-            .map(|s| Self { inner: s })
+            .map(Self::from_data)
             .ok_or_else(|| Error::from_reason("Failed to create surface"))
     }
 
     /// Width in pixels.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn width(&self) -> i32 {
-        self.inner.width()
+    pub fn width(&self) -> Result<i32> {
+        Ok(self.data()?.width())
     }
 
     /// Height in pixels.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(getter)]
-    #[must_use]
-    pub const fn height(&self) -> i32 {
-        self.inner.height()
+    pub fn height(&self) -> Result<i32> {
+        Ok(self.data()?.height())
     }
 
     /// Clear the surface with a color.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    pub fn clear(&mut self, color: u32) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.clear(Color(color));
+    pub fn clear(&mut self, color: u32) -> Result<()> {
+        self.data_mut()?.raster_canvas().clear(Color(color));
+        Ok(())
     }
 
     /// Draw a rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_rect(&mut self, left: f64, top: f64, right: f64, bottom: f64, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_rect(
+    pub fn draw_rect(
+        &mut self,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut()?.raster_canvas().draw_rect(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
-            &paint.inner,
+            &paint,
         );
+        Ok(())
     }
 
     /// Draw a circle.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_circle(&mut self, cx: f64, cy: f64, radius: f64, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_circle(
+    pub fn draw_circle(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut()?.raster_canvas().draw_circle(
             RsPoint::new(to_f32(cx), to_f32(cy)),
             to_f32(radius),
-            &paint.inner,
+            &paint,
         );
+        Ok(())
     }
 
     /// Draw an oval inscribed in a rectangle.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_oval(&mut self, left: f64, top: f64, right: f64, bottom: f64, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_oval(
+    pub fn draw_oval(
+        &mut self,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut()?.raster_canvas().draw_oval(
             &RsRect::new(to_f32(left), to_f32(top), to_f32(right), to_f32(bottom)),
-            &paint.inner,
+            &paint,
         );
+        Ok(())
     }
 
     /// Draw a line.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_line(
+    pub fn draw_line(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        paint: Instance<Paint>,
+    ) -> Result<()> {
+        self.data_mut()?.raster_canvas().draw_line(
             RsPoint::new(to_f32(x0), to_f32(y0)),
             RsPoint::new(to_f32(x1), to_f32(y1)),
-            &paint.inner,
+            &paint,
         );
+        Ok(())
     }
 
     /// Draw a path.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_path(&mut self, path: &Path, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_path(&path.inner, &paint.inner);
+    pub fn draw_path(&mut self, path: Instance<Path>, paint: Instance<Paint>) -> Result<()> {
+        self.data_mut()?.raster_canvas().draw_path(&path, &paint);
+        Ok(())
     }
 
     /// Draw a point.
+    ///
+    /// # Errors
+    ///
+    /// When called on, or passed, an object of another class.
     #[napi(catch_unwind)]
-    pub fn draw_point(&mut self, x: f64, y: f64, paint: &Paint) {
-        let mut canvas = self.inner.raster_canvas();
-        canvas.draw_point(RsPoint::new(to_f32(x), to_f32(y)), &paint.inner);
+    pub fn draw_point(&mut self, x: f64, y: f64, paint: Instance<Paint>) -> Result<()> {
+        self.data_mut()?
+            .raster_canvas()
+            .draw_point(RsPoint::new(to_f32(x), to_f32(y)), &paint);
+        Ok(())
     }
 
     /// Get pixel data as Buffer (RGBA).
@@ -854,19 +1279,25 @@ impl Surface {
     /// The surface stores premultiplied RGBA8888 pixels internally; this
     /// unpremultiplies before returning so callers see straight-alpha RGBA,
     /// as documented.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn get_pixels(&self) -> Buffer {
-        let mut pixels = self.inner.pixels().to_vec();
+    pub fn get_pixels(&self) -> Result<Buffer> {
+        let mut pixels = self.data()?.pixels().to_vec();
         skia_rs_canvas::simd::unpremultiply_span(&mut pixels);
-        Buffer::from(pixels)
+        Ok(Buffer::from(pixels))
     }
 
     /// Get row bytes.
+    ///
+    /// # Errors
+    ///
+    /// When called on an object of another class.
     #[napi(catch_unwind)]
-    #[must_use]
-    pub fn get_row_bytes(&self) -> u32 {
-        u32::try_from(self.inner.row_bytes()).unwrap_or(u32::MAX)
+    pub fn get_row_bytes(&self) -> Result<u32> {
+        Ok(u32::try_from(self.data()?.row_bytes()).unwrap_or(u32::MAX))
     }
 }
 
@@ -914,7 +1345,54 @@ pub mod colors {
 
 #[cfg(test)]
 mod tests {
-    use super::{RsStyle, checked_surface_dimensions, f32_to_u8_sat, style_from_code};
+    use super::{
+        Matrix, NativeClass, Paint, Path, PathBuilder, Point, Rect, RsStyle, Surface,
+        checked_surface_dimensions, f32_to_u8_sat, style_from_code,
+    };
+
+    #[test]
+    fn class_tags_are_unique() {
+        let tags = [
+            Point::TAG,
+            Rect::TAG,
+            Matrix::TAG,
+            Paint::TAG,
+            PathBuilder::TAG,
+            Path::TAG,
+            Surface::TAG,
+        ];
+        for (i, a) in tags.iter().enumerate() {
+            assert!(tags[i + 1..].iter().all(|b| a != b), "tag {i} is reused");
+        }
+    }
+
+    #[test]
+    fn data_rejects_an_object_of_another_class() {
+        // What napi-derive hands a `Rect` getter called on a `Point`: the
+        // Point's header viewed as a Rect's (same layout).
+        let point = Point::new(1.0, 2.0);
+        let as_rect = std::ptr::from_ref(&point).cast::<Rect>();
+        // SAFETY: every class is a `Native` header of the same layout.
+        let err = unsafe { &*as_rect }.data().err().expect("rejected");
+        assert_eq!(err.reason, "Expected a Rect object");
+        assert_eq!(point.data().map(|p| (p.x, p.y)).ok(), Some((1.0, 2.0)));
+    }
+
+    #[test]
+    fn classes_share_one_layout() {
+        use std::mem::{align_of, size_of};
+        let layout = (size_of::<Point>(), align_of::<Point>());
+        for other in [
+            (size_of::<Rect>(), align_of::<Rect>()),
+            (size_of::<Matrix>(), align_of::<Matrix>()),
+            (size_of::<Paint>(), align_of::<Paint>()),
+            (size_of::<PathBuilder>(), align_of::<PathBuilder>()),
+            (size_of::<Path>(), align_of::<Path>()),
+            (size_of::<Surface>(), align_of::<Surface>()),
+        ] {
+            assert_eq!(other, layout);
+        }
+    }
 
     /// Mirrors the arithmetic in `Paint::set_alpha` / `Paint::get_alpha`
     /// without requiring a napi runtime.

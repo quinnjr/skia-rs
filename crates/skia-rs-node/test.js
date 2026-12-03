@@ -150,6 +150,63 @@ test('color helpers', () => {
     assert.equal(skia.TRANSPARENT, 0);
 });
 
+// A native object of the wrong class must be rejected with an error
+// before the binding reads it: napi_unwrap alone does not check the class,
+// and reading one class's fields from another's allocation crashed Node
+// (`surface.drawRect(0, 0, 4, 4, new Point(1, 2))` was a segfault).
+const WRONG_CLASS = /^Error: Expected a \w+ object$/;
+
+test('class arguments of the wrong type are rejected', () => {
+    const surface = new skia.Surface(4, 4);
+    const paint = new skia.Paint();
+    const point = new skia.Point(1, 2);
+    const path = new skia.PathBuilder().addRect(0, 0, 2, 2).build();
+    assert.throws(() => surface.drawRect(0, 0, 4, 4, point), WRONG_CLASS);
+    assert.throws(() => surface.drawCircle(1, 1, 1, path), WRONG_CLASS);
+    assert.throws(() => surface.drawPath(paint, paint), WRONG_CLASS);
+    assert.throws(() => surface.drawPath(path, {}), WRONG_CLASS);
+    assert.throws(() => point.add(new skia.Matrix()), WRONG_CLASS);
+    assert.throws(() => point.sub(surface), WRONG_CLASS);
+    assert.throws(() => new skia.Matrix().concat(point), WRONG_CLASS);
+    // A prototype swap defeats `instanceof`, not the class check.
+    const fake = Object.setPrototypeOf(new skia.Point(0, 0), skia.Paint.prototype);
+    assert.throws(() => surface.drawRect(0, 0, 4, 4, fake), WRONG_CLASS);
+    // The right classes still work.
+    surface.drawRect(0, 0, 4, 4, paint);
+    surface.drawPath(path, paint);
+    assert.equal(point.add(new skia.Point(1, 1)).x, 2);
+});
+
+// V8 itself rejects a method called on an object of another class
+// ("Illegal invocation"), but not a getter or setter: before the class
+// check, `width` read on a Point returned bytes of the Point's allocation.
+const WRONG_THIS = /^(Error: Expected a \w+ object|TypeError: Illegal invocation)$/;
+
+test('methods and accessors called on an object of the wrong class are rejected', () => {
+    const point = new skia.Point(1e9, 1e9);
+    const paint = new skia.Paint();
+    const accessor = (cls, name) => Object.getOwnPropertyDescriptor(cls.prototype, name);
+    assert.throws(() => accessor(skia.Surface, 'width').get.call(point), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Surface, 'height').get.call(paint), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Rect, 'width').get.call(paint), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Rect, 'bottom').get.call(point), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Point, 'x').get.call(new skia.Path()), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Point, 'y').set.call(paint, 1), WRONG_CLASS);
+    const fakeRect = Object.setPrototypeOf(new skia.Point(0, 0), skia.Rect.prototype);
+    assert.throws(() => fakeRect.width, WRONG_CLASS);
+    const fakePoint = Object.setPrototypeOf(new skia.Paint(), skia.Point.prototype);
+    assert.throws(() => { fakePoint.x = 5; }, WRONG_CLASS);
+
+    assert.throws(
+        () => skia.Surface.prototype.drawRect.call(point, 0, 0, 4, 4, paint),
+        WRONG_THIS,
+    );
+    assert.throws(() => skia.Matrix.prototype.getValues.call(point), WRONG_THIS);
+    assert.throws(() => skia.PathBuilder.prototype.lineTo.call(paint, 1, 1), WRONG_THIS);
+    const fakeSurface = Object.setPrototypeOf(new skia.Point(0, 0), skia.Surface.prototype);
+    assert.throws(() => fakeSurface.getPixels(), WRONG_THIS);
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
     try {
