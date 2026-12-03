@@ -126,6 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-skottie`: evaluating an animated property scanned every one of
+  its keyframes on every frame, so a property with a million keyframes in a
+  precomp instanced thousands of times took over a minute per frame. The
+  keyframes bracketing a frame are now found by binary search.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader

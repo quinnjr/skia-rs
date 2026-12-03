@@ -504,6 +504,33 @@ impl AnimatedProperty {
         self.keyframes.len() > 1
     }
 
+    /// The keyframes bracketing `frame`: `(prev, next)` where `next` is the
+    /// first keyframe at or after `frame` and `prev` the one before it (both
+    /// the same index when a keyframe lies exactly on `frame`, or at either
+    /// end of the timeline).
+    ///
+    /// A binary search over the time-sorted keyframes, so evaluating a
+    /// property costs O(log K) rather than a scan of every keyframe on
+    /// every frame (a property with a million keyframes inside a precomp
+    /// instanced thousands of times would otherwise take minutes a frame).
+    fn surrounding_keyframes(&self, frame: Scalar) -> (usize, usize) {
+        let keyframes = &self.keyframes;
+        let last = keyframes.len().saturating_sub(1);
+        let first_at_or_after = keyframes.partition_point(|kf| kf.time < frame);
+        let first_after = keyframes.partition_point(|kf| kf.time <= frame);
+        match keyframes.get(first_at_or_after) {
+            // A keyframe lies exactly on `frame`.
+            Some(_) if first_after > first_at_or_after => (first_at_or_after, first_at_or_after),
+            Some(kf) if kf.time > frame => (first_at_or_after.saturating_sub(1), first_at_or_after),
+            // Past the last keyframe: hold the final value.
+            None => (last, last),
+            // A NaN frame (or NaN keyframe time) compares false against
+            // everything: interpolate across the whole timeline, as the
+            // previous linear scan did, rather than pick an arbitrary key.
+            Some(_) => (first_at_or_after.saturating_sub(1), last),
+        }
+    }
+
     /// Get the value at a specific frame.
     #[must_use]
     pub fn value_at(&self, frame: Scalar) -> KeyframeValue {
@@ -515,21 +542,7 @@ impl AnimatedProperty {
             return self.keyframes[0].value.clone();
         }
 
-        // Find surrounding keyframes
-        let mut prev_idx = 0;
-        let mut next_idx = 0;
-
-        for (i, kf) in self.keyframes.iter().enumerate() {
-            if kf.time <= frame {
-                prev_idx = i;
-            }
-            if kf.time >= frame {
-                next_idx = i;
-                break;
-            }
-            next_idx = i;
-        }
-
+        let (prev_idx, next_idx) = self.surrounding_keyframes(frame);
         let prev = &self.keyframes[prev_idx];
         let next = &self.keyframes[next_idx];
 
@@ -913,6 +926,64 @@ mod tests {
 
         // Should not panic despite the NaN keyframe time.
         assert_eq!(prop.keyframes.len(), 3);
+    }
+
+    /// The bracketing search must pick the same keyframes as a scan of
+    /// every keyframe (the pre-binary-search behaviour), including on exact
+    /// hits, duplicate times, both ends of the timeline and NaN frames.
+    #[test]
+    fn test_surrounding_keyframes_matches_linear_scan() {
+        fn linear_scan(keyframes: &[Keyframe], frame: Scalar) -> (usize, usize) {
+            let (mut prev, mut next) = (0, 0);
+            for (i, kf) in keyframes.iter().enumerate() {
+                if kf.time <= frame {
+                    prev = i;
+                }
+                next = i;
+                if kf.time >= frame {
+                    break;
+                }
+            }
+            (prev, next)
+        }
+
+        let mut prop = AnimatedProperty::new();
+        for (value, time) in [0.0, 2.0, 2.0, 2.0, 5.0, 7.5, 7.5, 10.0]
+            .into_iter()
+            .enumerate()
+        {
+            let value = Scalar::from(u8::try_from(value).unwrap());
+            prop.add_keyframe(Keyframe::new(time, KeyframeValue::Scalar(value)));
+        }
+        let frames = (-4_i16..=48).map(|q| Scalar::from(q) * 0.25).chain([
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ]);
+        for frame in frames {
+            assert_eq!(
+                prop.surrounding_keyframes(frame),
+                linear_scan(&prop.keyframes, frame),
+                "frame {frame}"
+            );
+        }
+    }
+
+    /// A property with many keyframes still evaluates by binary search:
+    /// every query lands on the right segment.
+    #[test]
+    fn test_value_at_with_many_keyframes() {
+        let mut prop = AnimatedProperty::new();
+        prop.keyframes = (0..60_000_u16)
+            .map(|i| {
+                let time = Scalar::from(i);
+                Keyframe::new(time, KeyframeValue::Scalar(time * 2.0))
+            })
+            .collect();
+        for frame in [0.0_f32, 0.5, 12_345.5, 59_998.25, 59_999.0, 200_000.0] {
+            let expected = frame.min(59_999.0) * 2.0;
+            assert_eq!(prop.value_at(frame).as_scalar(), Some(expected));
+        }
     }
 
     #[test]
