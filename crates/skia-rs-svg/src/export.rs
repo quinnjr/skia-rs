@@ -62,6 +62,12 @@ impl SvgExportOptions {
     }
 }
 
+/// Deepest level of indentation written when pretty printing: a deeper
+/// element is indented like one at this depth, so the indentation of a
+/// deeply nested tree cannot make the output grow with the square of its
+/// depth.
+const MAX_INDENT_DEPTH: usize = 32;
+
 /// Export an SVG DOM to a string.
 #[must_use]
 pub fn export_svg(dom: &SvgDom) -> String {
@@ -155,7 +161,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
     }
 
     let indent = if options.pretty_print {
-        options.indent.repeat(depth)
+        options.indent.repeat(depth.min(MAX_INDENT_DEPTH))
     } else {
         String::new()
     };
@@ -526,7 +532,7 @@ fn export_node(output: &mut String, node: &SvgNode, options: &SvgExportOptions, 
                     && !css.is_empty()
                 {
                     if options.pretty_print {
-                        output.push_str(&options.indent.repeat(depth + 1));
+                        output.push_str(&options.indent.repeat((depth + 1).min(MAX_INDENT_DEPTH)));
                     }
                     // A "]]>" inside the CSS would end the CDATA section:
                     // split it across two sections.
@@ -1023,7 +1029,7 @@ fn export_gradient_stop(
     depth: usize,
 ) {
     let indent = if options.pretty_print {
-        options.indent.repeat(depth)
+        options.indent.repeat(depth.min(MAX_INDENT_DEPTH))
     } else {
         String::new()
     };
@@ -2018,5 +2024,24 @@ mod tests {
         assert_eq!(attr(&fe, "x"), Some("3"));
         // Still well-formed: no attribute written twice.
         parse_svg(&exported).unwrap();
+    }
+
+    /// Indentation is capped, so a deep tree cannot make the output grow with
+    /// the square of its depth.
+    #[test]
+    fn test_export_indentation_is_capped() {
+        let mut node = SvgNode::new(SvgNodeKind::Group);
+        for _ in 0..200 {
+            let mut parent = SvgNode::new(SvgNodeKind::Group);
+            parent.children.push(node);
+            node = parent;
+        }
+        let mut dom = SvgDom::new();
+        dom.width = 10.0;
+        dom.height = 10.0;
+        dom.root.children.push(node);
+        let exported = export_svg(&dom);
+        let widest = exported.lines().map(str::len).max().unwrap();
+        assert!(widest <= 2 * MAX_INDENT_DEPTH + 8, "widest line {widest}");
     }
 }

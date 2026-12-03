@@ -126,6 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: pretty-printed export indented every element by its full
+  depth, so a deeply nested document grew with the square of its depth
+  (a 4 MB input produced 510 MB). Indentation is now capped at 32 levels.
 - `skia-rs-svg`: exporting an element without a typed node (`<pattern>`,
   `<mask>`, `<filter>` primitives, `<a>`, `<foreignObject>`) dropped its
   `x`/`y`/`width`/`height`/`href` (a re-imported pattern lost its tile and
