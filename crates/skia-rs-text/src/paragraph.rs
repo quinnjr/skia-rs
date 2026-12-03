@@ -21,7 +21,6 @@ use unicode_bidi::{BidiInfo, Level};
 #[repr(u8)]
 pub enum TextAlign {
     /// Left-aligned text.
-    #[default]
     Left = 0,
     /// Right-aligned text.
     Right,
@@ -29,7 +28,10 @@ pub enum TextAlign {
     Center,
     /// Justified text.
     Justify,
-    /// Start-aligned (based on text direction).
+    /// Start-aligned (based on text direction): left for left-to-right
+    /// paragraphs, right for right-to-left ones. The default, as in Skia's
+    /// `ParagraphStyle`.
+    #[default]
     Start,
     /// End-aligned (based on text direction).
     End,
@@ -38,7 +40,7 @@ pub enum TextAlign {
 /// Paragraph style settings.
 #[derive(Debug, Clone)]
 pub struct ParagraphStyle {
-    /// Text alignment.
+    /// Text alignment. Defaults to [`TextAlign::Start`], as in Skia.
     pub text_align: TextAlign,
     /// Text direction.
     pub text_direction: TextDirection,
@@ -61,7 +63,7 @@ pub struct ParagraphStyle {
 impl Default for ParagraphStyle {
     fn default() -> Self {
         Self {
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             text_direction: TextDirection::Ltr,
             max_lines: 0,
             ellipsis: None,
@@ -1645,6 +1647,27 @@ mod tests {
     }
 
     #[test]
+    fn default_alignment_is_start_so_rtl_paragraphs_are_flush_right() {
+        // Skia's ParagraphStyle defaults to TextAlign::kStart.
+        assert_eq!(ParagraphStyle::default().text_align, TextAlign::Start);
+        let style = ParagraphStyle {
+            text_direction: TextDirection::Rtl,
+            ..ParagraphStyle::default()
+        };
+        let mut p = paragraph(style, &[("שלום", colored(BLUE))]);
+        p.layout(100.0);
+        let line = &p.lines()[0];
+        assert!(
+            (line.fragments[0].positions[0].x - (100.0 - line.width)).abs() < 1e-4,
+            "RTL text must start at the right edge"
+        );
+        // Left-to-right paragraphs still start at the left edge.
+        let mut p = paragraph(ParagraphStyle::default(), &[("abc", colored(RED))]);
+        p.layout(100.0);
+        assert_eq!(p.lines()[0].fragments[0].positions[0].x, 0.0);
+    }
+
+    #[test]
     fn fallback_shape_uses_byte_clusters_and_visual_order() {
         let font = Font::default();
         let ltr = fallback_shape("aé", &font, false, &mut GlyphWorkBudget::new());
@@ -2493,7 +2516,9 @@ mod tests {
                 _ => 5.0 + Scalar::from(u16::try_from(rng.below(2500)).unwrap_or(0)) / 10.0,
             };
             let rtl = rng.below(2) == 0;
+            // Left-aligned so every line starts at x = 0 (checked below).
             let style = ParagraphStyle {
+                text_align: TextAlign::Left,
                 text_direction: if rtl {
                     TextDirection::Rtl
                 } else {

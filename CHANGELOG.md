@@ -381,6 +381,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-text`: `Font::glyph_image` reported the bitmap's bottom edge as
   `top` for `sbix`, `CBDT` and `EBDT` glyphs, so emoji bitmaps were placed
   a full image height too low. `top` is now the image's top edge.
+- `skia-rs-text`: `ParagraphStyle::default()` aligned text to the left,
+  so right-to-left paragraphs started at the wrong edge. It now uses
+  `TextAlign::Start`, Skia's default, which is also `TextAlign`'s `Default`.
 
 ## [0.5.1] - 2026-11-25
 
