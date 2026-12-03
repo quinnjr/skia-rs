@@ -43,8 +43,8 @@ baseline sign, font-collection face index (`Typeface::from_data_index`),
 typeface id collisions, style merging, trailing whitespace / trailing
 newline handling, `max_intrinsic_width` (plus new `longest_line`),
 `get_bounds` for .notdef, `Hyphenator` and `LineBreaker` edge cases.
-Still unimplemented: `ParagraphStyle::ellipsis`, `strut_enabled`,
-`height_override`, and `TextAlign::Justify`.
+Still unimplemented: `ParagraphStyle::strut_enabled`, `height_override`,
+and `TextAlign::Justify` (`ellipsis` has since been implemented).
 
 **Second review pass (2026-12-02):** fake bold (`Font::set_embolden`) now
 strokes through `skia_rs_path::stroke_to_fill_bounded`, so the stroke stops

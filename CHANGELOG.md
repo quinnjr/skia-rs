@@ -384,6 +384,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-text`: `ParagraphStyle::default()` aligned text to the left,
   so right-to-left paragraphs started at the wrong edge. It now uses
   `TextAlign::Start`, Skia's default, which is also `TextAlign`'s `Default`.
+- `skia-rs-text`: `ParagraphStyle::ellipsis` was never used: text cut off
+  by `max_lines` ended without one. As in Skia, the last line now gives up
+  grapheme clusters from its end until the ellipsis fits behind it (no
+  ellipsis after a hard break or at a non-finite width), and an ellipsis
+  with unlimited `max_lines` keeps the paragraph to one line.
+  `height_override` and `strut_enabled` are still ignored, and now say so.
 
 ## [0.5.1] - 2026-11-25
 
