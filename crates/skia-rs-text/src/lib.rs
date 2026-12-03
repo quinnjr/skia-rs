@@ -28,7 +28,7 @@ pub mod typeface;
 mod budget_tests;
 #[cfg(test)]
 mod hostile_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "shaping"))]
 mod shaping_tests;
 #[cfg(test)]
 mod test_fonts;

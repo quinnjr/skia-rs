@@ -21,8 +21,8 @@ skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true }
-skia-rs-codec = { workspace = true }
-skia-rs-text = { workspace = true }
+skia-rs-codec = { workspace = true, features = ["png", "jpeg", "gif"] }
+skia-rs-text = { workspace = true, features = ["shaping", "system-fonts"] }
 rand = { workspace = true }
 rand_xorshift = { workspace = true }
 

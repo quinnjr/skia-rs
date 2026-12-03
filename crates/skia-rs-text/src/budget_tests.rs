@@ -14,6 +14,10 @@
 //! callbacks are compared with the counter, which ties the descriptions
 //! to what `ttf-parser` actually does.
 
+// The shaper tests are left out without the `shaping` feature; so are
+// the helpers and imports only they use.
+#![cfg_attr(not(feature = "shaping"), allow(unused_imports, dead_code))]
+
 use crate::cff_budget::{CffBudget, MAX_CHARSTRING_STEPS};
 use crate::glyph_budget::{
     ColrBudget, GlyfBudget, MAX_COLR_PAINT_WORK, MAX_COMPOSITE_GLYPH_VISITS,
@@ -1091,6 +1095,7 @@ fn duplicate_v0_records_use_the_largest_layer_count() {
 /// than 32767 units overflows there, which panics in builds with overflow
 /// checks. `Shaper::shape` must turn that into `None`, and layout must
 /// fall back to unshaped glyphs rather than crash.
+#[cfg(feature = "shaping")]
 #[test]
 fn shaper_overflow_panic_in_mark_fallback_is_contained() {
     // Glyph 1 ('a') and glyph 2 (U+0301 COMBINING ACUTE ACCENT) both span

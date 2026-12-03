@@ -157,6 +157,8 @@ fn parse_document(svg: &str) -> Result<SvgDom, SvgError> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         nodes_limit: MAX_XML_NODES,
+        // No external entity is ever resolved.
+        ..roxmltree::ParsingOptions::default()
     };
     let doc = roxmltree::Document::parse_with_options(svg, options)
         .map_err(|e| SvgError::XmlError(e.to_string()))?;
@@ -174,13 +176,9 @@ fn parse_document(svg: &str) -> Result<SvgDom, SvgError> {
     if let Some(vb) = root.attribute("viewBox") {
         dom.view_box = parse_viewbox(vb);
     }
-    let usable_view_box = dom
-        .view_box
-        .filter(|vb| vb.width() > 0.0 && vb.height() > 0.0);
     let width_attr = root.attribute("width");
     let height_attr = root.attribute("height");
-    dom.width = root_dimension(width_attr, usable_view_box.map(|vb| vb.width()));
-    dom.height = root_dimension(height_attr, usable_view_box.map(|vb| vb.height()));
+    (dom.width, dom.height) = natural_size(width_attr, height_attr, dom.view_box);
     if let Some(par) = root.attribute("preserveAspectRatio") {
         dom.preserve_aspect_ratio = parse_preserve_aspect_ratio(par);
     }
@@ -690,17 +688,36 @@ pub(crate) const ROOT_WIDTH_PERCENT_ATTR: &str = "__width";
 /// Internal root-node attribute holding a percentage root `height` verbatim.
 pub(crate) const ROOT_HEIGHT_PERCENT_ATTR: &str = "__height";
 
-/// Resolve a root `width`/`height` attribute. Absent → 100 (the historical
-/// default); a percentage resolves against the viewBox dimension when there
-/// is one, else against that same 100-unit default.
-fn root_dimension(attr: Option<&str>, view_box_dim: Option<Scalar>) -> Scalar {
-    const DEFAULT: Scalar = 100.0;
-    let Some(value) = attr else {
-        return DEFAULT;
-    };
-    value.trim().strip_suffix('%').map_or_else(
-        || parse_length(value),
-        |pct| {
+/// The width of the default object a replaced element is sized to when it has
+/// no natural width (CSS 2 §10.3.2).
+const DEFAULT_OBJECT_WIDTH: Scalar = 300.0;
+/// The height of that default object (CSS 2 §10.6.2).
+const DEFAULT_OBJECT_HEIGHT: Scalar = 150.0;
+
+/// The natural size of a document from its root `width`, `height` and
+/// `viewBox`, as a browser sizes an SVG image (CSS Images 3 §5.3 "default
+/// sizing algorithm" with the 300×150 default object).
+///
+/// An absolute `width`/`height` is used as given. A percentage has nothing
+/// to resolve against but the `viewBox`: it is that percentage of the
+/// `viewBox` dimension, or of 100 units without a usable `viewBox` (never
+/// the raw fraction). A number too large for a [`Scalar`] (`inf`, `NaN`,
+/// `1e99`) reads as 0, as it does in every other length ([`parse_length`]).
+/// A missing dimension, `auto`, a negative length or junk is not a natural
+/// dimension: it comes from the other dimension through the `viewBox`
+/// aspect ratio, else from the `viewBox` size, else from the default
+/// object.
+fn natural_size(
+    width: Option<&str>,
+    height: Option<&str>,
+    view_box: Option<Rect>,
+) -> (Scalar, Scalar) {
+    const PERCENT_BASE: Scalar = 100.0;
+    let view_box =
+        view_box.filter(|vb| is_positive_finite(vb.width()) && is_positive_finite(vb.height()));
+    let dimension = |v: Option<&str>, view_box_dim: Option<Scalar>| {
+        let v = v?.trim();
+        if let Some(pct) = v.strip_suffix('%') {
             let fraction = pct
                 .trim()
                 .parse::<Scalar>()
@@ -708,9 +725,38 @@ fn root_dimension(attr: Option<&str>, view_box_dim: Option<Scalar>) -> Scalar {
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
                 / 100.0;
-            fraction * view_box_dim.unwrap_or(DEFAULT)
-        },
-    )
+            return Some(fraction * view_box_dim.unwrap_or(PERCENT_BASE)).filter(|v| v.is_finite());
+        }
+        if v.parse::<Scalar>().is_ok_and(|n| !n.is_finite()) {
+            return Some(0.0);
+        }
+        // A zero length is a real zero size; a negative one is an error
+        // and treated as missing.
+        try_parse_length(v).filter(|v| *v >= 0.0)
+    };
+    let ratio = view_box.map(|vb| vb.width() / vb.height());
+
+    // A dimension derived from the viewBox ratio can overflow.
+    let derived = |v: Scalar, fallback: Scalar| if v.is_finite() { v } else { fallback };
+    match (
+        dimension(width, view_box.map(|vb| vb.width())),
+        dimension(height, view_box.map(|vb| vb.height())),
+        ratio,
+    ) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(ratio)) => (w, derived(w / ratio, DEFAULT_OBJECT_HEIGHT)),
+        (None, Some(h), Some(ratio)) => (derived(h * ratio, DEFAULT_OBJECT_WIDTH), h),
+        (Some(w), None, None) => (w, DEFAULT_OBJECT_HEIGHT),
+        (None, Some(h), None) => (DEFAULT_OBJECT_WIDTH, h),
+        (None, None, _) => view_box.map_or((DEFAULT_OBJECT_WIDTH, DEFAULT_OBJECT_HEIGHT), |vb| {
+            (vb.width(), vb.height())
+        }),
+    }
+}
+
+/// `true` for a strictly positive, finite value.
+fn is_positive_finite(v: Scalar) -> bool {
+    v > 0.0 && v.is_finite()
 }
 
 /// Collect all attributes of a roxmltree node into a `HashMap`.
@@ -941,7 +987,7 @@ fn build_node(
                 font_size: olen("font-size", "12"),
                 font_weight: attrs
                     .get("font-weight")
-                    .and_then(|w| w.parse().ok())
+                    .and_then(|w| crate::css::parse_font_weight(w))
                     .unwrap_or(400),
                 text_anchor: match attrs.get("text-anchor").map(String::as_str) {
                     Some("middle") => TextAnchor::Middle,
@@ -1025,7 +1071,14 @@ fn build_node(
         // Stops are consumed by their parent gradient; drop them here so
         // they don't appear as Unknown nodes in the rendered tree.
         "stop" => return Ok(None),
-        _ => SvgNode::new(SvgNodeKind::Unknown(tag.to_string())),
+        _ => {
+            // Elements without a typed node (`<mask>`, `<pattern>`,
+            // `<filter>` and its primitives, `<symbol>`…) keep every
+            // attribute so the renderer can read the ones it understands.
+            let mut node = SvgNode::new(SvgNodeKind::Unknown(tag.to_string()));
+            node.attributes.clone_from(&attrs);
+            node
+        }
     };
 
     apply_common_attrs(&mut node, &attrs);
@@ -1178,6 +1231,10 @@ fn apply_common_attrs(node: &mut SvgNode, attrs: &HashMap<String, String>) {
         "font-weight",
         "text-anchor",
         "xml:space",
+        // Read by the renderer: masks, filters and the font query.
+        "mask",
+        "filter",
+        "font-style",
     ] {
         if let Some(v) = attrs.get(key) {
             node.attributes.insert(key.to_string(), v.clone());
@@ -1334,7 +1391,7 @@ pub(crate) fn try_parse_length(s: &str) -> Option<Scalar> {
 }
 
 /// Parse an `<opacity-value>` (CSS Color 3 §3.2): a number or a percentage,
-/// clamped to `[0, 1]`. Returns `None` for unparseable or NaN input.
+/// clamped to `[0, 1]`. Returns `None` for unparseable or non-finite input.
 pub(crate) fn parse_opacity(s: &str) -> Option<Scalar> {
     let s = s.trim();
     let v = if let Some(pct) = s.strip_suffix('%') {
@@ -1342,10 +1399,8 @@ pub(crate) fn parse_opacity(s: &str) -> Option<Scalar> {
     } else {
         s.parse::<Scalar>().ok()?
     };
-    if v.is_nan() {
-        return None;
-    }
-    Some(v.clamp(0.0, 1.0))
+    // `parse` accepts "NaN" and "inf", which CSS does not.
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
 }
 
 /// Which viewport dimension a percentage length resolves against

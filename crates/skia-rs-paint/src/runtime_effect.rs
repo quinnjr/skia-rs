@@ -230,6 +230,7 @@ pub struct RuntimeEffect {
     /// Compiled MSL (cached).
     msl_cache: OnceLock<String>,
     /// Compiled SPIR-V words (cached).
+    #[cfg(feature = "spirv")]
     spv_cache: OnceLock<Vec<u32>>,
 }
 
@@ -394,6 +395,7 @@ impl RuntimeEffect {
             glsl450_cache: OnceLock::new(),
             wgsl_cache: OnceLock::new(),
             msl_cache: OnceLock::new(),
+            #[cfg(feature = "spirv")]
             spv_cache: OnceLock::new(),
         })
     }
@@ -503,9 +505,23 @@ impl RuntimeEffect {
 
     /// Compile to SPIR-V binary.
     ///
+    /// # Errors
+    ///
+    /// Always: this crate was built without the `spirv` feature, which
+    /// provides the `naga` shader compiler.
+    #[cfg(not(feature = "spirv"))]
+    pub fn compile_to_spirv(&self) -> Result<Vec<u32>, RuntimeEffectError> {
+        Err(RuntimeEffectError::CompileError(
+            "SPIR-V output needs the `spirv` feature of skia-rs-paint".to_string(),
+        ))
+    }
+
+    /// Compile to SPIR-V binary.
+    ///
     /// Returns the native SPIR-V word array. The implementation lowers
     /// the effect to WGSL using the existing backend, then runs it
-    /// through `naga` (parse -> validate -> SPIR-V emit).
+    /// through `naga` (parse -> validate -> SPIR-V emit). Needs the
+    /// `spirv` feature.
     ///
     /// `naga` recurses far more per level of expression and statement
     /// nesting than this crate does, so it runs on a thread of its own with
@@ -519,6 +535,7 @@ impl RuntimeEffect {
     /// Returns an error if the WGSL lowering, `naga` parse/validation, or
     /// SPIR-V emission step fails, if the compiler thread cannot be started
     /// or panics, or (on `wasm32`) if the program nests too deeply.
+    #[cfg(feature = "spirv")]
     pub fn compile_to_spirv(&self) -> Result<Vec<u32>, RuntimeEffectError> {
         if let Some(cached) = self.spv_cache.get() {
             return Ok(cached.clone());
@@ -744,6 +761,7 @@ impl RuntimeEffect {
     ///
     /// Effects with child shaders are refused: a child needs texture and
     /// sampler bindings that are not generated.
+    #[cfg(feature = "spirv")]
     fn to_wgsl_for_naga(&self) -> Result<String, RuntimeEffectError> {
         if !self.children.is_empty() {
             return Err(Self::emit_error(
@@ -1059,7 +1077,7 @@ impl RuntimeEffect {
 /// `else if` chain at `MAX_AST_HEIGHT`) overflow a 1 MiB stack inside
 /// `naga` and fit in 1.5 MiB. This is several times that; the pages are
 /// only committed as they are touched.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "spirv", not(target_arch = "wasm32")))]
 pub const NAGA_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Tallest program handed to `naga` on the caller's own stack.
@@ -1067,13 +1085,13 @@ pub const NAGA_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Used on targets without threads. In unoptimised builds a 1 MiB stack
 /// holds an `else if` chain of 40 arms and a prefix chain of 60 and
 /// overflows at 60 and 75; this leaves about half of such a stack unused.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(feature = "spirv", any(test, target_arch = "wasm32")))]
 pub const NAGA_INLINE_MAX_HEIGHT: usize = 24;
 
 /// [`wgsl_to_spirv`] on the caller's stack, for targets where no thread can
 /// be started: refuses a `program` taller than [`NAGA_INLINE_MAX_HEIGHT`]
 /// instead of risking the stack.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(feature = "spirv", any(test, target_arch = "wasm32")))]
 fn wgsl_to_spirv_inline(program: &SkslProgram, wgsl: &str) -> Result<Vec<u32>, RuntimeEffectError> {
     let height = crate::sksl_validate::program_height(program);
     if height > NAGA_INLINE_MAX_HEIGHT {
@@ -1086,6 +1104,7 @@ fn wgsl_to_spirv_inline(program: &SkslProgram, wgsl: &str) -> Result<Vec<u32>, R
 }
 
 /// Lower `wgsl` to SPIR-V words with `naga` (parse, validate, emit).
+#[cfg(feature = "spirv")]
 fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, RuntimeEffectError> {
     let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| {
         RuntimeEffectError::CompileError(format!(
@@ -1110,7 +1129,7 @@ fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, RuntimeEffectError> {
 
 /// [`wgsl_to_spirv`] on a dedicated thread with [`NAGA_STACK_BYTES`] of
 /// stack, so that it cannot overflow the caller's.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "spirv", not(target_arch = "wasm32")))]
 fn wgsl_to_spirv_on_own_stack(wgsl: String) -> Result<Vec<u32>, RuntimeEffectError> {
     let worker = std::thread::Builder::new()
         .name("skia-rs-spirv".into())
@@ -1925,6 +1944,7 @@ mod tests {
         assert_eq!(a, b, "Cached MSL should be identical");
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_produces_words() {
         let src = "vec4 main(vec2 p) { return vec4(1.0, 0.0, 0.0, 1.0); }";
@@ -1941,6 +1961,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_via_target() {
         let src = "vec4 main(vec2 p) { return vec4(0.5, 0.5, 0.5, 1.0); }";
@@ -1957,6 +1978,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_runtime_effect_caches_spirv() {
         let src = "vec4 main(vec2 p) { return vec4(1.0, 0.0, 0.0, 1.0); }";
@@ -1966,6 +1988,7 @@ mod tests {
         assert_eq!(a, b, "Cached SPIR-V should be identical");
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_compile_to_spirv_with_uniforms() {
         let src = r"
@@ -2102,6 +2125,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_wgsl_output_parses_via_naga() {
         // The naga-targeted WGSL for a shader that uses assignment, compound
@@ -2871,6 +2895,7 @@ mod tests {
         Ok(rgba(shader.sample(x, y)))
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_spirv_of_the_deepest_accepted_programs_on_a_small_stack() {
         use crate::sksl::MAX_AST_HEIGHT;
@@ -3223,18 +3248,21 @@ mod tests {
         // Integer literals in float positions used to be rejected by naga
         // ("cannot convert i32 to f32"); such a program now lowers all the
         // way to SPIR-V.
-        let effect = RuntimeEffect::make_for_shader(
-            "const float K = 3;\n\
-             half4 main(float2 p) {\n\
-               float3 col = float3(0, 2, 4) * 2;\n\
-               float x = 1, y = K;\n\
-               x += 1;\n\
-               return half4(col * x + y, 1);\n\
-             }",
-        )
-        .unwrap();
-        let words = effect.compile_to_spirv().unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(words.first(), Some(&0x0723_0203));
+        #[cfg(feature = "spirv")]
+        {
+            let effect = RuntimeEffect::make_for_shader(
+                "const float K = 3;\n\
+                 half4 main(float2 p) {\n\
+                   float3 col = float3(0, 2, 4) * 2;\n\
+                   float x = 1, y = K;\n\
+                   x += 1;\n\
+                   return half4(col * x + y, 1);\n\
+                 }",
+            )
+            .unwrap();
+            let words = effect.compile_to_spirv().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(words.first(), Some(&0x0723_0203));
+        }
     }
 
     #[test]
@@ -3383,6 +3411,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_inline_spirv_lowering_is_bounded_by_height() {
         use std::fmt::Write as _;

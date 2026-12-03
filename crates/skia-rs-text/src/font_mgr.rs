@@ -215,7 +215,7 @@ impl FontMgr for DefaultFontMgr {
         // or out-of-range index is "font not found" — never a silent
         // substitution of face 0.
         let index = u32::try_from(index).ok()?;
-        Typeface::from_data_index(data.to_vec(), index).map(Arc::new)
+        Typeface::from_data_with_index(data.to_vec(), index).map(Arc::new)
     }
 
     fn make_from_file(&self, path: &str, index: i32) -> Option<TypefaceRef> {
@@ -223,7 +223,7 @@ impl FontMgr for DefaultFontMgr {
         // as `None` — the FontMgr trait has no error channel.
         let index = u32::try_from(index).ok()?;
         let data = std::fs::read(path).ok()?;
-        Typeface::from_data_index(data, index).map(Arc::new)
+        Typeface::from_data_with_index(data, index).map(Arc::new)
     }
 }
 

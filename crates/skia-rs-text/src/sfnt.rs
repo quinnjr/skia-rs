@@ -200,7 +200,7 @@ impl<'a> TableDirectory<'a> {
     ///
     /// Parsing these is equivalent to `ttf_parser::Face::parse` on the
     /// file (both end in the same `parse_tables` call) except that the
-    /// parser's own directory lookup is never used.
+    /// parser's own directory lookup is never used and `STAT` is left out.
     #[must_use]
     pub fn raw_tables(&self) -> ttf_parser::RawFaceTables<'a> {
         ttf_parser::RawFaceTables {
@@ -245,6 +245,9 @@ impl<'a> TableDirectory<'a> {
             hvar: self.table(b"HVAR"),
             mvar: self.table(b"MVAR"),
             vvar: self.table(b"VVAR"),
+            // Not shown (ttf-parser 0.25 added it): nothing in this crate
+            // reads `STAT`, and the admission checks do not cover it.
+            stat: None,
         }
     }
 }

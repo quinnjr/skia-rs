@@ -10,6 +10,10 @@
 //! whole call or what shaping does ([`crate::GlyphWorkBudget`],
 //! [`crate::layout_budget`]).
 
+// The shaper tests are left out without the `shaping` feature; so are
+// the helpers and imports only they use.
+#![cfg_attr(not(feature = "shaping"), allow(unused_imports, dead_code))]
+
 use crate::admission::{
     AdmissionStats, MAX_CMAP_ENCODING_RECORDS, MAX_SBIX_STRIKES, SvgIndex, measure,
 };
@@ -18,9 +22,10 @@ use crate::glyph_budget::{
     ColrBudget, MAX_COLR_V0_LAYERS, MAX_GLYPH_OUTLINE_WORK, MAX_SIMPLE_GLYPH_POINTS,
 };
 use crate::layout_budget::{
-    LayoutBudget, LayoutRefusal, MAX_CURSIVE_CHUNK_GLYPHS, MAX_LAYOUT_CONSTRUCT_WORK,
-    MAX_LAYOUT_SUBTABLES, MAX_SHAPE_UNIT_WORK,
+    LayoutBudget, LayoutRefusal, MAX_CURSIVE_CHUNK_GLYPHS, MAX_SHAPE_UNIT_WORK,
 };
+#[cfg(feature = "shaping")]
+use crate::layout_budget::{MAX_LAYOUT_CONSTRUCT_WORK, MAX_LAYOUT_SUBTABLES};
 use crate::sfnt::{MAX_TABLE_RECORDS, TableDirectory, resolve_table};
 use crate::test_fonts::time_bound;
 use crate::test_fonts::{
@@ -474,6 +479,7 @@ fn typefaces_stay_shareable_across_threads() {
     assert!(widths.iter().all(|&w| (w - widths[0]).abs() < f32::EPSILON));
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn the_face_is_parsed_once_and_shared() {
     use crate::typeface::counters::{FACE_PARSES, SHAPING_FACES};
@@ -529,6 +535,7 @@ fn h3_font(lookups: usize, subtables: usize, glyphs: u16) -> Vec<u8> {
     mapped_font(2, &[(0x41, 1)], vec![(b"GSUB", gsub)])
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn h3_aliased_lookups_are_refused_before_the_shaping_face_is_built() {
     // (lookups, subtables, coverage glyphs): 51 million and 100 000
@@ -912,6 +919,7 @@ fn h2_font() -> Vec<u8> {
     )
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn h2_shaping_never_walks_colr_paint_graphs() {
     // cmap maps "a" and the combining acute to glyph 2, whose COLR v1
@@ -1131,6 +1139,7 @@ fn m1_font(feature: Option<&[u8; 4]>) -> Vec<u8> {
     mapped_font(2, &[(0x41, 1), (0x20, 0)], vec![(b"GSUB", gsub)])
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn m1_paragraph_layout_reuses_the_shaping_face_and_shares_one_budget() {
     // 16 000 lookups (aliasing one), no feature referencing them: the
@@ -1342,6 +1351,7 @@ fn chain_context3_gsub(backtrack_offset: u16) -> Vec<u8> {
     layout_table(1, &aliased_lookup(6, 1, &subtable), Some(b"ccmp"))
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn m3_unparsable_context_coverage_offsets_are_rejected_before_shaping() {
     let font_with = |gsub: Vec<u8>| mapped_font(2, &[(0x61, 1)], vec![(b"GSUB", gsub)]);
@@ -1379,6 +1389,7 @@ fn m3_unparsable_context_coverage_offsets_are_rejected_before_shaping() {
     assert!(Shaper::new().shape_auto("aa", &font).is_some());
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn malformed_lookups_the_shaper_cannot_survive_are_refused() {
     let refusal = |gsub: Vec<u8>| {
@@ -1527,6 +1538,7 @@ fn malformed_apple_tables_the_shaper_cannot_survive_are_refused() {
     assert_eq!(layout.stats().aat_subtables, 1);
 }
 
+#[cfg(feature = "shaping")]
 #[test]
 fn attachment_chains_are_shaped_in_chunks_on_any_stack() {
     // GPOS cursive attachment (lookup type 3): rustybuzz resolves the

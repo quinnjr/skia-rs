@@ -3877,6 +3877,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gaussian_box_window_matches_the_requested_sigma() {
+        // A box of width w has variance (w² - 1) / 12 and the variances of
+        // the three passes add; the effective sigma must stay close to the
+        // one asked for.
+        for sigma in [1.0_f32, 2.0, 4.0, 8.0, 25.0] {
+            let window = gaussian_box_window(sigma);
+            assert!(window > 1, "sigma {sigma} blurs");
+            let variance: f32 = box_passes(window)
+                .into_iter()
+                .map(|(left, right)| {
+                    let w = f32::from(u16::try_from(left + right + 1).expect("small window"));
+                    w.mul_add(w, -1.0) / 12.0
+                })
+                .sum();
+            let effective = variance.sqrt();
+            assert!(
+                (effective - sigma).abs() <= sigma.mul_add(0.1, 0.25),
+                "sigma {sigma} blurred as {effective}"
+            );
+        }
+        assert!(gaussian_box_window(0.0) <= 1);
+        assert!(gaussian_box_window(f32::NAN) <= 1);
+    }
+
+    #[test]
     fn multi_input_filters_combine_their_inputs() {
         // Source: a red pixel at x = 0 of a 3x1 image; `shift` moves it to 1.
         let red = [255, 0, 0, 255];

@@ -304,24 +304,30 @@ struct ParsedFace<'a> {
     capabilities: Capabilities,
 }
 
+/// Font file bytes shared with whoever supplied them, such as a memory map
+/// or an embedder's font cache, so that a typeface does not copy them.
+pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 self_cell::self_cell!(
     /// The font bytes together with the face parsed from them.
     struct FaceCell {
-        owner: Arc<Vec<u8>>,
+        owner: FontBytes,
         #[covariant]
         dependent: ParsedFace,
     }
 );
 
 /// A `rustybuzz` face borrowing the font bytes.
+#[cfg(feature = "shaping")]
 type ShapingFace<'a> = rustybuzz::Face<'a>;
 
 /// What the shaping face borrows: the font bytes and, when the font's
 /// `GSUB` or `GPOS` lists an `stch` feature, a copy of that table without
 /// it.
+#[cfg(feature = "shaping")]
 struct ShapingOwner {
     /// The font bytes.
-    data: Arc<Vec<u8>>,
+    data: FontBytes,
     /// `GSUB` with every `stch` feature record renamed, if it had any.
     gsub_without_stch: Option<Vec<u8>>,
     /// `GPOS` with every `stch` feature record renamed, if it had any.
@@ -339,6 +345,7 @@ pub(crate) fn shaper_layout_table(table: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     layout_without_stch(table).map_or(std::borrow::Cow::Borrowed(table), std::borrow::Cow::Owned)
 }
 
+#[cfg(feature = "shaping")]
 self_cell::self_cell!(
     /// The font bytes together with the shaping face built from them.
     struct ShapingCell {
@@ -395,6 +402,7 @@ pub(crate) type PlanCost = (ShapeCost, Option<Arc<[u8]>>);
 
 /// What a shaping plan is built for: right-to-left, the script's
 /// ISO 15924 tag, the language.
+#[cfg(feature = "shaping")]
 type PlanId = (bool, Option<[u8; 4]>, Option<String>);
 
 /// Shaping plans one typeface memoises: one per direction, script and
@@ -467,12 +475,15 @@ struct FaceShared {
     shape_costs: Mutex<HashMap<PlanKey, PlanCost>>,
     /// The `cmap` subtable the shaper maps characters through
     /// ([`Typeface::shaping_glyph`]).
+    #[cfg(feature = "shaping")]
     shaping_cmap: OnceLock<Option<u16>>,
     /// Memoised shaping plans ([`Typeface::shaping_plan`]), at most
     /// [`MAX_CACHED_SHAPE_PLANS`].
+    #[cfg(feature = "shaping")]
     shape_plans: Mutex<HashMap<PlanId, Arc<rustybuzz::ShapePlan>>>,
     /// The shaping face, built on first use (`None` when the layout
     /// tables are over budget or the face cannot be built).
+    #[cfg(feature = "shaping")]
     shaping: OnceLock<Option<ShapingCell>>,
     /// Memoised glyph outlines.
     outlines: Mutex<OutlineCache>,
@@ -484,7 +495,7 @@ struct FaceShared {
 impl std::fmt::Debug for FaceShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FaceShared")
-            .field("data_len", &self.cell.borrow_owner().len())
+            .field("data_len", &(**self.cell.borrow_owner()).as_ref().len())
             .finish_non_exhaustive()
     }
 }
@@ -651,6 +662,7 @@ fn visible_tables<'a>(
 /// glyph that only has colour or bitmap data, the offset is computed from
 /// the plain outline's extents and can differ from what the shaper would
 /// derive with those tables present.
+#[cfg(feature = "shaping")]
 fn shaping_tables<'a>(
     tables: &TableDirectory<'a>,
     capabilities: Capabilities,
@@ -978,10 +990,11 @@ impl Typeface {
     ///
     /// The data is parsed with `ttf_parser` to extract real `units_per_em`,
     /// glyph count, family name, and style flags. Returns `None` if the data
-    /// is not a valid OpenType/TrueType font (or collection, index 0).
+    /// is not a valid OpenType/TrueType font. For a font collection this is
+    /// the first face; use [`Self::from_data_with_index`] for the others.
     #[must_use]
     pub fn from_data(data: Vec<u8>) -> Option<Self> {
-        Self::from_data_index(data, 0)
+        Self::from_data_with_index(data, 0)
     }
 
     /// Create a typeface from face `index` of the given font data.
@@ -999,14 +1012,31 @@ impl Typeface {
     /// rejected, and a parser panic on hostile table data is reported as
     /// `None`. The font is parsed exactly once: the parsed face is kept
     /// for the lifetime of the typeface (and of its clones) and every
-    /// later query reuses it.
+    /// later query reuses it. The typeface is untrusted
+    /// ([`Self::set_trusted`]).
     ///
     /// Corresponds to the `ttcIndex` argument of Skia's
     /// `SkFontMgr::makeFromData`.
     #[must_use]
+    pub fn from_data_with_index(data: Vec<u8>, index: u32) -> Option<Self> {
+        Self::from_shared_data(Arc::new(data), index)
+    }
+
+    /// Alias of [`Self::from_data_with_index`].
+    #[must_use]
     pub fn from_data_index(data: Vec<u8>, index: u32) -> Option<Self> {
+        Self::from_data_with_index(data, index)
+    }
+
+    /// Create a typeface from the face at `index` in font data it shares
+    /// rather than copies (a memory map, an embedder's font cache).
+    ///
+    /// Goes through exactly the admission checks of
+    /// [`Self::from_data_with_index`]; the typeface is untrusted.
+    #[must_use]
+    pub fn from_shared_data(data: FontBytes, index: u32) -> Option<Self> {
         // Validate the container before any parser sees the bytes.
-        validate_font_container(&data, index)?;
+        validate_font_container((*data).as_ref(), index)?;
 
         // Last resort behind the validation above: `ttf-parser` carries
         // debug assertions on length arithmetic that hostile table headers
@@ -1015,7 +1045,7 @@ impl Typeface {
         let (cell, units_per_em, glyph_count, family_name, weight, slant, width) =
             guard_parser(|| {
                 let cell =
-                    FaceCell::try_new(Arc::new(data), |data| parse_face(data, index).ok_or(()))
+                    FaceCell::try_new(data, |data| parse_face((**data).as_ref(), index).ok_or(()))
                         .ok()?;
                 let face = &cell.borrow_dependent().face;
 
@@ -1070,8 +1100,11 @@ impl Typeface {
                 svg_index: OnceLock::new(),
                 layout_budget: OnceLock::new(),
                 shape_costs: Mutex::new(HashMap::new()),
+                #[cfg(feature = "shaping")]
                 shaping_cmap: OnceLock::new(),
+                #[cfg(feature = "shaping")]
                 shape_plans: Mutex::new(HashMap::new()),
+                #[cfg(feature = "shaping")]
                 shaping: OnceLock::new(),
                 outlines: Mutex::new(OutlineCache::default()),
                 varied_advances: Mutex::new(HashMap::new()),
@@ -1209,7 +1242,7 @@ impl Typeface {
                     line_gap: face.line_gap(),
                     cap_height: face.capital_height(),
                     x_height: face.x_height(),
-                    italic_angle: face.italic_angle().unwrap_or(0.0),
+                    italic_angle: face.italic_angle(),
                     is_monospaced: face.is_monospaced(),
                     bbox: {
                         let r = face.global_bounding_box();
@@ -1612,6 +1645,7 @@ impl Typeface {
     /// Windows Symbol, the 32-bit Unicode encodings, then the 16-bit ones
     /// (`find_best_cmap_subtable`) — and looks a code point up to U+00FF
     /// that a Symbol subtable does not have up again at U+F000 + `c`.
+    #[cfg(feature = "shaping")]
     pub(crate) fn shaping_glyph(&self, c: u32) -> Option<u16> {
         use ttf_parser::PlatformId;
         let shared = self.shared.as_deref()?;
@@ -1653,6 +1687,7 @@ impl Typeface {
     ///
     /// `None` when there is no [shaping face](Self::shaping_face) or
     /// `rustybuzz` panics building the plan.
+    #[cfg(feature = "shaping")]
     pub(crate) fn shaping_plan(
         &self,
         direction: crate::TextDirection,
@@ -1697,6 +1732,7 @@ impl Typeface {
     /// cannot build one. The face is not shown the font's colour and
     /// bitmap tables: the shaper would only use them to measure glyph
     /// extents, without any budget.
+    #[cfg(feature = "shaping")]
     pub(crate) fn shaping_face(&self) -> Option<&rustybuzz::Face<'_>> {
         let shared = self.shared.as_deref()?;
         shared
@@ -1712,7 +1748,7 @@ impl Typeface {
                 guard_parser(|| {
                     let data = Arc::clone(shared.cell.borrow_owner());
                     let patched = |tag: &[u8; 4]| {
-                        TableDirectory::parse(&data, index)
+                        TableDirectory::parse((*data).as_ref(), index)
                             .and_then(|tables| tables.table(tag))
                             .and_then(layout_without_stch)
                     };
@@ -1724,7 +1760,8 @@ impl Typeface {
                         gpos_without_stch,
                     };
                     ShapingCell::try_new(owner, |owner| {
-                        let tables = TableDirectory::parse(&owner.data, index).ok_or(())?;
+                        let tables =
+                            TableDirectory::parse((*owner.data).as_ref(), index).ok_or(())?;
                         let mut raw = shaping_tables(&tables, capabilities);
                         if let Some(gsub) = owner.gsub_without_stch.as_deref() {
                             raw.gsub = Some(gsub);
@@ -1905,11 +1942,14 @@ impl Typeface {
     }
 
     /// Get direct access to font data (for shaping).
+    ///
+    /// For a font collection this is the whole collection; its face is
+    /// [`Self::face_index`].
     #[must_use]
     pub fn font_data(&self) -> Option<&[u8]> {
         self.shared
             .as_deref()
-            .map(|shared| shared.cell.borrow_owner().as_slice())
+            .map(|shared| (**shared.cell.borrow_owner()).as_ref())
     }
 
     /// The `SVG ` document of `glyph`, found through the per-typeface

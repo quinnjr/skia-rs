@@ -26,8 +26,8 @@ webgpu = ["wgpu-backend"]
 [dependencies]
 skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
-skia-rs-paint = { workspace = true }
-skia-rs-codec = { workspace = true, optional = true }  # wgpu image upload/readback
+skia-rs-paint = { workspace = true, features = ["spirv"] }
+skia-rs-codec = { workspace = true, optional = true, features = ["png", "jpeg", "gif"] }  # wgpu image upload/readback
 ash = { workspace = true, optional = true }
 glow = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }

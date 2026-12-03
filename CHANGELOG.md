@@ -7,8 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `skia-rs-svg`: `<mask>` (luminance and `mask-type="alpha"`), `<pattern>`
+  fills and strokes, `<filter>` with `feGaussianBlur`, `feOffset` and
+  `feDropShadow`, nested `<svg>` viewports, and `<symbol>` instantiated by
+  `<use>`.
+- `skia-rs-svg`: `SvgFontProvider`, `SvgFontQuery`, `SvgRenderOptions` and
+  `render_svg_with_options`, so an embedder can supply the typefaces
+  `<text>` is drawn with.
+- `skia-rs-paint`: a `spirv` feature for `RuntimeEffect::compile_to_spirv`.
+- `skia-rs-text`: `shaping` and `system-fonts` features (both on by default)
+  for the `rustybuzz` and `fontdb` dependencies. Without `shaping`,
+  `Shaper` maps each character to its glyph.
+- `skia-rs-codec`: `jpeg-decode` and `jpeg-encode` features; `jpeg` enables
+  both.
+- `skia-rs-text`: `Typeface::from_data_with_index` and
+  `Typeface::face_index`, for a face other than the first in a font
+  collection (`.ttc`/`.otc`).
+- `skia-rs-text`: `Typeface::from_shared_data` and `FontBytes`, for a
+  typeface that reads font data shared with its supplier (a memory map, an
+  embedder's font cache) instead of a copy.
+- `skia-rs-canvas`: `Surface::into_pixels`, which returns the pixel buffer
+  without copying it.
+
 ### Changed
 
+- **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
+  `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
+  error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
+- **Breaking**: `parse_svg` sizes a document as browsers size an SVG image.
+  `SvgDom::width`/`height` come from an absolute `width`/`height`, else the
+  `viewBox` (keeping its aspect ratio when one dimension is given), else
+  300×150. They were 100 when missing, and a percentage was read as a
+  fraction of a pixel.
+- `skia-rs-svg`: elements without a typed node (`SvgNodeKind::Unknown`) keep
+  all their attributes, and the content of `<mask>`, `<pattern>`,
+  `<filter>`, `<symbol>`, `<marker>`, `<title>`, `<desc>`, `<metadata>` and
+  `<script>` is no longer drawn where the element appears.
+- `skia-rs-svg`: `font-weight="bold"` is read as 700.
+- `skia-rs-svg`: an explicit `width="0"` or `height="0"` gives a zero
+  natural size instead of being treated as missing, and a size derived from
+  an extreme `viewBox` ratio is never infinite.
+- `skia-rs-svg`: a mask or pattern used inside its own content is a
+  reference cycle, and the element using it is not drawn. Rendering one
+  document does at most `SvgRenderOptions::max_pixel_work` pixels of work
+  (by default 2^28: each shape's bounds within the clip, each decoded image
+  and pattern tile, and the layers and filter passes inside mask and pattern
+  content) and skips what no longer fits. `SvgRenderOptions::deadline` stops
+  rendering at a given time; set it when rendering untrusted documents. A
+  `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
+  many times through `<use>` is decoded once. An `<image>` is only decoded
+  when its header declares at most 2^25 pixels, and one document's images
+  may decode to 2^26 pixels in all. Layers nested
+  inside one another may together cost a quarter of the pixel work, or
+  eight times the canvas if that is more; a translucent group past that is
+  not drawn. An element with `opacity="0"` is skipped. The deadline is
+  checked as elements start, so the layers still open when it passes can
+  take a further time that grows with the canvas (about 1.5 s for a release
+  build at 5000x5000). Separately, each draw is charged an estimated
+  rasterising cost against `SvgRenderOptions::draw_cost_budget` (by default
+  `MAX_RENDER_DRAW_COST`); once that is spent the render stops.
+  `render_svg_with_options` and `render_svg_to_surface_with_options` return
+  an `SvgRenderOutcome` whose `budget_exceeded` reports any of these limits
+  being hit. `SvgRenderOptions` now borrows its font provider and is no
+  longer `Copy`.
+- `skia-rs-svg`: a stylesheet keeps at most 10,000 rules, a selector with
+  more than 32 parts is ignored, and applying a stylesheet stops after 20
+  million selector-matching steps.
+- `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
+  than 256 deep, and rendering stops following references past 320 nested
+  nodes, eight nested masks or pattern tiles, or one million rendered
+  nodes.
+- **Breaking**: `skia-rs-canvas`'s `text` feature and `skia-rs-svg` no
+  longer turn on text shaping or `fontdb`, and `skia-rs-svg` no longer pulls
+  in the JPEG encoder. Depend on `skia-rs-text` or `skia-rs-codec` with the
+  features you need (the `skia-rs` and `skia-rs-safe` crates still enable
+  them).
+- Dependencies: `roxmltree` 0.21, `png` 0.18, `gif` 0.14, `ttf-parser` 0.25,
+  `rustybuzz` 0.20 and `fontdb` 0.23.
 - The workspace `[profile.release]` no longer sets `panic = "abort"`:
   `skia-rs-ffi` and the Node/Python bindings rely on unwinding to turn a
   Rust panic into an error at the language boundary instead of killing the
@@ -30,6 +107,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fuzzing: 23 targets with committed seed corpora, built with
   `cargo fuzz run -O` so that debug assertions and overflow checks apply to
   the skia-rs crates only.
+
+### Fixed
+
+- `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
+  the collection index and always returned the first face. Glyph lookup,
+  outlines, metrics and shaping now read a typeface's own face.
+- `skia-rs-svg`: a CSS selector with thousands of parts overflowed the
+  stack while parsing, and a `<filter>` with tens of thousands of
+  primitives overflowed it while rendering, and masks or patterns that refer to themselves, or
+  chain through one another, took exponential time.
+- `skia-rs-paint`: `BlurMaskFilter` did not clamp its sigma, so a huge
+  sigma made blurring take time proportional to it.
+- `skia-rs-svg`: documents with a `<!DOCTYPE>` (including internal entity
+  declarations) failed to parse.
+- `skia-rs-svg`: a deeply nested document overflowed the stack while
+  parsing or rendering (from a few hundred elements deep in an unoptimized
+  build), and `<use>` chains could overflow it or take exponential time
+  while rendering.
+- `skia-rs-canvas`: anti-aliased path clips with sloped or curved edges were
+  misshapen, because the clip mask stepped its edges a full scanline for
+  each quarter-scanline sample.
+- `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
+  `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
+  (the drop shadow with a box instead of a Gaussian profile).
 
 ## [0.5.1] - 2026-11-25
 

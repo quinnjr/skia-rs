@@ -5,31 +5,46 @@
 //! skia-rs-codec. Clip paths are applied via `Canvas::clip_path` using the
 //! union of geometry inside the referenced `<clipPath>` element. Nested
 //! `<svg>` elements and `<symbol>`s with a `viewBox` establish their own
-//! viewport (position, size, viewBox mapping, clip).
+//! viewport (position, size, viewBox mapping, clip). Luminance and alpha
+//! `<mask>`s, `<pattern>` fills and `<filter>`s made of `feGaussianBlur`,
+//! `feOffset` and `feDropShadow` are rendered through offscreen layers.
 //!
 //! # Text
 //!
 //! `<text>` is drawn from glyph outlines, which need a font. This crate
 //! bundles none and never reads system fonts, so the plain entry points
 //! ([`render_svg`], [`render_svg_to_surface`], [`render_svg_string`], …)
-//! draw **no text**. Supply a typeface (and optionally a font manager for
-//! `font-family` matching) through [`SvgRenderOptions`] and one of the
-//! `*_with_options` functions to have text shaped and drawn.
+//! draw **no text**. Supply fonts through [`SvgRenderOptions`] — an
+//! embedder's [`SvgFontProvider`], a font manager for `font-family`
+//! matching, or a default typeface — and one of the `*_with_options`
+//! functions to have text shaped and drawn.
 //!
 //! # Limits
 //!
 //! SVG documents are untrusted input, so the walk is bounded: recursion
-//! depth is capped, `<use>` cycles are detected, and every render has
-//! work budgets so that neither reference fan-out nor a few expensive
-//! elements can run (effectively) forever:
+//! depth is capped, `<use>`, mask and pattern cycles are detected, and every
+//! render has work budgets so that neither reference fan-out nor a few
+//! expensive elements can run (effectively) forever:
 //!
 //! - a node budget ([`MAX_RENDER_NODES`]) charged per element visited, and
 //!   additionally by geometry size for everything instantiated through
 //!   `<use>` — which is what multiplies work without growing the file;
-//! - a draw-cost budget ([`MAX_RENDER_DRAW_COST`]) charged for every fill,
-//!   stroke, glyph and image by the device area it covers and the edges it
-//!   makes the rasterizer walk — which is what bounds the time of a render
-//!   whatever the size of the canvas;
+//! - the work budget: every operation is charged, before it runs, what it
+//!   will cost in two measures, and only runs if both fit. Its draw cost
+//!   ([`MAX_RENDER_DRAW_COST`], [`SvgRenderOptions::draw_cost_budget`])
+//!   estimates rasterization time from the device area it covers and the
+//!   edges and points it makes the rasterizer walk; running out ends the
+//!   render. Its pixel work ([`SvgRenderOptions::max_pixel_work`]) counts
+//!   the device pixels it touches — shapes, decoded images, pattern tiles,
+//!   filter passes and the layers of mask and pattern content, which is
+//!   where content is redrawn exponentially; an operation that no longer
+//!   fits is skipped and the render goes on with what does;
+//! - an optional deadline ([`SvgRenderOptions::deadline`]) after which no
+//!   further element is drawn, for the work neither measure accounts for
+//!   exactly;
+//! - masks and pattern tiles nest at most [`MAX_RESOURCE_DEPTH`] deep, and
+//!   the layers open at once (opacity, mask and filter layers) are bounded
+//!   together by their area;
 //! - the geometry of one `<clipPath>` is limited to
 //!   [`MAX_CLIP_PATH_POINTS`] points;
 //! - `<image>` data is decoded once per element and render, against a
@@ -37,7 +52,7 @@
 //!   memory the decoded pictures hold);
 //! - opacity layers are sized to their content where that is cheap to
 //!   bound (else to the clip) and charged by area against
-//!   [`MAX_LAYER_PIXELS`]; a group over budget is drawn without group
+//!   [`MAX_LAYER_PIXELS`]; a group over that budget is drawn without group
 //!   compositing;
 //! - dash patterns are charged by the number of dashes they would produce
 //!   against [`MAX_RENDER_DASHES`]; a stroke over budget is drawn solid.
@@ -56,23 +71,62 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use skia_rs_canvas::{Canvas, ClipOp, SaveLayerFlags, SaveLayerRec, Surface};
 use skia_rs_codec::{Image, decode_image, get_image_dimensions};
-use skia_rs_core::{Color, Color4f, Matrix, Point, Rect, Scalar};
+use skia_rs_core::{AlphaType, Color, Color4f, ColorType, ImageInfo, Matrix, Point, Rect, Scalar};
 use skia_rs_paint::{
-    LinearGradient as PaintLinearGradient, Paint, RadialGradient as PaintRadialGradient, ShaderRef,
-    StrokeCap, StrokeJoin, Style, TileMode, TwoPointConicalGradient,
+    BlendMode, BlurImageFilter, ColorFilter, ComposeImageFilter, DropShadowImageFilter,
+    ImageFilterRef, ImageShader, LinearGradient as PaintLinearGradient, OffsetImageFilter, Paint,
+    RadialGradient as PaintRadialGradient, SamplingOptions, ShaderRef, StrokeCap, StrokeJoin,
+    Style, TileMode, TwoPointConicalGradient,
 };
 use skia_rs_path::{DashEffect, FillType, Path, PathBuilder, PathEffectRef, PathElement};
-use skia_rs_text::{Font, FontMgr, FontStyle, FontWeight, Shaper, Typeface};
+use skia_rs_text::{Font, FontMgr, FontStyle, FontWeight, Shaper, Typeface, TypefaceRef};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Maximum recursion depth of the render walk, counting both element nesting
-/// and `<use>` indirection. Guards the stack for programmatically built DOMs
-/// (parsed ones are already limited to [`MAX_NESTING_DEPTH`]) and for long
-/// `<use>` chains.
+/// Maximum recursion depth of the render walk, counting element nesting and
+/// `<use>`, mask and pattern indirection (each can add a whole subtree's
+/// depth). Guards the stack for programmatically built DOMs (parsed ones are
+/// already limited to [`MAX_NESTING_DEPTH`]) and for long reference chains.
 const MAX_RENDER_DEPTH: usize = MAX_NESTING_DEPTH + 64;
+
+/// Maximum number of `<use>` instantiations nested inside one another.
+const MAX_USE_DEPTH: u32 = 64;
+
+/// How deep masks and pattern tiles may nest inside one another.
+///
+/// A mask whose content is filled with a pattern whose content is masked, …:
+/// each level renders through an offscreen buffer, and real documents nest
+/// one or two. A mask nested deeper is ignored; a pattern nested deeper
+/// paints nothing.
+pub const MAX_RESOURCE_DEPTH: u32 = 8;
+
+/// Default for [`SvgRenderOptions::max_pixel_work`]: a few seconds of
+/// rendering in an optimized build.
+pub const DEFAULT_MAX_PIXEL_WORK: u64 = 1 << 28;
+
+/// The layers open at once may always cost this many times the canvas area
+/// (see `RenderContext::open_layer`).
+const MIN_OPEN_LAYER_CANVASES: u64 = 8;
+
+/// The pixel work of a mask's layers per pixel: the element layer, the mask
+/// layer, and compositing the mask's luminance into the element.
+const MASK_LAYER_COST: u64 = 6;
+
+/// The most pixels one `<image>` may announce (128 MiB of RGBA): a small
+/// compressed image can declare an enormous size, and decoding allocates it
+/// all at once.
+const MAX_DECODED_IMAGE_PIXELS: u64 = 1 << 25;
+
+/// Maximum number of primitives in a `<filter>`. Each one wraps the chain
+/// built so far, and applying or dropping the chain recurses through every
+/// level. A longer filter is ignored.
+const MAX_FILTER_PRIMITIVES: usize = 16;
+
+/// Largest side, in pixels, of the offscreen tile a `<pattern>` is rendered
+/// into. A pattern drawn at a larger device size is sampled up from this.
+const MAX_PATTERN_TILE_DIMENSION: Scalar = 2048.0;
 
 /// Node budget of one render.
 ///
@@ -117,9 +171,11 @@ pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// contains everything visible, or one whose edges lie on device pixel
 /// boundaries.
 ///
-/// Once the budget is spent the render ends: the element that did not fit
-/// and everything after it in document order is not drawn, and the render
-/// reports it ([`SvgRenderOutcome::budget_exceeded`]). The budget does not
+/// Draw cost is one of the two measures of the render's work budget (the
+/// other is [`SvgRenderOptions::max_pixel_work`]). Once the draw cost is
+/// spent the render ends: the element that did not fit and everything after
+/// it in document order is not drawn, and the render reports it
+/// ([`SvgRenderOutcome::budget_exceeded`]). The budget does not
 /// depend on the canvas size; this default corresponds to filling a
 /// 4-megapixel canvas well over a hundred times, which takes on the order
 /// of ten seconds on a typical machine. That is generous for documents the
@@ -211,6 +267,7 @@ const MAX_DASHES_PER_EXTENT: Scalar = 100_000.0;
 /// drawn by the normal walk (`<symbol>` is handled separately because it
 /// renders when instantiated by `<use>`).
 const NON_RENDERED_ELEMENTS: &[&str] = &[
+    // Paint servers and effects, rendered only by reference.
     "mask",
     "pattern",
     "marker",
@@ -374,7 +431,33 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
     }
 }
 
-/// Fonts for rendering `<text>`, and room for future render settings.
+/// What a `<text>` element asks of a font, for an [`SvgFontProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgFontQuery {
+    /// The `font-family` list in priority order, without quotes. Generic
+    /// families (`serif`, `sans-serif`, `monospace`…) are passed through as
+    /// written. Empty when the element names no family.
+    pub families: Vec<String>,
+    /// The `font-weight` (400 is normal, 700 is bold).
+    pub weight: u16,
+    /// Whether `font-style` is `italic` or `oblique`.
+    pub italic: bool,
+}
+
+/// Supplies the typefaces `<text>` elements are drawn with.
+///
+/// An embedder with its own font collection implements this so SVG text
+/// uses the same fonts as the rest of its content. When there is no
+/// provider, or it returns `None`, the typeface comes from
+/// [`SvgRenderOptions::font_mgr`] and then
+/// [`SvgRenderOptions::default_typeface`]; without any of them the text is
+/// not drawn.
+pub trait SvgFontProvider: Send + Sync {
+    /// The typeface that best matches `query`, or `None` to fall back.
+    fn typeface(&self, query: &SvgFontQuery) -> Option<TypefaceRef>;
+}
+
+/// Fonts for rendering `<text>`, and the limits of one render.
 ///
 /// The plain render functions use `SvgRenderOptions::default()`, which has
 /// no fonts — and without a font no text is drawn (this crate bundles no
@@ -395,10 +478,13 @@ fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
 /// let surface = render_svg_string_with_options(svg, 100, 40, &options);
 /// ```
 #[derive(Clone)]
-pub struct SvgRenderOptions {
+pub struct SvgRenderOptions<'a> {
+    /// Where `<text>` elements get their typefaces from first (see
+    /// [`SvgFontProvider`]).
+    pub font_provider: Option<&'a dyn SvgFontProvider>,
     /// Typeface used for `<text>` whose `font-family` is absent or matches
-    /// nothing in [`font_mgr`](Self::font_mgr). `None`: such text is not
-    /// drawn.
+    /// nothing in [`font_provider`](Self::font_provider) or
+    /// [`font_mgr`](Self::font_mgr). `None`: such text is not drawn.
     pub default_typeface: Option<Arc<Typeface>>,
     /// Font manager asked for each name of a `<text>` element's
     /// `font-family` list (with its `font-weight`), in order, before
@@ -407,14 +493,39 @@ pub struct SvgRenderOptions {
     /// Draw-cost budget of one render; [`MAX_RENDER_DRAW_COST`] by default.
     /// See [`with_draw_cost_budget`](Self::with_draw_cost_budget).
     pub draw_cost_budget: u64,
+    /// The most pixel work rendering one document may do, counted as the
+    /// device pixels each operation touches: every shape drawn (its bounds
+    /// within the clip), each decoded image, each pattern tile, and inside
+    /// mask and pattern content every layer that group opacity, masks and
+    /// filters render through (the clip) and each filter pass. Masks and
+    /// patterns that reuse content can multiply this work exponentially from
+    /// a tiny document. Work that no longer fits is skipped — a shape or
+    /// masked element is not drawn, a filter is not applied — and the render
+    /// goes on. A layer outside masks and patterns only has to fit this
+    /// budget on its own. `None` is [`DEFAULT_MAX_PIXEL_WORK`].
+    ///
+    /// This and [`draw_cost_budget`](Self::draw_cost_budget) are the two
+    /// measures of one work budget: every operation is charged both, and
+    /// runs only if both fit.
+    pub max_pixel_work: Option<u64>,
+    /// When to stop rendering: elements reached after this instant are not
+    /// drawn, and the render reports it
+    /// ([`SvgRenderOutcome::budget_exceeded`]). The work budget does not
+    /// account exactly for every operation (text shaping, complex clip
+    /// paths, decoding), so an embedder rendering untrusted documents
+    /// should set a deadline as well. `None` renders to the end.
+    pub deadline: Option<std::time::Instant>,
 }
 
-impl Default for SvgRenderOptions {
+impl Default for SvgRenderOptions<'_> {
     fn default() -> Self {
         Self {
+            font_provider: None,
             default_typeface: None,
             font_mgr: None,
             draw_cost_budget: MAX_RENDER_DRAW_COST,
+            max_pixel_work: None,
+            deadline: None,
         }
     }
 }
@@ -423,35 +534,48 @@ impl Default for SvgRenderOptions {
 /// [`render_svg_to_surface_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SvgRenderOutcome {
-    /// `true` if the render was cut short: the draw-cost budget
-    /// ([`SvgRenderOptions::draw_cost_budget`]) or the node budget
-    /// ([`MAX_RENDER_NODES`]) ran out, so the element that did not fit and
-    /// everything after it in document order is missing from the output.
-    /// What was drawn before that is kept.
+    /// `true` if the render's limits left part of the document undrawn:
+    /// the draw-cost budget ([`SvgRenderOptions::draw_cost_budget`]), the
+    /// node budget ([`MAX_RENDER_NODES`]) or the deadline
+    /// ([`SvgRenderOptions::deadline`]) ran out, so the element that did not
+    /// fit and everything after it in document order is missing from the
+    /// output; or an operation did not fit the remaining pixel work
+    /// ([`SvgRenderOptions::max_pixel_work`]) and was skipped. What was
+    /// drawn is kept.
     ///
     /// Elements dropped individually by another limit (an oversized image,
     /// layer, dash pattern or clip path) do not set this.
     pub budget_exceeded: bool,
 }
 
-impl std::fmt::Debug for SvgRenderOptions {
+impl std::fmt::Debug for SvgRenderOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SvgRenderOptions")
+            .field("font_provider", &self.font_provider.is_some())
             .field(
                 "default_typeface",
                 &self.default_typeface.as_ref().map(|t| t.family_name()),
             )
             .field("font_mgr", &self.font_mgr.as_ref().map(|_| "FontMgr"))
             .field("draw_cost_budget", &self.draw_cost_budget)
+            .field("max_pixel_work", &self.max_pixel_work)
+            .field("deadline", &self.deadline)
             .finish()
     }
 }
 
-impl SvgRenderOptions {
+impl<'a> SvgRenderOptions<'a> {
     /// Options with no fonts (text is not drawn).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the provider asked first for the typeface of each `<text>`.
+    #[must_use]
+    pub fn with_font_provider(mut self, provider: &'a dyn SvgFontProvider) -> Self {
+        self.font_provider = Some(provider);
+        self
     }
 
     /// Set the typeface used when no `font-family` matches.
@@ -490,19 +614,52 @@ impl SvgRenderOptions {
         self
     }
 
+    /// Set the pixel work of one render (see
+    /// [`max_pixel_work`](Self::max_pixel_work)).
+    #[must_use]
+    pub const fn with_max_pixel_work(mut self, pixels: u64) -> Self {
+        self.max_pixel_work = Some(pixels);
+        self
+    }
+
+    /// Set the instant after which no further element is drawn (see
+    /// [`deadline`](Self::deadline)).
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     /// The typeface for a `<text>` element, or `None` if no font is
-    /// available for it.
-    fn typeface_for(&self, text: &SvgText) -> Option<Arc<Typeface>> {
-        if let (Some(mgr), Some(families)) = (&self.font_mgr, &text.font_family) {
+    /// available for it: the [`font_provider`](Self::font_provider)'s
+    /// answer, else the first `font-family` the
+    /// [`font_mgr`](Self::font_mgr) matches, else the
+    /// [`default_typeface`](Self::default_typeface).
+    fn typeface_for(&self, text: &SvgText, italic: bool) -> Option<Arc<Typeface>> {
+        let families = || {
+            text.font_family
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(|family| family.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+                .filter(|family| !family.is_empty())
+        };
+        if let Some(provider) = self.font_provider {
+            let query = SvgFontQuery {
+                families: families().map(str::to_string).collect(),
+                weight: text.font_weight,
+                italic,
+            };
+            if let Some(typeface) = provider.typeface(&query) {
+                return Some(typeface);
+            }
+        }
+        if let Some(mgr) = &self.font_mgr {
             let style = FontStyle {
                 weight: FontWeight(text.font_weight),
                 ..FontStyle::NORMAL
             };
-            for family in families.split(',') {
-                let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
-                if family.is_empty() {
-                    continue;
-                }
+            for family in families() {
                 if let Some(typeface) = mgr.match_family_style(family, style) {
                     return Some(typeface);
                 }
@@ -510,6 +667,17 @@ impl SvgRenderOptions {
         }
         self.default_typeface.clone()
     }
+}
+
+/// Work an operation is charged before it runs, in the two measures of the
+/// render's work budget (see [`RenderContext::charge`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Work {
+    /// Estimated rasterization time, in draw-cost units (see
+    /// [`MAX_RENDER_DRAW_COST`]).
+    cost: u64,
+    /// Device pixels touched (see [`SvgRenderOptions::max_pixel_work`]).
+    pixels: u64,
 }
 
 /// Resolved context passed through the render walk.
@@ -521,7 +689,7 @@ struct RenderContext<'a> {
     /// id -> `SvgNode` for all nodes in the DOM that carry an id.
     defs: HashMap<String, &'a SvgNode>,
     /// Fonts and settings of this render.
-    options: &'a SvgRenderOptions,
+    options: &'a SvgRenderOptions<'a>,
     /// Remaining node budget (see [`MAX_RENDER_NODES`]).
     budget: Cell<u32>,
     /// Remaining decoded-image pixels (see [`MAX_IMAGE_PIXELS`]).
@@ -532,13 +700,27 @@ struct RenderContext<'a> {
     dashes: Cell<u64>,
     /// Remaining draw cost (see [`SvgRenderOptions::draw_cost_budget`]).
     draw_cost: Cell<u64>,
-    /// Whether the node or draw budget ran out, ending the render.
+    /// Remaining pixel work (see [`SvgRenderOptions::max_pixel_work`]).
+    pixel_work: Cell<u64>,
+    /// Whether a budget or the deadline left part of the document undrawn
+    /// (see [`SvgRenderOutcome::budget_exceeded`]).
     cut_short: Cell<bool>,
+    /// The pixel work of the layers open now (see [`Self::open_layer`]).
+    open_layer_pixels: Cell<u64>,
+    /// The most pixel work the layers open at once may cost: a quarter of
+    /// the pixel work, but at least [`MIN_OPEN_LAYER_CANVASES`] times the
+    /// canvas, so that a large canvas still affords a mask or a few nested
+    /// translucent groups. Set for the canvas by [`walk_dom`].
+    max_open_layer_pixels: Cell<u64>,
+    /// How many masks and pattern tiles are being rendered inside one
+    /// another (see [`MAX_RESOURCE_DEPTH`]).
+    resource_depth: Cell<u32>,
     /// Device area of the anti-aliased clip mask currently in force (0 when
     /// the clip is a plain rectangle).
     mask_pixels: Cell<u64>,
-    /// Nodes currently being rendered (the render call chain), used to
-    /// reject `<use>` references that would re-enter one of them.
+    /// Nodes currently being rendered (the render call chain), and the
+    /// masks and patterns whose content is being rendered: used to reject
+    /// `<use>`, mask and pattern references that would re-enter one of them.
     active: RefCell<Vec<*const SvgNode>>,
     /// Number of currently open opacity layers.
     layers: Cell<u32>,
@@ -553,9 +735,10 @@ struct RenderContext<'a> {
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(dom: &'a SvgDom, options: &'a SvgRenderOptions) -> Self {
+    fn new(dom: &'a SvgDom, options: &'a SvgRenderOptions<'a>) -> Self {
         let mut defs = HashMap::new();
         collect_defs(&dom.root, &mut defs, 0);
+        let pixel_work = options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK);
         Self {
             defs,
             options,
@@ -564,7 +747,11 @@ impl<'a> RenderContext<'a> {
             layer_pixels: Cell::new(MAX_LAYER_PIXELS),
             dashes: Cell::new(MAX_RENDER_DASHES),
             draw_cost: Cell::new(options.draw_cost_budget),
+            pixel_work: Cell::new(pixel_work),
             cut_short: Cell::new(false),
+            open_layer_pixels: Cell::new(0),
+            max_open_layer_pixels: Cell::new(pixel_work / 4),
+            resource_depth: Cell::new(0),
             mask_pixels: Cell::new(0),
             active: RefCell::new(Vec::new()),
             layers: Cell::new(0),
@@ -624,17 +811,102 @@ impl<'a> RenderContext<'a> {
         rest.is_some()
     }
 
-    /// Charge the cost of one draw (see [`MAX_RENDER_DRAW_COST`]); `false`
-    /// if the budget does not cover it. The render then ends: the draw and
-    /// node budgets are both spent.
-    fn spend_draw(&self, cost: u64) -> bool {
-        if Self::take(&self.draw_cost, cost) {
-            return true;
+    /// Charge `work` to the render's work budget before doing it; `false`
+    /// if it does not fit, and the work must then not be done.
+    ///
+    /// Both measures must fit. Work whose pixels do not fit the remaining
+    /// pixel work is skipped (nothing is charged) and the render goes on.
+    /// Work whose draw cost does not fit ends the render: the draw and node
+    /// budgets are both spent.
+    fn charge(&self, work: Work) -> bool {
+        if work.pixels > self.pixel_work.get() {
+            self.cut_short.set(true);
+            return false;
         }
-        self.draw_cost.set(0);
-        self.budget.set(0);
-        self.cut_short.set(true);
-        false
+        if !Self::take(&self.draw_cost, work.cost) {
+            self.draw_cost.set(0);
+            self.budget.set(0);
+            self.cut_short.set(true);
+            return false;
+        }
+        self.pixel_work.set(self.pixel_work.get() - work.pixels);
+        true
+    }
+
+    /// Charge a draw cost only (see [`Self::charge`]).
+    fn spend_draw(&self, cost: u64) -> bool {
+        self.charge(Work { cost, pixels: 0 })
+    }
+
+    /// Charge pixel work only (see [`Self::charge`]).
+    fn spend_pixels(&self, pixels: u64) -> bool {
+        self.charge(Work { cost: 0, pixels })
+    }
+
+    /// Whether the deadline has passed; the render then ends.
+    fn out_of_time(&self) -> bool {
+        let late = self
+            .options
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        if late {
+            self.budget.set(0);
+            self.cut_short.set(true);
+        }
+        late
+    }
+
+    /// Open a layer costing `pixels` of pixel work, or return `false` when it
+    /// cannot be afforded (the caller then does without it).
+    ///
+    /// The layers open at once, nested inside one another, may together cost
+    /// at most `max_open_layer_pixels`: their work all runs as they close,
+    /// after the deadline may have passed. Only layers inside mask and
+    /// pattern content are also spent from the pixel work, since that is
+    /// where content is redrawn exponentially; other layers one after
+    /// another are bounded by the node budget, the draw cost of what they
+    /// hold and the deadline. Otherwise ordinary drawings with many
+    /// translucent, masked or filtered elements would lose them, because a
+    /// layer may cover the whole clip rather than just its element. Pair
+    /// with [`Self::close_layer`].
+    fn open_layer(&self, pixels: u64) -> bool {
+        let open = self.open_layer_pixels.get();
+        if open.saturating_add(pixels) > self.max_open_layer_pixels.get() {
+            return false;
+        }
+        if self.resource_depth.get() > 0 && !self.spend_pixels(pixels) {
+            return false;
+        }
+        self.open_layer_pixels.set(open + pixels);
+        true
+    }
+
+    /// Close layers that [`Self::open_layer`] opened, costing `pixels`
+    /// together.
+    fn close_layer(&self, pixels: u64) {
+        self.open_layer_pixels
+            .set(self.open_layer_pixels.get().saturating_sub(pixels));
+    }
+
+    /// Render `resource`'s content (a mask's or a pattern's) with `render`,
+    /// one resource level deeper, with `resource` marked active so that a
+    /// reference to it from inside its own content is rejected.
+    fn with_resource<R>(&self, resource: &SvgNode, render: impl FnOnce() -> R) -> R {
+        let depth = self.resource_depth.get();
+        self.resource_depth.set(depth + 1);
+        self.active.borrow_mut().push(std::ptr::from_ref(resource));
+        let result = render();
+        self.active.borrow_mut().pop();
+        self.resource_depth.set(depth);
+        result
+    }
+
+    /// The node an `url(#id)` attribute value refers to, when it is an
+    /// element named `tag` that has no typed node kind.
+    fn lookup_unknown(&self, node: &SvgNode, attribute: &str, tag: &str) -> Option<&'a SvgNode> {
+        let href = node.attributes.get(attribute)?;
+        let referenced = self.lookup(extract_url_id(href)?)?;
+        is_unknown(referenced, tag).then_some(referenced)
     }
 
     /// Take `amount` from a `u64` budget; `false` (leaving it untouched) if
@@ -666,7 +938,9 @@ impl<'a> RenderContext<'a> {
     /// and then shared by every instantiation of the element.
     ///
     /// The header is probed first, so that an image announcing more pixels
-    /// than the budget has left is rejected *before* any pixel is decoded.
+    /// than [`MAX_DECODED_IMAGE_PIXELS`], than the budget has left, or than
+    /// the pixel work has left is rejected *before* any pixel is decoded
+    /// (decoding is charged to the pixel work by the announced size).
     /// What is charged, though, is the size of the picture the decoder
     /// actually produced: a header is attacker-controlled and need not
     /// agree with the data behind it. An image that turns out larger than
@@ -682,7 +956,10 @@ impl<'a> RenderContext<'a> {
             let announced = u64::try_from(width)
                 .ok()?
                 .checked_mul(u64::try_from(height).ok()?)?;
-            if announced > self.image_pixels.get() {
+            if announced > MAX_DECODED_IMAGE_PIXELS
+                || announced > self.image_pixels.get()
+                || !self.spend_pixels(announced)
+            {
                 return None;
             }
             let image = decode_image(&data).ok()?;
@@ -864,6 +1141,11 @@ fn walk_dom(
     only_id: Option<&str>,
     ctx: &RenderContext<'_>,
 ) {
+    ctx.max_open_layer_pixels.set(
+        ctx.max_open_layer_pixels
+            .get()
+            .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(layer_pixels(canvas))),
+    );
     let content_matrix =
         compute_viewbox_matrix(&view_box, &viewport, working.preserve_aspect_ratio);
     let initial = PresentationState::initial((view_box.width(), view_box.height()));
@@ -1438,7 +1720,15 @@ fn render_node(
     via: Option<&SvgNode>,
 ) {
     // `visible == false` is `display: none`: the whole subtree is skipped.
-    if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() {
+    if !node.visible || depth > MAX_RENDER_DEPTH {
+        return;
+    }
+    // Past the deadline, or with no pixel work left, nothing more is drawn.
+    if ctx.pixel_work.get() == 0 {
+        ctx.cut_short.set(true);
+        return;
+    }
+    if ctx.out_of_time() || !ctx.spend() {
         return;
     }
 
@@ -1532,18 +1822,18 @@ fn render_node_inner(
     let has_stroke = !matches!(state.stroke, SvgPaint::None);
     let can_defer = opacity < 1.0 && is_leaf_shape(node) && (has_fill ^ has_stroke);
     let deferred = if can_defer { opacity } else { 1.0 };
-    let layer_open = opacity < 1.0
-        && !can_defer
-        && !matches!(node.kind, SvgNodeKind::Image(_))
-        && ctx.layers.get() < MAX_LAYER_DEPTH
-        && open_opacity_layer(node, canvas, ctx, &state, opacity);
+    let use_layer = opacity < 1.0 && !can_defer && !matches!(node.kind, SvgNodeKind::Image(_));
+    let Some(layers) = open_effect_layers(node, canvas, ctx, &state, use_layer.then_some(opacity))
+    else {
+        return;
+    };
 
     match &node.kind {
         SvgNodeKind::Use(href) => {
             if let Some(referenced) = ctx.lookup(href) {
                 // A reference to a node that is already being rendered is a
-                // cycle; skip it.
-                if !ctx.is_active(referenced) {
+                // cycle; skip it. So is one nested past `MAX_USE_DEPTH`.
+                if !ctx.is_active(referenced) && ctx.use_nesting.get() < MAX_USE_DEPTH {
                     ctx.use_nesting.set(ctx.use_nesting.get() + 1);
                     render_node(referenced, canvas, ctx, &state, depth + 1, Some(node));
                     ctx.use_nesting.set(ctx.use_nesting.get() - 1);
@@ -1578,31 +1868,135 @@ fn render_node_inner(
         }
         _ => {
             if state.visible {
-                draw_leaf(node, canvas, ctx, &state, deferred, opacity);
+                draw_leaf(node, canvas, ctx, &state, deferred, opacity, depth);
             }
         }
     }
 
-    if layer_open {
+    close_effect_layers(&layers, node, canvas, ctx, &state, depth);
+}
+
+/// The layers [`open_effect_layers`] opened for an element.
+struct EffectLayers<'dom> {
+    /// Whether a group-opacity layer is open.
+    opacity: bool,
+    /// The mask to composite into the mask layer that is open, if any.
+    mask: Option<&'dom SvgNode>,
+    /// Whether a filter layer is open.
+    filter: bool,
+    /// The pixel work of these layers (see `RenderContext::open_layer`).
+    pixels: u64,
+}
+
+/// Open the layers an element renders through: group `opacity` (when the
+/// element needs a layer for it), its mask and its filter. `None` — with
+/// nothing left open — when the element must not be drawn.
+#[inline(never)]
+fn open_effect_layers<'dom>(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'dom>,
+    state: &PresentationState,
+    opacity: Option<Scalar>,
+) -> Option<EffectLayers<'dom>> {
+    let mut layers = EffectLayers {
+        opacity: false,
+        mask: None,
+        filter: false,
+        pixels: 0,
+    };
+    if let Some(opacity) = opacity {
+        match open_opacity_layer(node, canvas, ctx, state, opacity) {
+            OpacityLayer::Opened(pixels) => {
+                layers.opacity = true;
+                layers.pixels += pixels;
+            }
+            OpacityLayer::Unlayered => {}
+            // Drawing the group without its layer would show it at full
+            // opacity, so it is not drawn.
+            OpacityLayer::Refused => return None,
+        }
+    }
+
+    // A mask multiplies the element (as a unit) by the mask's coverage, so
+    // the element is drawn into a layer the mask is then composited into.
+    let Ok(mask) = node_mask(node, canvas, ctx) else {
+        if layers.opacity {
+            canvas.restore();
+            ctx.layers.set(ctx.layers.get() - 1);
+        }
+        ctx.close_layer(layers.pixels);
+        return None;
+    };
+    if mask.is_some() {
+        layers.mask = mask;
+        layers.pixels += MASK_LAYER_COST * layer_pixels(canvas);
+        canvas.save_layer(&SaveLayerRec {
+            bounds: None,
+            paint: None,
+            flags: SaveLayerFlags::default(),
+        });
+    }
+
+    // A filter applies to the element as a unit, before clipping and masking.
+    if let Some(pixels) = open_filter_layer(node, canvas, ctx) {
+        layers.filter = true;
+        layers.pixels += pixels;
+    }
+    Some(layers)
+}
+
+/// Close the layers [`open_effect_layers`] opened for `node`, compositing
+/// its mask.
+#[inline(never)]
+fn close_effect_layers(
+    layers: &EffectLayers<'_>,
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    state: &PresentationState,
+    depth: usize,
+) {
+    if layers.filter {
+        canvas.restore();
+    }
+    if let Some(mask) = layers.mask {
+        composite_mask(mask, node, canvas, ctx, state, depth);
+        canvas.restore();
+    }
+    if layers.opacity {
         canvas.restore();
         ctx.layers.set(ctx.layers.get() - 1);
     }
+    ctx.close_layer(layers.pixels);
+}
+
+/// What [`open_opacity_layer`] did.
+enum OpacityLayer {
+    /// The layer is open; it costs this much pixel work while open.
+    Opened(u64),
+    /// No layer: the element is drawn without group compositing.
+    Unlayered,
+    /// No layer, and the element must not be drawn.
+    Refused,
 }
 
 /// Open the offscreen layer that composites `node` with group `opacity`.
 ///
 /// The layer is sized to the element's content where that can be bounded
-/// cheaply ([`layer_content_bounds`]) and to the current clip otherwise,
-/// and its area in device pixels is charged to [`MAX_LAYER_PIXELS`].
-/// Returns `false` — opening nothing, so the element is drawn without group
-/// compositing — when the remaining budget does not cover it.
+/// cheaply ([`layer_content_bounds`]) and to the current clip otherwise.
+/// Its area in device pixels must fit the layers open at once
+/// ([`RenderContext::open_layer`]) — else [`OpacityLayer::Refused`] — and is
+/// charged to [`MAX_LAYER_PIXELS`]; when that budget does not cover it, or
+/// [`MAX_LAYER_DEPTH`] layers are open already, nothing is opened and the
+/// element is drawn without group compositing ([`OpacityLayer::Unlayered`]).
 fn open_opacity_layer(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     state: &PresentationState,
     opacity: Scalar,
-) -> bool {
+) -> OpacityLayer {
     let clip = canvas.clip_bounds();
     let content = layer_content_bounds(node, state);
     let device = match content {
@@ -1615,8 +2009,12 @@ fn open_opacity_layer(
         let r = r.round_out();
         u64::try_from(r.width().max(0)).unwrap_or(0) * u64::try_from(r.height().max(0)).unwrap_or(0)
     });
-    if !RenderContext::take(&ctx.layer_pixels, area) {
-        return false;
+    if !ctx.open_layer(area) {
+        return OpacityLayer::Refused;
+    }
+    if ctx.layers.get() >= MAX_LAYER_DEPTH || !RenderContext::take(&ctx.layer_pixels, area) {
+        ctx.close_layer(area);
+        return OpacityLayer::Unlayered;
     }
 
     ctx.layers.set(ctx.layers.get() + 1);
@@ -1632,7 +2030,308 @@ fn open_opacity_layer(
         paint: Some(&layer_paint),
         flags: SaveLayerFlags::default(),
     });
-    true
+    OpacityLayer::Opened(area)
+}
+
+/// Open the layer `node`'s filter applies through, if it has a supported
+/// filter the layers open at once can afford: its layer plus each
+/// primitive's passes over it. Returns the pixel work of the layer opened;
+/// `None` (the element is then drawn unfiltered) otherwise.
+fn open_filter_layer(
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+) -> Option<u64> {
+    let (filter, passes) = ctx
+        .lookup_unknown(node, "filter", "filter")
+        .and_then(build_filter)?;
+    let pixels = (1 + passes).saturating_mul(layer_pixels(canvas));
+    if !ctx.open_layer(pixels) {
+        return None;
+    }
+    let mut filter_paint = Paint::new();
+    filter_paint.set_image_filter(Some(filter));
+    canvas.save_layer(&SaveLayerRec {
+        bounds: None,
+        paint: Some(&filter_paint),
+        flags: SaveLayerFlags::default(),
+    });
+    Some(pixels)
+}
+
+/// The mask `node` is drawn through, if any. Masks nested deeper than
+/// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
+/// drawn: its mask is used inside its own content (a reference cycle), or
+/// the layers open at once cannot afford the element and mask layers.
+fn node_mask<'dom>(
+    node: &SvgNode,
+    canvas: &Canvas<'_>,
+    ctx: &RenderContext<'dom>,
+) -> Result<Option<&'dom SvgNode>, ()> {
+    if ctx.resource_depth.get() >= MAX_RESOURCE_DEPTH {
+        return Ok(None);
+    }
+    let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
+        return Ok(None);
+    };
+    if ctx.is_active(mask) || !ctx.open_layer(MASK_LAYER_COST * layer_pixels(canvas)) {
+        return Err(());
+    }
+    Ok(Some(mask))
+}
+
+/// Draw `mask`'s content and multiply the element layer beneath (opened by
+/// the caller) by its coverage (`SkSVGMask::renderMask`). `node` is the
+/// masked element and `state` its presentation state.
+fn composite_mask(
+    mask: &SvgNode,
+    node: &SvgNode,
+    canvas: &mut Canvas<'_>,
+    ctx: &RenderContext<'_>,
+    state: &PresentationState,
+    depth: usize,
+) {
+    let mut paint = Paint::new();
+    paint.set_blend_mode(BlendMode::DstIn);
+    if mask.attributes.get("mask-type").map(|v| v.trim()) != Some("alpha") {
+        paint.set_color_filter(Some(Arc::new(LuminanceMask)));
+    }
+    canvas.save_layer(&SaveLayerRec {
+        bounds: None,
+        paint: Some(&paint),
+        flags: SaveLayerFlags::default(),
+    });
+
+    // Nothing shows outside the mask region. An element without a bounding
+    // box (text, <use>) has no region in bounding-box units; leave it
+    // unclipped rather than hide the element.
+    let bbox = node.bounds();
+    let has_bbox = is_positive(bbox.width()) && is_positive(bbox.height());
+    let user_space = is_user_space(mask, "maskUnits", false);
+    let clip_mask = ctx.mask_pixels.get();
+    let clipped = !(user_space || has_bbox) || {
+        let region = unit_rect(mask, user_space, bbox, ["-10%", "-10%", "120%", "120%"]);
+        clip_to_rect(&region, canvas, ctx)
+    };
+    if clipped {
+        if !is_user_space(mask, "maskContentUnits", true) {
+            canvas.concat(&obb_matrix(bbox));
+        }
+        let content = PresentationState::initial(state.viewport).resolve(mask);
+        ctx.with_resource(mask, || {
+            for child in &mask.children {
+                render_node(child, canvas, ctx, &content, depth + 1, None);
+            }
+        });
+    }
+    ctx.mask_pixels.set(clip_mask);
+    canvas.restore();
+}
+
+/// Turns a rendered mask into coverage: alpha becomes the pixel's luminance
+/// (linear-light coefficients applied to sRGB values, as `SkLumaColorFilter`
+/// and browsers do) times its alpha.
+#[derive(Debug)]
+struct LuminanceMask;
+
+impl ColorFilter for LuminanceMask {
+    fn filter_color(&self, color: Color4f) -> Color4f {
+        let luma = color
+            .r
+            .mul_add(0.2126, color.g.mul_add(0.7152, color.b * 0.0722));
+        Color4f::new(0.0, 0.0, 0.0, luma * color.a)
+    }
+}
+
+/// Build the image filter for a `<filter>` element: its primitives applied
+/// in document order, each to the result of the one before.
+///
+/// `feGaussianBlur`, `feOffset` and `feDropShadow` are supported. Returns
+/// `None` (the element is then drawn unfiltered) when the filter is empty or
+/// uses any other primitive, since a partial result would be wrong, or has
+/// more than [`MAX_FILTER_PRIMITIVES`] primitives.
+///
+/// Also returns roughly how many passes over the layer the filter makes.
+fn build_filter(filter: &SvgNode) -> Option<(ImageFilterRef, u64)> {
+    // Non-finite numbers are not SVG numbers; they read as absent.
+    let parse = |v: &str| v.trim().parse::<Scalar>().ok().filter(|v| v.is_finite());
+    let number = |node: &SvgNode, key: &str| {
+        node.attributes
+            .get(key)
+            .and_then(|v| parse(v))
+            .unwrap_or(0.0)
+    };
+    // `stdDeviation` is one number for both axes, or two.
+    let std_deviation = |node: &SvgNode| {
+        let mut values = node
+            .attributes
+            .get("stdDeviation")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(parse);
+        let x = values.next().unwrap_or(0.0).max(0.0);
+        (x, values.next().map_or(x, |y| y.max(0.0)))
+    };
+
+    if filter.children.len() > MAX_FILTER_PRIMITIVES {
+        return None;
+    }
+    let mut chain: Option<ImageFilterRef> = None;
+    let mut passes = 0;
+    for primitive in &filter.children {
+        let SvgNodeKind::Unknown(tag) = &primitive.kind else {
+            return None;
+        };
+        // A blur is three box passes on each axis; a drop shadow adds a
+        // composite.
+        passes += match tag.as_str() {
+            "feGaussianBlur" => 6,
+            "feDropShadow" => 7,
+            _ => 1,
+        };
+        let next: ImageFilterRef = match tag.as_str() {
+            "feGaussianBlur" => {
+                let (sx, sy) = std_deviation(primitive);
+                Arc::new(BlurImageFilter::new(sx, sy, TileMode::Decal))
+            }
+            "feOffset" => Arc::new(OffsetImageFilter::new(
+                number(primitive, "dx"),
+                number(primitive, "dy"),
+                None,
+            )),
+            "feDropShadow" => {
+                let (sx, sy) = if primitive.attributes.contains_key("stdDeviation") {
+                    std_deviation(primitive)
+                } else {
+                    (2.0, 2.0)
+                };
+                let mut color = primitive
+                    .attributes
+                    .get("flood-color")
+                    .and_then(|c| crate::parser::parse_color(c))
+                    .map_or(Color4f::new(0.0, 0.0, 0.0, 1.0), Color4f::from_color);
+                if let Some(opacity) = primitive.attributes.get("flood-opacity") {
+                    color.a *= crate::parser::parse_opacity(opacity).unwrap_or(1.0);
+                }
+                let offset = |key: &str| {
+                    if primitive.attributes.contains_key(key) {
+                        number(primitive, key)
+                    } else {
+                        2.0
+                    }
+                };
+                Arc::new(DropShadowImageFilter::new(
+                    offset("dx"),
+                    offset("dy"),
+                    sx,
+                    sy,
+                    color,
+                    false,
+                ))
+            }
+            _ => return None,
+        };
+        chain = Some(match chain {
+            Some(inner) => Arc::new(ComposeImageFilter::new(next, inner)),
+            None => next,
+        });
+    }
+    chain.map(|chain| (chain, passes))
+}
+
+/// Whether `node` is an element named `tag` that has no typed node kind.
+fn is_unknown(node: &SvgNode, tag: &str) -> bool {
+    matches!(&node.kind, SvgNodeKind::Unknown(name) if name == tag)
+}
+
+/// Whether the units attribute `key` of a mask or pattern is
+/// `userSpaceOnUse`, given what it defaults to.
+fn is_user_space(node: &SvgNode, key: &str, default: bool) -> bool {
+    match node.attributes.get(key).map(|v| v.trim()) {
+        Some("userSpaceOnUse") => true,
+        Some("objectBoundingBox") => false,
+        _ => default,
+    }
+}
+
+/// The `x`/`y`/`width`/`height` rectangle of a mask or pattern in user space.
+/// In object-bounding-box units the values are fractions of `bbox`.
+fn unit_rect(node: &SvgNode, user_space: bool, bbox: Rect, defaults: [&str; 4]) -> Rect {
+    let get = |key: &str, default: &str| {
+        crate::parser::parse_length(node.attributes.get(key).map_or(default, String::as_str))
+    };
+    let (x, y) = (get("x", defaults[0]), get("y", defaults[1]));
+    let (w, h) = (get("width", defaults[2]), get("height", defaults[3]));
+    if user_space {
+        Rect::from_xywh(x, y, w, h)
+    } else {
+        Rect::from_xywh(
+            x.mul_add(bbox.width(), bbox.left),
+            y.mul_add(bbox.height(), bbox.top),
+            w * bbox.width(),
+            h * bbox.height(),
+        )
+    }
+}
+
+/// The device rectangle drawing on `canvas` can reach: the clip, within
+/// the canvas.
+fn drawable_rect(canvas: &Canvas<'_>) -> Rect {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "canvas dimensions are pixel counts far below 2^24; exact in f32"
+    )]
+    let surface = Rect::from_xywh(
+        0.0,
+        0.0,
+        canvas.width() as Scalar,
+        canvas.height() as Scalar,
+    );
+    surface
+        .intersect(&canvas.clip_bounds())
+        .unwrap_or(Rect::EMPTY)
+}
+
+/// The number of whole pixels `rect` covers, at least 1.
+fn pixel_count(rect: Rect) -> u64 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rect lies within the canvas, whose area fits in u64; NaN saturates to 0"
+    )]
+    let area = (rect.width().max(1.0) * rect.height().max(1.0)).ceil() as u64;
+    area.max(1)
+}
+
+/// The number of pixels `bounds` (in local coordinates) covers within the
+/// clip on `canvas`. Stroke width is not included.
+fn device_pixels(canvas: &Canvas<'_>, bounds: Rect) -> u64 {
+    let device = canvas.total_matrix().map_rect(&bounds);
+    pixel_count(
+        device
+            .intersect(&drawable_rect(canvas))
+            .unwrap_or(Rect::EMPTY),
+    )
+}
+
+/// The pixel work of drawing an element with bounds `bounds` under `state`:
+/// the pixels it covers, four times over for each fill or stroke painted
+/// with a gradient or pattern, which costs several times a solid color per
+/// pixel.
+fn shape_pixels(canvas: &Canvas<'_>, state: &PresentationState, bounds: Rect) -> u64 {
+    let weight = |paint: &SvgPaint| match paint {
+        SvgPaint::None => 0,
+        SvgPaint::Url(..) => 4,
+        SvgPaint::Color(_) | SvgPaint::CurrentColor => 1,
+    };
+    let weight = (weight(&state.fill) + weight(&state.stroke)).max(1);
+    weight * device_pixels(canvas, bounds)
+}
+
+/// The number of pixels a layer opened on `canvas` covers: the clip.
+fn layer_pixels(canvas: &Canvas<'_>) -> u64 {
+    pixel_count(drawable_rect(canvas))
 }
 
 /// What [`layer_content_bounds`] knows about the extent of an element.
@@ -1775,9 +2474,10 @@ fn draw_leaf(
     state: &PresentationState,
     deferred: Scalar,
     opacity: Scalar,
+    depth: usize,
 ) {
     if let SvgNodeKind::Image(img) = &node.kind {
-        render_image(node, img, canvas, ctx, opacity);
+        render_image(node, img, canvas, ctx, state, opacity);
         return;
     }
 
@@ -1796,27 +2496,24 @@ fn draw_leaf(
     let has_fill = !matches!(state.fill, SvgPaint::None);
     let has_stroke = !matches!(state.stroke, SvgPaint::None);
 
-    // The bounding box is only needed for objectBoundingBox paint servers
-    // and for sanity-checking the dash pattern.
-    let needs_bounds = matches!(state.fill, SvgPaint::Url(..))
-        || matches!(state.stroke, SvgPaint::Url(..))
-        || (has_stroke && state.dash_array.is_some());
-    let bounds = if needs_bounds {
-        node.bounds()
-    } else {
-        Rect::EMPTY
-    };
+    // The bounding box serves objectBoundingBox paint servers, the dash
+    // pattern's sanity check and the pixel work charged for the element.
+    let bounds = node.bounds();
+    let pixels = shape_pixels(canvas, state, bounds);
+    // Text is charged its draw cost per glyph, where the outlines are known.
+    if matches!(node.kind, SvgNodeKind::Text(_)) && !ctx.spend_pixels(pixels) {
+        return;
+    }
 
+    let env = PaintEnv {
+        state,
+        ctx,
+        node_bounds: bounds,
+        ctm: *canvas.total_matrix(),
+        depth,
+    };
     let fill_paint = if has_fill {
-        build_paint(
-            &state.fill,
-            Style::Fill,
-            state.fill_opacity,
-            deferred,
-            state,
-            ctx,
-            bounds,
-        )
+        build_paint(&state.fill, Style::Fill, state.fill_opacity, deferred, &env)
     } else {
         None
     };
@@ -1827,9 +2524,7 @@ fn draw_leaf(
             Style::Stroke,
             state.stroke_opacity,
             deferred,
-            state,
-            ctx,
-            bounds,
+            &env,
         )
         .map(|mut paint| {
             paint.set_stroke_width(state.stroke_width);
@@ -1856,7 +2551,10 @@ fn draw_leaf(
                 .map_or(0, |paint| stroke_cost(path, paint, canvas));
             fill.saturating_add(stroke)
         });
-        if !ctx.spend_draw(cost.unwrap_or(0)) {
+        if !ctx.charge(Work {
+            cost: cost.unwrap_or(0),
+            pixels,
+        }) {
             return;
         }
     }
@@ -1986,8 +2684,13 @@ fn draw_leaf(
             }
         }
         SvgNodeKind::Text(text) => {
+            let italic = node
+                .attributes
+                .get("font-style")
+                .is_some_and(|v| matches!(v.trim(), "italic" | "oblique"));
             render_text(
                 text,
+                italic,
                 canvas,
                 ctx,
                 fill_paint.as_ref(),
@@ -2232,6 +2935,7 @@ fn add_node_geometry(
 /// is placed by its own advance.
 fn render_text(
     text: &SvgText,
+    italic: bool,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     fill_paint: Option<&Paint>,
@@ -2240,7 +2944,7 @@ fn render_text(
     if text.content.is_empty() {
         return;
     }
-    let Some(typeface) = ctx.options.typeface_for(text) else {
+    let Some(typeface) = ctx.options.typeface_for(text, italic) else {
         return;
     };
     // A zero or negative `font-size` disables rendering of the element.
@@ -2320,6 +3024,7 @@ fn render_image(
     img: &SvgImage,
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
+    state: &PresentationState,
     opacity: Scalar,
 ) {
     let Some(image) = ctx.image_for(node, img) else {
@@ -2368,7 +3073,11 @@ fn render_image(
         &canvas.clip_bounds(),
         0.0,
     );
-    if !ctx.spend_draw(base_cost(canvas).saturating_add(cost_units(covered * IMAGE_PIXEL_COST))) {
+    if !ctx.charge(Work {
+        cost: base_cost(canvas).saturating_add(cost_units(covered * IMAGE_PIXEL_COST)),
+        pixels: shape_pixels(canvas, state, node.bounds())
+            .saturating_add(device_pixels(canvas, viewport)),
+    }) {
         return;
     }
 
@@ -2433,10 +3142,14 @@ fn build_paint(
     style: Style,
     opacity_prop: Scalar,
     deferred: Scalar,
-    state: &PresentationState,
-    ctx: &RenderContext<'_>,
-    node_bounds: Rect,
+    env: &PaintEnv<'_, '_>,
 ) -> Option<Paint> {
+    let PaintEnv {
+        state,
+        ctx,
+        node_bounds,
+        ..
+    } = *env;
     let mut paint = Paint::new();
     paint.set_style(style);
     paint.set_anti_alias(true);
@@ -2454,6 +3167,17 @@ fn build_paint(
         }
         SvgPaint::Url(url, fallback) => {
             let server = ctx.lookup(url);
+            // A pattern that cannot be drawn (an empty tile, a reference
+            // cycle, nesting past MAX_RESOURCE_DEPTH, or no pixel work left
+            // for its tile) paints nothing; it does not fall back.
+            if let Some(pattern) = server.filter(|r| is_unknown(r, "pattern")) {
+                if ctx.resource_depth.get() >= MAX_RESOURCE_DEPTH {
+                    return None;
+                }
+                paint.set_shader(Some(build_pattern_shader(pattern, env)?));
+                paint.set_alpha((opacity_prop * deferred).clamp(0.0, 1.0));
+                return Some(paint);
+            }
             // An objectBoundingBox gradient on geometry with a zero-width
             // or zero-height bounding box is not applied (SVG 1.1 §7.11):
             // only an explicit fallback color paints.
@@ -2496,6 +3220,122 @@ fn build_paint(
 
     paint.set_alpha((base_alpha * opacity_prop * deferred).clamp(0.0, 1.0));
     Some(paint)
+}
+
+/// What [`build_paint`] needs to know about the element being painted.
+struct PaintEnv<'a, 'dom> {
+    /// The element's resolved presentation state.
+    state: &'a PresentationState,
+    /// The render context (definitions, fonts, budgets).
+    ctx: &'a RenderContext<'dom>,
+    /// The element's bounding box, for object-bounding-box units.
+    node_bounds: Rect,
+    /// The canvas matrix the element is drawn under.
+    ctm: Matrix,
+    /// The render walk's recursion depth at the element.
+    depth: usize,
+}
+
+/// Build the tiling shader for a `<pattern>` filling an element
+/// (`SkSVGPattern::onSetupPaint`): the pattern content is rendered once into
+/// an offscreen tile at the resolution it will be drawn at (at most
+/// [`MAX_PATTERN_TILE_DIMENSION`] pixels a side), and the tile repeats in
+/// both directions. The tile's pixels are charged to the work budget first.
+/// `None` when the tile is empty, does not fit the budget, or the pattern is
+/// used inside its own content (a reference cycle).
+fn build_pattern_shader(pattern: &SvgNode, env: &PaintEnv<'_, '_>) -> Option<ShaderRef> {
+    let ctx = env.ctx;
+    if ctx.is_active(pattern) {
+        return None;
+    }
+    let bbox = env.node_bounds;
+    let user_space = is_user_space(pattern, "patternUnits", false);
+    let tile = unit_rect(pattern, user_space, bbox, ["0", "0", "0", "0"]);
+    let (tile_w, tile_h) = (tile.width(), tile.height());
+    if !(is_positive(tile_w)
+        && is_positive(tile_h)
+        && tile.left.is_finite()
+        && tile.top.is_finite())
+    {
+        return None;
+    }
+
+    let pattern_transform = pattern
+        .attributes
+        .get("patternTransform")
+        .map_or(Matrix::IDENTITY, |t| crate::parser::parse_transform_str(t));
+
+    // Tile pixels per user unit on each axis, from the device transform.
+    let device = env.ctm.concat(&pattern_transform).values;
+    let scale_x = device[0].hypot(device[3]);
+    let scale_y = device[1].hypot(device[4]);
+    let pixels = |user: Scalar, scale: Scalar| {
+        let px = (user * scale).ceil();
+        if px.is_finite() {
+            px.clamp(1.0, MAX_PATTERN_TILE_DIMENSION)
+        } else {
+            1.0
+        }
+    };
+    let (px_w, px_h) = (pixels(tile_w, scale_x), pixels(tile_h, scale_y));
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "both values are whole numbers clamped to 1..=MAX_PATTERN_TILE_DIMENSION"
+    )]
+    let (int_w, int_h) = (px_w as i32, px_h as i32);
+    // Rendering the tile touches each of its pixels.
+    let area = u64::from(int_w.unsigned_abs()) * u64::from(int_h.unsigned_abs());
+    if !ctx.charge(Work {
+        cost: area,
+        pixels: area,
+    }) {
+        return None;
+    }
+
+    let mut surface = Surface::new_raster_n32_premul(int_w, int_h)?;
+    {
+        let mut canvas = surface.canvas();
+        canvas.concat(&Matrix::scale(px_w / tile_w, px_h / tile_h));
+        let view_box = pattern
+            .attributes
+            .get("viewBox")
+            .and_then(|vb| parse_viewbox(vb))
+            .filter(|vb| is_positive(vb.width()) && is_positive(vb.height()));
+        if let Some(view_box) = view_box {
+            let par = pattern
+                .attributes
+                .get("preserveAspectRatio")
+                .map(|par| parse_preserve_aspect_ratio(par))
+                .unwrap_or_default();
+            let viewport = Rect::from_xywh(0.0, 0.0, tile_w, tile_h);
+            canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
+        } else if !is_user_space(pattern, "patternContentUnits", true) {
+            canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
+        }
+        let state = PresentationState::initial(env.state.viewport).resolve(pattern);
+        // The tile canvas has no clip mask of its own.
+        let clip_mask = ctx.mask_pixels.replace(0);
+        ctx.with_resource(pattern, || {
+            for child in &pattern.children {
+                render_node(child, &mut canvas, ctx, &state, env.depth + 1, None);
+            }
+        });
+        ctx.mask_pixels.set(clip_mask);
+    }
+
+    let info = ImageInfo::new(int_w, int_h, ColorType::Rgba8888, AlphaType::Premul).ok()?;
+    let local = pattern_transform
+        .concat(&Matrix::translate(tile.left, tile.top))
+        .concat(&Matrix::scale(tile_w / px_w, tile_h / px_h));
+    let shader = ImageShader::with_pixels(
+        Arc::new(surface.pixels().to_vec()),
+        info,
+        TileMode::Repeat,
+        TileMode::Repeat,
+        SamplingOptions::LINEAR,
+    )
+    .with_local_matrix(local);
+    Some(Arc::new(shader) as ShaderRef)
 }
 
 /// What a gradient paint server resolves to for one element.
@@ -5089,7 +5929,7 @@ mod tests {
         assert_eq!(ink(&surface).0, 0);
     }
 
-    fn text_options() -> SvgRenderOptions {
+    fn text_options() -> SvgRenderOptions<'static> {
         SvgRenderOptions::new()
             .with_default_typeface(Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()))
     }

@@ -134,6 +134,15 @@ impl Surface {
         &mut self.buffer.pixels
     }
 
+    /// Consume the surface and return its pixel data without copying it.
+    ///
+    /// Physical RGBA byte order with [`row_bytes`](Self::row_bytes) bytes per
+    /// row; see [`pixels`](Self::pixels).
+    #[must_use]
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.buffer.pixels
+    }
+
     /// Get the row bytes.
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
@@ -364,6 +373,16 @@ mod tests {
         let surface = Surface::new_raster(&info, None).unwrap();
         assert_eq!(surface.width(), 100);
         assert_eq!(surface.height(), 100);
+    }
+
+    #[test]
+    fn test_into_pixels_returns_the_drawn_buffer() {
+        let mut surface = Surface::new_raster_n32_premul(3, 2).unwrap();
+        surface.pixels_mut()[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        let expected = surface.pixels().to_vec();
+        let pixels = surface.into_pixels();
+        assert_eq!(pixels.len(), 3 * 2 * 4);
+        assert_eq!(pixels, expected);
     }
 
     #[test]

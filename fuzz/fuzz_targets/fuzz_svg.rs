@@ -21,8 +21,8 @@ const FONT: &[u8] = include_bytes!("../corpus/fuzz_typeface/seed-demo-ttf");
 /// Render options carrying [`FONT`] as the default typeface, built once.
 /// Without a typeface `<text>` is skipped, and the text layout, shaping and
 /// glyph drawing behind `render_svg_with_options` would never be reached.
-fn text_options() -> &'static SvgRenderOptions {
-    static OPTIONS: OnceLock<SvgRenderOptions> = OnceLock::new();
+fn text_options() -> &'static SvgRenderOptions<'static> {
+    static OPTIONS: OnceLock<SvgRenderOptions<'static>> = OnceLock::new();
     OPTIONS.get_or_init(|| {
         let typeface =
             Typeface::from_data(FONT.to_vec()).expect("the seed font is a valid TrueType font");

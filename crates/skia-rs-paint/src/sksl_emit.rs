@@ -2099,12 +2099,14 @@ mod tests {
         [c.r, c.g, c.b, c.a]
     }
 
-    /// Every target accepts `src`, and the WGSL lowers to SPIR-V.
+    /// Every target accepts `src`, and (with the `spirv` feature) the WGSL
+    /// lowers to SPIR-V.
     fn all_targets(src: &str) -> [String; 3] {
         let effect = effect(src);
         let glsl = effect.compile_to(ShaderTarget::GlslEs300);
         let wgsl = effect.compile_to(ShaderTarget::Wgsl);
         let msl = effect.compile_to(ShaderTarget::Msl);
+        #[cfg(feature = "spirv")]
         if let Err(e) = effect.compile_to_spirv() {
             panic!("{src}: {e}");
         }
@@ -2218,6 +2220,7 @@ mod tests {
         all_targets("vec4 main(vec2 c) { const float k = 2.0; return vec4(k * c.x); }");
     }
 
+    #[cfg(feature = "spirv")]
     #[test]
     fn test_public_wgsl_is_a_valid_module() {
         // Uniforms are bound, and `half` needs no f16 extension.
@@ -2361,6 +2364,7 @@ mod tests {
                 .unwrap()
                 .contains("child_eval(c)")
         );
+        #[cfg(feature = "spirv")]
         assert!(
             matches!(e.compile_to_spirv(), Err(RuntimeEffectError::CompileError(m)) if m.contains("child"))
         );
