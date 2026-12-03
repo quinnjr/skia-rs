@@ -126,6 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: `ShaderCompiler::validate_detailed` cached every source it
+  ever saw, keyed by a 64-bit hash, so memory grew without bound and a hash
+  collision returned another shader's verdict. The cache is now keyed by the
+  source text and bounded (256 entries, 4 MiB of source).
+- `skia-rs-gpu`: `ShaderCompiler::preprocess` substituted defines one after
+  another in `HashMap` order, so a define whose value contained `${...}` was
+  expanded or not depending on iteration order. Substitution is now a single
+  pass that inserts values verbatim.
 - `skia-rs-gpu`: an inverse fill prepared by `prepare_stencil_cover` with
   explicit `clip_bounds` padded its cover quad (and stencil clipping) by one
   unit, painting a one-unit ring outside the clip. The cover quad is now
