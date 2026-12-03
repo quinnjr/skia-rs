@@ -126,6 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: exporting an element without a typed node (`<pattern>`,
+  `<mask>`, `<filter>` primitives, `<a>`, `<foreignObject>`) dropped its
+  `x`/`y`/`width`/`height`/`href` (a re-imported pattern lost its tile and
+  painted nothing), and wrote `xlink:` attributes without declaring the
+  namespace, so the output could not be parsed back. Only the attributes
+  the exporter writes for that element kind are now left to it, and
+  `xlink:` attributes are written under their SVG 2 local name.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
