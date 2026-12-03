@@ -158,6 +158,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
   integers are 32-bit like the interpreter's instead of defaulting to
   mediump.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` output disagreed with the
+  interpreter on integer edge cases: WGSL divided by zero to the dividend
+  (the interpreter yields 0), GLSL and MSL left division by zero, shifts
+  by 32 or more and negative shift counts undefined, and `2147483647 + 1`
+  (also on `int` constants) produced WGSL that fails to compile. Constant
+  integer arithmetic is now folded with wrapping, integer `/` and `%` go
+  through helpers (`sk_idiv` / `sk_imod` in GLSL and MSL, `select` in
+  WGSL), and shift counts are masked to 0..32 on every target. GLSL now
+  also refuses user identifiers starting with `sk_`.
 
 
 ## [0.5.1] - 2026-11-25

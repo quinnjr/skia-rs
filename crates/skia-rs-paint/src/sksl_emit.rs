@@ -21,8 +21,8 @@
 use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp};
 use crate::sksl_interp::Value;
 use crate::sksl_validate::{
-    builtin_arity, builtin_result_type, component_count, index_result_type, matrix_dim,
-    result_type_for_binop, swizzle_component, swizzle_result_type,
+    builtin_arity, builtin_result_type, component_count, fold_int_with, index_result_type,
+    matrix_dim, result_type_for_binop, swizzle_component, swizzle_result_type,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -57,6 +57,8 @@ struct Env<'a> {
     functions: HashMap<&'a str, &'a FnDecl>,
     uniforms: HashMap<&'a str, SkslType>,
     globals: HashMap<&'a str, SkslType>,
+    /// Values of the `int` top-level constants, for folding.
+    int_constants: HashMap<String, i32>,
     scopes: Vec<HashMap<String, (SkslType, Binding)>>,
 }
 
@@ -84,6 +86,7 @@ impl<'a> Env<'a> {
                 .iter()
                 .map(|g| (g.name.as_str(), g.ty.clone()))
                 .collect(),
+            int_constants: HashMap::new(),
             scopes: Vec::new(),
         }
     }
@@ -114,6 +117,16 @@ impl<'a> Env<'a> {
         self.globals
             .get(name)
             .map(|ty| (ty.clone(), Binding::Global))
+    }
+
+    /// The value of `expr` if it is integer arithmetic on literals and
+    /// `int` top-level constants (not shadowed by a local), folded with
+    /// the interpreter's wrapping.
+    fn fold_int(&self, expr: &Expr) -> Option<i32> {
+        fold_int_with(expr, &|name| match self.lookup(name) {
+            Some((_, Binding::Global)) => self.int_constants.get(name).copied(),
+            _ => None,
+        })
     }
 
     /// Whether `name` called here is a user function (they shadow built-ins).
@@ -183,7 +196,7 @@ fn float_literal(value: f32) -> EmitResult<String> {
 /// An `int` literal: parenthesised when negative (`-(-1)` must not read as
 /// `--1`), and spelled without the unrepresentable `2147483648` for
 /// `i32::MIN`.
-fn int_literal(value: i32, suffix: &str) -> String {
+pub fn int_literal(value: i32, suffix: &str) -> String {
     if value == i32::MIN {
         format!("(-2147483647{suffix} - 1{suffix})")
     } else if value < 0 {
@@ -466,14 +479,30 @@ pub struct CLike<'a> {
     env: Env<'a>,
     /// MSL: every function takes the uniform struct as its first argument.
     pass_uniforms: bool,
+    /// GLSL: the generated code calls [`GLSL_INT_HELPERS`].
+    uses_int_helpers: bool,
+    /// Generating a constant initializer, which cannot call functions.
+    in_constant: bool,
 }
 
+/// GLSL helpers for integer division and remainder with the interpreter's
+/// meaning: dividing by zero yields 0, and `INT_MIN / -1` wraps (GLSL
+/// leaves all of these undefined, as it does `%` of negative operands).
+pub const GLSL_INT_HELPERS: &str = "\
+int sk_idiv(int a, int b) { return b == 0 ? 0 : b == -1 ? 0 - a : a / b; }
+int sk_imod(int a, int b) { return (b == 0 || b == -1) ? 0 : a - b * (a / b); }
+";
+
 /// MSL helper functions for the built-ins Metal lacks or defines
-/// differently (`fmod` truncates; `mod` floors).
+/// differently (`fmod` truncates; `mod` floors), and for integer division
+/// and remainder with the interpreter's meaning (0 for a zero divisor,
+/// wrapping `INT_MIN / -1`), which C++ leaves undefined.
 pub const MSL_HELPERS: &str = "\
 template <typename T, typename U> inline T sk_mod(T x, U y) { return x - y * floor(x / y); }
 template <typename T> inline T sk_radians(T x) { return x * 0.017453292519943295f; }
 template <typename T> inline T sk_degrees(T x) { return x * 57.29577951308232f; }
+inline int sk_idiv(int a, int b) { return b == 0 ? 0 : b == -1 ? int(0u - uint(a)) : a / b; }
+inline int sk_imod(int a, int b) { return (b == 0 || b == -1) ? 0 : a % b; }
 ";
 
 impl<'a> CLike<'a> {
@@ -484,7 +513,122 @@ impl<'a> CLike<'a> {
             dialect,
             env: Env::new(program),
             pass_uniforms: pass_uniforms && dialect == Dialect::Msl,
+            uses_int_helpers: false,
+            in_constant: false,
         }
+    }
+
+    /// Give the values of the `int` top-level constants, so that integer
+    /// arithmetic on them is folded.
+    pub fn set_int_constants(&mut self, values: HashMap<String, i32>) {
+        self.env.int_constants = values;
+    }
+
+    /// Whether the generated code calls [`GLSL_INT_HELPERS`] (GLSL only;
+    /// MSL always declares its helpers).
+    pub const fn uses_int_helpers(&self) -> bool {
+        self.uses_int_helpers
+    }
+
+    /// The initializer of a top-level constant: like [`Self::expr`], but
+    /// an error if it would need a helper call (GLSL and MSL constant
+    /// initializers cannot call functions).
+    pub fn constant_expr(&mut self, expr: &Expr) -> EmitResult<String> {
+        self.in_constant = true;
+        let text = self.expr(expr);
+        self.in_constant = false;
+        text
+    }
+
+    /// An integer operator with the interpreter's meaning where the
+    /// target's own differs, or `None` where it does not.
+    fn int_binary(&mut self, op: BinaryOp, l: &str, r: &str) -> Option<EmitResult<String>> {
+        Some(match op {
+            BinaryOp::Div => self.int_helper("sk_idiv", l, r),
+            BinaryOp::Mod => self.int_helper("sk_imod", l, r),
+            // The count is taken modulo the width, as in the interpreter
+            // (GLSL and MSL leave counts outside 0..32 undefined, MSL also
+            // left shifts of negative values).
+            BinaryOp::Shl if self.dialect == Dialect::Msl => {
+                Ok(format!("int(uint({l}) << uint({r} & 31))"))
+            }
+            BinaryOp::Shl | BinaryOp::Shr => Ok(format!("({l} {} ({r} & 31))", op.glsl_str())),
+            _ => return None,
+        })
+    }
+
+    /// `left op right`.
+    fn binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> EmitResult<String> {
+        let l = self.expr(left)?;
+        let r = self.expr(right)?;
+        let compared = self.env.type_of(left);
+        if compared == SkslType::Int
+            && self.env.type_of(right) == SkslType::Int
+            && let Some(text) = self.int_binary(op, &l, &r)
+        {
+            return text;
+        }
+        // Comparing vectors yields a vector in MSL.
+        Ok(
+            if self.dialect == Dialect::Msl
+                && compared.is_vector()
+                && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+            {
+                let fold = if matches!(op, BinaryOp::Eq) {
+                    "all"
+                } else {
+                    "any"
+                };
+                format!("{fold}({l} {} {r})", op.glsl_str())
+            } else {
+                format!("({l} {} {r})", op.glsl_str())
+            },
+        )
+    }
+
+    /// `target op= value`.
+    fn compound_assign(&mut self, target: &Expr, op: BinaryOp, value: &Expr) -> EmitResult<String> {
+        if matches!(target, Expr::Var(_))
+            && op == BinaryOp::Div
+            && self.env.type_of(target) == SkslType::Int
+            && self.env.type_of(value) == SkslType::Int
+        {
+            // `x /= v` as `x = x / v`, so that the integer division gets
+            // the interpreter's meaning (the target is a plain variable, so
+            // naming it twice evaluates nothing twice).
+            let operation = Expr::Binary {
+                left: Box::new(target.clone()),
+                op,
+                right: Box::new(value.clone()),
+            };
+            return Ok(format!(
+                "({} = {})",
+                self.expr(target)?,
+                self.expr(&operation)?
+            ));
+        }
+        Ok(format!(
+            "({} {}= {})",
+            self.expr(target)?,
+            op.glsl_str(),
+            self.expr(value)?
+        ))
+    }
+
+    /// Integer division or remainder through a helper.
+    fn int_helper(&mut self, helper: &str, l: &str, r: &str) -> EmitResult<String> {
+        if self.in_constant {
+            return Err(
+                "integer division in a constant initializer has no constant-expression \
+                        form here (the target leaves division by zero undefined); compute it \
+                        in `main`"
+                    .to_string(),
+            );
+        }
+        if self.dialect == Dialect::Glsl {
+            self.uses_int_helpers = true;
+        }
+        Ok(format!("{helper}({l}, {r})"))
     }
 
     /// The target's name for a type.
@@ -514,7 +658,10 @@ impl<'a> CLike<'a> {
             Dialect::Msl => (MSL_RESERVED, "MSL"),
         };
         let prefix_taken = match self.dialect {
-            Dialect::Glsl => name.starts_with("gl_") || name.contains("__"),
+            // `sk_` names the generated helpers (`sk_idiv`, `sk_imod`).
+            Dialect::Glsl => {
+                name.starts_with("gl_") || name.starts_with("sk_") || name.contains("__")
+            }
             Dialect::Msl => name.starts_with("sk_") || name.contains("__"),
         };
         if prefix_taken || reserved.contains(&name) {
@@ -795,25 +942,15 @@ impl<'a> CLike<'a> {
                 }
                 _ => name.clone(),
             },
-            Expr::Binary { left, op, right } => {
-                let l = self.expr(left)?;
-                let r = self.expr(right)?;
-                let compared = self.env.type_of(left);
-                // Comparing vectors yields a vector in MSL.
-                if self.dialect == Dialect::Msl
-                    && compared.is_vector()
-                    && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-                {
-                    let fold = if matches!(op, BinaryOp::Eq) {
-                        "all"
-                    } else {
-                        "any"
-                    };
-                    format!("{fold}({l} {} {r})", op.glsl_str())
-                } else {
-                    format!("({l} {} {r})", op.glsl_str())
-                }
+            Expr::Binary { .. } | Expr::Unary { .. }
+                if let Some(value) = self.env.fold_int(expr) =>
+            {
+                // Constant integer arithmetic, folded with the
+                // interpreter's wrapping (overflowing constant expressions
+                // are errors or undefined in the targets).
+                int_literal(value, "")
             }
+            Expr::Binary { left, op, right } => self.binary(left, *op, right)?,
             Expr::Unary { op, expr } => format!("({}{})", op.glsl_str(), self.expr(expr)?),
             Expr::Call { name, args } => {
                 if self.env.is_user_fn(name) {
@@ -876,12 +1013,9 @@ impl<'a> CLike<'a> {
             Expr::Assign { target, value } => {
                 format!("({} = {})", self.expr(target)?, self.expr(value)?)
             }
-            Expr::CompoundAssign { target, op, value } => format!(
-                "({} {}= {})",
-                self.expr(target)?,
-                op.glsl_str(),
-                self.expr(value)?
-            ),
+            Expr::CompoundAssign { target, op, value } => {
+                self.compound_assign(target, *op, value)?
+            }
             // Parenthesised: `(++v).x` must not print as `++v.x`.
             Expr::PostIncDec { expr, inc } => {
                 format!("({}{})", self.expr(expr)?, if *inc { "++" } else { "--" })
@@ -1203,6 +1337,12 @@ impl<'a> Wgsl<'a> {
             next_temp: 0,
             renamed: HashSet::new(),
         }
+    }
+
+    /// Give the values of the `int` top-level constants, so that integer
+    /// arithmetic on them is folded.
+    pub fn set_int_constants(&mut self, values: HashMap<String, i32>) {
+        self.env.int_constants = values;
     }
 
     fn temp(&mut self) -> String {
@@ -1628,8 +1768,11 @@ impl<'a> Wgsl<'a> {
             return Ok(());
         };
         // `a op= b` where WGSL has the same compound assignment.
+        let int_div =
+            op == BinaryOp::Div && target_ty == SkslType::Int && value_ty == SkslType::Int;
         let plain = !target_ty.is_matrix()
             && !value_ty.is_matrix()
+            && !int_div
             && !matches!(op, BinaryOp::Shl | BinaryOp::Shr);
         if plain && let Place::Whole(target_text) = &place {
             pre.push(format!("{target_text} {}= {value_text};", op.glsl_str()));
@@ -1810,6 +1953,19 @@ impl<'a> Wgsl<'a> {
             // The count is unsigned in WGSL, and taken modulo the width
             // (as the interpreter takes it).
             BinaryOp::Shl | BinaryOp::Shr => format!("({l} {symbol} (u32({r}) & 31u))"),
+            BinaryOp::Div | BinaryOp::Mod if *lt == SkslType::Int && *rt == SkslType::Int => {
+                // The divisor goes through a `let`: two constant operands
+                // would make a zero divisor a shader-creation error. WGSL's
+                // `%` already yields 0 for it, like the interpreter, but
+                // `/` yields the dividend: select 0 instead.
+                let divisor = self.temp();
+                pre.push(format!("let {divisor} = {r};"));
+                if op == BinaryOp::Div {
+                    format!("select(({l} / {divisor}), 0i, ({divisor} == 0i))")
+                } else {
+                    format!("({l} % {divisor})")
+                }
+            }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div if lt.is_matrix() || rt.is_matrix() => {
                 // WGSL has matrix + and - between matrices only, and no
                 // matrix division: go column by column.
@@ -1938,6 +2094,14 @@ impl<'a> Wgsl<'a> {
     pub fn expr(&mut self, expr: &Expr, pre: &mut Vec<String>) -> EmitResult<String> {
         Ok(match expr {
             Expr::IntLit(n) => int_literal(*n, "i"),
+            Expr::Binary { .. } | Expr::Unary { .. }
+                if let Some(value) = self.env.fold_int(expr) =>
+            {
+                // Constant integer arithmetic, folded with the
+                // interpreter's wrapping: WGSL rejects a constant
+                // expression that overflows or divides by zero.
+                int_literal(value, "i")
+            }
             Expr::FloatLit(n) => float_literal(*n)?,
             Expr::BoolLit(b) => b.to_string(),
             Expr::Var(name) => match self.env.lookup(name) {
@@ -2457,5 +2621,105 @@ mod tests {
                 assert_eq!(wgsl_uniform_offsets(wgsl), offsets, "{wgsl}");
             }
         }
+    }
+
+    /// Validate a WGSL module with naga.
+    #[cfg(feature = "spirv")]
+    fn naga_validate(wgsl: &str) {
+        let _ = wgsl_uniform_offsets(wgsl);
+    }
+
+    #[test]
+    fn test_integer_division_by_zero_is_zero_on_every_target() {
+        // The interpreter yields 0; WGSL would yield the dividend, GLSL
+        // and MSL leave it undefined.
+        let src = "vec4 main(vec2 c) { int z = int(c.x) * 0; int q = 7 / z; int r = 7 % z; \
+                   int m = -2147483647 - 1; int n = m / (z - 1); return vec4(float(q), float(r), float(n == m), 1); }";
+        assert_eq!(sample(effect(src), 3.0, 0.0), [0.0, 0.0, 1.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(glsl.contains("sk_idiv(7, z)"), "{glsl}");
+        assert!(glsl.contains("sk_imod(7, z)"), "{glsl}");
+        assert!(glsl.contains("int sk_idiv(int a, int b)"), "{glsl}");
+        assert!(msl.contains("sk_idiv(7, z)"), "{msl}");
+        assert!(msl.contains("inline int sk_idiv(int a, int b)"), "{msl}");
+        assert!(wgsl.contains("select("), "{wgsl}");
+        #[cfg(feature = "spirv")]
+        naga_validate(&wgsl);
+        // A program without integer division has no helpers.
+        let [glsl, _, _] = all_targets("vec4 main(vec2 c) { return vec4(c.x / 2.0); }");
+        assert!(!glsl.contains("sk_idiv"), "{glsl}");
+    }
+
+    #[test]
+    fn test_shift_counts_are_taken_modulo_32_on_every_target() {
+        let src = "vec4 main(vec2 c) { int s = int(c.x); int a = 1 << s; int b = -64 >> s; \
+                   return vec4(float(a), float(b), 0, 1); }";
+        // 33 is taken as 1 by the interpreter.
+        assert_eq!(sample(effect(src), 33.0, 0.0), [2.0, -32.0, 0.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(glsl.contains("(1 << (s & 31))"), "{glsl}");
+        assert!(glsl.contains("((-64) >> (s & 31))"), "{glsl}");
+        assert!(msl.contains("int(uint(1) << uint(s & 31))"), "{msl}");
+        assert!(msl.contains("((-64) >> (s & 31))"), "{msl}");
+        assert!(wgsl.contains("31u"), "{wgsl}");
+    }
+
+    #[test]
+    fn test_integer_literal_arithmetic_is_folded_with_wrapping() {
+        // The interpreter wraps; WGSL rejects an overflowing constant
+        // expression, and `1 / 0` is a constant error there too.
+        let src = "vec4 main(vec2 c) { int x = 2147483647 + 1; int y = 1 / 0; int s = 1 << 33; \
+                   return vec4(float(x == -2147483647 - 1), float(y), float(s), 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 0.0, 2.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        for text in [&glsl, &msl] {
+            assert!(text.contains("int x = (-2147483647 - 1);"), "{text}");
+            assert!(text.contains("int y = 0;"), "{text}");
+            assert!(text.contains("int s = 2;"), "{text}");
+        }
+        assert!(wgsl.contains("(-2147483647i - 1i)"), "{wgsl}");
+        #[cfg(feature = "spirv")]
+        naga_validate(&wgsl);
+    }
+
+    #[test]
+    fn test_integer_constants_are_emitted_by_value_in_glsl_and_msl() {
+        // A constant initializer cannot call the division helpers.
+        let src = "const int A = 7; const int B = A / 2; const int Z = A - 7; const int C = A / Z; \
+                   vec4 main(vec2 c) { return vec4(float(B), float(C), 0, 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [3.0, 0.0, 0.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(glsl.contains("const int B = 3;"), "{glsl}");
+        assert!(glsl.contains("const int C = 0;"), "{glsl}");
+        assert!(msl.contains("constant int C = 0;"), "{msl}");
+        #[cfg(feature = "spirv")]
+        naga_validate(&wgsl);
+        let _ = wgsl;
+    }
+
+    #[test]
+    fn test_integer_arithmetic_on_constants_is_folded() {
+        // `M + 1` of WGSL `const`s is a constant expression that overflows.
+        let src = "const int M = 2147483647; vec4 main(vec2 c) { int x = M + 1; int M2 = 1; \
+                   int y = M2 + 1; return vec4(float(x == -2147483647 - 1), float(y), 0, 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 2.0, 0.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(wgsl.contains("(-2147483647i - 1i)"), "{wgsl}");
+        // A local is not a constant, even with a similar name.
+        assert!(glsl.contains("(M2 + 1)"), "{glsl}");
+        assert!(msl.contains("int x = (-2147483647 - 1);"), "{msl}");
+    }
+
+    #[test]
+    fn test_compound_integer_division_by_zero_is_zero() {
+        let src = "vec4 main(vec2 c) { int y = 7; int z = int(c.x); y /= z; \
+                   return vec4(float(y), 0, 0, 1); }";
+        assert_eq!(sample(effect(src), 0.0, 0.0), [0.0, 0.0, 0.0, 1.0]);
+        let [glsl, wgsl, msl] = all_targets(src);
+        assert!(glsl.contains("(y = sk_idiv(y, z))"), "{glsl}");
+        assert!(msl.contains("(y = sk_idiv(y, z))"), "{msl}");
+        assert!(wgsl.contains("select("), "{wgsl}");
+        #[cfg(feature = "spirv")]
+        naga_validate(&wgsl);
     }
 }

@@ -298,11 +298,18 @@ struct Validator {
 /// These are the expressions `SkSL` types as "integer literal" and lets
 /// stand in for a `float`. The arithmetic is the interpreter's (wrapping,
 /// division by zero yields 0), so folding one does not change its value.
-fn fold_int_literal(expr: &Expr) -> Option<i32> {
+pub(crate) fn fold_int_literal(expr: &Expr) -> Option<i32> {
+    fold_int_with(expr, &|_| None)
+}
+
+/// [`fold_int_literal`], also folding the variables `constant` knows the
+/// `int` value of (the code generators pass top-level constants).
+pub(crate) fn fold_int_with(expr: &Expr, constant: &dyn Fn(&str) -> Option<i32>) -> Option<i32> {
     match expr {
         Expr::IntLit(n) => Some(*n),
+        Expr::Var(name) => constant(name),
         Expr::Unary { op, expr } => {
-            let v = fold_int_literal(expr)?;
+            let v = fold_int_with(expr, constant)?;
             match op {
                 UnaryOp::Neg => Some(v.wrapping_neg()),
                 UnaryOp::BitNot => Some(!v),
@@ -310,8 +317,8 @@ fn fold_int_literal(expr: &Expr) -> Option<i32> {
             }
         }
         Expr::Binary { left, op, right } => {
-            let l = fold_int_literal(left)?;
-            let r = fold_int_literal(right)?;
+            let l = fold_int_with(left, constant)?;
+            let r = fold_int_with(right, constant)?;
             // The shift amount is taken modulo the bit width, as in the
             // interpreter: reinterpret the count's bits as unsigned.
             let shift = u32::from_ne_bytes(r.to_ne_bytes());

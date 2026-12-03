@@ -578,6 +578,7 @@ impl RuntimeEffect {
     fn to_glsl(&self, es: bool) -> Result<String, RuntimeEffectError> {
         let err = |message: String| Self::emit_error("GLSL", &message);
         let mut emitter = CLike::new(&self.program, Dialect::Glsl, false);
+        emitter.set_int_constants(self.int_constants());
         let mut output = String::new();
 
         // Version
@@ -615,20 +616,53 @@ impl RuntimeEffect {
                 "const {} {} = {};",
                 global.ty.glsl_name(),
                 global.name,
-                emitter.expr(&global.init).map_err(err)?
+                self.constant_initializer(&mut emitter, global)
+                    .map_err(err)?
             );
         }
         if !self.program.globals.is_empty() {
             output.push('\n');
         }
 
-        // Functions
+        // Functions, after the helpers they call.
+        let mut functions = String::new();
         for func in &self.program.functions {
-            output.push_str(&emitter.function(func).map_err(err)?);
+            functions.push_str(&emitter.function(func).map_err(err)?);
+            functions.push('\n');
+        }
+        if emitter.uses_int_helpers() {
+            output.push_str(crate::sksl_emit::GLSL_INT_HELPERS);
             output.push('\n');
         }
+        output.push_str(&functions);
 
         Ok(output)
+    }
+
+    /// The values of the `int` top-level constants.
+    fn int_constants(&self) -> HashMap<String, i32> {
+        self.globals
+            .iter()
+            .filter_map(|(name, value)| match value {
+                SkslValue::Int(v) => Some((name.clone(), *v)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The initializer of a top-level constant for GLSL or MSL: an `int`
+    /// constant by its value (its expression may divide, which needs a
+    /// helper call that a constant initializer cannot make), anything else
+    /// by its expression.
+    fn constant_initializer(
+        &self,
+        emitter: &mut CLike<'_>,
+        global: &crate::sksl::GlobalDecl,
+    ) -> Result<String, String> {
+        if let Some(SkslValue::Int(value)) = self.globals.get(&global.name) {
+            return Ok(crate::sksl_emit::int_literal(*value, ""));
+        }
+        emitter.constant_expr(&global.init)
     }
 
     /// `[N]` if `uniform` was declared as an array, empty otherwise.
@@ -669,6 +703,7 @@ impl RuntimeEffect {
     fn to_wgsl(&self) -> Result<String, RuntimeEffectError> {
         let err = |message: String| Self::emit_error("WGSL", &message);
         let mut emitter = Wgsl::new(&self.program);
+        emitter.set_int_constants(self.int_constants());
         let mut output = String::new();
 
         // Uniforms as struct
@@ -879,6 +914,7 @@ impl RuntimeEffect {
         let err = |message: String| Self::emit_error("MSL", &message);
         let has_uniforms = !self.uniforms.is_empty();
         let mut emitter = CLike::new(&self.program, Dialect::Msl, has_uniforms);
+        emitter.set_int_constants(self.int_constants());
         let mut output = String::new();
 
         output.push_str("#include <metal_stdlib>\n");
@@ -911,7 +947,8 @@ impl RuntimeEffect {
                 "constant {} {} = {};",
                 emitter.type_name(&global.ty),
                 global.name,
-                emitter.expr(&global.init).map_err(err)?
+                self.constant_initializer(&mut emitter, global)
+                    .map_err(err)?
             );
         }
         if !self.program.globals.is_empty() {
