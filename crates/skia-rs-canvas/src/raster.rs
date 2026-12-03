@@ -1796,8 +1796,14 @@ impl<'a> Rasterizer<'a> {
         let rx = rect.width() / 2.0;
         let ry = rect.height() / 2.0;
 
-        if (rx - ry).abs() < 0.01 {
-            // Close to circle, use circle drawing
+        // Only an exact circle takes the circle path: a tolerance in local
+        // units can be many pixels once the matrix scales it up.
+        #[allow(
+            clippy::float_cmp,
+            reason = "exactly equal radii are a circle; any difference is an ellipse"
+        )]
+        let circle = rx == ry;
+        if circle {
             self.draw_circle(center, rx, paint);
         } else {
             // Conic-based oval geometry (Task 2's conic-aware add_oval).

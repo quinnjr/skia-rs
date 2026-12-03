@@ -7897,3 +7897,27 @@ mod clip_round_rect_tests {
         assert_eq!(round, path);
     }
 }
+
+#[cfg(test)]
+mod oval_tests {
+    use super::*;
+
+    #[test]
+    fn nearly_round_ovals_keep_their_shape_when_scaled() {
+        // Radii 0.1 and 0.1045 differ by less than 0.01 in local units, but
+        // by 4.5 pixels on the device.
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.scale(1000.0, 1000.0);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            canvas.draw_oval(&Rect::new(0.1, 0.1, 0.3, 0.309), &paint);
+        }
+        // The ellipse reaches y = 309; a circle of radius 100 about the
+        // same center would stop at 304.5.
+        assert_eq!(buffer.get_pixel(200, 307).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(200, 101).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(200, 99).unwrap().alpha(), 0);
+    }
+}

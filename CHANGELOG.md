@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-canvas`: `Canvas::clip_round_rect` did not cut the shape at the
   w plane under perspective (as `clip_path` does), and sized its mask to
   the device instead of the shape and the current layer.
+- `skia-rs-canvas`: an oval whose radii differed by less than 0.01 local
+  units was drawn as a circle, which a scaling matrix could make pixels
+  wrong.
 
 ## [0.5.1] - 2026-11-25
 
