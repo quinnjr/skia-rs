@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `skia-rs-skottie`: when the frame cannot afford a layer's masks, the layer
+  is skipped instead of drawn through its opaque clip. On a canvas without
+  offscreen layers (`Canvas::supports_layers` is `false`) masks are
+  approximated by clips: an Add merges its outline into the region while
+  that is a single outline, and an Add or Difference that cannot be
+  expressed as a clip is ignored.
 - **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
   `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
   error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
@@ -292,6 +298,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group enclosing it, so a large path nested in a few dozen groups took
   several times as long to load (up to about a minute for the largest
   documents accepted). Shape item lists are now read as they stream in.
+- `skia-rs-skottie`: a layer's masks were combined with path boolean
+  operations, whose cost grows with how many of their edges cross and so
+  could not be charged before they ran: eight large star masks on one layer
+  took over a minute per frame. Masks are now drawn as coverage, one
+  offscreen layer per mask composited with the blend mode of its mode, as
+  upstream `sksg::MaskEffect` does (opaque masks that only intersect and
+  subtract become a chain of clips instead), and each mask draw is charged
+  by its verbs, area and edge rows before it is done.
 
 ## [0.5.1] - 2026-11-25
 

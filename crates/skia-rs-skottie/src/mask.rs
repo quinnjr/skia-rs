@@ -245,10 +245,9 @@ impl MaskGroup {
 
 /// Maximum number of (active) masks combined per layer.
 ///
-/// Further masks are ignored. Combining masks costs a path boolean
-/// operation (or an offscreen layer) each, on an accumulated outline that
-/// keeps growing, so the count must not grow without bound with the
-/// document. Real layers carry a handful of masks.
+/// Further masks are ignored. Each mask the renderer combines costs an
+/// offscreen layer (or a clip), so the count must not grow without bound
+/// with the document. Real layers carry a handful of masks.
 pub const MAX_MASKS_PER_LAYER: usize = 32;
 
 /// The masks of a layer that take part in rendering at `frame`: active,
@@ -271,17 +270,108 @@ fn finite_expansion(mask: &Mask, frame: Scalar) -> Scalar {
     }
 }
 
-/// Whether a layer's masks cannot be expressed as a clip path at `frame`
-/// because one of them is partially opaque or has an expansion, and so
-/// must be rendered as coverage (see [`coverage_steps`]).
+/// A layer's masks as a list of clips to intersect, made without
+/// combining any two mask outlines (see [`clip_chain`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ClipChain {
+    /// Clips to apply in turn (each intersects the previous ones); an
+    /// inverse fill type clips to everything outside the outline. No clips
+    /// at all leaves everything visible.
+    pub clips: Vec<Path>,
+    /// Whether the clips are exactly the coverage of the masks. When
+    /// `false` the clips are an approximation and the masks must be
+    /// rendered as coverage (see [`coverage_steps`]) to be exact.
+    pub exact: bool,
+}
+
+/// `path` with its fill type inverted: everything outside the outline.
+const fn inverse(mut path: Path) -> Path {
+    let fill = path.fill_type().inverse();
+    path.set_fill_type(fill);
+    path
+}
+
+/// Express a layer's masks as clips to intersect, without boolean
+/// operations on their outlines (whose cost grows with how many edges
+/// cross, which cannot be known before doing them).
 ///
-/// A mask at exactly 0% is not partially opaque: its contribution is known
-/// without rendering it (see [`build_clip`]).
-pub(crate) fn needs_coverage(masks: &[Mask], frame: Scalar) -> bool {
-    effective_masks(masks, frame).any(|(mask, _)| {
+/// The region is tracked as an intersection of clips, following the rules
+/// of [`coverage_steps`]: the first mask is the seed (inverted when its
+/// mode is Subtract, flipped again by its own `inv`); a later Intersect
+/// adds its outline as a clip, a Subtract adds its complement (an inverse
+/// fill). An Add or Difference is exact only while the region is
+/// everything or nothing (Add to everything changes nothing; Difference
+/// with everything is the complement; either with nothing is the mask
+/// itself).
+///
+/// The result is `exact` when every mask is fully opaque (or at exactly
+/// 0%, whose contribution is known), has no expansion, and every Add and
+/// Difference fell into one of those cases. Otherwise it approximates:
+/// partial opacity reads as opaque, expansion is ignored, a non-inverted
+/// Add while the region is a single outline is merged into that outline
+/// (a union where the outlines wind the same way) and any other Add or
+/// Difference is ignored. The approximation is for canvases without
+/// offscreen layers, which cannot composite coverage.
+///
+/// Returns `None` when no mask takes part (nothing to clip to).
+pub(crate) fn clip_chain(masks: &[Mask], frame: Scalar) -> Option<ClipChain> {
+    let nothing = || vec![Path::default()];
+    let mut clips: Option<Vec<Path>> = None;
+    let mut exact = true;
+    for (mask, path) in effective_masks(masks, frame) {
         let opacity = mask.opacity_at(frame);
-        opacity > 0.0 && (opacity < 1.0 || finite_expansion(mask, frame) != 0.0)
-    })
+        let zero = opacity <= 0.0;
+        if !zero && (opacity < 1.0 || finite_expansion(mask, frame) != 0.0) {
+            exact = false;
+        }
+        let Some(region) = clips.as_mut() else {
+            // The first mask seeds the region in "source" mode.
+            let subtract = mask.mode == MaskMode::Subtract;
+            clips = Some(if zero {
+                // No coverage: nothing, or everything for a Subtract,
+                // which then removes nothing.
+                if subtract { Vec::new() } else { nothing() }
+            } else if mask.inverted == subtract {
+                vec![path]
+            } else {
+                vec![inverse(path)]
+            });
+            continue;
+        };
+        let is_nothing = matches!(region.as_slice(), [only] if only.is_empty() && !only.fill_type().is_inverse());
+        match mask.mode {
+            MaskMode::Intersect if zero => *region = nothing(),
+            MaskMode::Intersect => {
+                region.push(if mask.inverted { inverse(path) } else { path });
+            }
+            MaskMode::Subtract | MaskMode::Add | MaskMode::Difference if zero => {}
+            MaskMode::Subtract => {
+                region.push(if mask.inverted { path } else { inverse(path) });
+            }
+            MaskMode::Add | MaskMode::Difference if is_nothing => {
+                *region = vec![if mask.inverted { inverse(path) } else { path }];
+            }
+            MaskMode::Add if region.is_empty() => {}
+            MaskMode::Difference if region.is_empty() => {
+                region.push(if mask.inverted { path } else { inverse(path) });
+            }
+            MaskMode::Add => {
+                exact = false;
+                if let [only] = region.as_mut_slice()
+                    && !mask.inverted
+                    && !only.fill_type().is_inverse()
+                {
+                    let mut merged = PathBuilder::new();
+                    merged.add_path(only);
+                    merged.add_path(&path);
+                    *only = merged.build();
+                }
+            }
+            MaskMode::Difference => exact = false,
+            MaskMode::None | MaskMode::Lighten | MaskMode::Darken => {}
+        }
+    }
+    clips.map(|clips| ClipChain { clips, exact })
 }
 
 /// One mask of a layer, resolved for coverage rendering: its outline is
@@ -377,6 +467,11 @@ pub(crate) fn coverage_steps(masks: &[Mask], frame: Scalar, bounds: Rect) -> Vec
 ///
 /// Returns `None` when there is nothing to clip to (no active mask with
 /// geometry); an empty path means the layer is masked out entirely.
+///
+/// This combines the outlines with path boolean operations, whose cost
+/// grows with how many edges cross each other and so cannot be bounded
+/// from the size of the masks. The renderer does not use it: it draws the
+/// masks as coverage, or as a chain of clips, instead.
 #[must_use]
 pub fn build_clip(masks: &[Mask], frame: Scalar, bounds: Rect) -> Option<Path> {
     let mut result: Option<Path> = None;
@@ -576,7 +671,8 @@ mod tests {
             coverage_steps(&masks, 0.0, bounds).len(),
             MAX_MASKS_PER_LAYER
         );
-        assert!(!needs_coverage(&masks, 0.0));
+        // Opaque Adds of disjoint outlines are not a chain of clips.
+        assert!(!clip_chain(&masks, 0.0).unwrap().exact);
     }
 
     #[test]
@@ -596,8 +692,8 @@ mod tests {
             rect_mask(MaskMode::Difference, 0.0, 0.0, 10.0, 10.0, false),
             rect_mask(MaskMode::Lighten, 0.0, 0.0, 10.0, 10.0, false),
         ];
-        assert!(needs_coverage(&masks, 0.0));
-        assert!(needs_coverage(&[grown], 0.0));
+        assert!(!clip_chain(&masks, 0.0).unwrap().exact);
+        assert!(!clip_chain(&[grown], 0.0).unwrap().exact);
         let steps = coverage_steps(&masks, 0.0, bounds);
         let summary: Vec<(BlendMode, bool, Scalar, Scalar)> = steps
             .iter()
@@ -616,5 +712,68 @@ mod tests {
                 (BlendMode::Xor, false, 1.0, 0.0),
             ]
         );
+    }
+
+    /// Which mask stacks are exactly a chain of clips, and what the clips
+    /// are: no outline is ever combined with another.
+    #[test]
+    fn test_clip_chain_never_combines_outlines() {
+        let inside = |chain: &ClipChain, x: Scalar, y: Scalar| {
+            chain
+                .clips
+                .iter()
+                .all(|clip| clip.contains(skia_rs_core::Point::new(x, y)))
+        };
+        let a = |mode| rect_mask(mode, 0.0, 0.0, 100.0, 100.0, false);
+        let b = |mode, inv| rect_mask(mode, 25.0, 25.0, 50.0, 50.0, inv);
+
+        assert!(clip_chain(&[], 0.0).is_none());
+
+        // Add then Subtract: the outline and the hole's complement.
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Subtract, false)], 0.0).unwrap();
+        assert!(chain.exact);
+        assert_eq!(chain.clips.len(), 2);
+        assert!(inside(&chain, 5.0, 5.0) && !inside(&chain, 50.0, 50.0));
+        assert!(!inside(&chain, 150.0, 150.0));
+
+        // A lone Subtract, a lone inverted Add: everything but the outline.
+        for chain in [
+            clip_chain(&[b(MaskMode::Subtract, false)], 0.0).unwrap(),
+            clip_chain(&[b(MaskMode::Add, true)], 0.0).unwrap(),
+        ] {
+            assert!(chain.exact);
+            assert!(inside(&chain, 5.0, 5.0) && !inside(&chain, 50.0, 50.0));
+        }
+
+        // Intersect, inverted Intersect and inverted Subtract.
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Intersect, false)], 0.0).unwrap();
+        assert!(chain.exact && inside(&chain, 50.0, 50.0) && !inside(&chain, 5.0, 5.0));
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Intersect, true)], 0.0).unwrap();
+        assert!(chain.exact && !inside(&chain, 50.0, 50.0) && inside(&chain, 5.0, 5.0));
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Subtract, true)], 0.0).unwrap();
+        assert!(chain.exact && inside(&chain, 50.0, 50.0) && !inside(&chain, 5.0, 5.0));
+
+        // A Subtract at 0% leaves everything; a Difference with everything
+        // is the complement of its outline.
+        let mut nothing_removed = a(MaskMode::Subtract);
+        nothing_removed.opacity = AnimatedProperty::static_value(KeyframeValue::Scalar(0.0));
+        let chain = clip_chain(&[nothing_removed, b(MaskMode::Difference, false)], 0.0).unwrap();
+        assert!(chain.exact && inside(&chain, 5.0, 5.0) && !inside(&chain, 50.0, 50.0));
+
+        // An Add or Difference of two outlines is coverage; without layers
+        // an Add merges the outlines and a Difference is left out.
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Add, false)], 0.0).unwrap();
+        assert!(!chain.exact);
+        assert_eq!(chain.clips.len(), 1);
+        assert_eq!(chain.clips[0].verb_count(), 10);
+        let chain = clip_chain(&[a(MaskMode::Add), b(MaskMode::Difference, false)], 0.0).unwrap();
+        assert!(!chain.exact);
+        assert!(inside(&chain, 50.0, 50.0));
+
+        // After an Intersect at 0% (nothing), an Add is the new outline.
+        let mut none = b(MaskMode::Intersect, false);
+        none.opacity = AnimatedProperty::static_value(KeyframeValue::Scalar(0.0));
+        let chain = clip_chain(&[a(MaskMode::Add), none, b(MaskMode::Add, false)], 0.0).unwrap();
+        assert!(chain.exact && inside(&chain, 50.0, 50.0) && !inside(&chain, 5.0, 5.0));
     }
 }

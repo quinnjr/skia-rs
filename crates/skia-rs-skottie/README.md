@@ -87,15 +87,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Layer opacity, group opacity and layer blend modes apply to the layer's or
 group's *composited* content: when it is more than one draw (or a precomp)
 it is rendered into an offscreen layer first, so overlapping shapes of one
-layer do not show through each other while it fades. Masks with partial
-opacity or an expansion are rendered as coverage through offscreen layers;
-fully opaque masks are a clip path.
+layer do not show through each other while it fades. Masks are rendered as
+coverage through offscreen layers, one per mask, as upstream
+`sksg::MaskEffect` does; opaque masks that only intersect and subtract are
+a chain of clips instead. Mask outlines are never combined with path
+boolean operations.
 
 This needs a canvas with real offscreen layers: implement
 `Canvas::save_layer` and return `true` from `Canvas::supports_layers`
 (`SkiaCanvas` does). On a canvas that reports no layer support, opacity
-scales each paint's alpha, a blend mode is set on each paint, and mask
-opacity and expansion are ignored.
+scales each paint's alpha, a blend mode is set on each paint, and masks
+become clips that approximate them (partial opacity reads as opaque,
+expansion is ignored, and an Add or Difference that cannot be expressed as
+a clip is merged or ignored).
 
 ### Limits
 
@@ -122,16 +126,16 @@ frame's pixel count):
 |---------|-----------|
 | Each rendered layer and precomp instance, of any type | 15 |
 | Each offscreen layer (group or layer opacity, blend mode, mask coverage; three per track matte) | 5,500 |
-| Each solid or shape paint, by the share of the frame it covers | 20 to 1,300 |
-| Each path verb of a shape paint | 1 filled, 5 stroked |
-| Each 16 pixel rows crossed by a shape paint's edges (counted twice for strokes) | 1 |
+| Each solid, shape paint or mask, by the share of the frame it covers | 20 to 1,300 |
+| Each path verb of a shape paint or mask | 1 filled, 5 stroked |
+| Each 16 pixel rows crossed by a shape paint's or mask's edges (counted twice for strokes) | 1 |
 
 When the frame cannot afford something, it is left out and cheaper things
 after it may still be drawn: layers, solids and shape paints are skipped
 (within a shape layer the paints at the top of the list are kept), opacity
-and blend modes fall back to the per-paint behaviour described above, masks
-fall back to their opaque clip, and a layer with a track matte is skipped
-rather than drawn unmatted. A frame of 200 layers, 50 offscreen layers and
+and blend modes fall back to the per-paint behaviour described above, and a
+layer with masks or a track matte is skipped rather than drawn unmasked or
+unmatted. A frame of 200 layers, 50 offscreen layers and
 300 paints over 30,000 verbs costs about 500,000 units.
 
 A mask at 0% opacity still takes part: it contributes no coverage, so a
