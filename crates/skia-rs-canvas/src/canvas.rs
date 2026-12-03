@@ -2737,23 +2737,46 @@ impl<'a> Canvas<'a> {
             return;
         };
         // Apply the layer's in-glyph transform, then translate to origin.
-        outline = outline.transformed(&layer.transform);
+        // The paint's geometry (gradient points) is in the same glyph space
+        // as the outline and moves with it.
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
-        outline = outline.transformed(&place);
+        let to_canvas = place.concat(&layer.transform);
+        outline = outline.transformed(&to_canvas);
 
+        let anti_alias = base_paint.is_anti_alias();
+        let mut restore_to = None;
+        // The ClipList box of the base glyph, in font units (y down): scaled
+        // into glyph space as the outlines are, outside any PaintTransform.
+        if let Some(clip_box) = layer.clip_box
+            && let Some(units_to_glyph) = colr_units_to_glyph(font)
+        {
+            restore_to = Some(self.save());
+            let mut b = skia_rs_path::PathBuilder::new();
+            b.add_rect(&clip_box);
+            let clip = b.build().transformed(&place.concat(&units_to_glyph));
+            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
+        }
         // Clip the outline by clip_glyph's outline if set.
         if let Some(clip_id) = layer.clip_glyph
             && let Some(clip_path) = plain_glyph_path(font, clip_id, budget)
         {
-            let clip = clip_path.transformed(&layer.transform).transformed(&place);
-            self.save();
-            self.clip_path(&clip, ClipOp::Intersect, base_paint.is_anti_alias());
-            self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
-            self.restore();
-            return;
+            let clip = clip_path.transformed(&to_canvas);
+            if restore_to.is_none() {
+                restore_to = Some(self.save());
+            }
+            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
         }
 
-        self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
+        self.fill_colr_layer(
+            &outline,
+            &layer.paint,
+            layer.composite_mode,
+            base_paint,
+            &to_canvas,
+        );
+        if let Some(count) = restore_to {
+            self.restore_to_count(count);
+        }
     }
 
     #[cfg(feature = "text")]
@@ -2763,6 +2786,7 @@ impl<'a> Canvas<'a> {
         glyph_paint: &skia_rs_text::GlyphPaint,
         composite: skia_rs_text::CompositeMode,
         base: &Paint,
+        to_canvas: &Matrix,
     ) {
         use skia_rs_paint::{LinearGradient, RadialGradient, SweepGradient};
         use skia_rs_text::GlyphPaint;
@@ -2831,6 +2855,14 @@ impl<'a> Canvas<'a> {
                 );
                 p.set_shader(Some(Arc::new(g) as _));
             }
+        }
+        // Gradients are defined in glyph space: map them like the outline.
+        if let Some(shader) = p.shader().cloned()
+            && !to_canvas.is_identity()
+        {
+            p.set_shader(Some(Arc::new(skia_rs_paint::LocalMatrixShader::new(
+                shader, *to_canvas,
+            ))));
         }
 
         self.draw_path(outline, &p);
@@ -4317,6 +4349,24 @@ pub enum PointMode {
 // shader / blend inputs. These are free functions so the Canvas impl can
 // keep the dispatching simple.
 // -----------------------------------------------------------------------------
+
+/// The matrix from COLR font units (y down) into the glyph space outlines
+/// are drawn in: scaled by `size / units_per_em`, then condensed and
+/// sheared by the font's `scale_x` and `skew_x`, as glyph outlines are.
+/// `None` without a typeface or with a zero `units_per_em`.
+#[cfg(feature = "text")]
+fn colr_units_to_glyph(font: &skia_rs_text::Font) -> Option<Matrix> {
+    let upem = font.typeface()?.units_per_em();
+    if upem == 0 {
+        return None;
+    }
+    let scale = font.size() / Scalar::from(upem);
+    let mut m = Matrix::IDENTITY;
+    m.values[Matrix::SCALE_X] = scale * font.scale_x();
+    m.values[Matrix::SKEW_X] = scale * font.skew_x();
+    m.values[Matrix::SCALE_Y] = scale;
+    Some(m)
+}
 
 #[cfg(feature = "text")]
 fn stops_to_color4f(
@@ -7564,5 +7614,112 @@ mod paint_filter_tests {
             &commands[0],
             DrawCommand::DrawRect { paint, .. } if paint.image_filter().is_some()
         ));
+    }
+}
+
+/// COLR layers drawn by `draw_colr_layer`.
+#[cfg(all(test, feature = "text"))]
+mod colr_layer_tests {
+    use super::*;
+    use skia_rs_text::{
+        ColorGlyphLayer, CompositeMode, Font, GlyphPaint, GradientExtend, GradientStop, Typeface,
+    };
+    use std::sync::Arc;
+
+    const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+    const ORIGIN: Point = Point::new(100.0, 300.0);
+
+    fn demo_font() -> Font {
+        Font::new(
+            Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()),
+            200.0,
+        )
+    }
+
+    /// Draws glyph 1 of the demo font as a COLR layer at [`ORIGIN`].
+    fn draw_layer(layer: &ColorGlyphLayer) -> PixelBuffer {
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let font = demo_font();
+            let mut budget = font.work_budget();
+            canvas.draw_colr_layer(layer, ORIGIN, &font, &Paint::new(), &mut budget);
+        }
+        buffer
+    }
+
+    const fn layer(paint: GlyphPaint, transform: Matrix) -> ColorGlyphLayer {
+        ColorGlyphLayer {
+            glyph: 1,
+            paint,
+            transform,
+            clip_glyph: None,
+            clip_box: None,
+            composite_mode: CompositeMode::SourceOver,
+        }
+    }
+
+    /// Opaque pixels as (x, y, color).
+    fn opaque(buffer: &PixelBuffer) -> Vec<(i32, i32, Color)> {
+        let mut out = Vec::new();
+        for y in 0..buffer.height {
+            for x in 0..buffer.width {
+                let c = buffer.get_pixel(x, y).unwrap();
+                if c.alpha() == 255 {
+                    out.push((x, y, c));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn colr_gradients_follow_the_glyph_origin_and_transform() {
+        // Red to blue across glyph-space x 0..200; the layer is moved 30 px
+        // right by its PaintTransform and drawn at x = 100. The gradient
+        // must move with the outline: blue = 255 * (x - 130) / 200.
+        let paint = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let buffer = draw_layer(&layer(paint, Matrix::translate(30.0, 0.0)));
+        let pixels = opaque(&buffer);
+        assert!(pixels.len() > 100, "the glyph is drawn");
+        for (x, _, c) in pixels {
+            let t =
+                ((skia_rs_core::cast::scalar_from_i32(x) + 0.5 - 130.0) / 200.0).clamp(0.0, 1.0);
+            let expected = t * 255.0;
+            assert!(
+                (Scalar::from(c.blue()) - expected).abs() <= 4.0,
+                "x {x}: blue {} expected {expected}",
+                c.blue()
+            );
+        }
+    }
+
+    #[test]
+    fn colr_clip_boxes_clip_the_layer() {
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let full = draw_layer(&layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY));
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        // The left quarter of the em (in font units, y down): 50 px.
+        clipped.clip_box = Some(Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0));
+        let clipped = draw_layer(&clipped);
+        let right_of_box = |b: &PixelBuffer| {
+            (0..b.height)
+                .flat_map(|y| (151..b.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| b.get_pixel(x, y).unwrap().alpha() > 0)
+                .count()
+        };
+        assert!(right_of_box(&full) > 0, "the glyph reaches past the box");
+        assert_eq!(right_of_box(&clipped), 0);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
     }
 }

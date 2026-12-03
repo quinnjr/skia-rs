@@ -138,6 +138,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filter on the whole draw through an implicit layer. (Image draws do not
   apply a mask filter yet.) `MaskFilter::map_params` (default: no change)
   maps a mask filter by the CTM: a blur's sigma follows the matrix.
+- `skia-rs-canvas`: COLR v1 gradients were placed in canvas space instead of
+  the glyph's: they did not move with the glyph's origin or a
+  `PaintTransform`. Colour glyph layers' `ClipList` boxes are now applied.
 
 ## [0.5.1] - 2026-11-25
 
