@@ -660,10 +660,43 @@ impl ValidationReport {
     }
 }
 
+/// Most validation results a [`ShaderCompiler`] keeps cached.
+const VALIDATION_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Most bytes of shader source a [`ShaderCompiler`] keeps cached; a larger
+/// source is validated but never cached.
+const VALIDATION_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded cache of validation results, keyed by the full source text (a
+/// hash key could collide and hand back another shader's verdict).
+#[derive(Default)]
+struct ValidationCache {
+    reports: HashMap<String, ValidationReport>,
+    /// Total length of the cached sources.
+    bytes: usize,
+}
+
+impl ValidationCache {
+    fn insert(&mut self, source: &str, report: ValidationReport) {
+        if source.len() > VALIDATION_CACHE_MAX_BYTES || self.reports.contains_key(source) {
+            return;
+        }
+        if self.reports.len() >= VALIDATION_CACHE_MAX_ENTRIES
+            || self.bytes + source.len() > VALIDATION_CACHE_MAX_BYTES
+        {
+            // Simple and bounded: start over rather than track recency.
+            self.reports.clear();
+            self.bytes = 0;
+        }
+        self.bytes += source.len();
+        self.reports.insert(source.to_owned(), report);
+    }
+}
+
 /// Shader compiler for WGSL shaders.
 pub struct ShaderCompiler {
     /// Cached shader source validation results.
-    validation_cache: parking_lot::RwLock<HashMap<u64, ValidationReport>>,
+    validation_cache: parking_lot::RwLock<ValidationCache>,
 }
 
 impl ShaderCompiler {
@@ -671,7 +704,7 @@ impl ShaderCompiler {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            validation_cache: parking_lot::RwLock::new(HashMap::new()),
+            validation_cache: parking_lot::RwLock::new(ValidationCache::default()),
         }
     }
 
@@ -687,17 +720,28 @@ impl ShaderCompiler {
 
     /// Validate WGSL and return a detailed report with the first parse error.
     ///
-    /// Cached by source hash so repeated calls on the same source are free.
+    /// Results are cached by source text (up to a bounded number of entries
+    /// and bytes), so repeated calls on the same source are free.
     pub fn validate_detailed(&self, source: &str) -> ValidationReport {
-        let hash = Self::hash_source(source);
-
-        if let Some(report) = self.validation_cache.read().get(&hash) {
+        if let Some(report) = self.validation_cache.read().reports.get(source) {
             return report.clone();
         }
 
         let report = Self::naga_validate(source);
-        self.validation_cache.write().insert(hash, report.clone());
+        self.validation_cache.write().insert(source, report.clone());
         report
+    }
+
+    /// Number of cached validation results.
+    #[cfg(test)]
+    fn validation_cache_len(&self) -> usize {
+        self.validation_cache.read().reports.len()
+    }
+
+    /// Total bytes of cached shader source.
+    #[cfg(test)]
+    fn validation_cache_bytes(&self) -> usize {
+        self.validation_cache.read().bytes
     }
 
     /// Parse WGSL via naga and produce a `ValidationReport`.
@@ -741,23 +785,30 @@ impl ShaderCompiler {
         }
     }
 
-    /// Hash shader source for caching.
-    fn hash_source(source: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// Preprocess shader source with includes and defines.
+    /// Preprocess shader source, substituting `${NAME}` with `defines[NAME]`.
+    ///
+    /// Substitution is a single left-to-right pass: a value that itself
+    /// contains `${...}` is inserted verbatim, not expanded again, so the
+    /// result never depends on the map's iteration order. References to
+    /// names not in `defines` (and an unterminated `${`) are left as written.
     pub fn preprocess(&self, source: &str, defines: &HashMap<String, String>) -> String {
-        let mut result = source.to_string();
-
-        // Replace defines
-        for (key, value) in defines {
-            result = result.replace(&format!("${{{key}}}"), value);
+        let mut result = String::with_capacity(source.len());
+        let mut rest = source;
+        while let Some(start) = rest.find("${") {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                result.push_str(&rest[start..]);
+                return result;
+            };
+            let (reference, tail) = rest[start..].split_at(2 + end + 1);
+            match defines.get(&after[..end]) {
+                Some(value) => result.push_str(value),
+                None => result.push_str(reference),
+            }
+            rest = tail;
         }
-
+        result.push_str(rest);
         result
     }
 
@@ -1004,6 +1055,44 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         let processed = compiler.preprocess(source, &defines);
         assert_eq!(processed, "const VALUE: f32 = 42.0;");
+    }
+
+    #[test]
+    fn test_shader_preprocess_is_single_pass_and_deterministic() {
+        // Regression: defines were substituted one after another in HashMap
+        // order, so a value containing `${...}` was re-expanded or not
+        // depending on the (randomised) iteration order.
+        let compiler = ShaderCompiler::new();
+        for _ in 0..32 {
+            let mut defines = HashMap::new();
+            defines.insert("A".to_string(), "${B}".to_string());
+            defines.insert("B".to_string(), "x".to_string());
+            assert_eq!(compiler.preprocess("${A} ${B}", &defines), "${B} x");
+        }
+        // Unknown names and unterminated references are left as written.
+        let mut defines = HashMap::new();
+        defines.insert("B".to_string(), "x".to_string());
+        assert_eq!(
+            compiler.preprocess("${C} $B ${B} ${B", &defines),
+            "${C} $B x ${B"
+        );
+    }
+
+    #[test]
+    fn test_validation_cache_is_bounded() {
+        // Regression: every distinct source validated was cached forever.
+        let compiler = ShaderCompiler::new();
+        let valid = "fn f() {}";
+        for i in 0..(VALIDATION_CACHE_MAX_ENTRIES * 2) {
+            compiler.validate(&format!("fn f{i}() {{}}"));
+            assert!(compiler.validation_cache_len() <= VALIDATION_CACHE_MAX_ENTRIES);
+        }
+        assert!(compiler.validate(valid));
+        assert!(!compiler.validate("fn f( {"));
+        // A source past the byte budget is validated but never cached.
+        let huge = format!("{valid}//{}", "x".repeat(VALIDATION_CACHE_MAX_BYTES));
+        assert!(compiler.validate(&huge));
+        assert!(compiler.validation_cache_bytes() <= VALIDATION_CACHE_MAX_BYTES);
     }
 
     #[test]

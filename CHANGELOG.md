@@ -145,6 +145,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size-relative flattening tolerance squared underflowed `f32` to zero, so
   no curve, not even a straight one, was ever flat enough. The squared
   tolerance is now floored at the smallest normal `f32`.
+- `skia-rs-gpu`: `ShaderCompiler::validate_detailed` cached every source it
+  ever saw, keyed by a 64-bit hash, so memory grew without bound and a hash
+  collision returned another shader's verdict. The cache is now keyed by the
+  source text and bounded (256 entries, 4 MiB of source).
+- `skia-rs-gpu`: `ShaderCompiler::preprocess` substituted defines one after
+  another in `HashMap` order, so a define whose value contained `${...}` was
+  expanded or not depending on iteration order. Substitution is now a single
+  pass that inserts values verbatim.
+- `skia-rs-gpu`: an inverse fill prepared by `prepare_stencil_cover` with
+  explicit `clip_bounds` padded its cover quad (and stencil clipping) by one
+  unit, painting a one-unit ring outside the clip. The cover quad is now
+  exactly the clip.
+- `skia-rs-gpu`: `WgpuExecutor::execute` rejected any scissor reaching past
+  the surface, so a rounded-out fractional clip such as `(0.5, 0)-(100.5, 100)`
+  on a 100x100 target failed the whole command buffer and drew nothing. As in
+  Skia, the scissor is now intersected with the surface; only a box whose far
+  edge overflows `u32` is an error.
+- `skia-rs-gpu`: a contour with a zero-area spike that doubles back on
+  itself (e.g. `M0,15 L0,0 L10,0 L10,10 L0,10 L0,5 Z`) was judged convex,
+  because the spike's two reversal turns cancelled, and was fanned from the
+  spike tip, painting outside the fill. A direction reversal now makes the
+  contour non-convex, as in Skia, so it goes through stencil-then-cover.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
