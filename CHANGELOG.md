@@ -390,6 +390,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ellipsis after a hard break or at a non-finite width), and an ellipsis
   with unlimited `max_lines` keeps the paragraph to one line.
   `height_override` and `strut_enabled` are still ignored, and now say so.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `PaintTransform` inside a
+  `PaintGlyph` (a rotated or scaled gradient in a glyph) transformed the
+  glyph's outline and clip as well as its paint. `ColorGlyphLayer` now has
+  `paint_transform` (the paint's geometry) and `clip_transform` (the
+  `clip_glyph` outline) beside `transform` (the outline's), each the
+  transform active where Skia applies it, and the canvas draws each part
+  with its own. Code that builds a `ColorGlyphLayer` literal must set the
+  two new fields.
 
 ## [0.5.1] - 2026-11-25
 

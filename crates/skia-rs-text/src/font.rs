@@ -2728,10 +2728,17 @@ impl From<ttf_parser::colr::CompositeMode> for CompositeMode {
 /// Produced by [`Font::glyph_color_layers`]. A color glyph is composed
 /// by drawing each layer in order: resolve `glyph`'s outline via
 /// [`Font::glyph_path`], transform it by `transform`, intersect with
-/// `clip_glyph` if present, then fill with `paint` using
+/// `clip_glyph`'s outline transformed by `clip_transform` if present, then
+/// fill with `paint` (its geometry mapped by `paint_transform`) using
 /// `composite_mode`.
 ///
-/// COLR v0 always emits solid layers with identity transform and no
+/// The three transforms differ when a COLR v1 `PaintTransform` sits
+/// *inside* a `PaintGlyph`: it moves the paint (and any glyph nested
+/// deeper), not the outline the `PaintGlyph` clips to — as in Skia, which
+/// clips to the outline under the current matrix before concatenating the
+/// child's transform.
+///
+/// COLR v0 always emits solid layers with identity transforms and no
 /// clip. COLR v1 can emit any combination of the above.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorGlyphLayer {
@@ -2739,16 +2746,25 @@ pub struct ColorGlyphLayer {
     pub glyph: u16,
     /// The paint (fill) for this layer.
     pub paint: GlyphPaint,
-    /// Affine transform active at the paint node. Identity for COLR v0
-    /// and for v1 paints outside a `PaintTransform` subtree. The
+    /// Affine transform of the layer's outline (`glyph`): the one active
+    /// where the outline was emitted (for COLR v1, at its `PaintGlyph`).
+    /// Identity for COLR v0 and outside any `PaintTransform` subtree. The
     /// transform is in the same y-down screen space as [`Font::glyph_path`]
     /// outputs — a concat of the COLR-graph transforms with the Y-flip
     /// already applied.
     pub transform: Matrix,
+    /// Affine transform active at the paint node, in the same space as
+    /// `transform`: maps the gradient geometry of `paint`. Equal to
+    /// `transform` unless a `PaintTransform` lies between the layer's
+    /// `PaintGlyph` and its paint.
+    pub paint_transform: Matrix,
     /// Optional clip glyph id. When set, the layer's outline should be
     /// clipped by this glyph's outline before filling — this is the
     /// COLR v1 `PaintGlyph` (outline-as-clip) primitive.
     pub clip_glyph: Option<u16>,
+    /// Affine transform of `clip_glyph`'s outline: the one active at its
+    /// `PaintGlyph`. Identity when there is no `clip_glyph`.
+    pub clip_transform: Matrix,
     /// Optional rectangular clip from the COLR v1 `ClipList` (the
     /// `PaintColrGlyph` / base-glyph clip box), in font design units
     /// converted to y-down screen convention (`top = -yMax`,
@@ -2875,8 +2891,10 @@ fn matrix_from_ttf_transform_scaled(
 /// to the tofu box).
 #[derive(Clone, Copy)]
 enum ClipEntry {
-    /// Outline-as-clip from a `PaintGlyph`.
-    Glyph(u16),
+    /// Outline-as-clip from a `PaintGlyph`, with the transform active when
+    /// it was pushed (transforms pushed later apply to its child paint,
+    /// not to this outline).
+    Glyph(u16, Matrix),
     /// Rectangular clip box from the `ClipList`, in y-down screen
     /// convention (font units).
     Box(skia_rs_core::Rect),
@@ -2930,13 +2948,14 @@ impl ColorLayerWalker {
     }
 
     /// Return the `n`-th glyph clip scanning from the top of the clip
-    /// stack (0 = innermost/topmost), skipping box clips.
-    fn nth_glyph_clip_from_top(&self, n: usize) -> Option<u16> {
+    /// stack (0 = innermost/topmost), skipping box clips, with the
+    /// transform it was pushed under.
+    fn nth_glyph_clip_from_top(&self, n: usize) -> Option<(u16, Matrix)> {
         self.clip_stack
             .iter()
             .rev()
             .filter_map(|e| match e {
-                ClipEntry::Glyph(g) => Some(*g),
+                ClipEntry::Glyph(g, m) => Some((*g, *m)),
                 ClipEntry::Box(_) => None,
             })
             .nth(n)
@@ -2946,7 +2965,7 @@ impl ColorLayerWalker {
     fn current_clip_box(&self) -> Option<skia_rs_core::Rect> {
         self.clip_stack.iter().rev().find_map(|e| match e {
             ClipEntry::Box(r) => Some(*r),
-            ClipEntry::Glyph(_) => None,
+            ClipEntry::Glyph(..) => None,
         })
     }
 
@@ -3054,20 +3073,24 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
         // COLR v1: `push_clip` already consumed the outline, so
         // `current_glyph` is None. The fill shape is the innermost glyph
         // clip; the next-outer glyph clip (if any) still constrains it.
-        let (glyph, clip_glyph) = if let Some(g) = self.current_glyph.take() {
-            (g, self.nth_glyph_clip_from_top(0))
-        } else if let Some(g) = self.nth_glyph_clip_from_top(0) {
-            (g, self.nth_glyph_clip_from_top(1))
+        // Each outline keeps the transform it was emitted under; the paint
+        // takes the one active now.
+        let paint_transform = self.current_transform();
+        let ((glyph, transform), clip) = if let Some(g) = self.current_glyph.take() {
+            ((g, paint_transform), self.nth_glyph_clip_from_top(0))
+        } else if let Some(fill) = self.nth_glyph_clip_from_top(0) {
+            (fill, self.nth_glyph_clip_from_top(1))
         } else {
             return;
         };
+        let clip_glyph = clip.map(|(g, _)| g);
+        let clip_transform = clip.map_or(Matrix::IDENTITY, |(_, m)| m);
         // Backstop against paint-graph bombs: never accumulate more than
         // the pre-flight budget allows.
         if self.layers.len() >= MAX_COLOR_GLYPH_LAYERS {
             return;
         }
 
-        let transform = self.current_transform();
         let clip_box = self.current_clip_box();
         let composite_mode = self.current_composite();
         let paint = self.convert_paint(paint);
@@ -3095,7 +3118,9 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
             glyph,
             paint,
             transform,
+            paint_transform,
             clip_glyph,
+            clip_transform,
             clip_box,
             composite_mode,
         });
@@ -3108,7 +3133,8 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
         // preceding `outline_glyph` is malformed; still push a balanced
         // entry (the .notdef outline) so `pop_clip` stays balanced.
         let g = self.current_glyph.take().unwrap_or(0);
-        self.clip_stack.push(ClipEntry::Glyph(g));
+        let transform = self.current_transform();
+        self.clip_stack.push(ClipEntry::Glyph(g, transform));
     }
 
     fn push_clip_box(&mut self, clipbox: ttf_parser::colr::ClipBox) {
@@ -3300,7 +3326,9 @@ mod tests {
             glyph: 42,
             paint: GlyphPaint::Solid(0xFF_AB_CD_EF),
             transform: Matrix::IDENTITY,
+            paint_transform: Matrix::IDENTITY,
             clip_glyph: None,
+            clip_transform: Matrix::IDENTITY,
             clip_box: None,
             composite_mode: CompositeMode::SourceOver,
         };
@@ -3318,7 +3346,9 @@ mod tests {
                 extend: GradientExtend::Repeat,
             },
             transform: Matrix::translate(5.0, 10.0),
+            paint_transform: Matrix::translate(5.0, 10.0),
             clip_glyph: Some(99),
+            clip_transform: Matrix::IDENTITY,
             clip_box: None,
             composite_mode: CompositeMode::Multiply,
         };
@@ -3512,6 +3542,72 @@ mod tests {
         assert_eq!(w.layers[0].glyph, 7);
         assert_eq!(w.layers[0].clip_glyph, None);
         assert_eq!(w.layers[0].clip_box, None);
+    }
+
+    #[test]
+    fn colr_v1_transform_under_a_paint_glyph_moves_only_the_paint() {
+        use ttf_parser::colr::Painter;
+        // PaintGlyph(5, PaintTransform(T, Solid)): ttf-parser pushes the
+        // outline as a clip before it walks the child's transform, so the
+        // outline is under the outer (identity) transform and only the
+        // paint is under T.
+        let mut w = new_walker();
+        let t = ttf_parser::Transform::new(2.0, 0.0, 0.0, 2.0, 10.0, 0.0);
+        w.outline_glyph(ttf_parser::GlyphId(5));
+        w.push_clip();
+        w.push_transform(t);
+        w.paint(solid());
+        w.pop_transform();
+        w.pop_clip();
+        assert_eq!(w.layers.len(), 1);
+        let layer = &w.layers[0];
+        assert_eq!(layer.glyph, 5);
+        assert_eq!(layer.transform, Matrix::IDENTITY, "outline transform");
+        assert_eq!(layer.paint_transform, matrix_from_ttf_transform(t));
+    }
+
+    #[test]
+    fn colr_v1_each_glyph_clip_keeps_the_transform_it_was_pushed_under() {
+        use ttf_parser::colr::Painter;
+        // PaintGlyph(7, PaintTransform(T, PaintGlyph(5, PaintTransform(U,
+        // Solid)))): clip 7 under identity, outline 5 under T, paint under
+        // T·U.
+        let mut w = new_walker();
+        let t = ttf_parser::Transform::new(1.0, 0.0, 0.0, 1.0, 10.0, 20.0);
+        let u = ttf_parser::Transform::new(3.0, 0.0, 0.0, 3.0, 0.0, 0.0);
+        w.outline_glyph(ttf_parser::GlyphId(7));
+        w.push_clip();
+        w.push_transform(t);
+        w.outline_glyph(ttf_parser::GlyphId(5));
+        w.push_clip();
+        w.push_transform(u);
+        w.paint(solid());
+        assert_eq!(w.layers.len(), 1);
+        let layer = &w.layers[0];
+        assert_eq!((layer.glyph, layer.clip_glyph), (5, Some(7)));
+        assert_eq!(layer.transform, matrix_from_ttf_transform(t));
+        assert_eq!(layer.clip_transform, Matrix::IDENTITY);
+        assert_eq!(
+            layer.paint_transform,
+            matrix_from_ttf_transform(t).concat(&matrix_from_ttf_transform(u))
+        );
+    }
+
+    #[test]
+    fn colr_v0_layers_share_one_transform() {
+        use ttf_parser::colr::Painter;
+        let mut w = new_walker();
+        let t = ttf_parser::Transform::new(1.0, 0.0, 0.0, 1.0, 4.0, 0.0);
+        w.push_transform(t);
+        w.outline_glyph(ttf_parser::GlyphId(7));
+        w.paint(solid());
+        let layer = &w.layers[0];
+        let m = matrix_from_ttf_transform(t);
+        assert_eq!((layer.transform, layer.paint_transform), (m, m));
+        assert_eq!(
+            (layer.clip_glyph, layer.clip_transform),
+            (None, Matrix::IDENTITY)
+        );
     }
 
     #[test]
