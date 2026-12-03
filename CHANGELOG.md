@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: `TileImageFilter` clamped its source rect to the layer
+  before tiling, so a source rect reaching past the layer (or moved there
+  by a translating CTM) tiled with a shorter period and a shifted anchor,
+  and fractional edges were truncated. As in `SkTileImageFilter`, both
+  rects are now rounded out, the source is tiled as given, and source
+  pixels outside the layer are transparent.
 - `skia-rs-paint`: a degenerate Repeat / Mirror gradient with
   `INTERPOLATE_PREMUL` averaged the premultiplied colors; like Skia's
   `MakeDegenerateGradient` it now averages the colors as given, whatever
