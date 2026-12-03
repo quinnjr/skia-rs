@@ -270,6 +270,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-canvas`: anti-aliased path fills cleared and scanned the whole
   clip width on every row they crossed, so small shapes on a wide canvas
   were up to 25 times slower; they now visit only the columns they touch.
+- `skia-rs-codec`: `WebpEncoder` panicked on an image wider or taller than
+  16383 pixels (the WebP maximum); it now returns an encoding error, as it
+  does for any other libwebp failure.
+- `skia-rs-codec`: GIFs with a frame over 50 MB of RGBA (e.g. 4000x4000)
+  failed to decode with "Out of Memory"; GIF frames are now held to the
+  same 256 MiB budget as every other format.
+- `skia-rs-skottie`: resolving a gradient's stop table searched it from the
+  start for every stop, so a gradient with a few hundred thousand stops
+  took seconds per frame; the table is now merged in one pass.
+- `skia-rs-skottie`: geometry work was not charged to the frame's work
+  budget, so a small document could make each frame take tens of seconds
+  by dashing a stroke into a million pieces many times over, running
+  thousands of trims for every paint, or building huge paths (and mask
+  paths) in many precomp instances that draw nothing. Building,
+  transforming, merging, trimming and dashing paths, combining masks and
+  resolving gradient stops are now charged before they are done; once the
+  frame cannot afford a piece of it, the frame resolves no more geometry
+  (shape layers draw nothing more and masked layers are skipped).
+- `skia-rs-skottie`: loading copied each group's contents once for every
+  group enclosing it, so a large path nested in a few dozen groups took
+  several times as long to load (up to about a minute for the largest
+  documents accepted). Shape item lists are now read as they stream in.
 
 ## [0.5.1] - 2026-11-25
 

@@ -573,6 +573,18 @@ impl PolystarShape {
         }
     }
 
+    /// An upper bound on the number of vertices [`PolystarShape::to_path`]
+    /// builds at `frame` (`0` when it builds nothing).
+    pub(crate) fn vertex_bound_at(&self, frame: Scalar) -> usize {
+        let points = self.points.value_at(frame).as_scalar().unwrap_or(5.0);
+        let n = skia_rs_core::cast::round_to_i32(points);
+        if n < 3 {
+            return 0;
+        }
+        let n = usize::try_from(n.min(MAX_POLYSTAR_POINTS)).unwrap_or(0);
+        if self.star_type == 1 { n * 2 } else { n }
+    }
+
     /// Build a path at a specific frame.
     #[must_use]
     pub fn to_path(&self, frame: Scalar) -> Option<Path> {
@@ -1148,49 +1160,6 @@ fn resolve_gradient_stops(
         return Vec::new();
     }
 
-    let sample_color = |t: Scalar| -> [Scalar; 3] {
-        if color_stops.is_empty() {
-            return [0.0, 0.0, 0.0];
-        }
-        if t <= color_stops[0].0 {
-            return color_stops[0].1;
-        }
-        for w in color_stops.windows(2) {
-            if t <= w[1].0 {
-                let f = if w[1].0 > w[0].0 {
-                    (t - w[0].0) / (w[1].0 - w[0].0)
-                } else {
-                    0.0
-                };
-                return [
-                    (w[1].1[0] - w[0].1[0]).mul_add(f, w[0].1[0]),
-                    (w[1].1[1] - w[0].1[1]).mul_add(f, w[0].1[1]),
-                    (w[1].1[2] - w[0].1[2]).mul_add(f, w[0].1[2]),
-                ];
-            }
-        }
-        color_stops.last().unwrap().1
-    };
-    let sample_opacity = |t: Scalar| -> Scalar {
-        if opacity_stops.is_empty() {
-            return 1.0;
-        }
-        if t <= opacity_stops[0].0 {
-            return opacity_stops[0].1;
-        }
-        for w in opacity_stops.windows(2) {
-            if t <= w[1].0 {
-                let f = if w[1].0 > w[0].0 {
-                    (t - w[0].0) / (w[1].0 - w[0].0)
-                } else {
-                    0.0
-                };
-                return (w[1].1 - w[0].1).mul_add(f, w[0].1);
-            }
-        }
-        opacity_stops.last().unwrap().1
-    };
-
     let mut positions: Vec<Scalar> = color_stops
         .iter()
         .map(|s| s.0)
@@ -1205,14 +1174,81 @@ fn resolve_gradient_stops(
         positions = vec![0.0, 1.0];
     }
 
+    // `positions` is ascending, so each channel is sampled with a cursor
+    // that only moves forward: linear in the stop count, where a search
+    // from the start for every position would be quadratic.
+    let mut colors = StopCursor::new(&color_stops);
+    let mut opacities = StopCursor::new(&opacity_stops);
     positions
         .into_iter()
         .map(|t| {
-            let c = sample_color(t);
-            let a = sample_opacity(t);
+            let c = colors
+                .sample(t, |a, b, f| {
+                    [
+                        (b[0] - a[0]).mul_add(f, a[0]),
+                        (b[1] - a[1]).mul_add(f, a[1]),
+                        (b[2] - a[2]).mul_add(f, a[2]),
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let a = opacities
+                .sample(t, |a, b, f| (b - a).mul_add(f, a))
+                .unwrap_or(1.0);
             (t, Color4f::new(c[0], c[1], c[2], a))
         })
         .collect()
+}
+
+/// Samples one channel of a gradient's stop table (`(position, value)`
+/// pairs, in authored order) at ascending positions.
+///
+/// A sample at `t` interpolates between the first stop whose position is
+/// at least `t` and the stop before it; before the first stop it takes the
+/// first value and past every stop the last. That first stop's index never
+/// decreases as `t` grows (whatever order the stops are in), so the cursor
+/// only moves forward and sampling every position costs one pass.
+struct StopCursor<'a, V> {
+    stops: &'a [(Scalar, V)],
+    /// Index of the first stop whose position may be at least the next `t`.
+    next: usize,
+}
+
+impl<'a, V: Copy> StopCursor<'a, V> {
+    const fn new(stops: &'a [(Scalar, V)]) -> Self {
+        Self { stops, next: 0 }
+    }
+
+    /// The channel's value at `t`, or `None` when it has no stops. `t`
+    /// must not be smaller than in the previous call (a NaN `t` is
+    /// answered without moving the cursor).
+    fn sample(&mut self, t: Scalar, lerp: impl Fn(V, V, Scalar) -> V) -> Option<V> {
+        let (first, last) = (self.stops.first()?, self.stops.last()?);
+        if t.is_nan() {
+            // No position compares as at least NaN.
+            return Some(last.1);
+        }
+        // Skip the stops whose position is not at least `t` (NaN included).
+        while self
+            .stops
+            .get(self.next)
+            .is_some_and(|stop| stop.0.is_nan() || stop.0 < t)
+        {
+            self.next += 1;
+        }
+        Some(match self.next {
+            0 => first.1,
+            index if index == self.stops.len() => last.1,
+            index => {
+                let (before, after) = (self.stops[index - 1], self.stops[index]);
+                let fraction = if after.0 > before.0 {
+                    (t - before.0) / (after.0 - before.0)
+                } else {
+                    0.0
+                };
+                lerp(before.1, after.1, fraction)
+            }
+        })
+    }
 }
 
 /// Trim paths shape.
@@ -1716,6 +1752,82 @@ mod tests {
         assert_eq!(stops[0].1.r, 1.0);
         assert_eq!(stops[0].1.a, 0.5);
         assert_eq!(stops.last().unwrap().1.b, 1.0);
+    }
+
+    /// The previous (quadratic) sampling of one channel: a search from the
+    /// first stop for every position.
+    fn sample_by_search(stops: &[(Scalar, Scalar)], t: Scalar) -> Option<Scalar> {
+        let first = stops.first()?;
+        if t <= first.0 {
+            return Some(first.1);
+        }
+        for w in stops.windows(2) {
+            if t <= w[1].0 {
+                let f = if w[1].0 > w[0].0 {
+                    (t - w[0].0) / (w[1].0 - w[0].0)
+                } else {
+                    0.0
+                };
+                return Some((w[1].1 - w[0].1).mul_add(f, w[0].1));
+            }
+        }
+        Some(stops.last()?.1)
+    }
+
+    proptest::proptest! {
+        /// Sampling ascending positions with the forward-only cursor gives
+        /// what a search from the first stop gives, for stops in any order
+        /// (including NaN positions).
+        #[test]
+        fn stop_cursor_matches_search_from_the_start(
+            stops in proptest::collection::vec(
+                (proptest::prop_oneof![
+                    8 => -0.5f32..1.5,
+                    1 => proptest::strategy::Just(Scalar::NAN),
+                ], -1.0f32..1.0),
+                0..12,
+            ),
+            mut positions in proptest::collection::vec(
+                proptest::prop_oneof![
+                    8 => -0.5f32..1.5,
+                    1 => proptest::strategy::Just(Scalar::NAN),
+                    1 => proptest::strategy::Just(-Scalar::NAN),
+                ],
+                0..12,
+            ),
+        ) {
+            positions.sort_by(f32::total_cmp);
+            let mut cursor = StopCursor::new(&stops);
+            for t in positions {
+                let got = cursor.sample(t, |a, b, f| (b - a).mul_add(f, a));
+                let want = sample_by_search(&stops, t);
+                proptest::prop_assert_eq!(
+                    got.map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "t = {}", t
+                );
+            }
+        }
+    }
+
+    /// A table of many stops resolves to every position (the sampling is
+    /// one pass; a search per position took seconds at this size).
+    #[test]
+    fn test_gradient_with_many_stops_resolves_every_position() {
+        let count = 50_000_u16;
+        let mut raw = Vec::new();
+        for i in 0..count {
+            let t = Scalar::from(i) / Scalar::from(count);
+            raw.extend_from_slice(&[t, 1.0, 0.0, 0.0]);
+        }
+        for i in 0..count {
+            let t = (Scalar::from(i) + 0.5) / Scalar::from(count);
+            raw.extend_from_slice(&[t, 0.5]);
+        }
+        let colors = AnimatedProperty::static_value(KeyframeValue::FloatArray(raw));
+        let stops = resolve_gradient_stops(&colors, i32::from(count), 0.0);
+        assert_eq!(stops.len(), 2 * usize::from(count));
+        assert!(stops.iter().all(|(_, c)| c.r == 1.0 && c.a == 0.5));
     }
 
     #[test]

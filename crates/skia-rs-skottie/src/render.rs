@@ -48,6 +48,10 @@ pub struct RenderContext<'a> {
     /// Remaining rendering work allowed in the current frame, in work
     /// units (see [`MAX_WORK_PER_FRAME`]).
     work_budget: u64,
+    /// Whether a piece of geometry work has been refused in the current
+    /// frame, after which no more geometry is resolved (see
+    /// [`GeometryBudget`]).
+    geometry_exhausted: bool,
     /// The frame's own rectangle (the root composition bounds when the
     /// frame started), which draw areas are measured against.
     frame_rect: Rect,
@@ -290,7 +294,13 @@ const MAX_SHAPE_VERBS_PER_FRAME: usize = 4_000_000;
 /// - every solid and every shape paint, by the share of the frame it
 ///   covers ([`FRAME_FILL_WORK`] for the whole frame) plus, for shape
 ///   paints, its path verbs ([`FILL_VERB_WORK`], [`STROKE_VERB_WORK`]) and
-///   the pixel rows its edges cross ([`EDGE_ROWS_PER_WORK`]).
+///   the pixel rows its edges cross ([`EDGE_ROWS_PER_WORK`]);
+/// - every piece of geometry work done to resolve what is drawn, before it
+///   is done: building shape and mask paths, transforming and merging them,
+///   trimming, dashing, combining masks and resolving gradient stops, in
+///   geometry units ([`GEOMETRY_UNITS_PER_WORK`]). Once the frame cannot
+///   afford a piece of geometry work it resolves no more geometry at all
+///   (see [`GeometryBudget`]).
 ///
 /// What the frame can no longer afford is not drawn: layers, solids and
 /// shape paints are skipped, opacity, blend modes and masks use their
@@ -332,6 +342,37 @@ const EDGE_ROWS_PER_WORK: f64 = 16.0;
 
 /// The frame height the work units are calibrated to.
 const CALIBRATION_ROWS: f64 = 500.0;
+
+/// Geometry units per work unit. Resolving geometry is far cheaper per
+/// element than rasterizing it, so it is counted in finer units: one unit
+/// is about one path vertex built, or one verb transformed or merged
+/// (roughly 5 ns in an optimized build; the budget allows about three
+/// times that, so geometry alone stays within about a second per frame).
+const GEOMETRY_UNITS_PER_WORK: u64 = 64;
+
+/// Geometry units for building a rectangle or an ellipse (about ten verbs).
+const PRIMITIVE_UNITS: u64 = 16;
+
+/// Geometry units per verb trimmed (the trim measures every verb, and
+/// curves take several steps).
+const TRIM_VERB_UNITS: u64 = 2;
+
+/// Geometry units per verb measured to dash a path.
+const MEASURE_VERB_UNITS: u64 = 4;
+
+/// Geometry units per dash interval generated (each is extracted from the
+/// measured path as a segment of its own).
+const DASH_UNITS: u64 = 5;
+
+/// Geometry units per entry of a gradient's stop table (the entries are
+/// sorted and merged).
+const STOP_UNITS: u64 = 2;
+
+/// Geometry units per mask vertex taking part in one boolean operation
+/// (curves are flattened into several segments first). This covers the
+/// operation's size, not its intersections: the boolean operation's cost
+/// also grows with how many edges cross each other.
+const MASK_OP_VERB_UNITS: u64 = 16;
 
 /// Maximum number of dash intervals a single stroke may be split into,
 /// matching Skia's `kMaxDashCount`. Past it the stroke is drawn undashed.
@@ -401,6 +442,7 @@ impl<'a> RenderContext<'a> {
             precomp_budget: MAX_PRECOMP_INSTANCES_PER_FRAME,
             shape_verb_budget: MAX_SHAPE_VERBS_PER_FRAME,
             work_budget: MAX_WORK_PER_FRAME,
+            geometry_exhausted: false,
             frame_rect: Rect::from_xywh(0.0, 0.0, 100_000.0, 100_000.0),
             in_frame: false,
             compositions: HashMap::new(),
@@ -423,6 +465,7 @@ impl<'a> RenderContext<'a> {
         self.precomp_budget = MAX_PRECOMP_INSTANCES_PER_FRAME;
         self.shape_verb_budget = MAX_SHAPE_VERBS_PER_FRAME;
         self.work_budget = MAX_WORK_PER_FRAME;
+        self.geometry_exhausted = false;
         self.frame_rect = self.bounds;
     }
 
@@ -435,6 +478,25 @@ impl<'a> RenderContext<'a> {
         }
         self.work_budget -= cost;
         true
+    }
+
+    /// The frame's geometry budget: what is left of its work budget, in
+    /// geometry units. Hand it back with
+    /// [`end_geometry`](Self::end_geometry).
+    const fn begin_geometry(&self) -> GeometryBudget {
+        GeometryBudget {
+            units: self.work_budget.saturating_mul(GEOMETRY_UNITS_PER_WORK),
+            exhausted: self.geometry_exhausted,
+        }
+    }
+
+    /// Take back a geometry budget from
+    /// [`begin_geometry`](Self::begin_geometry): what it spent comes out of
+    /// the work budget (rounded up to whole work units), and a refusal
+    /// stops geometry for the rest of the frame.
+    const fn end_geometry(&mut self, budget: &GeometryBudget) {
+        self.work_budget = budget.units / GEOMETRY_UNITS_PER_WORK;
+        self.geometry_exhausted = budget.exhausted;
     }
 
     /// Work units for a draw covering `rect` (in the current local space):
@@ -783,7 +845,12 @@ impl<'a> RenderContext<'a> {
         self.concat(&matrix);
         self.multiply_opacity(opacity);
 
-        let coverage = self.apply_layer_masks(layer, frame, &matrix);
+        let Some(coverage) = self.apply_layer_masks(layer, frame, &matrix) else {
+            // The frame cannot afford to resolve the layer's masks, and
+            // drawing it unmasked would show what they hide.
+            self.restore();
+            return;
+        };
 
         // Resolve the content into what will be drawn.
         let content = match &layer.content {
@@ -880,14 +947,25 @@ impl<'a> RenderContext<'a> {
     /// layers that takes are already charged to the frame's budget. When
     /// the budget (or the canvas) does not allow it, the opaque clip is
     /// applied and no steps are returned.
+    ///
+    /// Building and combining the mask paths is charged to the frame's
+    /// geometry budget first (see [`GeometryBudget`]); `None` when it
+    /// refuses, in which case nothing is applied and the layer must not be
+    /// drawn.
     fn apply_layer_masks(
         &mut self,
         layer: &Layer,
         frame: Scalar,
         matrix: &Matrix,
-    ) -> Vec<mask::CoverageStep> {
+    ) -> Option<Vec<mask::CoverageStep>> {
         if !layer.has_masks() {
-            return Vec::new();
+            return Some(Vec::new());
+        }
+        let mut budget = self.begin_geometry();
+        let affordable = budget.charge(mask_units(&layer.masks, frame));
+        self.end_geometry(&budget);
+        if !affordable {
+            return None;
         }
         // The composition bounds that inverted masks are resolved against
         // must be mapped into the layer's space too.
@@ -909,13 +987,13 @@ impl<'a> RenderContext<'a> {
                 .unwrap_or(u32::MAX)
                 .saturating_add(3);
             if !steps.is_empty() && self.take_composite_layers(needed) {
-                return steps;
+                return Some(steps);
             }
         }
         if let Some(clip) = mask::build_clip(&layer.masks, frame, local_bounds) {
             self.clip_path(&clip);
         }
-        Vec::new()
+        Some(Vec::new())
     }
 
     /// Draw resolved layer content with `alpha` and `blend` taken on each
@@ -1083,15 +1161,9 @@ impl<'a> RenderContext<'a> {
             draws: Vec::new(),
             groups: Vec::new(),
             verb_budget: self.shape_verb_budget,
-            layer_budget: if self.canvas.supports_layers() {
-                // No more layers than the frame's work budget can pay for.
-                let affordable = self.work_budget / OFFSCREEN_LAYER_WORK;
-                u32::try_from(affordable).unwrap_or(u32::MAX)
-            } else {
-                0
-            },
+            layers: self.canvas.supports_layers(),
+            budget: self.begin_geometry(),
         };
-        let offered_layers = output.layer_budget;
         let scope = ShapeScope {
             frame,
             matrix: Matrix::IDENTITY,
@@ -1100,12 +1172,7 @@ impl<'a> RenderContext<'a> {
         // The geometry returned for the (non-existent) parent is unused.
         let _ = collect_shape_draws(shapes, None, &scope, &mut output);
         self.shape_verb_budget = output.verb_budget;
-        if self.canvas.supports_layers() {
-            let used = offered_layers - output.layer_budget;
-            self.work_budget = self
-                .work_budget
-                .saturating_sub(u64::from(used) * OFFSCREEN_LAYER_WORK);
-        }
+        self.end_geometry(&output.budget);
         (output.draws, output.groups)
     }
 
@@ -1289,9 +1356,67 @@ struct ShapeOutput {
     /// Remaining path verbs that may be painted (see
     /// [`MAX_SHAPE_VERBS_PER_FRAME`]).
     verb_budget: usize,
-    /// Remaining offscreen layers for group opacity; `0` on a canvas
-    /// without real layers (see [`OFFSCREEN_LAYER_WORK`]).
-    layer_budget: u32,
+    /// Whether the canvas has real layers for group opacity (each paid for
+    /// out of `budget`, see [`OFFSCREEN_LAYER_WORK`]).
+    layers: bool,
+    /// The frame's remaining work, which geometry work and group opacity
+    /// layers are charged to.
+    budget: GeometryBudget,
+}
+
+/// The frame's work budget while geometry is being resolved, counted in
+/// geometry units ([`GEOMETRY_UNITS_PER_WORK`] per work unit).
+///
+/// The rule for geometry work (building shape and mask paths,
+/// transforming, merging, trimming and dashing them, and resolving gradient
+/// stops) is that it is charged *before* it is done, by an upper bound on
+/// its size. A charge the frame cannot afford is refused without spending
+/// anything, the work is not done, and the budget is *exhausted*: every
+/// later charge in the frame is refused too, so no further geometry is
+/// resolved. What was resolved before keeps the work left over and can
+/// still be drawn.
+#[derive(Debug, Clone, Copy)]
+struct GeometryBudget {
+    /// Remaining geometry units.
+    units: u64,
+    /// Whether a charge has been refused in this frame.
+    exhausted: bool,
+}
+
+impl GeometryBudget {
+    /// Charge `units` of geometry work about to be done. `false` (and the
+    /// budget is exhausted) when the frame cannot afford it, in which case
+    /// the caller must not do the work.
+    const fn charge(&mut self, units: u64) -> bool {
+        if self.exhausted || units > self.units {
+            self.exhausted = true;
+            return false;
+        }
+        self.units -= units;
+        true
+    }
+
+    /// Pay for one offscreen layer, if the frame can afford it. A refused
+    /// layer has a cheaper fallback, so it does not exhaust the budget.
+    const fn take_layer(&mut self) -> bool {
+        let cost = OFFSCREEN_LAYER_WORK * GEOMETRY_UNITS_PER_WORK;
+        if self.units < cost {
+            return false;
+        }
+        self.units -= cost;
+        true
+    }
+}
+
+/// Total verb count of `paths`, as a charge.
+fn verb_total(paths: &[Path]) -> u64 {
+    let verbs: usize = paths.iter().map(Path::verb_count).sum();
+    u64::try_from(verbs).unwrap_or(u64::MAX)
+}
+
+/// `count` as a charge.
+fn units(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 /// The paint an offscreen layer is composited with: opacity `alpha` and
@@ -1346,6 +1471,9 @@ fn collect_shape_draws<'s>(
     output: &mut ShapeOutput,
 ) -> Vec<Path> {
     let frame = scope.frame;
+    if output.budget.exhausted {
+        return Vec::new();
+    }
 
     let (mut local, mut local_opacity) = group_transform
         .map_or((Matrix::IDENTITY, 1.0), |transform| {
@@ -1370,12 +1498,17 @@ fn collect_shape_draws<'s>(
     let mut reached_trims = 0;
     let mut geometry: Vec<Path> = Vec::new();
 
+    // Every piece of geometry work below is charged to the frame's budget
+    // before it is done; once a charge is refused, nothing more is
+    // resolved (see `GeometryBudget`).
     for shape in shapes {
         match shape {
-            Shape::Rectangle(rect) => geometry.extend(rect.to_path(frame)),
-            Shape::Ellipse(ellipse) => geometry.extend(ellipse.to_path(frame)),
-            Shape::Path(path_shape) => geometry.extend(path_shape.to_path(frame)),
-            Shape::Polystar(star) => geometry.extend(star.to_path(frame)),
+            Shape::Rectangle(_) | Shape::Ellipse(_) | Shape::Path(_) | Shape::Polystar(_) => {
+                if !output.budget.charge(item_units(shape, frame)) {
+                    break;
+                }
+                geometry.extend(item_path(shape, frame));
+            }
             Shape::Group(group) => {
                 let mut pending: Vec<&TrimPathShape> = own_trims[reached_trims..].to_vec();
                 pending.extend_from_slice(scope.pending_trims);
@@ -1392,6 +1525,12 @@ fn collect_shape_draws<'s>(
                 ));
             }
             Shape::TrimPath(trim) => {
+                if !output
+                    .budget
+                    .charge(verb_total(&geometry).saturating_mul(TRIM_VERB_UNITS))
+                {
+                    break;
+                }
                 geometry = apply_trim(std::mem::take(&mut geometry), trim, frame);
                 reached_trims += 1;
             }
@@ -1399,38 +1538,12 @@ fn collect_shape_draws<'s>(
             | Shape::Stroke(_)
             | Shape::GradientFill(_)
             | Shape::GradientStroke(_) => {
-                // Every paint covers all the geometry before it, so the
-                // total is quadratic in the list length: charge it to the
-                // frame's budget before doing any of the work.
-                let cost: usize = geometry.iter().map(Path::verb_count).sum();
-                if cost > output.verb_budget {
-                    output.verb_budget = 0;
-                    continue;
-                }
-                output.verb_budget -= cost;
-
-                let mut later_trims = own_trims[reached_trims..]
+                let later_trims = own_trims[reached_trims..]
                     .iter()
                     .chain(scope.pending_trims)
-                    .peekable();
-                let merged = if later_trims.peek().is_none() {
-                    merge_paths(&geometry)
-                } else {
-                    let mut painted = geometry.clone();
-                    for trim in later_trims {
-                        painted = apply_trim(painted, trim, frame);
-                    }
-                    merge_paths(&painted)
-                };
-                if merged.is_empty() {
-                    continue;
-                }
-                if let Some((path, paint)) = resolve_shape_paint(shape, merged, frame, 1.0) {
-                    output.draws.push(ShapeDraw {
-                        matrix,
-                        path,
-                        paint,
-                    });
+                    .copied();
+                if !collect_paint(shape, &geometry, later_trims, &matrix, frame, output) {
+                    break;
                 }
             }
             _ => {}
@@ -1439,10 +1552,96 @@ fn collect_shape_draws<'s>(
 
     apply_group_opacity(output, first_draw, local_opacity);
 
+    // Hand the geometry to the parent in its space.
+    if !output.budget.charge(verb_total(&geometry)) {
+        return Vec::new();
+    }
     geometry
         .into_iter()
         .map(|path| path.transformed(&local))
         .collect()
+}
+
+/// Geometry units for building the path of a geometry item (rectangle,
+/// ellipse, path or polystar) at `frame`.
+fn item_units(shape: &Shape, frame: Scalar) -> u64 {
+    match shape {
+        Shape::Path(path_shape) => units(path_shape.path.resolution_bound()),
+        Shape::Polystar(star) => PRIMITIVE_UNITS.saturating_add(units(star.vertex_bound_at(frame))),
+        _ => PRIMITIVE_UNITS,
+    }
+}
+
+/// The path of a geometry item at `frame` (`None` for other items, or
+/// when the item has no geometry).
+fn item_path(shape: &Shape, frame: Scalar) -> Option<Path> {
+    match shape {
+        Shape::Rectangle(rect) => rect.to_path(frame),
+        Shape::Ellipse(ellipse) => ellipse.to_path(frame),
+        Shape::Path(path_shape) => path_shape.to_path(frame),
+        Shape::Polystar(star) => star.to_path(frame),
+        _ => None,
+    }
+}
+
+/// Resolve a paint item over `geometry` (everything before it in its
+/// list), passed through `later_trims`, into a draw under `matrix`.
+///
+/// Every paint covers all the geometry before it, so the total is
+/// quadratic in the list length: the verbs are charged to the frame's verb
+/// budget (past which the paint is skipped), and each trim, the merge, and
+/// the paint's own dashing and gradient stops to its geometry budget,
+/// before each is done. `false` when the geometry budget refused one, so
+/// nothing more is to be resolved.
+fn collect_paint<'t>(
+    shape: &Shape,
+    geometry: &[Path],
+    mut later_trims: impl Iterator<Item = &'t TrimPathShape>,
+    matrix: &Matrix,
+    frame: Scalar,
+    output: &mut ShapeOutput,
+) -> bool {
+    let cost: usize = geometry.iter().map(Path::verb_count).sum();
+    if cost > output.verb_budget {
+        output.verb_budget = 0;
+        return true;
+    }
+    output.verb_budget -= cost;
+
+    let merged = match later_trims.next() {
+        None => {
+            if !output.budget.charge(verb_total(geometry)) {
+                return false;
+            }
+            merge_paths(geometry)
+        }
+        Some(first) => {
+            let mut painted = geometry.to_vec();
+            for trim in std::iter::once(first).chain(later_trims) {
+                let trim_units = verb_total(&painted).saturating_mul(TRIM_VERB_UNITS);
+                if !output.budget.charge(trim_units) {
+                    return false;
+                }
+                painted = apply_trim(painted, trim, frame);
+            }
+            if !output.budget.charge(verb_total(&painted)) {
+                return false;
+            }
+            merge_paths(&painted)
+        }
+    };
+    if merged.is_empty() {
+        return true;
+    }
+    if let Some((path, paint)) = resolve_shape_paint(shape, merged, frame, 1.0, &mut output.budget)
+    {
+        output.draws.push(ShapeDraw {
+            matrix: *matrix,
+            path,
+            paint,
+        });
+    }
+    !output.budget.exhausted
 }
 
 /// Apply a group's opacity to what it painted: the draws from `first_draw`
@@ -1456,8 +1655,7 @@ fn apply_group_opacity(output: &mut ShapeOutput, first_draw: usize, opacity: Sca
         return;
     }
     let painted = output.draws.len() - first_draw;
-    if painted > 1 && output.layer_budget > 0 {
-        output.layer_budget -= 1;
+    if painted > 1 && output.layers && output.budget.take_layer() {
         output.groups.push(OpacityGroup {
             start: first_draw,
             end: output.draws.len(),
@@ -1468,6 +1666,28 @@ fn apply_group_opacity(output: &mut ShapeOutput, first_draw: usize, opacity: Sca
             scale_paint_alpha(&mut draw.paint, opacity);
         }
     }
+}
+
+/// Geometry units for resolving a layer's masks at `frame`: building each
+/// mask path (twice: once to choose between a clip and coverage, once to
+/// produce it) and combining them, where the `k`-th mask's boolean
+/// operation takes the outlines of the masks before it as well as its own,
+/// and inverting one costs one more operation.
+fn mask_units(masks: &[mask::Mask], frame: Scalar) -> u64 {
+    let mut count: u64 = 0;
+    let mut vertices: u64 = 0;
+    for m in masks
+        .iter()
+        .filter(|m| m.is_active(frame))
+        .take(mask::MAX_MASKS_PER_LAYER)
+    {
+        count += 1;
+        vertices = vertices.saturating_add(units(m.path.resolution_bound()));
+    }
+    let operations = vertices.saturating_mul(count + 1);
+    vertices
+        .saturating_mul(2)
+        .saturating_add(operations.saturating_mul(MASK_OP_VERB_UNITS))
 }
 
 /// Merge geometry into a single path (upstream `sksg::Merge` in `kMerge`
@@ -1486,11 +1706,15 @@ fn merge_paths(paths: &[Path]) -> Path {
 /// Resolve a paint item (`Fill`, `Stroke`, `GradientFill`,
 /// `GradientStroke`) into the final path and paint for `geometry`.
 /// Returns `None` for any other shape item.
+///
+/// Dashing and gradient stop resolution are charged to `budget` before
+/// they are done; `None` when it refuses them.
 fn resolve_shape_paint(
     shape: &Shape,
     mut geometry: Path,
     frame: Scalar,
     opacity: Scalar,
+    budget: &mut GeometryBudget,
 ) -> Option<(Path, Paint)> {
     let mut paint = Paint::new();
 
@@ -1505,6 +1729,9 @@ fn resolve_shape_paint(
             paint.set_style(Style::Fill);
             let alpha = opacity_factor(&gf.opacity, frame) * opacity;
             paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
+            if !budget.charge(units(gf.colors.resolution_bound()).saturating_mul(STOP_UNITS)) {
+                return None;
+            }
             if let Some(shader) = build_gradient_shader(
                 gf.gradient_type,
                 gf.start_point
@@ -1540,6 +1767,7 @@ fn resolve_shape_paint(
                     dash_intervals: stroke.dash_intervals_at(frame),
                     dash_offset: stroke.dash_offset_at(frame),
                 },
+                budget,
             )?;
         }
         Shape::GradientStroke(gs) => {
@@ -1554,9 +1782,13 @@ fn resolve_shape_paint(
                     dash_intervals: gs.dash_intervals_at(frame),
                     dash_offset: gs.dash_offset_at(frame),
                 },
+                budget,
             )?;
             let alpha = opacity_factor(&gs.opacity, frame) * opacity;
             paint.set_color(Color4f::new(1.0, 1.0, 1.0, alpha));
+            if !budget.charge(units(gs.colors.resolution_bound()).saturating_mul(STOP_UNITS)) {
+                return None;
+            }
             if let Some(shader) = build_gradient_shader(
                 gs.gradient_type,
                 gs.start_point
@@ -1601,13 +1833,19 @@ struct StrokeParams {
 }
 
 /// Configure `paint` as a stroke and return the (dashed) geometry to
-/// stroke, or `None` when the stroke draws nothing.
+/// stroke, or `None` when the stroke draws nothing (or `budget` refuses
+/// the dashing).
 ///
 /// A stroke whose width is zero, negative or NaN draws nothing, as in
 /// upstream `sksg::Draw::onRender` (which skips stroke paints of width
 /// `<= 0`) and After Effects; handed to the rasterizer, a zero width would
 /// mean a hairline.
-fn resolve_stroke(paint: &mut Paint, geometry: &Path, params: &StrokeParams) -> Option<Path> {
+fn resolve_stroke(
+    paint: &mut Paint,
+    geometry: &Path,
+    params: &StrokeParams,
+    budget: &mut GeometryBudget,
+) -> Option<Path> {
     if params.width.is_nan() || params.width <= 0.0 {
         return None;
     }
@@ -1616,11 +1854,12 @@ fn resolve_stroke(paint: &mut Paint, geometry: &Path, params: &StrokeParams) -> 
     paint.set_stroke_cap(params.cap);
     paint.set_stroke_join(params.join);
     paint.set_stroke_miter(params.miter_limit);
-    Some(apply_dash(
+    apply_dash(
         geometry,
         params.dash_intervals.as_deref(),
         params.dash_offset,
-    ))
+        budget,
+    )
 }
 
 /// Resolve a layer's track matte source, matching upstream
@@ -1744,13 +1983,29 @@ fn trim_path(path: &Path, start: Scalar, stop: Scalar, inverted: bool) -> Path {
 /// non-negative, or that would split the path into more than
 /// [`MAX_DASH_COUNT`] pieces (e.g. a dash animating up from zero), leaves
 /// the stroke undashed instead of generating unbounded geometry.
-fn apply_dash(path: &Path, intervals: Option<&[Scalar]>, phase: Scalar) -> Path {
+///
+/// Measuring the path and generating the dashes are charged to `budget`
+/// before they are done; `None` when it refuses them.
+fn apply_dash(
+    path: &Path,
+    intervals: Option<&[Scalar]>,
+    phase: Scalar,
+    budget: &mut GeometryBudget,
+) -> Option<Path> {
     let Some(intervals) = intervals else {
-        return path.clone();
+        return Some(path.clone());
     };
-    let Some(period) = dash_period(path, intervals) else {
-        return path.clone();
+    let measure_units = units(path.verb_count()).saturating_mul(MEASURE_VERB_UNITS);
+    if !budget.charge(measure_units) {
+        return None;
+    }
+    let Some((period, dashes)) = dash_period(path, intervals) else {
+        return Some(path.clone());
     };
+    // The dash effect measures the path again and emits every dash.
+    if !budget.charge(measure_units.saturating_add(dashes.saturating_mul(DASH_UNITS))) {
+        return None;
+    }
     // The pattern repeats every `period`, so the phase can be reduced into
     // one period; a non-finite phase reads as no offset.
     let phase = if phase.is_finite() {
@@ -1765,19 +2020,20 @@ fn apply_dash(path: &Path, intervals: Option<&[Scalar]>, phase: Scalar) -> Path 
     if intervals.len() % 2 == 1 {
         intervals.extend_from_within(..);
     }
-    skia_rs_path::DashEffect::new(intervals, phase).map_or_else(
+    Some(skia_rs_path::DashEffect::new(intervals, phase).map_or_else(
         || path.clone(),
         |dash| {
             use skia_rs_path::PathEffect;
             dash.apply(path).unwrap_or_else(|| path.clone())
         },
-    )
+    ))
 }
 
 /// Validate a dash pattern against `path` and return its period (the
-/// length after which it repeats), or `None` when the pattern must not be
-/// applied.
-fn dash_period(path: &Path, intervals: &[Scalar]) -> Option<Scalar> {
+/// length after which it repeats) and an upper bound on the number of
+/// dash intervals it splits the path into, or `None` when the pattern must
+/// not be applied.
+fn dash_period(path: &Path, intervals: &[Scalar]) -> Option<(Scalar, u64)> {
     if intervals.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return None;
     }
@@ -1795,13 +2051,21 @@ fn dash_period(path: &Path, intervals: &[Scalar]) -> Option<Scalar> {
         return None;
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "non-negative and at most MAX_DASH_COUNT"
+    )]
+    let dashes = dash_count.ceil() as u64 + 1;
+
     // An odd interval count repeats only after two passes (on/off roles
     // swap on the second pass).
-    Some(if intervals.len().is_multiple_of(2) {
+    let period = if intervals.len().is_multiple_of(2) {
         sum
     } else {
         sum * 2.0
-    })
+    };
+    Some((period, dashes))
 }
 
 /// Build a gradient shader from resolved Lottie gradient parameters.
@@ -2511,9 +2775,10 @@ mod tests {
         b.line_to(1000.0, 0.0);
         let path = b.build();
 
-        assert_eq!(dash_period(&path, &[10.0, 5.0]), Some(15.0));
+        // 1000 / 15 * 2 intervals, rounded up, plus a partial one.
+        assert_eq!(dash_period(&path, &[10.0, 5.0]), Some((15.0, 135)));
         // Odd counts repeat after two passes.
-        assert_eq!(dash_period(&path, &[10.0, 5.0, 5.0]), Some(40.0));
+        assert_eq!(dash_period(&path, &[10.0, 5.0, 5.0]), Some((40.0, 151)));
         assert_eq!(dash_period(&path, &[1e-5, 1e-5]), None);
         assert_eq!(dash_period(&path, &[Scalar::NAN, 1.0]), None);
         assert_eq!(dash_period(&path, &[Scalar::INFINITY, 1.0]), None);
@@ -4067,6 +4332,225 @@ mod tests {
             "{} stroked verbs",
             canvas.stroke_verbs
         );
+    }
+
+    // ---- Geometry budget ------------------------------------------------
+
+    /// The shape items of a one-layer animation, for `resolve_shapes`.
+    fn parse_shapes(items: &[&str]) -> Vec<Shape> {
+        let anim = Animation::from_json(&shapes_animation(items)).unwrap();
+        match &anim.layers()[0].content {
+            LayerContent::Shape(content) => content.shapes.clone(),
+            _ => unreachable!("a shape layer"),
+        }
+    }
+
+    /// Resolve `shapes` with `work` units left in the frame; returns the
+    /// draws, the work spent and whether geometry was exhausted.
+    fn resolve_with(shapes: &[Shape], work: u64) -> (Vec<ShapeDraw>, u64, bool) {
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        ctx.work_budget = work;
+        let (draws, _) = ctx.resolve_shapes(shapes, 0.0);
+        (draws, work - ctx.work_budget, ctx.geometry_exhausted)
+    }
+
+    /// An open path through `n` vertices.
+    fn polyline(n: usize) -> String {
+        let v: Vec<String> = (0..n).map(|i| format!("[{},{}]", i % 97, i % 89)).collect();
+        format!(
+            r#"{{"ty":"sh","ks":{{"a":0,"k":{{"v":[{}],"i":[],"o":[],"c":false}}}}}}"#,
+            v.join(",")
+        )
+    }
+
+    /// A star of `points` points (`2 * points` vertices).
+    fn star(points: u32) -> String {
+        format!(
+            r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":{points}}},"p":{{"a":0,"k":[100,100]}},
+                "or":{{"a":0,"k":80}},"ir":{{"a":0,"k":40}},"r":{{"a":0,"k":0}}}}"#
+        )
+    }
+
+    /// Dashing is charged by the dashes it generates, before it generates
+    /// them; a frame that cannot afford them does not dash.
+    #[test]
+    fn test_dashing_is_charged_before_it_is_done() {
+        // A 1,000-unit line split into 500,000 dash intervals (250,000
+        // dashes).
+        let line = polyline(0).replace("\"v\":[]", "\"v\":[[0,0],[1000,0]]");
+        let stroke = dashed_stroke("0.002", "0.002");
+        let shapes = parse_shapes(&[&line, &stroke]);
+
+        let (draws, spent, exhausted) = resolve_with(&shapes, MAX_WORK_PER_FRAME);
+        assert_eq!(draws.len(), 1);
+        assert!(draws[0].path.contour_count() > 200_000);
+        assert!(!exhausted);
+        assert!(
+            spent >= 500_000 * DASH_UNITS / GEOMETRY_UNITS_PER_WORK,
+            "spent {spent}"
+        );
+
+        // Room for the line, not for its dashes: nothing is dashed (or
+        // drawn undashed), the frame resolves no more geometry, and the
+        // refused charge costs nothing.
+        let (draws, spent, exhausted) = resolve_with(&shapes, 1_000);
+        assert!(draws.is_empty());
+        assert!(exhausted);
+        assert!(spent < 10, "spent {spent}");
+    }
+
+    /// Every trim a paint's geometry passes through is charged by the
+    /// verbs it measures, for every paint, before it runs.
+    #[test]
+    fn test_trims_are_charged_per_paint_before_they_run() {
+        let star = star(1000);
+        let trim = r#"{"ty":"tm","s":{"a":0,"k":1},"e":{"a":0,"k":99},"o":{"a":0,"k":0}}"#;
+        let items = [star.as_str(), RED, RED, RED, trim, trim, trim, trim];
+        let shapes = parse_shapes(&items);
+
+        let (draws, spent, exhausted) = resolve_with(&shapes, MAX_WORK_PER_FRAME);
+        assert_eq!(draws.len(), 3);
+        assert!(!exhausted);
+        // 3 paints x 4 trims over 2,000 vertices (and the trimmed results
+        // are not much smaller).
+        let trims = 3 * 4 * 2_000 * TRIM_VERB_UNITS / GEOMETRY_UNITS_PER_WORK;
+        assert!(spent >= trims, "spent {spent}, trims alone cost {trims}");
+
+        // Enough to build the star and trim it once, not for the rest.
+        let (draws, spent, exhausted) = resolve_with(&shapes, trims / 4);
+        assert!(draws.is_empty());
+        assert!(exhausted);
+        assert!(spent < trims / 4, "spent {spent}");
+    }
+
+    /// Geometry is charged when it is built, whether or not anything
+    /// paints it, and a frame that cannot afford it does not build it.
+    #[test]
+    fn test_unpainted_geometry_is_charged_when_built() {
+        let path = polyline(100_000);
+        let shapes = parse_shapes(&[&path]);
+
+        let (draws, spent, exhausted) = resolve_with(&shapes, MAX_WORK_PER_FRAME);
+        assert!(draws.is_empty());
+        assert!(!exhausted);
+        assert!(spent >= 100_000 / GEOMETRY_UNITS_PER_WORK, "spent {spent}");
+
+        let (_, spent, exhausted) = resolve_with(&shapes, 1_000);
+        assert!(exhausted);
+        assert_eq!(spent, 0, "the refused path costs nothing");
+    }
+
+    /// Resolving a gradient's stop table is charged by its size.
+    #[test]
+    fn test_gradient_stops_are_charged_before_they_are_resolved() {
+        let entries: Vec<String> = (0..10_000)
+            .map(|i| format!("{},1,0,0", Scalar::from(u16::try_from(i).unwrap()) / 1e4))
+            .collect();
+        let gradient = format!(
+            r#"{{"ty":"gf","t":1,"s":{{"a":0,"k":[0,0]}},"e":{{"a":0,"k":[100,0]}},
+                "o":{{"a":0,"k":100}},"g":{{"p":10000,"k":{{"a":0,"k":[{}]}}}}}}"#,
+            entries.join(",")
+        );
+        let rect = rc(50.0, 50.0, 40.0, 40.0, "");
+        let shapes = parse_shapes(&[&rect, &gradient]);
+
+        let (draws, spent, _) = resolve_with(&shapes, MAX_WORK_PER_FRAME);
+        assert_eq!(draws.len(), 1);
+        assert!(draws[0].paint.shader().is_some());
+        assert!(
+            spent >= 40_000 * STOP_UNITS / GEOMETRY_UNITS_PER_WORK,
+            "spent {spent}"
+        );
+
+        let (draws, _, exhausted) = resolve_with(&shapes, 1_000);
+        assert!(draws.is_empty());
+        assert!(exhausted);
+    }
+
+    /// Once a piece of geometry work has been refused, the frame resolves
+    /// no more geometry, however cheap: later shape layers are not
+    /// resolved and masked layers are not drawn, while draws that need no
+    /// geometry still use what is left.
+    #[test]
+    fn test_refused_geometry_stops_resolution_for_the_rest_of_the_frame() {
+        let big = parse_shapes(&[&polyline(100_000), RED]);
+        let small = parse_shapes(&[&rc(10.0, 10.0, 5.0, 5.0, ""), RED]);
+        let masked = animation(
+            &[&masked_red_layer(&[&square_mask(
+                "a", "", 20.0, 80.0, 100.0,
+            )])],
+            "",
+        );
+        let masked = Animation::from_json(&masked).unwrap();
+        let solid = Animation::from_json(&animation(&[&solid200("")], "")).unwrap();
+
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        // Room for 64,000 geometry units.
+        ctx.work_budget = 1_000;
+        // Affordable on its own, and resolved.
+        assert_eq!(ctx.resolve_shapes(&small, 0.0).0.len(), 1);
+        // Not affordable: refused, and the frame is exhausted.
+        assert!(ctx.resolve_shapes(&big, 0.0).0.is_empty());
+        assert!(ctx.geometry_exhausted);
+        let left = ctx.work_budget;
+        assert!(left > 900, "the refused work was not spent ({left} left)");
+        // The small shapes would still fit, but are no longer resolved.
+        assert!(ctx.resolve_shapes(&small, 0.0).0.is_empty());
+        assert_eq!(ctx.work_budget, left);
+        // A masked layer is skipped rather than drawn unmasked.
+        let assets = HashMap::new();
+        let layers = masked.layers();
+        ctx.render_layer_content(&layers[0], 0.0, &assets, layers, true);
+        // A solid needs no geometry and is still drawn.
+        let layers = solid.layers();
+        ctx.render_layer_content(&layers[0], 0.0, &assets, layers, true);
+        drop(ctx);
+        assert!(canvas.draws.is_empty() && canvas.clip_paths.is_empty());
+        assert_eq!(canvas.rects.len(), 1);
+
+        // The budget is per frame: the next frame resolves geometry again.
+        let anim =
+            Animation::from_json(&shapes_animation(&[&rc(10.0, 10.0, 5.0, 5.0, ""), RED])).unwrap();
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        ctx.geometry_exhausted = true;
+        anim.render_frame(&mut ctx, 0.0);
+        drop(ctx);
+        assert_eq!(canvas.draws.len(), 1);
+    }
+
+    /// Building and combining a layer's masks is charged before it is
+    /// done; masks the frame cannot afford leave the layer undrawn.
+    #[test]
+    fn test_masks_are_charged_before_they_are_resolved() {
+        let masks = [
+            square_mask("a", "", 20.0, 80.0, 100.0),
+            square_mask("s", "", 40.0, 60.0, 100.0),
+        ];
+        let masks: Vec<&str> = masks.iter().map(String::as_str).collect();
+        let anim = Animation::from_json(&animation(&[&masked_red_layer(&masks)], "")).unwrap();
+        let layers = anim.layers();
+        let assets = HashMap::new();
+        let needed = mask_units(&layers[0].masks, 0.0).div_ceil(GEOMETRY_UNITS_PER_WORK);
+        assert!(needed > 0);
+
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        ctx.render_layer_content(&layers[0], 0.0, &assets, layers, true);
+        assert!(MAX_WORK_PER_FRAME - ctx.work_budget >= needed + LAYER_WORK);
+        drop(ctx);
+        assert_eq!(canvas.clip_paths.len(), 1);
+
+        let mut canvas = RecordingCanvas::default();
+        let mut ctx = RenderContext::new(&mut canvas);
+        ctx.work_budget = LAYER_WORK + needed - 1;
+        ctx.render_layer_content(&layers[0], 0.0, &assets, layers, true);
+        assert!(ctx.geometry_exhausted);
+        drop(ctx);
+        assert!(canvas.clip_paths.is_empty() && canvas.rects.is_empty());
+        assert!(canvas.draws.is_empty());
     }
 
     /// A mask at 0% opacity contributes zero coverage; it is not skipped.
