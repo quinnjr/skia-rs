@@ -2523,16 +2523,26 @@ impl ImageFilter for TileImageFilter {
         // Tile the src_rect region across dst_rect. The output is the dst
         // rect (`filter_bounds`): SkTileImageFilter leaves everything
         // outside it transparent, and an empty source or destination
-        // makes the whole output transparent.
-        let to_usize = |v: Scalar| usize::try_from(saturate_to_i32(v.max(0.0))).unwrap_or(0);
-        let sx0 = to_usize(self.src_rect.left).min(width);
-        let sy0 = to_usize(self.src_rect.top).min(height);
-        let sx1 = to_usize(self.src_rect.right).min(width);
-        let sy1 = to_usize(self.src_rect.bottom).min(height);
-        let dx0 = to_usize(self.dst_rect.left).min(width);
-        let dy0 = to_usize(self.dst_rect.top).min(height);
-        let dx1 = to_usize(self.dst_rect.right).min(width);
-        let dy1 = to_usize(self.dst_rect.bottom).min(height);
+        // makes the whole output transparent. Both rects are rounded out,
+        // and the source is tiled as given: its period and anchor do not
+        // depend on the layer, and source pixels outside the layer are
+        // transparent.
+        let round_out = |r: &Rect| {
+            [
+                i64::from(saturate_to_i32(r.left.floor())),
+                i64::from(saturate_to_i32(r.top.floor())),
+                i64::from(saturate_to_i32(r.right.ceil())),
+                i64::from(saturate_to_i32(r.bottom.ceil())),
+            ]
+        };
+        let [sx0, sy0, sx1, sy1] = round_out(&self.src_rect);
+        let (w, h) = (
+            i64::try_from(width).unwrap_or(i64::MAX),
+            i64::try_from(height).unwrap_or(i64::MAX),
+        );
+        let [dx0, dy0, dx1, dy1] = round_out(&self.dst_rect);
+        let (dx0, dx1) = (dx0.clamp(0, w), dx1.clamp(0, w));
+        let (dy0, dy1) = (dy0.clamp(0, h), dy1.clamp(0, h));
         if sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0 {
             pixels.fill(0);
             return;
@@ -2542,15 +2552,22 @@ impl ImageFilter for TileImageFilter {
 
         let src = pixels.to_vec();
         pixels.fill(0);
+        let index = |x: i64, y: i64| usize::try_from(y * w + x).ok().map(|i| i * 4);
         for y in dy0..dy1 {
+            // The pattern is anchored at the source rect's origin, so the
+            // source tile itself stays in place.
+            let ty = sy0 + (y - sy0).rem_euclid(sh);
+            if !(0..h).contains(&ty) {
+                continue;
+            }
             for x in dx0..dx1 {
-                // The pattern is anchored at the source rect's origin, so the
-                // source tile itself stays in place.
-                let tx = sx0 + tile_phase(x, sx0, sw);
-                let ty = sy0 + tile_phase(y, sy0, sh);
-                let src_idx = (ty * width + tx) * 4;
-                let dst_idx = (y * width + x) * 4;
-                pixels[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+                let tx = sx0 + (x - sx0).rem_euclid(sw);
+                if !(0..w).contains(&tx) {
+                    continue;
+                }
+                if let (Some(src_idx), Some(dst_idx)) = (index(tx, ty), index(x, y)) {
+                    pixels[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+                }
             }
         }
     }
@@ -3088,18 +3105,6 @@ fn morphology_axis(
                 pixels[index(line, k) * 4 + c] = v;
             }
         }
-    }
-}
-
-/// Offset into a tile of `period` pixels anchored at `origin` for coordinate
-/// `pos` (a Euclidean remainder that also works left of / above the origin).
-#[inline]
-const fn tile_phase(pos: usize, origin: usize, period: usize) -> usize {
-    if pos >= origin {
-        (pos - origin) % period
-    } else {
-        let back = (origin - pos) % period;
-        if back == 0 { 0 } else { period - back }
     }
 }
 
@@ -5429,10 +5434,46 @@ mod tests {
         let mut pixels = p.concat();
         filter.apply(&mut pixels, 4, 1);
         assert_eq!(pixels, [p[2], p[3], p[2], p[3]].concat());
+    }
 
-        assert_eq!(tile_phase(5, 2, 3), 0);
-        assert_eq!(tile_phase(1, 2, 3), 2);
-        assert_eq!(tile_phase(0, 6, 3), 0);
+    #[test]
+    fn test_tile_image_filter_period_comes_from_the_unclamped_src_rect() {
+        // SkTileImageFilter tiles the rounded-out source rect as given:
+        // source pixels outside the layer are transparent, and neither the
+        // period nor the anchor move when the rect leaves the layer.
+        let p: [[u8; 4]; 4] = [
+            [1, 1, 1, 255],
+            [2, 2, 2, 255],
+            [3, 3, 3, 255],
+            [4, 4, 4, 255],
+        ];
+        let clear = [0u8; 4];
+        let run = |src: Rect, dst: Rect| {
+            let mut pixels = p.concat();
+            TileImageFilter::new(src, dst, None).apply(&mut pixels, 4, 1);
+            pixels
+        };
+        let dst = Rect::new(0.0, 0.0, 4.0, 1.0);
+        // Past the right edge: period 4 anchored at x = 2.
+        assert_eq!(
+            run(Rect::new(2.0, 0.0, 6.0, 1.0), dst),
+            [clear, clear, p[2], p[3]].concat()
+        );
+        // Past the left edge: period 4 anchored at x = -2.
+        assert_eq!(
+            run(Rect::new(-2.0, 0.0, 2.0, 1.0), dst),
+            [p[0], p[1], clear, clear].concat()
+        );
+        // Fractional edges round out: [0.5, 2.5) tiles [0, 3).
+        assert_eq!(
+            run(Rect::new(0.5, 0.0, 2.5, 1.0), dst),
+            [p[0], p[1], p[2], p[0]].concat()
+        );
+        // ... and so does the destination.
+        assert_eq!(
+            run(Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(0.5, 0.0, 2.5, 1.0)),
+            [p[0], p[0], p[0], clear].concat()
+        );
     }
 
     #[test]

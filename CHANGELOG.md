@@ -167,6 +167,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because the spike's two reversal turns cancelled, and was fanned from the
   spike tip, painting outside the fill. A direction reversal now makes the
   contour non-convex, as in Skia, so it goes through stencil-then-cover.
+- `skia-rs-paint`: `TileImageFilter` clamped its source rect to the layer
+  before tiling, so a source rect reaching past the layer (or moved there
+  by a translating CTM) tiled with a shorter period and a shifted anchor,
+  and fractional edges were truncated. As in `SkTileImageFilter`, both
+  rects are now rounded out, the source is tiled as given, and source
+  pixels outside the layer are transparent.
+- `skia-rs-paint`: a degenerate Repeat / Mirror gradient with
+  `INTERPOLATE_PREMUL` averaged the premultiplied colors; like Skia's
+  `MakeDegenerateGradient` it now averages the colors as given, whatever
+  the interpolation flags (`[opaque red, transparent]` is
+  `(0.5, 0, 0, 0.5)` unpremultiplied, not premultiplied).
+- `skia-rs-paint`: WGSL float literals are now `f32` (`2.5f`) instead of
+  abstract floats, which naga refused to convert to integers: `int(2.5)`
+  failed `compile_to_spirv` with "abstract floating-point values cannot be
+  automatically converted to integers".
+- `skia-rs-paint`: the WGSL emitter evaluated an assignment target twice
+  when the assignment's value was used (`y = (v[f(i)] = 3.0)`), when a
+  compound assignment or increment had to be spelled out, and when an
+  `inout` argument was copied back, so side effects in an index ran twice
+  and the value was read from a different element. The target is now
+  evaluated once, before the value, with computed indices held in
+  temporaries.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
