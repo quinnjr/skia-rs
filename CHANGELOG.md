@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-path`: boolean ops and `Path::contains` on a very small path
+  (extent below ~1e-16) split every curve into 4096 segments: the
+  size-relative flattening tolerance squared underflowed `f32` to zero, so
+  no curve, not even a straight one, was ever flat enough. The squared
+  tolerance is now floored at the smallest normal `f32`.
 - `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
   filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
   rect is now drawn through the mask filter with a clamped image shader
