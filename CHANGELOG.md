@@ -131,6 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronized). Calls are now serialized; the new
   `VulkanContext::lock_queues` lets callers using the raw queue handles
   take the same lock.
+- `skia-rs-gpu`: `tiling::generate_tiles` stretched the source over the
+  whole destination on a `Clamp` or `Decal` axis (a 64px image over 200px
+  was drawn 3x too large). Like `SkImageShader`, the source is now drawn at
+  its native size from the destination origin; `Decal` leaves the rest
+  empty and `Clamp` adds edge strips that sample only the edge texel.
 - `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
   the collection index and always returned the first face. Glyph lookup,
   outlines, metrics and shaping now read a typeface's own face.

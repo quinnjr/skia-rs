@@ -68,6 +68,17 @@ pub struct TileInstance {
 /// all: a `Repeat`/`Mirror` axis whose source is a sub-rect of the image and
 /// that needs more than [`MAX_TILES_PER_AXIS`] repetitions. Use
 /// [`generate_tiles_checked`] to tell those two cases apart.
+///
+/// Each tile maps its `uv` span (normalized image coordinates; `u0 > u1`
+/// for a mirrored tile) onto the destination box `position .. position +
+/// size`. The source is always drawn at its native size from the
+/// destination origin, as `SkImageShader` with an identity local matrix
+/// does: `Repeat`/`Mirror` repeat it, `Clamp` stretches its edge texels over
+/// the rest of the destination (strips whose UV span is a single texel
+/// centre) and `Decal` leaves the rest empty. UVs leave `[0, 1]` only for
+/// the over-limit whole-image `Repeat`/`Mirror` quad, which must be sampled
+/// with a repeat / mirror-repeat address mode; every other tile reads
+/// inside its source span whatever the sampler's address mode.
 #[must_use]
 pub fn generate_tiles(
     image_width: u32,
@@ -107,11 +118,9 @@ pub fn generate_tiles_checked(
         return Some(tiles);
     }
 
-    // Tile modes are handled *per axis*. A Clamp (or Decal) axis is a single
-    // slot spanning the full destination extent, with the UV range covering
-    // the whole source; only Repeat/Mirror axes are subdivided into repeated
-    // native-sized slots. Previously any pair other than (Clamp,Clamp) tiled
-    // *both* axes, so e.g. (Repeat, Clamp) wrongly repeated vertically too.
+    // Tile modes are handled *per axis*, always at the source's native size
+    // from the destination origin: Repeat/Mirror axes repeat it, a Clamp
+    // axis extends its edge texel, a Decal axis leaves the rest empty.
     let x_slots = axis_slots(
         config.tile_x,
         config.dest_rect.left,
@@ -182,8 +191,13 @@ const WHOLE_AXIS_EPSILON: f32 = 1e-6;
 
 /// Compute the per-axis slots for a tile mode.
 ///
-/// * `Clamp` / `Decal`: a single slot covering the whole destination extent,
-///   with the full source UV range — the axis does not tile.
+/// * `Clamp` / `Decal`: the source at its native size from the destination
+///   origin (clipped to the destination), as `SkImageShader` draws it. Past
+///   the image `Decal` emits nothing (transparent) and `Clamp` emits one
+///   edge strip whose UV span is the centre of the last source texel, so the
+///   edge texel is stretched over the rest of the destination. Neither needs
+///   a particular sampler address mode, and a sub-rect source stays inside
+///   its span.
 /// * `Repeat` / `Mirror`: native-sized slots stepped across the destination
 ///   starting at its origin. Slots never extend outside the destination: the
 ///   final slot is clipped to the destination edge and its UV span shrunk to
@@ -208,14 +222,43 @@ fn axis_slots(
     uv_size: f32,
 ) -> Option<Vec<AxisSlot>> {
     match mode {
-        TileMode::Clamp | TileMode::Decal => Some(vec![AxisSlot {
-            index: 0,
-            pos: dest_start,
-            size: dest_extent,
-            uv0: uv_min,
-            uv1: uv_min + uv_size,
-            flip: false,
-        }]),
+        TileMode::Clamp | TileMode::Decal => {
+            if !(dest_extent.is_finite() && dest_extent > 0.0 && dest_start.is_finite()) {
+                return Some(Vec::new());
+            }
+            // The image at its native size from the destination origin,
+            // clipped to the destination like the first `Repeat` slot.
+            let size = src_extent.min(dest_extent);
+            let visible = size / src_extent;
+            let uv_max = uv_min + uv_size;
+            let mut slots = vec![AxisSlot {
+                index: 0,
+                pos: dest_start,
+                size,
+                uv0: uv_min,
+                uv1: uv_size.mul_add(visible, uv_min),
+                flip: false,
+            }];
+            // Beyond the image `Decal` is transparent (nothing to draw);
+            // `Clamp` repeats the edge texel, drawn as a strip whose UV span
+            // collapses onto that texel's centre (so any sampler address mode
+            // and filter reads exactly the edge texel).
+            let rest = dest_extent - size;
+            if mode == TileMode::Clamp && rest > 0.0 {
+                let image_px = src_extent / uv_size;
+                let half_texel = (0.5 / image_px).min(uv_size * 0.5);
+                let edge = uv_max - half_texel;
+                slots.push(AxisSlot {
+                    index: 1,
+                    pos: dest_start + size,
+                    size: rest,
+                    uv0: edge,
+                    uv1: edge,
+                    flip: false,
+                });
+            }
+            Some(slots)
+        }
         TileMode::Repeat | TileMode::Mirror => {
             let ratio = dest_extent / src_extent;
             if !(ratio.is_finite() && ratio > 0.0 && dest_start.is_finite()) {
@@ -534,8 +577,15 @@ mod tests {
             ..Default::default()
         };
 
+        // The 64px image at native size plus right, bottom and corner
+        // edge strips; a destination no larger than the image is one tile.
         let tiles = generate_tiles(64, 64, &config);
-        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles.len(), 4);
+        let fits = TileConfig {
+            dest_rect: Rect::from_xywh(0.0, 0.0, 64.0, 32.0),
+            ..config
+        };
+        assert_eq!(generate_tiles(64, 64, &fits).len(), 1);
     }
 
     #[test]
@@ -552,14 +602,24 @@ mod tests {
         assert!(tiles.len() > 1);
     }
 
+    /// Distinct values of `f` over `tiles`, compared by bit pattern.
+    fn distinct(tiles: &[TileInstance], f: impl Fn(&TileInstance) -> f32) -> Vec<f32> {
+        let mut v: Vec<f32> = tiles.iter().map(f).collect();
+        v.sort_by(f32::total_cmp);
+        v.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        v
+    }
+
     #[test]
     #[allow(
         clippy::float_cmp,
         reason = "exact literal values, no accumulated error"
     )]
     fn test_mixed_tile_modes_repeat_x_clamp_y() {
-        // Regression: a Clamp axis must NOT tile. With Repeat in X and Clamp
-        // in Y, all tiles share one row: same y position and full dest height.
+        // A Clamp axis must not repeat the image. With Repeat in X and Clamp
+        // in Y over a 64px image and a 100px-high destination, every column
+        // has the image row at native height (0..64) and one edge strip
+        // (64..100) that samples only the bottom texel row.
         let config = TileConfig {
             tile_x: TileMode::Repeat,
             tile_y: TileMode::Clamp,
@@ -568,23 +628,25 @@ mod tests {
             ..Default::default()
         };
         let tiles = generate_tiles(64, 64, &config);
-        assert!(tiles.len() > 1, "X should tile");
-        // Exactly one distinct y position, spanning the full dest height.
-        let ys: std::collections::BTreeSet<i64> = tiles
-            .iter()
-            .map(|t| i64::from(t.position.y.to_bits()))
-            .collect();
-        assert_eq!(ys.len(), 1, "Clamp Y must not tile (single row)");
+        assert_eq!(tiles.len(), 4 * 2, "ceil(200/64) columns x (image + strip)");
+        assert_eq!(distinct(&tiles, |t| t.position.y), vec![0.0, 64.0]);
         for t in &tiles {
-            assert_eq!(t.position.y, 0.0);
-            assert!(
-                (t.size[1] - 100.0).abs() < 1e-3,
-                "clamp Y spans full dest height"
-            );
+            if t.position.y == 0.0 {
+                assert_eq!(t.size[1], 64.0, "native height, not stretched");
+                assert_eq!((t.uv[1], t.uv[3]), (0.0, 1.0));
+            } else {
+                assert_eq!(t.size[1], 36.0);
+                let edge = 1.0 - 0.5 / 64.0;
+                assert_eq!((t.uv[1], t.uv[3]), (edge, edge), "bottom texel centre");
+            }
         }
     }
 
     #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact literal values, no accumulated error"
+    )]
     fn test_mixed_tile_modes_clamp_x_repeat_y() {
         let config = TileConfig {
             tile_x: TileMode::Clamp,
@@ -594,18 +656,70 @@ mod tests {
             ..Default::default()
         };
         let tiles = generate_tiles(64, 64, &config);
-        // One column: single distinct x position, full dest width.
-        let xs: std::collections::BTreeSet<i64> = tiles
+        // Two columns (image + right edge strip), repeated rows.
+        assert_eq!(distinct(&tiles, |t| t.position.x), vec![0.0, 64.0]);
+        assert_eq!(distinct(&tiles, |t| t.size[0]), vec![36.0, 64.0]);
+        assert_eq!(tiles.len(), 2 * 4);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact literal values, no accumulated error"
+    )]
+    fn test_clamp_and_decal_draw_the_image_at_native_size() {
+        // Regression (G4): a 64x64 image with Decal on both axes over a
+        // 200x200 destination was one tile with UV [0,0,1,1] stretched over
+        // the whole destination. Skia draws it at 64x64 and leaves the rest
+        // transparent.
+        let decal = TileConfig {
+            tile_x: TileMode::Decal,
+            tile_y: TileMode::Decal,
+            dest_rect: Rect::from_xywh(10.0, 20.0, 200.0, 200.0),
+            ..Default::default()
+        };
+        let tiles = generate_tiles(64, 64, &decal);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].position, Point::new(10.0, 20.0));
+        assert_eq!(tiles[0].size, [64.0, 64.0]);
+        assert_eq!(tiles[0].uv, [0.0, 0.0, 1.0, 1.0]);
+
+        // Clamp: the image, a right strip, a bottom strip and the corner,
+        // which samples the bottom-right texel only.
+        let clamp = TileConfig {
+            tile_x: TileMode::Clamp,
+            tile_y: TileMode::Clamp,
+            ..decal
+        };
+        let tiles = generate_tiles(64, 64, &clamp);
+        assert_eq!(tiles.len(), 4);
+        let edge = 1.0 - 0.5 / 64.0;
+        let corner = tiles
             .iter()
-            .map(|t| i64::from(t.position.x.to_bits()))
-            .collect();
-        assert_eq!(xs.len(), 1, "Clamp X must not tile (single column)");
+            .find(|t| t.tile_index == [1, 1])
+            .expect("corner tile");
+        assert_eq!(corner.position, Point::new(74.0, 84.0));
+        assert_eq!(corner.size, [136.0, 136.0]);
+        assert_eq!(corner.uv, [edge, edge, edge, edge]);
+        let total: f32 = tiles.iter().map(|t| t.size[0] * t.size[1]).sum();
+        assert_eq!(total, 200.0 * 200.0, "the tiles cover the destination");
+
+        // A sub-rect source never samples outside its span, and a
+        // destination smaller than the image clips it.
+        let sub = TileConfig {
+            source_rect: Rect::new(0.25, 0.25, 0.75, 0.75),
+            dest_rect: Rect::from_xywh(0.0, 0.0, 16.0, 100.0),
+            ..clamp
+        };
+        let tiles = generate_tiles(64, 64, &sub);
         for t in &tiles {
-            assert!(
-                (t.size[0] - 100.0).abs() < 1e-3,
-                "clamp X spans full dest width"
-            );
+            for uv in t.uv {
+                assert!((0.25..=0.75).contains(&uv), "{:?}", t.uv);
+            }
         }
+        let first = tiles.iter().find(|t| t.tile_index == [0, 0]).unwrap();
+        assert_eq!(first.size, [16.0, 32.0]);
+        assert_eq!(first.uv, [0.25, 0.25, 0.5, 0.75]);
     }
 
     #[test]
