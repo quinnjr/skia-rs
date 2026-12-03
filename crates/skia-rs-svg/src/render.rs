@@ -2097,7 +2097,7 @@ fn open_opacity_layer(
     opacity: Scalar,
 ) -> OpacityLayer {
     let clip = canvas.clip_bounds();
-    let content = layer_content_bounds(node, state, ctx);
+    let content = layer_content_bounds(node, state, ctx, canvas.total_matrix());
     let device = match content {
         LayerBounds::Rect(bounds) => canvas.total_matrix().map_rect(&bounds).intersect(&clip),
         // Content with no extent at all: an empty layer.
@@ -2253,7 +2253,10 @@ fn open_mask_layer<'dom>(
             ["-10%", "-10%", "120%", "120%"],
         )
     });
-    let bounds = match (region, layer_content_bounds(node, state, ctx)) {
+    let bounds = match (
+        region,
+        layer_content_bounds(node, state, ctx, canvas.total_matrix()),
+    ) {
         (_, LayerBounds::Empty) => Some(Rect::EMPTY),
         (Some(region), LayerBounds::Rect(content)) => {
             Some(region.intersect(&content).unwrap_or(Rect::EMPTY))
@@ -2601,10 +2604,14 @@ enum LayerBounds {
 /// Every shape is outset by 2.5× the stroke width in effect for it (half
 /// the width times the default miter limit of 4, plus slack), whether or
 /// not it is actually stroked.
+///
+/// The bounds are also [`LayerBounds::Unknown`] when `device` (the
+/// canvas's matrix) does not map them to a finite rectangle.
 fn layer_content_bounds(
     node: &SvgNode,
     state: &PresentationState,
     ctx: &RenderContext<'_>,
+    device: &Matrix,
 ) -> LayerBounds {
     let mut w = LayerBoundsWalk {
         ctx,
@@ -2613,6 +2620,7 @@ fn layer_content_bounds(
         uses: Vec::new(),
     };
     match layer_bounds_walk(node, state.stroke_width, true, &mut w) {
+        Ok(Some(bounds)) if !is_finite_rect(&device.map_rect(&bounds)) => LayerBounds::Unknown,
         Ok(Some(bounds)) => LayerBounds::Rect(bounds),
         Ok(None) => LayerBounds::Empty,
         Err(()) => LayerBounds::Unknown,
@@ -2671,13 +2679,15 @@ fn layer_bounds_walk(
     } else {
         local.map(|r| node.transform.map_rect(&r))
     };
-    let finite = |r: &Rect| {
-        r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
-    };
-    if bounds.as_ref().is_some_and(|r| !finite(r)) {
+    if bounds.as_ref().is_some_and(|r| !is_finite_rect(r)) {
         return Err(());
     }
     Ok(bounds)
+}
+
+/// Whether all four edges of `r` are finite.
+const fn is_finite_rect(r: &Rect) -> bool {
+    r.left.is_finite() && r.top.is_finite() && r.right.is_finite() && r.bottom.is_finite()
 }
 
 /// Whether `node` names a filter (which may or may not apply).
@@ -2786,16 +2796,31 @@ fn layer_content_local(
 /// its baseline (before stacked combining marks).
 const TEXT_LAYER_EMS: Scalar = 4.0;
 
-/// How far, in user units, a line of text is assumed to reach along its
-/// baseline either side of its position, for layer sizing: its advance is
-/// not known without shaping it, so a layer is as wide as the clip.
-const TEXT_LAYER_REACH: Scalar = 1.0e7;
+/// How far, in ems, one glyph may move the pen and reach beyond it, for
+/// bounding a line of text along its baseline: a font's advances,
+/// positioning offsets and outline coordinates are 16-bit font units and
+/// its units per em at least 16 (`ttf-parser` rejects fewer), so an
+/// advance is under 4096 ems and an offset or outline extent under 2048;
+/// the rest is slack for synthetic bold and variation deltas.
+const TEXT_LAYER_GLYPH_EMS: Scalar = 16_384.0;
+
+/// The fewest glyphs a line of text is assumed to shape to: the shaper
+/// (`rustybuzz`, like `HarfBuzz`) lets a buffer grow to 64 glyphs per
+/// character, and never to fewer than 16 384.
+const TEXT_LAYER_MIN_GLYPHS: usize = 16_384;
+
+/// Glyphs per character the shaper lets a buffer grow to.
+const TEXT_LAYER_GLYPHS_PER_CHAR: usize = 64;
 
 /// Bounds of what a `<text>` element can draw, for sizing layers: a band
 /// along its baseline [`TEXT_LAYER_EMS`] ems up and down — one more em per
 /// combining mark, which may stack — plus the stroke slack of shapes,
-/// spanning [`TEXT_LAYER_REACH`] horizontally. `None` when it draws
-/// nothing; `Err` for a non-finite position or size.
+/// reaching along the baseline as far as any shaping of the line could
+/// carry its glyphs either side of its position (whatever its
+/// `text-anchor`): its advance is not known without shaping it, so in
+/// practice the layer is as wide as the clip. `None` when it draws
+/// nothing; `Err` for a non-finite position or size, or a reach that is
+/// not finite.
 fn text_layer_bounds(text: &SvgText, stroke: Scalar) -> Result<Option<Rect>, ()> {
     if text.content.is_empty() || !is_positive(text.font_size) {
         return Ok(None);
@@ -2812,15 +2837,29 @@ fn text_layer_bounds(text: &SvgText, stroke: Scalar) -> Result<Option<Rect>, ()>
         .chars()
         .filter(|&c| is_combining_mark(c))
         .count() as Scalar;
-    let reach = stroke
-        .abs()
-        .mul_add(2.5, text.font_size * (TEXT_LAYER_EMS + marks));
-    Ok(Some(Rect::new(
-        text.x - TEXT_LAYER_REACH,
+    let slack = stroke.abs() * 2.5;
+    let reach = text.font_size.mul_add(TEXT_LAYER_EMS + marks, slack);
+    // Bytes bound characters (and the unshaped fallback's glyphs).
+    let glyphs = text
+        .content
+        .len()
+        .saturating_mul(TEXT_LAYER_GLYPHS_PER_CHAR)
+        .max(TEXT_LAYER_MIN_GLYPHS);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "rounding a glyph count by 2^-24 is covered many times over by the per-glyph slack"
+    )]
+    let along = (text.font_size * TEXT_LAYER_GLYPH_EMS).mul_add(glyphs as Scalar, slack);
+    let bounds = Rect::new(
+        text.x - along,
         text.y - reach,
-        text.x + TEXT_LAYER_REACH,
+        text.x + along,
         text.y + reach,
-    )))
+    );
+    if !(bounds.width().is_finite() && bounds.height().is_finite()) {
+        return Err(());
+    }
+    Ok(Some(bounds))
 }
 
 /// Whether `c` is in one of the Unicode blocks of combining diacritical
@@ -6630,6 +6669,42 @@ mod tests {
         let svg = doc("<text x=\"5\" y=\"80\" font-size=\"60\">AB</text>");
         let surface = render_svg_string_with_options(&svg, 100, 100, &text_options()).unwrap();
         assert!(ink(&surface).0 > 0);
+    }
+
+    /// The layer of a translucent group holding text spans the whole line
+    /// of text, however large the user units: a line whose advance exceeds
+    /// a fixed reach along the baseline was cut at the layer's edge.
+    #[test]
+    fn test_text_layer_spans_long_lines_in_large_user_units() {
+        let ink_span = |surface: &Surface| {
+            let inked = |x: &i32| (0..100).any(|y| !is_white(pixel_at(surface, *x, y).unwrap()));
+            (
+                (0..400).find(inked).unwrap_or(-1),
+                (0..400).rev().find(inked).unwrap_or(-1),
+            )
+        };
+        let render = |group: &str, anchor: &str, x: &str| {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4e7 1e7\">\
+                 <g{group}><text x=\"{x}\" y=\"5e6\" font-size=\"1e6\" text-anchor=\"{anchor}\">\
+                 ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMN</text>\
+                 <rect width=\"1\" height=\"1\"/></g></svg>"
+            );
+            let surface = render_svg_string_with_options(&svg, 400, 100, &text_options()).unwrap();
+            ink_span(&surface)
+        };
+        for (anchor, x) in [("start", "0"), ("end", "4e7")] {
+            let solid = render("", anchor, x);
+            let translucent = render(" opacity=\"0.5\"", anchor, x);
+            assert!(
+                solid.1 - solid.0 > 150,
+                "{anchor}: solid ink over {solid:?}"
+            );
+            assert!(
+                (translucent.0 - solid.0).abs() <= 1 && (translucent.1 - solid.1).abs() <= 1,
+                "{anchor}: translucent ink over {translucent:?}, solid over {solid:?}"
+            );
+        }
     }
 
     /// `<text>` takes its font properties from its ancestors, whether they
