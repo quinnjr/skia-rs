@@ -313,6 +313,16 @@ impl KeyframeValue {
         }
     }
 
+    /// Number of elements the value holds: vertices of a path, entries of
+    /// a float array, `1` for anything else.
+    pub(crate) const fn element_count(&self) -> usize {
+        match self {
+            Self::Path(data) => data.vertices.len(),
+            Self::FloatArray(values) => values.len(),
+            _ => 1,
+        }
+    }
+
     /// Interpolate between two values.
     #[must_use]
     pub fn lerp(&self, other: &Self, t: Scalar) -> Self {
@@ -470,6 +480,22 @@ impl AnimatedProperty {
     pub fn add_keyframe(&mut self, keyframe: Keyframe) {
         self.keyframes.push(keyframe);
         self.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+
+    /// An upper bound on the work of resolving the property at any frame,
+    /// in elements: the largest keyframe value (path vertices or array
+    /// entries, see [`KeyframeValue::element_count`]), which is what
+    /// [`AnimatedProperty::value_at`] copies or interpolates, plus the
+    /// keyframes it scans. Callers charge this to a budget *before*
+    /// resolving untrusted geometry.
+    pub(crate) fn resolution_bound(&self) -> usize {
+        let largest = self
+            .keyframes
+            .iter()
+            .map(|keyframe| keyframe.value.element_count())
+            .max()
+            .unwrap_or(0);
+        largest.saturating_add(self.keyframes.len())
     }
 
     /// Check if this property is animated.

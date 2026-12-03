@@ -573,6 +573,18 @@ impl PolystarShape {
         }
     }
 
+    /// An upper bound on the number of vertices [`PolystarShape::to_path`]
+    /// builds at `frame` (`0` when it builds nothing).
+    pub(crate) fn vertex_bound_at(&self, frame: Scalar) -> usize {
+        let points = self.points.value_at(frame).as_scalar().unwrap_or(5.0);
+        let n = skia_rs_core::cast::round_to_i32(points);
+        if n < 3 {
+            return 0;
+        }
+        let n = usize::try_from(n.min(MAX_POLYSTAR_POINTS)).unwrap_or(0);
+        if self.star_type == 1 { n * 2 } else { n }
+    }
+
     /// Build a path at a specific frame.
     #[must_use]
     pub fn to_path(&self, frame: Scalar) -> Option<Path> {
