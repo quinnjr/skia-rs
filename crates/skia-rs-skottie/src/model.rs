@@ -127,17 +127,192 @@ where
 /// Deserialize a list of shape items, skipping (rather than failing on)
 /// entries that are not well-formed shape items, such as an entry without a
 /// string `"ty"`. A value that is not an array reads as an empty list.
+///
+/// The list is read element by element as it streams in (see
+/// [`LenientShape`]); only each item's own fields are buffered, never its
+/// child items, so a document is read in time linear in its size however
+/// deeply its groups nest.
 fn deserialize_shape_items<'de, D>(deserializer: D) -> Result<Vec<ShapeModel>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Array(items) => items
-            .into_iter()
-            .filter_map(|item| ShapeModel::deserialize(item).ok())
-            .collect(),
-        _ => Vec::new(),
-    })
+    deserializer.deserialize_any(ShapeItemsVisitor)
+}
+
+/// Visitor behind [`deserialize_shape_items`]: an array yields its
+/// well-formed items, any other value an empty list.
+struct ShapeItemsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ShapeItemsVisitor {
+    type Value = Vec<ShapeModel>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a list of shape items")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(LenientShape(item)) = seq.next_element()? {
+            items.extend(item);
+        }
+        Ok(items)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(Vec::new())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+}
+
+/// One element of a shape item list: the item, or `None` when the element
+/// is not a well-formed shape item.
+///
+/// Deciding that needs the element's fields in hand (a malformed field
+/// must drop the item, not fail the document), so they are buffered, but
+/// its child items (`"it"`) are read straight from the stream by
+/// [`deserialize_shape_items`] and attached afterwards. Buffering the whole
+/// element instead would copy every nested group's subtree once per
+/// enclosing group: quadratic in the nesting depth.
+struct LenientShape(Option<ShapeModel>);
+
+impl<'de> Deserialize<'de> for LenientShape {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientShapeVisitor)
+    }
+}
+
+/// Visitor behind [`LenientShape`].
+struct LenientShapeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LenientShapeVisitor {
+    type Value = LenientShape;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a shape item")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        /// The child items of a group, read in place.
+        struct Items(Vec<ShapeModel>);
+        impl<'de> Deserialize<'de> for Items {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserialize_shape_items(deserializer).map(Items)
+            }
+        }
+
+        let mut fields = serde_json::Map::new();
+        let mut items = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "it" {
+                // A repeated key resolves to its last occurrence, as in a
+                // generic JSON value.
+                items = map.next_value::<Items>()?.0;
+            } else {
+                fields.insert(key, map.next_value()?);
+            }
+        }
+        Ok(LenientShape(
+            ShapeModel::deserialize(serde_json::Value::Object(fields))
+                .ok()
+                .map(|shape| ShapeModel { items, ..shape }),
+        ))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(LenientShape(None))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientShape(None))
+    }
 }
 
 /// Root Lottie animation model.
@@ -996,6 +1171,72 @@ mod tests {
 
         // A layer without a usable type is still an error.
         assert!(serde_json::from_str::<LayerModel>(r#"{"ty":"shape","ip":0,"op":1}"#).is_err());
+    }
+
+    /// Depth of the innermost group of `shapes` and the types along the
+    /// way, following the first group at each level.
+    fn group_chain(shapes: &[ShapeModel]) -> Vec<Vec<String>> {
+        let mut chain = Vec::new();
+        let mut level = shapes;
+        loop {
+            chain.push(level.iter().map(|s| s.shape_type.clone()).collect());
+            match level.iter().find(|s| s.shape_type == "gr") {
+                Some(group) => level = &group.items,
+                None => return chain,
+            }
+        }
+    }
+
+    /// Nested shape items are read as they stream in, with the same
+    /// leniency at every depth, and the same result as through a generic
+    /// JSON value (the duplicate-key fallback path).
+    #[test]
+    fn test_nested_shape_items_parse_leniently_at_every_depth() {
+        let mut items = r#"{"ty":"rc"},"junk",{"ty":7},{"ty":"el","ks":"not a path"}"#.to_string();
+        for _ in 0..50 {
+            items = format!(r#"{{"ty":"gr","it":[{items}]}},{{"ty":"fl"}},[1,2],null"#);
+        }
+        let json = format!(r#"{{"ty":4,"ip":0,"op":60,"shapes":[{items}]}}"#);
+        let streamed: LayerModel = serde_json::from_str(&json).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let buffered: LayerModel = serde_json::from_value(value).unwrap();
+
+        let chain = group_chain(&streamed.shapes);
+        assert_eq!(chain.len(), 51);
+        assert!(chain[..50].iter().all(|level| level == &["gr", "fl"]));
+        // "junk" and the item whose type is not a string are skipped; the
+        // ellipse with a malformed path is kept (the path reads as absent).
+        assert_eq!(chain[50], ["rc", "el"]);
+        assert_eq!(chain, group_chain(&buffered.shapes));
+    }
+
+    /// The child item list of a group: a non-array reads as empty, a
+    /// repeated `"it"` resolves to its last occurrence, and a group whose
+    /// own fields are malformed is dropped with its children.
+    #[test]
+    fn test_group_items_edge_cases() {
+        let parse = |shapes: &str| -> Vec<Vec<String>> {
+            let json = format!(r#"{{"ty":4,"ip":0,"op":60,"shapes":[{shapes}]}}"#);
+            let layer: LayerModel = serde_json::from_str(&json).unwrap();
+            group_chain(&layer.shapes)
+        };
+        assert_eq!(
+            parse(r#"{"ty":"gr","it":{"ty":"rc"}}"#),
+            [vec!["gr"], vec![]]
+        );
+        assert_eq!(parse(r#"{"ty":"gr","it":"x"}"#), [vec!["gr"], vec![]]);
+        assert_eq!(
+            parse(r#"{"ty":"gr","it":[{"ty":"rc"}],"it":[{"ty":"el"}]}"#),
+            [vec!["gr"], vec!["el"]]
+        );
+        assert_eq!(
+            parse(r#"{"it":[{"ty":"rc"}],"ty":"gr","nm":"g"},{"ty":"gr","ty":"rc"}"#),
+            [vec!["gr", "rc"], vec!["rc"]]
+        );
+        assert_eq!(
+            parse(r#"{"ty":{"x":1},"it":[{"ty":"rc"}]}"#),
+            [Vec::<String>::new()]
+        );
     }
 
     #[test]

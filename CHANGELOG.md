@@ -149,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolving gradient stops are now charged before they are done; once the
   frame cannot afford a piece of it, the frame resolves no more geometry
   (shape layers draw nothing more and masked layers are skipped).
+- `skia-rs-skottie`: loading copied each group's contents once for every
+  group enclosing it, so a large path nested in a few dozen groups took
+  several times as long to load (up to about a minute for the largest
+  documents accepted). Shape item lists are now read as they stream in.
 
 ## [0.5.1] - 2026-11-25
 
