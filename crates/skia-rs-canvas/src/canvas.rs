@@ -3682,9 +3682,19 @@ impl Canvas<'_> {
                     .copied()
                     .unwrap_or_else(|| Point::new(i as Scalar * font.size() * 0.5, 0.0));
 
+                let gx = x + run.origin.x + pos.x;
+                let gy = y + run.origin.y + pos.y;
+                // Colour glyphs first, as draw_glyphs and draw_string do.
+                if self.draw_color_glyph_budgeted(
+                    glyph,
+                    Point::new(gx, gy),
+                    font,
+                    paint,
+                    &mut budget,
+                ) {
+                    continue;
+                }
                 if let Some(path) = plain_glyph_path(font, glyph, &mut budget) {
-                    let gx = x + run.origin.x + pos.x;
-                    let gy = y + run.origin.y + pos.y;
                     self.draw_glyph_outline(&path, gx, gy, font, paint);
                 }
             }
@@ -7721,5 +7731,131 @@ mod colr_layer_tests {
         assert!(right_of_box(&full) > 0, "the glyph reaches past the box");
         assert_eq!(right_of_box(&clipped), 0);
         assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+    }
+
+    /// A COLR v0 font whose "A" (glyph 2, no outline of its own) is one
+    /// layer of glyph 1, a full-em square, in opaque blue.
+    fn blue_square_colour_font() -> Vec<u8> {
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut glyph = Vec::new();
+        for v in [1u16, 0, 0, 1000, 1000, 3, 0] {
+            be16(&mut glyph, v);
+        }
+        glyph.extend_from_slice(&[1, 1, 1, 1]);
+        for v in [0i16, 1000, 0, -1000, 0, 0, 1000, 0] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len(), glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let hmtx = vec![0x03, 0xE8, 0, 0];
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for v in [28u32, 0, 1, 0x41, 0x41, 2] {
+            be32(&mut cmap, v);
+        }
+        // CPAL: one palette, one colour (BGRA): opaque blue.
+        let mut cpal = Vec::new();
+        for v in [0u16, 1, 1, 1] {
+            be16(&mut cpal, v);
+        }
+        be32(&mut cpal, 14);
+        be16(&mut cpal, 0);
+        cpal.extend_from_slice(&[0xFF, 0, 0, 0xFF]);
+        // COLR v0: base glyph 2, one layer of glyph 1 in palette entry 0.
+        let mut colr = Vec::new();
+        be16(&mut colr, 0);
+        be16(&mut colr, 1);
+        be32(&mut colr, 14);
+        be32(&mut colr, 20);
+        be16(&mut colr, 1);
+        for v in [2u16, 0, 1, 1, 0] {
+            be16(&mut colr, v);
+        }
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"COLR", colr),
+            (b"CPAL", cpal),
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    #[test]
+    fn text_blobs_draw_colour_glyphs() {
+        let typeface = Typeface::from_data(blue_square_colour_font()).unwrap();
+        let font = Font::new(Arc::new(typeface), 20.0);
+        assert!(font.glyph_is_color(2));
+        let blob = skia_rs_text::TextBlob::from_text("A", &font, Point::zero());
+        let draw = |blob_draw: bool| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                if blob_draw {
+                    canvas.draw_text_blob(&blob, 10.0, 30.0, &paint);
+                } else {
+                    canvas.draw_string("A", 10.0, 30.0, &font, &paint);
+                }
+            }
+            buffer
+        };
+        let (blob_pixels, string_pixels) = (draw(true), draw(false));
+        assert_eq!(
+            rgba_at(&string_pixels, 20, 20),
+            (0, 0, 255, 255),
+            "draw_string draws the colour layer"
+        );
+        assert!(blob_pixels.pixels == string_pixels.pixels);
+    }
+
+    fn rgba_at(buffer: &PixelBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        let c = buffer.get_pixel(x, y).unwrap();
+        (c.red(), c.green(), c.blue(), c.alpha())
     }
 }

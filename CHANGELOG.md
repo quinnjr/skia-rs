@@ -141,6 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-canvas`: COLR v1 gradients were placed in canvas space instead of
   the glyph's: they did not move with the glyph's origin or a
   `PaintTransform`. Colour glyph layers' `ClipList` boxes are now applied.
+- `skia-rs-canvas`: `Canvas::draw_text_blob` drew colour (COLR) glyphs as
+  their plain outlines; it now draws their colour layers like `draw_string`
+  and `draw_glyphs`.
 
 ## [0.5.1] - 2026-11-25
 
