@@ -256,20 +256,25 @@ pub fn prepare_stencil_cover_with_tolerance(
     // Cover mesh: for a normal fill the path bounds suffice; an inverse fill
     // paints outside the path, so it must cover the clip/device bounds.
     let bounds = path.bounds();
-    let cover_bounds = if config.inverse {
-        config.clip_bounds.unwrap_or(bounds)
-    } else {
-        bounds
+    let cover_mesh = match config.clip_bounds {
+        // An inverse fill paints wherever the stencil is zero, so its cover
+        // quad must be exactly the clip: padding it would paint a ring
+        // outside the clip.
+        Some(clip) if config.inverse => {
+            // The cover pass is what returns the stencil buffer to zero, and
+            // it only touches the cover quad. The fan of a normal fill lies
+            // inside the path bounds, hence inside its cover quad; with an
+            // explicit clip the path may reach beyond it, so cut the fan
+            // down to the cover quad.
+            stencil_mesh = clip_mesh_to_rect(&stencil_mesh, clip);
+            crate::tessellation::tessellate_rect(clip)
+        }
+        // A normal fill only paints where the stencil is non-zero, so a
+        // padded quad around the path bounds is safe and covers every
+        // partially touched pixel. (An inverse fill without clip bounds
+        // falls back to the path bounds.)
+        _ => create_cover_mesh(bounds),
     };
-    let cover_mesh = create_cover_mesh(cover_bounds);
-
-    // The cover pass is what returns the stencil buffer to zero, and it only
-    // touches the cover quad. The fan of a normal fill lies inside the path
-    // bounds, hence inside its cover quad; with an explicit clip the path
-    // may reach beyond it, so cut the fan down to the cover quad.
-    if config.inverse && config.clip_bounds.is_some() {
-        stencil_mesh = clip_mesh_to_rect(&stencil_mesh, padded_cover_rect(cover_bounds));
-    }
 
     // Configure stencil states based on fill rule.
     let (stencil_state, cover_stencil_state) = match config.fill_rule {
@@ -1197,11 +1202,14 @@ mod tests {
             let clipped = prepare_stencil_cover(&path, &config);
             let unclipped = tessellate_path_for_stencil(&path, DEFAULT_STENCIL_TOLERANCE);
 
-            // Every stencil vertex lies inside the (padded) cover quad...
+            // The cover quad is exactly the clip: padding it (as a normal
+            // fill's quad is) painted a one-unit ring outside the clip,
+            // where the stencil is zero and so "outside the path"...
             let cover = &clipped.cover_pass.mesh.vertices;
             let (min_x, max_x) = (cover[0].position[0], cover[2].position[0]);
             let (min_y, max_y) = (cover[0].position[1], cover[2].position[1]);
-            assert_eq!((min_x, min_y, max_x, max_y), (19.0, 19.0, 45.0, 45.0));
+            assert_eq!((min_x, min_y, max_x, max_y), (20.0, 20.0, 44.0, 44.0));
+            // ...and every stencil vertex lies inside it...
             let stencil = &clipped.stencil_pass.mesh;
             assert!(!stencil.is_empty());
             for &index in &stencil.indices {
@@ -1213,9 +1221,9 @@ mod tests {
             }
             // ...and inside it the winding count is what it was.
             let mut interior = 0;
-            for iy in 0..26u8 {
-                for ix in 0..26u8 {
-                    let (x, y) = (19.25 + f32::from(ix), 19.25 + f32::from(iy));
+            for iy in 0..24u8 {
+                for ix in 0..24u8 {
+                    let (x, y) = (20.25 + f32::from(ix), 20.25 + f32::from(iy));
                     let expected = signed_coverage(&unclipped, x, y);
                     assert_eq!(signed_coverage(stencil, x, y), expected, "({x}, {y})");
                     interior += i32::from(expected != 0);

@@ -126,6 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-gpu`: an inverse fill prepared by `prepare_stencil_cover` with
+  explicit `clip_bounds` padded its cover quad (and stencil clipping) by one
+  unit, painting a one-unit ring outside the clip. The cover quad is now
+  exactly the clip.
 - `skia-rs-gpu`: `WgpuExecutor::execute` rejected any scissor reaching past
   the surface, so a rounded-out fractional clip such as `(0.5, 0)-(100.5, 100)`
   on a 100x100 target failed the whole command buffer and drew nothing. As in
