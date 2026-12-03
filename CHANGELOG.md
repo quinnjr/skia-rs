@@ -131,6 +131,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
   `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
   (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-paint`: gradients now follow Skia's stop search at hard stops
+  (positions `[0, 1, 1]` clamped past the end, or `[0, 0.5, 0.5, 1]` at
+  0.5, take the later color), a single-color gradient is that color
+  everywhere (no Decal transparency, nothing outside a conical cone), a
+  linear gradient whose ends coincide, a sweep with equal angles and a
+  two-point conical gradient with the same circle twice are degenerate as
+  in `SkGradientShader` (Clamp: last color, or the first color inside the
+  circle / up to the angle; Repeat and Mirror: the average; Decal:
+  nothing), and a sweep with a start after its end or non-finite angles
+  draws nothing, like the null shader `MakeSweep` returns.
+
 
 ## [0.5.1] - 2026-11-25
 
