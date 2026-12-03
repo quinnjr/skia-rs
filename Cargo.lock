@@ -2358,6 +2358,7 @@ dependencies = [
 name = "skia-rs-node"
 version = "0.5.1"
 dependencies = [
+ "libloading",
  "napi",
  "napi-build",
  "napi-derive",

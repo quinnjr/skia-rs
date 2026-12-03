@@ -25,6 +25,11 @@ skia-rs-canvas = { workspace = true }
 napi = { version = "2", features = ["napi9"] }
 napi-derive = "2"
 
+# Node-API symbols napi-sys does not declare are looked up in the host
+# executable at run time on Windows, as napi-sys does for its own.
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+
 [build-dependencies]
 napi-build = "2"
 

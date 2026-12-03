@@ -207,6 +207,85 @@ test('methods and accessors called on an object of the wrong class are rejected'
     assert.throws(() => fakeSurface.getPixels(), WRONG_THIS);
 });
 
+// Every object this binding hands out, whether made by a constructor, a
+// factory or a method, passes the class checks of the same binding.
+test('objects from constructors, factories and methods are accepted', () => {
+    const surface = new skia.Surface(4, 4);
+    const paint = new skia.Paint();
+    const accessor = (cls, name) => Object.getOwnPropertyDescriptor(cls.prototype, name);
+    const point = new skia.Point(3, 4).normalize().mul(5);
+    assert.equal(point.add(new skia.Point(1, 1).sub(new skia.Point(1, 1))).x, 3);
+    assert.equal(accessor(skia.Point, 'y').get.call(point), 4);
+    const rect = skia.Rect.fromXywh(1, 1, 2, 2);
+    assert.equal(rect.center().x, 2);
+    assert.equal(skia.Rect.fromWh(2, 3).height, 3);
+    const m = skia.Matrix.translate(1, 2).concat(skia.Matrix.scale(2, 2));
+    assert.equal(m.invert().concat(m).mapPoint(1, 1).x, 1);
+    assert.equal(skia.Matrix.rotate(0).concat(skia.Matrix.rotateDeg(0)).getValues()[0], 1);
+    const path = new skia.PathBuilder().addRect(0, 0, 2, 2).build();
+    assert.equal(path.getBounds().width, 2);
+    surface.drawPath(path, paint);
+});
+
+// A constructor called on an existing object (`Point.call(obj)`) must not
+// claim an object that is already wrapped, by this or another addon.
+test('constructors refuse to claim an existing object', () => {
+    const paint = new skia.Paint();
+    assert.throws(() => skia.Point.call(paint, 1, 2));
+    assert.throws(() => skia.Surface.call(new skia.Point(0, 0), 4, 4));
+    paint.setColor(skia.RED);
+    assert.equal(paint.getColor(), skia.RED);
+    assert.throws(() => new skia.Surface(4, 4).drawRect(0, 0, 4, 4, new skia.Point(0, 0)), WRONG_CLASS);
+});
+
+// Two copies of the addon (e.g. two versions installed by npm) wrap their
+// objects the same way, so `napi_unwrap` in one returns the other's native
+// pointer. Each copy must reject the other's objects before reading them.
+test("objects of another copy of the addon are rejected", () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    let native = bindingPath.endsWith('.node') ? bindingPath : null;
+    if (native === null) {
+        const found = fs.readdirSync(__dirname).filter((f) => f.endsWith('.node'));
+        if (found.length === 0) {
+            console.log('# skipped: no .node file to copy');
+            return;
+        }
+        native = path.join(__dirname, found[0]);
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skia-rs-node-copy-'));
+    const copyPath = path.join(dir, 'skia_rs_node_copy.node');
+    fs.copyFileSync(native, copyPath);
+    const other = require(copyPath);
+    assert.notEqual(other.Point, skia.Point, 'the copy must be a separate load');
+
+    const accessor = (cls, name) => Object.getOwnPropertyDescriptor(cls.prototype, name);
+    const surface = new skia.Surface(4, 4);
+    const otherPaint = new other.Paint();
+    const otherPoint = new other.Point(3, 4);
+    const otherPath = new other.PathBuilder().addRect(0, 0, 2, 2).build();
+    // Class arguments.
+    assert.throws(() => surface.drawRect(0, 0, 4, 4, otherPaint), WRONG_CLASS);
+    assert.throws(() => surface.drawPath(otherPath, new skia.Paint()), WRONG_CLASS);
+    assert.throws(() => new skia.Point(0, 0).add(otherPoint), WRONG_CLASS);
+    assert.throws(() => new other.Surface(4, 4).drawRect(0, 0, 4, 4, new skia.Paint()), WRONG_CLASS);
+    // Receivers of accessors and methods.
+    assert.throws(() => accessor(skia.Point, 'x').get.call(otherPoint), WRONG_CLASS);
+    assert.throws(() => accessor(skia.Point, 'x').set.call(otherPoint, 1), WRONG_CLASS);
+    assert.throws(() => accessor(other.Rect, 'width').get.call(new skia.Rect(0, 0, 1, 1)), WRONG_CLASS);
+    assert.throws(() => skia.Point.prototype.length.call(otherPoint), WRONG_THIS);
+    assert.throws(() => skia.Paint.prototype.getColor.call(otherPaint), WRONG_THIS);
+    assert.equal(otherPoint.x, 3);
+    // Each copy still works on its own objects.
+    new other.Surface(4, 4).drawRect(0, 0, 4, 4, otherPaint);
+    surface.drawRect(0, 0, 4, 4, new skia.Paint());
+    try {
+        fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+        // A loaded module cannot be deleted on Windows.
+    }
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
     try {
