@@ -12,11 +12,16 @@
 //! so its generator ([`Wgsl`]) lowers: side effects inside an expression
 //! become statements emitted before the statement that contains it.
 //!
-//! Evaluation order: the operands of one operator are lowered left to
-//! right, but a hoisted side effect (an assignment used as a value, `i++`
-//! inside a larger expression, an `out` argument) runs before the pure
-//! parts of the expression that contains it. `SkSL`, like GLSL, leaves that
-//! order unspecified.
+//! Evaluation order is the interpreter's: operands and arguments left to
+//! right; a variable that is indexed is read after its index; an
+//! assignment evaluates its value, then its target's indices; a compound
+//! assignment and `++`/`--` locate their target and read it before the
+//! value; `out` arguments are copied back after the call. The WGSL
+//! generator keeps that order when it hoists a side effect: an operand
+//! that a later operand's effects could change is held in a `let` first.
+//! GLSL and MSL print expressions as they are, and C++ (so MSL) leaves the
+//! order of operands unspecified: their generator refuses an expression
+//! whose result would depend on it (see [`footprint`]).
 
 use crate::sksl::{BinaryOp, Expr, FnDecl, ParamQualifier, SkslProgram, SkslType, Stmt, UnaryOp};
 use crate::sksl_interp::Value;
@@ -340,6 +345,257 @@ fn calls_user_fn(expr: &Expr, functions: &HashMap<&str, &FnDecl>) -> bool {
     }
 }
 
+/// Whether evaluating `expr` can change a variable the surrounding code
+/// sees: an assignment, `++`/`--`, or a call with `out`/`inout` arguments.
+/// (A user function cannot change anything else of its caller: uniforms
+/// and top-level constants are read-only.)
+fn has_effects(expr: &Expr, functions: &HashMap<&str, &FnDecl>) -> bool {
+    let e = |expr: &Expr| has_effects(expr, functions);
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::Var(_) => false,
+        Expr::Assign { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::PostIncDec { .. }
+        | Expr::PreIncDec { .. } => true,
+        Expr::Binary { left, right, .. } => e(left) || e(right),
+        Expr::Unary { expr, .. } | Expr::Field { expr, .. } => e(expr),
+        Expr::Call { name, args } => {
+            functions.get(name.as_str()).is_some_and(|f| {
+                f.params
+                    .iter()
+                    .any(|p| matches!(p.qualifier, ParamQualifier::Out | ParamQualifier::InOut))
+            }) || args.iter().any(e)
+        }
+        Expr::MethodCall { receiver, args, .. } => e(receiver) || args.iter().any(e),
+        Expr::Constructor { args, .. } => args.iter().any(e),
+        Expr::Index { expr, index } => e(expr) || e(index),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => e(cond) || e(then_expr) || e(else_expr),
+    }
+}
+
+/// The variables (by name; shadowing is ignored, which only makes the
+/// check stricter) that evaluating an expression reads and writes.
+#[derive(Default)]
+struct Footprint<'e> {
+    reads: HashSet<&'e str>,
+    writes: HashSet<&'e str>,
+}
+
+impl<'e> Footprint<'e> {
+    fn absorb(&mut self, other: Self) {
+        self.reads.extend(other.reads);
+        self.writes.extend(other.writes);
+    }
+
+    /// A variable this footprint writes and `other` reads or writes, or
+    /// the other way round.
+    fn conflict(&self, other: &Self) -> Option<&'e str> {
+        let touched = |fp: &Self, name: &str| fp.reads.contains(name) || fp.writes.contains(name);
+        self.writes
+            .iter()
+            .find(|name| touched(other, name))
+            .or_else(|| other.writes.iter().find(|name| touched(self, name)))
+            .copied()
+    }
+}
+
+/// The footprint of evaluating operands with the footprints `parts`
+/// unsequenced (in any order), or a variable one of them writes and
+/// another uses.
+fn unsequenced(parts: Vec<Footprint<'_>>) -> Result<Footprint<'_>, &str> {
+    let mut all = Footprint::default();
+    for part in parts {
+        if let Some(name) = all.conflict(&part) {
+            return Err(name);
+        }
+        all.absorb(part);
+    }
+    Ok(all)
+}
+
+/// The footprint of an expression whose operands C-like targets may
+/// evaluate in any order (C++, so MSL, leaves the order of operands and
+/// arguments unspecified, and an unsequenced write next to another use of
+/// the same variable undefined; GLSL does not pin the order of an
+/// assignment's sides or of `out` copy-back). `Err` names a variable that
+/// one operand writes and another one uses: the result would depend on
+/// the order, which the interpreter fixes as left to right (an assignment's
+/// value before its target's indices).
+fn footprint<'e>(
+    expr: &'e Expr,
+    functions: &HashMap<&str, &FnDecl>,
+) -> Result<Footprint<'e>, &'e str> {
+    let fp = |expr: &'e Expr| footprint(expr, functions);
+    match expr {
+        Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) => Ok(Footprint::default()),
+        Expr::Var(name) => {
+            let mut out = Footprint::default();
+            out.reads.insert(name);
+            Ok(out)
+        }
+        // `&&`, `||` and `?:` sequence their operands.
+        Expr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => {
+            let mut out = fp(left)?;
+            out.absorb(fp(right)?);
+            Ok(out)
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let mut out = fp(cond)?;
+            out.absorb(fp(then_expr)?);
+            out.absorb(fp(else_expr)?);
+            Ok(out)
+        }
+        Expr::Binary { left, right, .. } => unsequenced(vec![fp(left)?, fp(right)?]),
+        Expr::Unary { expr, .. } | Expr::Field { expr, .. } => fp(expr),
+        Expr::Index { expr, index } => unsequenced(vec![fp(expr)?, fp(index)?]),
+        Expr::Constructor { args, .. } | Expr::MethodCall { args, .. } => {
+            unsequenced(args.iter().map(fp).collect::<Result<_, _>>()?)
+        }
+        Expr::Call { name, args } => {
+            let params = functions.get(name.as_str()).map(|f| f.params.as_slice());
+            let mut parts = Vec::with_capacity(args.len());
+            let mut by_ref: Vec<Option<PlacePath<'_>>> = Vec::new();
+            for (i, arg) in args.iter().enumerate() {
+                let param = params.and_then(|p| p.get(i));
+                if param.is_some_and(|p| {
+                    matches!(p.qualifier, ParamQualifier::Out | ParamQualifier::InOut)
+                }) {
+                    // Copied back after the call, in an order the targets
+                    // do not fix (and aliased by MSL references): two of
+                    // them must not overlap.
+                    let path = place_path(arg);
+                    if let Some((root, _)) = &path
+                        && by_ref
+                            .iter()
+                            .any(|other| places_overlap(path.as_ref(), other.as_ref()))
+                    {
+                        return Err(root);
+                    }
+                    by_ref.push(path);
+                    parts.push(place_footprint(arg, functions)?);
+                } else {
+                    parts.push(fp(arg)?);
+                }
+            }
+            let mut out = unsequenced(parts)?;
+            out.writes
+                .extend(by_ref.into_iter().flatten().map(|(root, _)| root));
+            Ok(out)
+        }
+        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+            let mut out = unsequenced(vec![place_footprint(target, functions)?, fp(value)?])?;
+            out.writes.extend(root_var(target));
+            Ok(out)
+        }
+        Expr::PostIncDec { expr, .. } | Expr::PreIncDec { expr, .. } => {
+            let mut out = place_footprint(expr, functions)?;
+            out.writes.extend(root_var(expr));
+            Ok(out)
+        }
+    }
+}
+
+/// One step from a variable to the part of it an assignment target names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlaceStep {
+    /// Vector components (a swizzle, or a constant index of a vector
+    /// already swizzled).
+    Components(Vec<usize>),
+    /// An element, by constant index (`None`: computed).
+    Element(Option<i32>),
+}
+
+/// A variable and the steps to a part of it.
+type PlacePath<'e> = (&'e str, Vec<PlaceStep>);
+
+/// The variable and the steps an assignment target names, or `None` if
+/// `target` is not one.
+fn place_path(target: &Expr) -> Option<PlacePath<'_>> {
+    match target {
+        Expr::Var(name) => Some((name, Vec::new())),
+        Expr::Field { expr, field } => {
+            let (root, mut steps) = place_path(expr)?;
+            let picks: Vec<usize> = field.chars().filter_map(swizzle_component).collect();
+            if let Some(PlaceStep::Components(outer)) = steps.last_mut() {
+                *outer = picks
+                    .iter()
+                    .filter_map(|&i| outer.get(i).copied())
+                    .collect();
+            } else {
+                steps.push(PlaceStep::Components(picks));
+            }
+            Some((root, steps))
+        }
+        Expr::Index { expr, index } => {
+            let (root, mut steps) = place_path(expr)?;
+            let constant = match index.as_ref() {
+                Expr::IntLit(i) => Some(*i),
+                _ => None,
+            };
+            match (steps.last_mut(), constant) {
+                (Some(PlaceStep::Components(outer)), Some(i)) => {
+                    let picked = usize::try_from(i).ok().and_then(|i| outer.get(i).copied());
+                    *outer = picked.into_iter().collect();
+                }
+                _ => steps.push(PlaceStep::Element(constant)),
+            }
+            Some((root, steps))
+        }
+        _ => None,
+    }
+}
+
+/// Whether two assignment targets can name a common part of a variable
+/// (unknown targets are taken to overlap everything).
+fn places_overlap(a: Option<&PlacePath<'_>>, b: Option<&PlacePath<'_>>) -> bool {
+    let (Some((root_a, steps_a)), Some((root_b, steps_b))) = (a, b) else {
+        return true;
+    };
+    if root_a != root_b {
+        return false;
+    }
+    // Disjoint as soon as one step provably selects different parts. (A
+    // swizzle next to a constant index is a vector component next to
+    // another one.)
+    !steps_a.iter().zip(steps_b).any(|pair| match pair {
+        (PlaceStep::Components(x), PlaceStep::Components(y)) => !x.iter().any(|c| y.contains(c)),
+        (PlaceStep::Components(x), PlaceStep::Element(Some(i)))
+        | (PlaceStep::Element(Some(i)), PlaceStep::Components(x)) => {
+            usize::try_from(*i).is_ok_and(|i| !x.contains(&i))
+        }
+        (PlaceStep::Element(Some(i)), PlaceStep::Element(Some(j))) => i != j,
+        _ => false,
+    })
+}
+
+/// The footprint of locating an assignment target: its variable is used,
+/// and its index expressions are evaluated.
+fn place_footprint<'e>(
+    target: &'e Expr,
+    functions: &HashMap<&str, &FnDecl>,
+) -> Result<Footprint<'e>, &'e str> {
+    match target {
+        Expr::Field { expr, .. } => place_footprint(expr, functions),
+        Expr::Index { expr, index } => unsequenced(vec![
+            place_footprint(expr, functions)?,
+            footprint(index, functions)?,
+        ]),
+        other => footprint(other, functions),
+    }
+}
+
 // =============================================================================
 // GLSL and MSL
 // =============================================================================
@@ -492,6 +748,9 @@ pub struct CLike<'a> {
     uses_int_helpers: bool,
     /// Generating a constant initializer, which cannot call functions.
     in_constant: bool,
+    /// How deeply [`Self::expr`] calls nest: a full expression (the
+    /// outermost call) is checked for an order-dependent side effect.
+    expr_depth: usize,
 }
 
 /// GLSL helpers for integer division and remainder with the interpreter's
@@ -524,6 +783,7 @@ impl<'a> CLike<'a> {
             pass_uniforms: pass_uniforms && dialect == Dialect::Msl,
             uses_int_helpers: false,
             in_constant: false,
+            expr_depth: 0,
         }
     }
 
@@ -940,7 +1200,30 @@ impl<'a> CLike<'a> {
     }
 
     /// An expression (also used for constant initializers).
+    ///
+    /// A full expression whose value would depend on the order in which
+    /// the target evaluates operands (a side effect on a variable that
+    /// another operand uses) is an error: see [`footprint`].
     pub fn expr(&mut self, expr: &Expr) -> EmitResult<String> {
+        if self.expr_depth == 0
+            && let Err(name) = footprint(expr, &self.env.functions)
+        {
+            let target = match self.dialect {
+                Dialect::Glsl => "GLSL",
+                Dialect::Msl => "MSL",
+            };
+            return Err(format!(
+                "an expression both changes '{name}' and uses it elsewhere, and {target} code \
+                 does not fix the order of the two; split the expression into statements"
+            ));
+        }
+        self.expr_depth += 1;
+        let text = self.expr_inner(expr);
+        self.expr_depth -= 1;
+        text
+    }
+
+    fn expr_inner(&mut self, expr: &Expr) -> EmitResult<String> {
         if matches!(expr, Expr::Binary { .. } | Expr::Unary { .. })
             && let Some(value) = self.env.fold_int(expr)
         {
@@ -1807,12 +2090,33 @@ impl<'a> Wgsl<'a> {
     ) -> EmitResult<Place> {
         let target_ty = self.env.type_of(target);
         let value_ty = self.env.type_of(value);
-        let place = self.place(target, pre)?;
-        let value_text = self.expr(value, pre)?;
         let Some(op) = op else {
+            // The value first, then the target's indices (the
+            // interpreter's order); the value is held if those indices
+            // have effects of their own.
+            let value_text = self.expr(value, pre)?;
+            let value_text = if has_effects(target, &self.env.functions) {
+                self.settle(value, value_text, pre)
+            } else {
+                value_text
+            };
+            let place = self.place(target, pre)?;
             self.store(&place, &value_text, pre);
             return Ok(place);
         };
+        // The target's indices first, and its old value is read before
+        // the value is evaluated: a value with effects gets the old value
+        // held in a temporary.
+        let place = self.place(target, pre)?;
+        if has_effects(value, &self.env.functions) {
+            let old = self.temp();
+            pre.push(format!("let {old} = {};", Self::load(&place, &target_ty)));
+            let value_text = self.expr(value, pre)?;
+            let combined = self.binary(op, &old, &target_ty, &value_text, &value_ty, pre);
+            self.store(&place, &combined, pre);
+            return Ok(place);
+        }
+        let value_text = self.expr(value, pre)?;
         // `a op= b` where WGSL has the same compound assignment.
         let int_div =
             op == BinaryOp::Div && target_ty == SkslType::Int && value_ty == SkslType::Int;
@@ -1865,6 +2169,46 @@ impl<'a> Wgsl<'a> {
         Ok(place)
     }
 
+    /// `text`, the lowered `expr`, held in a `let` (unless it is a
+    /// literal or already a temporary), so that statements pushed after
+    /// it cannot change what it reads.
+    fn settle(&mut self, expr: &Expr, text: String, pre: &mut Vec<String>) -> String {
+        let is_temp =
+            text.starts_with("_skt") && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_temp || matches!(expr, Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_)) {
+            return text;
+        }
+        let temp = self.temp();
+        pre.push(format!("let {temp} = {text};"));
+        temp
+    }
+
+    /// Operands evaluated left to right, as the interpreter does: one
+    /// that a later operand's effects could change is settled (see
+    /// [`Self::settle`]) before the later operand's statements.
+    fn operands(&mut self, exprs: &[Expr], pre: &mut Vec<String>) -> EmitResult<Vec<String>> {
+        let mut later_effects: Vec<bool> = exprs
+            .iter()
+            .rev()
+            .scan(false, |seen, e| {
+                let before = *seen;
+                *seen |= has_effects(e, &self.env.functions);
+                Some(before)
+            })
+            .collect();
+        later_effects.reverse();
+        let mut texts = Vec::with_capacity(exprs.len());
+        for (expr, later) in exprs.iter().zip(later_effects) {
+            let text = self.expr(expr, pre)?;
+            texts.push(if later {
+                self.settle(expr, text, pre)
+            } else {
+                text
+            });
+        }
+        Ok(texts)
+    }
+
     /// A scalar argument converted to `f32` where WGSL would not convert.
     fn as_f32(text: &str, ty: &SkslType) -> String {
         if matches!(ty, SkslType::Int | SkslType::Bool) {
@@ -1912,11 +2256,12 @@ impl<'a> Wgsl<'a> {
         args: &[Expr],
         pre: &mut Vec<String>,
     ) -> EmitResult<String> {
-        let mut lowered = Vec::with_capacity(args.len());
-        for arg in args {
-            let arg_ty = self.env.type_of(arg);
-            lowered.push((self.expr(arg, pre)?, arg_ty));
-        }
+        let texts = self.operands(args, pre)?;
+        let lowered: Vec<(String, SkslType)> = texts
+            .into_iter()
+            .zip(args)
+            .map(|(text, arg)| (text, self.env.type_of(arg)))
+            .collect();
         let name = wgsl_type(ty);
         let single = match lowered.as_slice() {
             [one] => Some(one),
@@ -2060,7 +2405,7 @@ impl<'a> Wgsl<'a> {
     ) -> EmitResult<String> {
         let mut texts = Vec::with_capacity(args.len());
         let mut copy_back = Vec::new();
-        for (param, arg) in func.params.iter().zip(args) {
+        for (i, (param, arg)) in func.params.iter().zip(args).enumerate() {
             match param.qualifier {
                 ParamQualifier::Out | ParamQualifier::InOut => {
                     // The argument's place is evaluated once, before the
@@ -2077,7 +2422,20 @@ impl<'a> Wgsl<'a> {
                     texts.push(format!("&{temp}"));
                     copy_back.push((place, temp));
                 }
-                ParamQualifier::None | ParamQualifier::In => texts.push(self.expr(arg, pre)?),
+                ParamQualifier::None | ParamQualifier::In => {
+                    // Read now: a later argument's effects (or index
+                    // effects of a later `out` argument) come after it.
+                    let text = self.expr(arg, pre)?;
+                    let later = args
+                        .iter()
+                        .skip(i + 1)
+                        .any(|a| has_effects(a, &self.env.functions));
+                    texts.push(if later {
+                        self.settle(arg, text, pre)
+                    } else {
+                        text
+                    });
+                }
             }
         }
         let call = format!("{}({})", func.name, texts.join(", "));
@@ -2102,10 +2460,7 @@ impl<'a> Wgsl<'a> {
     fn builtin(&mut self, name: &str, args: &[Expr], pre: &mut Vec<String>) -> EmitResult<String> {
         let types: Vec<SkslType> = args.iter().map(|a| self.env.type_of(a)).collect();
         let result = builtin_result_type(name, &types).unwrap_or(SkslType::Float);
-        let mut texts = Vec::with_capacity(args.len());
-        for arg in args {
-            texts.push(self.expr(arg, pre)?);
-        }
+        let mut texts = self.operands(args, pre)?;
         let scalar = !types.first().is_some_and(SkslType::is_vector);
         match (name, texts.as_slice()) {
             ("mod", [x, y]) => {
@@ -2178,7 +2533,7 @@ impl<'a> Wgsl<'a> {
             Expr::Binary { left, op, right } => {
                 let lt = self.env.type_of(left);
                 let rt = self.env.type_of(right);
-                let l = self.expr(left, pre)?;
+                let mut l = self.expr(left, pre)?;
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let mut right_pre = Vec::new();
                     let r = self.expr(right, &mut right_pre)?;
@@ -2204,6 +2559,9 @@ impl<'a> Wgsl<'a> {
                     block.push('}');
                     pre.push(block);
                     return Ok(temp);
+                }
+                if has_effects(right, &self.env.functions) {
+                    l = self.settle(left, l, pre);
                 }
                 let r = self.expr(right, pre)?;
                 self.binary(*op, &l, &lt, &r, &rt, pre)
@@ -2236,10 +2594,7 @@ impl<'a> Wgsl<'a> {
                     Expr::Var(name) => name.clone(),
                     other => self.expr(other, pre)?,
                 };
-                let mut texts = Vec::with_capacity(args.len());
-                for arg in args {
-                    texts.push(self.expr(arg, pre)?);
-                }
+                let texts = self.operands(args, pre)?;
                 format!("{receiver}_{method}({})", texts.join(", "))
             }
             Expr::Constructor { ty, args } => self.constructor(ty, args, pre)?,
@@ -2251,7 +2606,15 @@ impl<'a> Wgsl<'a> {
                     format!("uniforms.{name}[{}].v", self.expr(index, pre)?)
                 }
                 _ => {
-                    let base = self.expr(expr, pre)?;
+                    let mut base = self.expr(expr, pre)?;
+                    // A variable is read where it is indexed, after the
+                    // index (as the interpreter reads it); any other base
+                    // is a value computed before the index.
+                    if !matches!(expr.as_ref(), Expr::Var(_))
+                        && has_effects(index, &self.env.functions)
+                    {
+                        base = self.settle(expr, base, pre);
+                    }
                     format!("{base}[{}]", self.expr(index, pre)?)
                 }
             },
@@ -2519,7 +2882,7 @@ mod tests {
                 [1.0, 1.0, 1.0, 1.5],
             ),
             (
-                "vec4 main(vec2 c) { float a; float b = (a = 2.0) + 1.0; int i = 1; int j = i++ + i; return vec4(a, b, float(i), float(j)); }",
+                "vec4 main(vec2 c) { float a; float b = (a = 2.0) + 1.0; int i = 1; int j = i++ + 2; return vec4(a, b, float(i), float(j)); }",
                 [2.0, 3.0, 2.0, 3.0],
             ),
             (

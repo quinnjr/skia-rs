@@ -847,11 +847,12 @@ impl<'a> Interp<'a> {
                 swizzle(&base, field)
             }
             Expr::Index { expr, index } => {
-                // Index a (uniform) array in place: evaluating the base as a
-                // value would copy the whole array for every element read.
-                if let Expr::Var(name) = expr.as_ref()
-                    && matches!(self.lookup_ref(name), Some(Value::Array(_)))
-                {
+                // Index a variable in place: evaluating the base as a value
+                // would copy a whole (uniform) array for every element read.
+                // This also fixes the order: the element is read after the
+                // index is evaluated (as `v[i++]` reads in GLSL and WGSL),
+                // for vectors and matrices as for arrays.
+                if let Expr::Var(name) = expr.as_ref() {
                     let idx = self.compute_expr(index).as_i32();
                     return self
                         .lookup_ref(name)
