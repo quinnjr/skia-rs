@@ -52,8 +52,8 @@
 //!   memory the decoded pictures hold);
 //! - opacity layers are sized to their content where that is cheap to
 //!   bound (else to the clip) and charged by area against
-//!   [`MAX_LAYER_PIXELS`]; a group over that budget is drawn without group
-//!   compositing;
+//!   [`MAX_LAYER_PIXELS`]; a translucent group over that budget, or nested
+//!   in more than 16 others, is not drawn;
 //! - dash patterns are charged by the number of dashes they would produce
 //!   against [`MAX_RENDER_DASHES`]; a stroke over budget is drawn solid.
 
@@ -224,8 +224,9 @@ const MASK_PIXELS_PER_UNIT: u64 = 2048;
 /// Maximum total area, in device pixels, of the offscreen layers one render
 /// opens for group `opacity`.
 ///
-/// A group whose layer does not fit the
-/// remaining budget is drawn without group compositing.
+/// A group whose layer does not fit the remaining budget is not drawn
+/// (drawn without its layer it would show at full opacity), and the render
+/// reports it ([`SvgRenderOutcome::budget_exceeded`]).
 pub const MAX_LAYER_PIXELS: u64 = 1 << 27;
 
 /// Maximum number of dashes all dashed strokes of one render may produce.
@@ -247,8 +248,9 @@ const USE_PIXELS_PER_UNIT: Scalar = 64.0;
 const MAX_LAYER_BOUNDS_NODES: usize = 256;
 
 /// Maximum number of simultaneously open opacity layers. Each layer
-/// allocates a canvas-sized buffer, so deeper nesting renders without group
-/// compositing rather than allocating without bound.
+/// allocates a buffer up to the size of the canvas, so a translucent group
+/// nested deeper is not drawn (and the render reports it) rather than
+/// allocating without bound.
 const MAX_LAYER_DEPTH: u32 = 16;
 
 /// Maximum length of a gradient `href` chain followed to find inherited
@@ -543,8 +545,11 @@ pub struct SvgRenderOutcome {
     /// ([`SvgRenderOptions::max_pixel_work`]) and was skipped. What was
     /// drawn is kept.
     ///
-    /// Elements dropped individually by another limit (an oversized image,
-    /// layer, dash pattern or clip path) do not set this.
+    /// So does a translucent, masked or filtered element whose layer the
+    /// layer limits ([`MAX_LAYER_PIXELS`], the nesting and the area of the
+    /// layers open at once) refused. Elements dropped individually by
+    /// another limit (an oversized image, dash pattern or clip path) do not
+    /// set this.
     pub budget_exceeded: bool,
 }
 
@@ -1931,7 +1936,6 @@ fn open_effect_layers<'dom>(
                 layers.opacity = true;
                 layers.pixels += pixels;
             }
-            OpacityLayer::Unlayered => {}
             // Drawing the group without its layer would show it at full
             // opacity, so it is not drawn.
             OpacityLayer::Refused => return None,
@@ -1995,9 +1999,8 @@ fn close_effect_layers(
 enum OpacityLayer {
     /// The layer is open; it costs this much pixel work while open.
     Opened(u64),
-    /// No layer: the element is drawn without group compositing.
-    Unlayered,
-    /// No layer, and the element must not be drawn.
+    /// No layer, and the element must not be drawn: without its layer it
+    /// would show at full opacity.
     Refused,
 }
 
@@ -2006,10 +2009,10 @@ enum OpacityLayer {
 /// The layer is sized to the element's content where that can be bounded
 /// cheaply ([`layer_content_bounds`]) and to the current clip otherwise.
 /// Its area in device pixels must fit the layers open at once
-/// ([`RenderContext::open_layer`]) — else [`OpacityLayer::Refused`] — and is
-/// charged to [`MAX_LAYER_PIXELS`]; when that budget does not cover it, or
-/// [`MAX_LAYER_DEPTH`] layers are open already, nothing is opened and the
-/// element is drawn without group compositing ([`OpacityLayer::Unlayered`]).
+/// ([`RenderContext::open_layer`]) and is charged to [`MAX_LAYER_PIXELS`];
+/// when either does not cover it, or [`MAX_LAYER_DEPTH`] layers are open
+/// already, nothing is opened, the element is not drawn
+/// ([`OpacityLayer::Refused`]) and the render reports it.
 fn open_opacity_layer(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
@@ -2034,7 +2037,8 @@ fn open_opacity_layer(
     }
     if ctx.layers.get() >= MAX_LAYER_DEPTH || !RenderContext::take(&ctx.layer_pixels, area) {
         ctx.close_layer(area);
-        return OpacityLayer::Unlayered;
+        ctx.cut_short.set(true);
+        return OpacityLayer::Refused;
     }
 
     ctx.layers.set(ctx.layers.get() + 1);
@@ -4615,7 +4619,10 @@ mod tests {
             assert_eq!(canvas.save_count(), before, "saves and layers balanced");
         }
         assert_eq!(ctx.layers.get(), 0);
-        assert!(is_red(pixel_at(&surface, 10, 10).unwrap()));
+        // Past MAX_LAYER_DEPTH a translucent group is not drawn (without
+        // its layer it would show at full opacity), and the render says so.
+        assert!(ctx.cut_short.get());
+        assert!(is_white(pixel_at(&surface, 10, 10).unwrap()));
     }
 
     #[test]
@@ -5602,16 +5609,20 @@ mod tests {
             "overlap blended once: {c:?}"
         );
 
-        // Over budget: no layer is opened and the group is drawn without
-        // group compositing (the overlap is hit twice), saves balanced.
+        // Over budget: no layer is opened and the group is not drawn (it
+        // would show at full opacity without one), saves balanced, and the
+        // render reports it.
         let surface = walk_with_context(
             &unbounded,
             100,
             100,
             |ctx| ctx.layer_pixels.set(100 * 100 - 1),
-            |ctx, _| assert_eq!(ctx.layer_pixels.get(), 100 * 100 - 1),
+            |ctx, _| {
+                assert_eq!(ctx.layer_pixels.get(), 100 * 100 - 1);
+                assert!(ctx.cut_short.get());
+            },
         );
-        assert!(is_red(pixel_at(&surface, 20, 20).unwrap()));
+        assert!(is_white(pixel_at(&surface, 20, 20).unwrap()));
     }
 
     /// Dashes are charged by the number the stroke would produce; a stroke

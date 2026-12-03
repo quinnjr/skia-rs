@@ -110,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: a translucent group whose layer does not fit
+  `MAX_LAYER_PIXELS`, or that is nested in 16 other translucent groups, is
+  not drawn and sets `SvgRenderOutcome::budget_exceeded`; it was drawn at
+  full opacity.
 - `skia-rs-svg`: percentages in the `x`/`y`/`width`/`height` of a
   `userSpaceOnUse` mask or pattern resolve against the viewport; they were
   read as fractions of a user unit, so the default mask region was
