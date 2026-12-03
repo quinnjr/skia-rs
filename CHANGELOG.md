@@ -150,6 +150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `skia-rs-canvas`: an oval whose radii differed by less than 0.01 local
   units was drawn as a circle, which a scaling matrix could make pixels
   wrong.
+- `skia-rs-canvas`: every saved level of nested anti-aliased clips kept its
+  own coverage mask (60 nested circle clips on a 2000 x 2000 canvas held
+  about 240 MB). The saved clips' masks now share a 64 Mi-pixel budget past
+  which new clips are aliased, masks shrink to the area they cover, and
+  aliased clips on top of a mask no longer copy it.
 
 ## [0.5.1] - 2026-11-25
 
