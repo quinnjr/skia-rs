@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: a degenerate Repeat / Mirror gradient with
+  `INTERPOLATE_PREMUL` averaged the premultiplied colors; like Skia's
+  `MakeDegenerateGradient` it now averages the colors as given, whatever
+  the interpolation flags (`[opaque red, transparent]` is
+  `(0.5, 0, 0, 0.5)` unpremultiplied, not premultiplied).
 - `skia-rs-paint`: WGSL float literals are now `f32` (`2.5f`) instead of
   abstract floats, which naga refused to convert to integers: `int(2.5)`
   failed `compile_to_spirv` with "abstract floating-point values cannot be

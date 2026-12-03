@@ -184,9 +184,6 @@ struct GradientStops {
     /// Mean of the gradient over `t` in `[0, 1]`, interpolating the
     /// straight colors (not premultiplied).
     average: Color4f,
-    /// Mean of the gradient over `t` in `[0, 1]`, interpolating the
-    /// premultiplied colors.
-    average_premul: Color4f,
 }
 
 /// Mean over `t` in `[0, 1]` of the piecewise-linear gradient through
@@ -240,7 +237,6 @@ impl GradientStops {
         let premul: Vec<Color4f> = colors.iter().map(Color4f::premul).collect();
         Self {
             average: average_gradient_color(colors, pinned.as_deref()),
-            average_premul: average_gradient_color(&premul, pinned.as_deref()),
             premul,
             pinned,
         }
@@ -347,16 +343,15 @@ fn gradient_is_opaque(colors: &[Color4f], tile_mode: TileMode) -> bool {
 
 /// The one color of a degenerate gradient (`MakeDegenerateGradient` in
 /// `SkGradientShader.cpp`): Clamp shows the last color, Repeat and Mirror
-/// the average color of the gradient, Decal nothing. Premultiplied.
+/// the average of the colors as given (whatever the interpolation flags),
+/// Decal nothing. Premultiplied.
 fn degenerate_gradient_color(
     prepared: &std::sync::OnceLock<GradientStops>,
     colors: &[Color4f],
     positions: Option<&[Scalar]>,
     tile_mode: TileMode,
-    flags: GradientFlags,
 ) -> Color4f {
     let stops = prepared.get_or_init(|| GradientStops::new(colors, positions));
-    let premul = flags.contains(GradientFlags::INTERPOLATE_PREMUL);
     match tile_mode {
         TileMode::Decal => Color4f::transparent(),
         TileMode::Clamp => stops
@@ -364,7 +359,6 @@ fn degenerate_gradient_color(
             .last()
             .copied()
             .unwrap_or(Color4f::transparent()),
-        TileMode::Repeat | TileMode::Mirror if premul => stops.average_premul,
         TileMode::Repeat | TileMode::Mirror => stops.average.premul(),
     }
 }
@@ -837,7 +831,6 @@ impl Shader for LinearGradient {
                 &self.colors,
                 self.positions.as_deref(),
                 self.tile_mode,
-                self.flags,
             );
         }
 
@@ -1015,7 +1008,6 @@ impl Shader for RadialGradient {
                 &self.colors,
                 self.positions.as_deref(),
                 self.tile_mode,
-                self.flags,
             );
         }
 
@@ -1248,7 +1240,6 @@ impl Shader for SweepGradient {
                 &self.colors,
                 self.positions.as_deref(),
                 self.tile_mode,
-                self.flags,
             );
         }
 
@@ -1492,7 +1483,6 @@ impl Shader for TwoPointConicalGradient {
                 &self.colors,
                 self.positions.as_deref(),
                 self.tile_mode,
-                self.flags,
             );
         }
 
@@ -5672,6 +5662,20 @@ mod tests {
         assert_eq!(make(TileMode::Clamp, near).sample(0.0, 0.0), rgb3()[2]);
         let nan = Point::new(Scalar::NAN, 5.0);
         assert_eq!(make(TileMode::Clamp, nan).sample(0.0, 0.0), rgb3()[2]);
+    }
+
+    #[test]
+    fn test_degenerate_gradient_averages_unpremultiplied_colors() {
+        // `MakeDegenerateGradient` averages the colors as given, whatever
+        // the interpolation flags: (0.5, 0, 0, 0.5) unpremultiplied.
+        let colors = vec![Color4f::new(1.0, 0.0, 0.0, 1.0), Color4f::transparent()];
+        let same = Point::new(5.0, 5.0);
+        let expected = Color4f::new(0.5, 0.0, 0.0, 0.5).premul();
+        for flags in [GradientFlags::empty(), GradientFlags::INTERPOLATE_PREMUL] {
+            let g = LinearGradient::new(same, same, colors.clone(), None, TileMode::Repeat)
+                .with_flags(flags);
+            assert_eq!(g.sample(0.0, 0.0), expected, "{flags:?}");
+        }
     }
 
     #[test]
