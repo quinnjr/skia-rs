@@ -128,6 +128,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-pdf`: `PdfImage::try_from_jpeg` and PDF/A validation accepted
+  any JPEG frame header, so lossless (SOF3), hierarchical, arithmetic-coded
+  (SOF9 to SOF15) and 12-bit JPEGs were passed through as `/DCTDecode` with 8
+  bits per component, which readers cannot decode. As Skia's
+  `SkGetJpegInfo`, only 8-bit SOF0, SOF1 and SOF2 frames are accepted now.
 - `skia-rs-skottie`: opaque masks that add or take a difference were drawn
   as coverage (one offscreen layer per mask, plus three), so a few hundred
   layers with two opaque Add masks each exhausted the frame and about half

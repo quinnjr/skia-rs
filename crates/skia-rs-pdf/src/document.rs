@@ -229,8 +229,8 @@ impl PdfDocument {
             });
         }
         for (i, image) in self.images.images().iter().enumerate() {
-            // A DCTDecode stream must really be a JPEG: PDF/A requires every
-            // stream to decode with its declared filter.
+            // A DCTDecode stream must really be a JPEG readers can decode:
+            // PDF/A requires every stream to decode with its declared filter.
             if image.filter == crate::image::PdfImageFilter::DCTDecode
                 && !image.is_zero_sized()
                 && !crate::image::is_baseline_readable_jpeg(&image.data)
@@ -239,7 +239,8 @@ impl PdfDocument {
                     code: PdfAErrorCode::DisallowedImageCompression,
                     message: format!(
                         "Image {i} is declared /DCTDecode but its data is not a JPEG \
-                         (no SOI marker or no frame header)"
+                         /DCTDecode can read (no SOI marker, no frame header, or not \
+                         an 8-bit baseline, extended or progressive frame)"
                     ),
                     location: Some(format!("Image: {i}")),
                 });
