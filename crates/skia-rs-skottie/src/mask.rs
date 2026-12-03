@@ -22,24 +22,29 @@ pub enum MaskMode {
     Subtract,
     /// Intersect with mask.
     Intersect,
-    /// Lighten (max).
+    /// Lighten (max). Not supported by Skottie: a mask in this mode is
+    /// ignored, like one in [`MaskMode::None`].
     Lighten,
-    /// Darken (min).
+    /// Darken (min). Not supported by Skottie: a mask in this mode is
+    /// ignored, like one in [`MaskMode::None`].
     Darken,
     /// Difference.
     Difference,
 }
 
 impl From<&str> for MaskMode {
+    /// Parse a Lottie mask mode. An unrecognised mode is
+    /// [`MaskMode::None`]: upstream Skottie (`GetMaskInfo`, `Layer.cpp`)
+    /// ignores masks whose mode it does not support.
     fn from(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "n" | "none" => Self::None,
+            "a" | "add" => Self::Add,
             "s" | "subtract" => Self::Subtract,
             "i" | "intersect" => Self::Intersect,
             "l" | "lighten" => Self::Lighten,
             "d" | "darken" => Self::Darken,
             "f" | "difference" => Self::Difference,
-            _ => Self::Add,
+            _ => Self::None,
         }
     }
 }
@@ -141,16 +146,22 @@ impl Mask {
         self.expansion.value_at(frame).as_scalar().unwrap_or(0.0)
     }
 
-    /// Check if this mask takes part in rendering: every mask whose mode
-    /// is not None does, at any opacity.
+    /// Check if this mask takes part in rendering: every mask in Add,
+    /// Subtract, Intersect or Difference mode does, at any opacity. Masks
+    /// in None, Lighten or Darken mode are ignored, as upstream Skottie
+    /// ignores modes it does not support: they neither seed the mask
+    /// region nor count towards [`MAX_MASKS_PER_LAYER`].
     ///
     /// A mask at 0% opacity is not the same as no mask. It contributes zero
     /// coverage, so a layer whose only mask is an Add at 0% is hidden, and
     /// an Intersect at 0% hides whatever the masks before it let through.
     /// Only a Subtract (or Difference) at 0% leaves the result unchanged.
     #[must_use]
-    pub fn is_active(&self, _frame: Scalar) -> bool {
-        self.mode != MaskMode::None
+    pub const fn is_active(&self, _frame: Scalar) -> bool {
+        matches!(
+            self.mode,
+            MaskMode::Add | MaskMode::Subtract | MaskMode::Intersect | MaskMode::Difference
+        )
     }
 }
 
@@ -551,6 +562,40 @@ mod tests {
         assert_eq!(MaskMode::from("s"), MaskMode::Subtract);
         assert_eq!(MaskMode::from("i"), MaskMode::Intersect);
         assert_eq!(MaskMode::from("n"), MaskMode::None);
+        assert_eq!(MaskMode::from("f"), MaskMode::Difference);
+        // Modes Skottie does not support are ignored, not read as Add.
+        assert_eq!(MaskMode::from("x"), MaskMode::None);
+        assert_eq!(MaskMode::from(""), MaskMode::None);
+    }
+
+    /// Lighten, Darken and unknown modes are ignored everywhere: they do
+    /// not seed the region (a lone one leaves the layer unmasked), add no
+    /// coverage and do not count towards the per-layer cap.
+    #[test]
+    fn test_unsupported_mask_modes_are_ignored() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        for mode in [MaskMode::Lighten, MaskMode::Darken, MaskMode::from("?")] {
+            let ignored = rect_mask(mode, 0.0, 0.0, 10.0, 10.0, false);
+            assert!(!ignored.is_active(0.0));
+            assert!(clip_chain(std::slice::from_ref(&ignored), 0.0).is_none());
+            assert!(build_clip(std::slice::from_ref(&ignored), 0.0, bounds).is_none());
+            assert!(coverage_steps(std::slice::from_ref(&ignored), 0.0, bounds).is_empty());
+
+            // Ahead of a Subtract, the Subtract still seeds the region.
+            let masks = [
+                ignored.clone(),
+                rect_mask(MaskMode::Subtract, 25.0, 25.0, 50.0, 50.0, false),
+            ];
+            let chain = clip_chain(&masks, 0.0).unwrap();
+            assert!(chain.exact);
+            assert!(chain.clips[0].contains(skia_rs_core::Point::new(5.0, 5.0)));
+            assert_eq!(coverage_steps(&masks, 0.0, bounds).len(), 2);
+
+            // They do not use up the cap.
+            let mut many = vec![ignored; MAX_MASKS_PER_LAYER];
+            many.push(rect_mask(MaskMode::Add, 0.0, 0.0, 10.0, 10.0, false));
+            assert_eq!(coverage_steps(&many, 0.0, bounds).len(), 1);
+        }
     }
 
     #[test]

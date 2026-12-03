@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-skottie`: masks in Lighten or Darken mode, or in a mode that is
+  not recognised, took part in rendering (an unknown mode read as Add): they
+  seeded the mask region and counted towards the per-layer mask cap. As in
+  upstream Skottie, which supports only Add, Subtract, Intersect and
+  Difference, they are now ignored, and `MaskMode::from` maps an unknown
+  mode to `MaskMode::None`.
 - `skia-rs-skottie`: evaluating an animated property scanned every one of
   its keyframes on every frame, so a property with a million keyframes in a
   precomp instanced thousands of times took over a minute per frame. The
