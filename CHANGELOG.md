@@ -126,6 +126,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: a mask filter's coverage mask covers the shape's device
+  bounds within the clip, each outset by the filter's full reach, as
+  Skia's `SkDraw::ComputeMaskBounds`. It used to cover the whole clip (a
+  blurred point, glyph or line segment on a large canvas built and blurred
+  a canvas-sized mask each) and capped the reach at the canvas size, so a
+  wide blur of a shape larger than the canvas came out faint. A mask past
+  2^24 pixels (or four times the target's) is filtered at reduced
+  resolution and scaled up instead of cut short.
+- `skia-rs-canvas`: a draw with an image filter passes its bounds (with the
+  stroke and mask-filter blur) to its implicit layer, as Skia's
+  `AutoLayerForImageFilter` does, so a destructive blend mode (`DstIn`,
+  `Src`, `Clear`, ...) no longer clears the canvas outside the draw, and a
+  small filtered draw no longer filters a clip-sized layer. Text and atlas
+  draws still use a clip-sized layer. Non-finite rects, ovals, circles,
+  arcs and round rects are rejected before the layer.
 - `skia-rs-canvas`: `Canvas::clip_rect` ignores a non-finite rect (a NaN
   edge clipped everything away) and sorts the rect first, as
   `SkCanvas::clipRect` does.
