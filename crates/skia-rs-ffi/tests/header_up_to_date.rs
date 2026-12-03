@@ -57,8 +57,12 @@ fn fresh_header() -> String {
     generate_header(&dir, config).expect("cbindgen generation must succeed")
 }
 
+/// Read a text file with line endings normalised to `\n`, so a checkout
+/// that converts to CRLF (Git for Windows' `core.autocrlf`) compares equal.
 fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{} must exist: {e}", path.display()))
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{} must exist: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// Split a header into its declarations: maximal runs of non-blank lines,

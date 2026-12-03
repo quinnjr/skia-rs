@@ -1464,7 +1464,7 @@ fn gvar_budget_bounds_exact_infer_deltas_work() {
                     .collect();
                 let glyph = GvarGlyph {
                     points,
-                    shared: shared.clone(),
+                    shared,
                     tuples: tuples
                         .iter()
                         .map(|(peak, listed)| TupleSpec {
