@@ -26,7 +26,7 @@ pub const MAX_STYLESHEET_RULES: usize = 10_000;
 /// `rect#b.c`) tested against one element. A simple rule costs one step per
 /// candidate element; a complex selector (`g g rect`, `a > b`) costs one
 /// step for its subject and, only if that matches, one per ancestor it has
-/// to inspect.
+/// to inspect. Applying a matching rule costs one step per declaration.
 ///
 /// Rules are indexed by the tag, class or id their subject must
 /// have, so only documents built to defeat the index (for example thousands
@@ -761,6 +761,16 @@ impl<'a> RuleIndex<'a> {
         index
     }
 
+    /// Charge `steps` to the budget; `false` (spending it) if it does not
+    /// cover them.
+    fn charge(&self, steps: usize) -> bool {
+        let left = u64::try_from(steps)
+            .ok()
+            .and_then(|steps| self.budget.get().checked_sub(steps));
+        self.budget.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
     /// Positions of the rules matching `node`, in cascade order (ascending
     /// specificity, then source order).
     fn matching(&self, node: &SvgNode, ancestors: &[&SvgNode]) -> Vec<usize> {
@@ -944,9 +954,15 @@ pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
 }
 
 fn apply_stylesheet_to_node(node: &mut SvgNode, index: &RuleIndex<'_>, ancestors: &[&SvgNode]) {
-    // Apply the matching rules' declarations in cascade order.
+    // Apply the matching rules' declarations in cascade order, each charged
+    // to the budget: a rule's declarations are applied to every element it
+    // matches, so their number multiplies the work.
     for i in index.matching(node, ancestors) {
-        apply_declarations_to_node(node, &index.rules[i].declarations);
+        let declarations = &index.rules[i].declarations;
+        if !index.charge(declarations.len()) {
+            break;
+        }
+        apply_declarations_to_node(node, declarations);
     }
 
     // Also parse and apply inline style attribute if present
@@ -984,7 +1000,8 @@ fn apply_declarations_to_node(node: &mut SvgNode, declarations: &StyleDeclaratio
 /// Apply a single style property to a node.
 ///
 /// A value that fails to parse is ignored (the node keeps its previous
-/// value), per CSS error handling. `inherit` resets an inherited property to
+/// value), per CSS error handling. A property that is not an SVG
+/// presentation property is ignored too. `inherit` resets an inherited property to
 /// "unspecified" so it flows from the parent.
 pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
     let value = value.trim();
@@ -1089,13 +1106,94 @@ pub fn apply_style_property(node: &mut SvgNode, property: &str, value: &str) {
             }
         }
         _ => {
-            // Everything else (including the inherited `visibility`,
-            // `fill-rule` and the `stroke-*` geometry properties, which the
-            // renderer reads from here) is stored in attributes.
-            node.attributes
-                .insert(property.to_string(), value.to_string());
+            // Every other SVG presentation property (including the inherited
+            // `visibility`, `fill-rule` and the `stroke-*` geometry
+            // properties, which the renderer reads from here) is stored in
+            // attributes. Anything else has no meaning in SVG and is
+            // dropped: stored, a rule with thousands of made-up properties
+            // would copy all of them onto every element it matches.
+            if is_presentation_property(property) {
+                node.attributes
+                    .insert(property.to_string(), value.to_string());
+            }
         }
     }
+}
+
+/// Whether `property` is an SVG presentation property (SVG 1.1 §6.4, SVG 2
+/// and the CSS properties SVG 2 applies to its elements), as opposed to a CSS
+/// property with no effect on SVG content or a made-up name.
+fn is_presentation_property(property: &str) -> bool {
+    const PROPERTIES: &[&str] = &[
+        "alignment-baseline",
+        "baseline-shift",
+        "clip",
+        "clip-path",
+        "clip-rule",
+        "color-interpolation",
+        "color-interpolation-filters",
+        "color-profile",
+        "color-rendering",
+        "cursor",
+        "cx",
+        "cy",
+        "d",
+        "direction",
+        "dominant-baseline",
+        "enable-background",
+        "fill-rule",
+        "filter",
+        "flood-color",
+        "flood-opacity",
+        "font",
+        "font-kerning",
+        "font-size-adjust",
+        "font-stretch",
+        "font-style",
+        "font-variant",
+        "glyph-orientation-horizontal",
+        "glyph-orientation-vertical",
+        "height",
+        "image-rendering",
+        "isolation",
+        "kerning",
+        "letter-spacing",
+        "lighting-color",
+        "marker",
+        "marker-end",
+        "marker-mid",
+        "marker-start",
+        "mask",
+        "mask-type",
+        "mix-blend-mode",
+        "overflow",
+        "paint-order",
+        "pointer-events",
+        "r",
+        "rx",
+        "ry",
+        "shape-rendering",
+        "stop-color",
+        "stop-opacity",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+        "text-decoration",
+        "text-rendering",
+        "transform-origin",
+        "unicode-bidi",
+        "vector-effect",
+        "visibility",
+        "white-space",
+        "width",
+        "word-spacing",
+        "writing-mode",
+        "x",
+        "y",
+    ];
+    PROPERTIES.binary_search(&property).is_ok()
 }
 
 fn parse_css_paint(s: &str) -> Option<SvgPaint> {
@@ -1741,8 +1839,9 @@ mod tests {
             "one step per compound when every step matches"
         );
 
-        // The whole cascade: 4M evaluations of 32 steps do not fit in 20M
-        // steps. It stops there — the first rects are styled, the rest not.
+        // The whole cascade: 4M evaluations of 32 steps (plus one for the
+        // matching rule's declaration) do not fit in 20M steps. It stops
+        // there — the first rects are styled, the rest not.
         let index = RuleIndex::new(&sheet);
         apply_stylesheet_to_node(&mut dom.root, &index, &[]);
         assert_eq!(index.budget.get(), 0, "budget exhausted, work stopped");
@@ -1751,13 +1850,75 @@ mod tests {
             node = node.children.last().unwrap();
         }
         let styled = node.children.iter().filter(|c| c.fill.is_some()).count();
-        let affordable = usize::try_from(MAX_SELECTOR_EVALUATIONS).unwrap() / (rules * 32);
+        let affordable = usize::try_from(MAX_SELECTOR_EVALUATIONS).unwrap() / (rules * (32 + 1));
         assert!(
             styled >= affordable - 1 && styled <= affordable + 1,
             "{styled} rects styled, budget covers about {affordable}"
         );
         assert!(node.children[0].fill.is_some());
         assert!(node.children[leaves - 1].fill.is_none());
+    }
+
+    /// Applying declarations is charged too: one step per declaration of
+    /// each matching rule. A universal rule with thousands of declarations
+    /// over thousands of elements used to apply them all, unbounded by the
+    /// matching budget, and store every one on every element.
+    #[test]
+    fn test_declarations_are_charged_and_unknown_properties_dropped() {
+        use std::fmt::Write as _;
+        let decls = (0..4000).fold(String::new(), |mut decls, i| {
+            let _ = write!(decls, "a{i}:x;");
+            decls
+        });
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>*{{{decls}fill:red}}</style>{}</svg>",
+            "<g/>".repeat(5000)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        let index = RuleIndex::new(&sheet);
+        apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+        // 5002 elements (root, style, 5000 groups) x (1 match + 4001
+        // declarations) is more than the budget: it runs out part-way.
+        assert_eq!(index.budget.get(), 0, "declarations charged");
+        let styled = dom
+            .root
+            .children
+            .iter()
+            .filter(|c| c.fill.is_some())
+            .count();
+        let affordable = usize::try_from(MAX_SELECTOR_EVALUATIONS).unwrap() / 4002;
+        assert!(
+            styled + 3 >= affordable && styled <= affordable,
+            "{styled} elements styled, budget covers about {affordable}"
+        );
+        // Only presentation properties are kept on the elements.
+        let first = &dom.root.children[1];
+        assert!(first.fill.is_some());
+        assert!(!first.attributes.contains_key("a0"));
+        assert!(!first.attributes.contains_key("a3999"));
+
+        // Known properties are still stored, from rules and inline styles.
+        let mut dom = tree(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>rect{stroke-linecap:round;bogus:1}</style>\
+             <rect style='visibility:hidden;made-up:2'/></svg>",
+        );
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        let rect = dom.root.children.last().unwrap();
+        assert_eq!(
+            rect.attributes.get("stroke-linecap").map(String::as_str),
+            Some("round")
+        );
+        assert_eq!(
+            rect.attributes.get("visibility").map(String::as_str),
+            Some("hidden")
+        );
+        assert!(!rect.attributes.contains_key("bogus"));
+        assert!(!rect.attributes.contains_key("made-up"));
+        for property in ["alignment-baseline", "stroke-miterlimit", "y"] {
+            assert!(is_presentation_property(property), "{property}");
+        }
     }
 
     /// A rejected subject costs a single step however long the selector.

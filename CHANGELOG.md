@@ -110,6 +110,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: applying a stylesheet charges each matching rule's
+  declarations to `MAX_SELECTOR_EVALUATIONS`, and CSS properties that are
+  not SVG presentation properties are no longer stored in
+  `SvgNode::attributes`. A 47 KB document with one universal rule of
+  thousands of made-up properties took seconds and gigabytes of memory to
+  style, whatever deadline the render had.
 - `skia-rs-path`: `PathBuilder::add_circle` with a negative radius added a
   reversed circle; like `SkPathBuilder::addCircle` it now adds nothing.
 - `skia-rs-path`: `PathBuilder::add_arc` with a full sweep at a multiple of
