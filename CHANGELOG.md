@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effect's `main` as `sk_main` (and calls it so): both targets reserve
   `main`, so the output never compiled on its target. The host's stage
   entry point calls `sk_main`. WGSL is unchanged.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` for GLSL and MSL emits every
+  user name the host never sees (locals, parameters, top-level constants,
+  functions other than `main`) as `sk_u_<name>` (`sk_v_<rest>` for
+  `_<rest>`), so it can no longer collide with a keyword, type or library
+  function of the target, nor with a function the generated code calls
+  (`atan`, `fabs`, `sign`, `rsqrt`, `atan2`, `all`, `any`,
+  `discard_fragment`). Names that were refused there (`device`, `matrix`,
+  `sample`, `uvec2`, `gl_x`, ...) are accepted for these; only `sk_` names,
+  names with `__` and (GLSL) names too long once prefixed are refused.
+  Uniforms keep their names and the target's rules.
 - The minimum supported Rust version is now 1.100 (was 1.94), and CI's
   pinned lint toolchain is 1.100.1. This is a minor-version change under
   `VERSIONING.md`.
@@ -138,7 +148,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs in CI (Linux).
 
 ### Fixed
-- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and globals of those names are still refused).
+
+- `skia-rs-paint`: SkSL calls of a name that a variable in scope (local,
+  parameter, uniform, child or constant) hides, like
+  `float floor = 1; floor(x)`, are rejected as in Skia ("not a function")
+  instead of being accepted and emitted as GLSL and MSL that does not
+  compile.
+- `skia-rs-paint`: `compile_to` for GLSL and MSL no longer emits code that
+  does not compile when a local or parameter hides a function the generated
+  code calls (`float all = 1; ... c == c`, a local `atan` with `atan2`) or a
+  constant or function is named like a Metal library function (`fabs`,
+  `sin`, `saturate`); a GLSL uniform that would hide one is refused.
+- `skia-rs-paint`: `compile_to` for GLSL refuses a uniform named
+  `sampler3DRect` (reserved in GLSL ES 3.00 and 4.50) or `main` (the
+  host's stage entry point), and identifiers longer than 1024 characters.
+- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and constants of those names are emitted under a prefix since; see Changed).
 
 - `skia-rs-canvas`: text drawn with an image filter (`draw_string`,
   `draw_glyphs`, `draw_text_blob`, `draw_color_glyph`) on a recording

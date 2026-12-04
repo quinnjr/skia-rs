@@ -648,8 +648,9 @@ fn index_footprint<'e>(
 // GLSL and MSL
 // =============================================================================
 
-/// Words a GLSL identifier may not be (the ones an `SkSL` identifier could
-/// be: the lexer already keeps the shared keywords out).
+/// Words a GLSL uniform may not be named (the ones an `SkSL` identifier
+/// could be: the lexer already keeps the shared keywords out). Other user
+/// names are emitted under a prefix (see [`user_ident`]).
 const GLSL_RESERVED: &[&str] = &[
     "attribute",
     "varying",
@@ -732,7 +733,13 @@ const GLSL_RESERVED: &[&str] = &[
     "uvec4",
     "row_major",
     "packed",
+    "sampler3DRect",
+    // The host's stage entry point, `void main()`.
+    "main",
 ];
+
+/// The longest identifier GLSL ES 3.00 and GLSL 4.50 accept.
+const GLSL_MAX_IDENT_LEN: usize = 1024;
 
 /// Whether `name` is a GLSL type name an `SkSL` identifier could be:
 /// `dvec3`, `mat2x3`, `dmat4`, `isampler2D`, `uimageCube`, ...
@@ -771,8 +778,9 @@ fn is_glsl_type_name(name: &str) -> bool {
     matches!(base.strip_prefix("subpassInput"), Some("" | "MS"))
 }
 
-/// Words an MSL (C++14) identifier may not be, and names the generated
-/// code uses itself.
+/// Words an MSL (C++14) field of `struct Uniforms` may not be named, and
+/// names the generated code uses itself. Other user names are emitted
+/// under a prefix (see [`user_ident`]).
 const MSL_RESERVED: &[&str] = &[
     "uniforms",
     "Uniforms",
@@ -897,12 +905,6 @@ const MSL_RESERVED: &[&str] = &[
     "depth2d",
 ];
 
-/// Templates in `namespace metal`. The emitted code never names them, so a
-/// local, parameter or uniform field of that name just shadows them; only a
-/// function or global of that name is ambiguous under `using namespace
-/// metal`.
-const MSL_MODULE_RESERVED: &[&str] = &["vec", "matrix", "array"];
-
 /// Whether `name` is a Metal scalar, vector or matrix type name: `bool2`,
 /// `ushort`, `half3x2`, `packed_float3`, ...
 fn is_msl_type_name(name: &str) -> bool {
@@ -933,13 +935,30 @@ fn is_msl_type_name(name: &str) -> bool {
 /// Both targets reserve `main`: GLSL for the stage's own `void main()`,
 /// which the host writes to call this one, and Metal (C++) for the
 /// program entry point, which must return `int`. The `sk_` prefix is
-/// reserved for generated names (see [`CLike::check_ident`]), so no user
-/// identifier can collide with it.
+/// reserved for generated names (see [`CLike::check_user_ident`]), so no
+/// user identifier can collide with it.
 pub const ENTRY_POINT: &str = "sk_main";
 
+/// The name a user identifier the host never sees (a local, parameter,
+/// top-level constant or function other than `main`) is emitted under in
+/// GLSL and MSL: `sk_u_<name>`, or `sk_v_<rest>` for `_<rest>` (so that no
+/// `__` appears). Users cannot declare `sk_` names and the generated names
+/// never start with `sk_u_` or `sk_v_`, so the emitted name cannot collide
+/// with a keyword, type or library function of either target, with a
+/// uniform, or with the generated code's own names; distinct user names
+/// stay distinct.
+pub fn user_ident(name: &str) -> String {
+    name.strip_prefix('_')
+        .map_or_else(|| format!("sk_u_{name}"), |rest| format!("sk_v_{rest}"))
+}
+
 /// The name `name`, a user function, is emitted under in GLSL and MSL.
-fn entry_name(name: &str) -> &str {
-    if name == "main" { ENTRY_POINT } else { name }
+fn entry_name(name: &str) -> String {
+    if name == "main" {
+        ENTRY_POINT.to_string()
+    } else {
+        user_ident(name)
+    }
 }
 
 /// Generator for the C-like targets.
@@ -1131,20 +1150,54 @@ impl<'a> CLike<'a> {
         }
     }
 
-    /// Check that `name` can be declared at module scope (a function or a
-    /// global) on the target.
-    pub fn check_ident(&self, name: &str) -> EmitResult<()> {
-        if self.dialect == Dialect::Msl && MSL_MODULE_RESERVED.contains(&name) {
-            return Err(format!(
-                "the identifier '{name}' is reserved in MSL; rename it"
-            ));
+    /// The name of the target, for messages.
+    const fn target(&self) -> &'static str {
+        match self.dialect {
+            Dialect::Glsl => "GLSL",
+            Dialect::Msl => "MSL",
         }
-        self.check_scoped_ident(name)
     }
 
-    /// Check that `name` can be declared as a local, a parameter or a
-    /// uniform on the target.
-    pub fn check_scoped_ident(&self, name: &str) -> EmitResult<()> {
+    /// Check that `name`, a user identifier the host never sees, can be
+    /// emitted under [`user_ident`]: it must not start with `sk_` (the
+    /// generated code's prefix) nor contain `__` (reserved in GLSL and
+    /// C++), and in GLSL the emitted name must fit its length limit.
+    /// Nothing else matters: the prefix keeps it clear of every keyword,
+    /// type and library function.
+    pub fn check_user_ident(&self, name: &str) -> EmitResult<()> {
+        if name.starts_with("sk_") || name.contains("__") {
+            return Err(format!(
+                "the identifier '{name}' is reserved in {} (`sk_` names and names with \
+                 `__`); rename it",
+                self.target()
+            ));
+        }
+        if self.dialect == Dialect::Glsl && user_ident(name).len() > GLSL_MAX_IDENT_LEN {
+            return Err(format!(
+                "the identifier '{name}' is too long for GLSL (emitted with a prefix, it \
+                 would exceed {GLSL_MAX_IDENT_LEN} characters)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `name`, a user identifier the host never sees, checked (see
+    /// [`Self::check_user_ident`]) and as emitted.
+    pub fn user_name(&self, name: &str) -> EmitResult<String> {
+        self.check_user_ident(name)?;
+        Ok(user_ident(name))
+    }
+
+    /// Check that `name` can name a uniform, which keeps its name (the host
+    /// binds it by name): a GLSL global, an MSL field of `struct
+    /// Uniforms`.
+    pub fn check_uniform_ident(&self, name: &str) -> EmitResult<()> {
+        if self.dialect == Dialect::Glsl && name.len() > GLSL_MAX_IDENT_LEN {
+            return Err(format!(
+                "the identifier '{name}' is too long for GLSL (at most \
+                 {GLSL_MAX_IDENT_LEN} characters)"
+            ));
+        }
         let (reserved, target) = match self.dialect {
             Dialect::Glsl => (GLSL_RESERVED, "GLSL"),
             Dialect::Msl => (MSL_RESERVED, "MSL"),
@@ -1170,9 +1223,12 @@ impl<'a> CLike<'a> {
 
     /// One function definition.
     pub fn function(&mut self, func: &FnDecl) -> EmitResult<String> {
-        self.check_ident(&func.name)?;
-        // GLSL ES forbids redefining a built-in function, and in MSL the
-        // definition would be ambiguous with the `metal` one.
+        if func.name != "main" {
+            self.check_user_ident(&func.name)?;
+        }
+        // A function named like a built-in would be emitted under another
+        // name and so be fine on the targets, but the validator and the
+        // interpreter let it hide the built-in, which `SkSL` does not.
         if builtin_arity(&func.name).is_some() {
             return Err(format!(
                 "the function '{}' has the name of a built-in; rename it",
@@ -1182,7 +1238,7 @@ impl<'a> CLike<'a> {
         let mut output = String::new();
         output.push_str(self.type_name(&func.return_type));
         output.push(' ');
-        output.push_str(entry_name(&func.name));
+        output.push_str(&entry_name(&func.name));
         output.push('(');
         let mut first = !self.pass_uniforms;
         if self.pass_uniforms {
@@ -1194,7 +1250,7 @@ impl<'a> CLike<'a> {
         self.env.scopes.clear();
         self.env.push();
         for param in &func.params {
-            self.check_scoped_ident(&param.name)?;
+            let name = self.user_name(&param.name)?;
             if !first {
                 output.push_str(", ");
             }
@@ -1203,17 +1259,17 @@ impl<'a> CLike<'a> {
             let ty = self.type_name(&param.ty);
             match (self.dialect, param.qualifier) {
                 (Dialect::Glsl, ParamQualifier::Out) => {
-                    let _ = write!(output, "out {ty} {}", param.name);
+                    let _ = write!(output, "out {ty} {name}");
                 }
                 (Dialect::Glsl, ParamQualifier::InOut) => {
-                    let _ = write!(output, "inout {ty} {}", param.name);
+                    let _ = write!(output, "inout {ty} {name}");
                 }
                 // Metal wants the address space of every reference.
                 (Dialect::Msl, _) if by_ref => {
-                    let _ = write!(output, "thread {ty}& {}", param.name);
+                    let _ = write!(output, "thread {ty}& {name}");
                 }
                 _ => {
-                    let _ = write!(output, "{ty} {}", param.name);
+                    let _ = write!(output, "{ty} {name}");
                 }
             }
             self.env
@@ -1320,7 +1376,7 @@ impl<'a> CLike<'a> {
                 };
                 let param = format!("sk_a{i}");
                 params.push(format!("thread {}& {param}", self.type_name(&ty)));
-                outer.push(name.clone());
+                outer.push(user_ident(name));
                 Ok(param)
             }
             Expr::Field { expr, field } => {
@@ -1364,11 +1420,11 @@ impl<'a> CLike<'a> {
         let mut parts = Vec::with_capacity(decls.len());
         for decl in decls {
             if let Stmt::VarDecl { ty, name, init, .. } = decl {
-                self.check_scoped_ident(name)?;
+                let emitted = self.user_name(name)?;
                 ty_name = self.type_name(ty);
                 let part = match init {
-                    Some(init) => format!("{name} = {}", self.expr(init)?),
-                    None => name.clone(),
+                    Some(init) => format!("{emitted} = {}", self.expr(init)?),
+                    None => emitted,
                 };
                 parts.push(part);
                 self.env.declare(name, ty.clone(), Binding::Local);
@@ -1533,6 +1589,18 @@ impl<'a> CLike<'a> {
             }
             (other, _) => other,
         };
+        // Every other name in scope is a renamed user name or a uniform,
+        // which keeps its own: in GLSL (where uniforms are globals) one
+        // named like the function emitted for another would hide it.
+        if self.dialect == Dialect::Glsl
+            && target_name != name
+            && matches!(self.env.lookup(target_name), Some((_, Binding::Uniform)))
+        {
+            return Err(format!(
+                "the uniform '{target_name}' hides the GLSL function '{name}' is emitted \
+                 as; rename it"
+            ));
+        }
         Ok(format!("{target_name}({})", texts.join(", ")))
     }
 
@@ -1574,10 +1642,11 @@ impl<'a> CLike<'a> {
             Expr::FloatLit(n) => float_literal(*n)?,
             Expr::BoolLit(b) => b.to_string(),
             Expr::Var(name) => match self.env.lookup(name) {
-                Some((_, Binding::Uniform)) if self.dialect == Dialect::Msl => {
-                    format!("uniforms.{name}")
-                }
-                _ => name.clone(),
+                Some((_, Binding::Uniform)) => match self.dialect {
+                    Dialect::Msl => format!("uniforms.{name}"),
+                    Dialect::Glsl => name.clone(),
+                },
+                _ => user_ident(name),
             },
             Expr::Binary { left, op, right } => self.binary(left, *op, right)?,
             Expr::Unary { op, expr } => format!("({}{})", op.glsl_str(), self.expr(expr)?),
@@ -3072,15 +3141,15 @@ mod tests {
         assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 0.0, 1.0, 2.0]);
         let [glsl, wgsl, msl] = all_targets(src);
         assert!(
-            glsl.contains("void setit(out vec2 o, inout float k)"),
+            glsl.contains("void sk_u_setit(out vec2 sk_u_o, inout float sk_u_k)"),
             "{glsl}"
         );
         assert!(
-            msl.contains("void setit(thread float2& o, thread float& k)"),
+            msl.contains("void sk_u_setit(thread float2& sk_u_o, thread float& sk_u_k)"),
             "{msl}"
         );
         // A reference cannot bind to a vector component: copy in and out.
-        assert!(msl.contains("sk_out0_setit(v, v);"), "{msl}");
+        assert!(msl.contains("sk_out0_setit(sk_u_v, sk_u_v);"), "{msl}");
         assert!(
             msl.contains("    sk_a0.zw = sk_t0;\n    sk_a1.x = sk_t1;\n"),
             "{msl}"
@@ -3217,14 +3286,14 @@ mod tests {
             assert!(text.contains(" sk_main("), "{target:?}\n{text}");
         }
         let glsl = e.compile_to(ShaderTarget::GlslEs300).unwrap();
-        assert!(glsl.contains("vec4 sk_main(vec2 c)"), "{glsl}");
-        assert!(glsl.contains("return (sk_main(c) * 2.0);"), "{glsl}");
+        assert!(glsl.contains("vec4 sk_main(vec2 sk_u_c)"), "{glsl}");
+        assert!(glsl.contains("return (sk_main(sk_u_c) * 2.0);"), "{glsl}");
         let msl = e.compile_to(ShaderTarget::Msl).unwrap();
         assert!(
-            msl.contains("float4 sk_main(constant Uniforms& uniforms, float2 c)"),
+            msl.contains("float4 sk_main(constant Uniforms& uniforms, float2 sk_u_c)"),
             "{msl}"
         );
-        assert!(msl.contains("sk_main(uniforms, c)"), "{msl}");
+        assert!(msl.contains("sk_main(uniforms, sk_u_c)"), "{msl}");
     }
 
     #[test]
@@ -3236,12 +3305,12 @@ mod tests {
         .compile_to(ShaderTarget::Msl)
         .unwrap();
         assert!(
-            msl.contains("float f(constant Uniforms& uniforms, float x)"),
+            msl.contains("float sk_u_f(constant Uniforms& uniforms, float sk_u_x)"),
             "{msl}"
         );
-        assert!(msl.contains("(x * uniforms.u)"), "{msl}");
-        assert!(msl.contains("f(uniforms, c.x)"), "{msl}");
-        assert!(msl.contains("sk_mod(c.y, 2.0)"), "{msl}");
+        assert!(msl.contains("(sk_u_x * uniforms.u)"), "{msl}");
+        assert!(msl.contains("sk_u_f(uniforms, sk_u_c.x)"), "{msl}");
+        assert!(msl.contains("sk_mod(sk_u_c.y, 2.0)"), "{msl}");
     }
 
     #[test]
@@ -3311,9 +3380,9 @@ mod tests {
         let [glsl, _, _] = all_targets(
             "vec4 main(vec2 c) { vec4 v = vec4(1); int i = -0xFFFFFFFF; return vec4((++v).x, float(i), atan2(c.y, c.x), 0); }",
         );
-        assert!(glsl.contains("(++v).x"), "{glsl}");
+        assert!(glsl.contains("(++sk_u_v).x"), "{glsl}");
         assert!(!glsl.contains("--"), "{glsl}");
-        assert!(glsl.contains("atan(c.y, c.x)"), "{glsl}");
+        assert!(glsl.contains("atan(sk_u_c.y, sk_u_c.x)"), "{glsl}");
     }
 
     #[test]
@@ -3326,7 +3395,7 @@ mod tests {
             matches!(e.compile_to(ShaderTarget::Wgsl), Err(RuntimeEffectError::CompileError(m)) if m.contains("'filter'"))
         );
         assert!(e.compile_to_spirv().is_err());
-        let e = effect("vec4 main(vec2 c) { float gl_x = c.x; return vec4(gl_x); }");
+        let e = effect("uniform float gl_x; vec4 main(vec2 c) { return vec4(gl_x); }");
         assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
         assert!(e.compile_to(ShaderTarget::Glsl450).is_err());
         assert!(e.compile_to(ShaderTarget::Wgsl).is_ok());
@@ -3554,10 +3623,10 @@ mod tests {
                    int m = -2147483647 - 1; int n = m / (z - 1); return vec4(float(q), float(r), float(n == m), 1); }";
         assert_eq!(sample(effect(src), 3.0, 0.0), [0.0, 0.0, 1.0, 1.0]);
         let [glsl, wgsl, msl] = all_targets(src);
-        assert!(glsl.contains("sk_idiv(7, z)"), "{glsl}");
-        assert!(glsl.contains("sk_imod(7, z)"), "{glsl}");
+        assert!(glsl.contains("sk_idiv(7, sk_u_z)"), "{glsl}");
+        assert!(glsl.contains("sk_imod(7, sk_u_z)"), "{glsl}");
         assert!(glsl.contains("int sk_idiv(int a, int b)"), "{glsl}");
-        assert!(msl.contains("sk_idiv(7, z)"), "{msl}");
+        assert!(msl.contains("sk_idiv(7, sk_u_z)"), "{msl}");
         assert!(msl.contains("inline int sk_idiv(int a, int b)"), "{msl}");
         assert!(wgsl.contains("select("), "{wgsl}");
         #[cfg(feature = "spirv")]
@@ -3574,10 +3643,10 @@ mod tests {
         // 33 is taken as 1 by the interpreter.
         assert_eq!(sample(effect(src), 33.0, 0.0), [2.0, -32.0, 0.0, 1.0]);
         let [glsl, wgsl, msl] = all_targets(src);
-        assert!(glsl.contains("(1 << (s & 31))"), "{glsl}");
-        assert!(glsl.contains("((-64) >> (s & 31))"), "{glsl}");
-        assert!(msl.contains("int(uint(1) << uint(s & 31))"), "{msl}");
-        assert!(msl.contains("((-64) >> (s & 31))"), "{msl}");
+        assert!(glsl.contains("(1 << (sk_u_s & 31))"), "{glsl}");
+        assert!(glsl.contains("((-64) >> (sk_u_s & 31))"), "{glsl}");
+        assert!(msl.contains("int(uint(1) << uint(sk_u_s & 31))"), "{msl}");
+        assert!(msl.contains("((-64) >> (sk_u_s & 31))"), "{msl}");
         assert!(wgsl.contains("31u"), "{wgsl}");
     }
 
@@ -3590,9 +3659,9 @@ mod tests {
         assert_eq!(sample(effect(src), 0.0, 0.0), [1.0, 0.0, 2.0, 1.0]);
         let [glsl, wgsl, msl] = all_targets(src);
         for text in [&glsl, &msl] {
-            assert!(text.contains("int x = (-2147483647 - 1);"), "{text}");
-            assert!(text.contains("int y = 0;"), "{text}");
-            assert!(text.contains("int s = 2;"), "{text}");
+            assert!(text.contains("int sk_u_x = (-2147483647 - 1);"), "{text}");
+            assert!(text.contains("int sk_u_y = 0;"), "{text}");
+            assert!(text.contains("int sk_u_s = 2;"), "{text}");
         }
         assert!(wgsl.contains("(-2147483647i - 1i)"), "{wgsl}");
         #[cfg(feature = "spirv")]
@@ -3606,9 +3675,9 @@ mod tests {
                    vec4 main(vec2 c) { return vec4(float(B), float(C), 0, 1); }";
         assert_eq!(sample(effect(src), 0.0, 0.0), [3.0, 0.0, 0.0, 1.0]);
         let [glsl, wgsl, msl] = all_targets(src);
-        assert!(glsl.contains("const int B = 3;"), "{glsl}");
-        assert!(glsl.contains("const int C = 0;"), "{glsl}");
-        assert!(msl.contains("constant int C = 0;"), "{msl}");
+        assert!(glsl.contains("const int sk_u_B = 3;"), "{glsl}");
+        assert!(glsl.contains("const int sk_u_C = 0;"), "{glsl}");
+        assert!(msl.contains("constant int sk_u_C = 0;"), "{msl}");
         #[cfg(feature = "spirv")]
         naga_validate(&wgsl);
         let _ = wgsl;
@@ -3623,8 +3692,8 @@ mod tests {
         let [glsl, wgsl, msl] = all_targets(src);
         assert!(wgsl.contains("(-2147483647i - 1i)"), "{wgsl}");
         // A local is not a constant, even with a similar name.
-        assert!(glsl.contains("(M2 + 1)"), "{glsl}");
-        assert!(msl.contains("int x = (-2147483647 - 1);"), "{msl}");
+        assert!(glsl.contains("(sk_u_M2 + 1)"), "{glsl}");
+        assert!(msl.contains("int sk_u_x = (-2147483647 - 1);"), "{msl}");
     }
 
     #[test]
@@ -3633,8 +3702,11 @@ mod tests {
                    return vec4(float(y), 0, 0, 1); }";
         assert_eq!(sample(effect(src), 0.0, 0.0), [0.0, 0.0, 0.0, 1.0]);
         let [glsl, wgsl, msl] = all_targets(src);
-        assert!(glsl.contains("(y = sk_idiv(y, z))"), "{glsl}");
-        assert!(msl.contains("(y = sk_idiv(y, z))"), "{msl}");
+        assert!(
+            glsl.contains("(sk_u_y = sk_idiv(sk_u_y, sk_u_z))"),
+            "{glsl}"
+        );
+        assert!(msl.contains("(sk_u_y = sk_idiv(sk_u_y, sk_u_z))"), "{msl}");
         assert!(wgsl.contains("select("), "{wgsl}");
         #[cfg(feature = "spirv")]
         naga_validate(&wgsl);
@@ -3751,12 +3823,15 @@ mod tests {
             "size_t",
             "ptrdiff_t",
         ] {
-            let src = format!("vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}");
+            // A uniform keeps its name (a field of `struct Uniforms`).
+            let src = format!("uniform float {name}; vec4 main(vec2 c) {{ return vec4({name}); }}");
             let e = effect(&src);
             let msl = e.compile_to(ShaderTarget::Msl);
             assert!(msl.is_err(), "{name}: {msl:?}");
-            // The other targets are unaffected.
-            e.compile_to(ShaderTarget::Wgsl).unwrap();
+            // A local is renamed, so it is fine (on every target).
+            all_targets(&format!(
+                "vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}"
+            ));
         }
     }
 
@@ -3775,12 +3850,27 @@ mod tests {
             "invariant",
             "precise",
             "sample",
+            "sampler3DRect",
+            "main",
+            "gl_Color",
         ] {
-            let src = format!("vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}");
+            // A uniform keeps its name (a global).
+            let src = format!("uniform float {name}; vec4 main(vec2 c) {{ return vec4({name}); }}");
             let e = effect(&src);
             for target in [ShaderTarget::GlslEs300, ShaderTarget::Glsl450] {
                 let glsl = e.compile_to(target);
                 assert!(glsl.is_err(), "{name}: {glsl:?}");
+            }
+            // A local is renamed, so it is fine.
+            let local = effect(&format!(
+                "vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}"
+            ));
+            for target in [ShaderTarget::GlslEs300, ShaderTarget::Glsl450] {
+                let glsl = local.compile_to(target).unwrap();
+                assert!(
+                    glsl.contains(&format!("float sk_u_{name} = sk_u_c.x;")),
+                    "{glsl}"
+                );
             }
         }
         // Words that only look like them are fine.
@@ -3823,12 +3913,167 @@ mod tests {
                 assert!(uniform.compile_to(target).is_ok(), "uniform {name}");
             }
         }
-        // At module scope they would be ambiguous with the templates.
+        // At module scope they are renamed too, so they are not ambiguous
+        // with the templates.
         for src in [
             "float matrix(float x) { return x; } vec4 main(vec2 c) { return vec4(matrix(c.x)); }",
             "const float array = 1; vec4 main(vec2 c) { return vec4(array); }",
         ] {
-            assert!(effect(src).compile_to(ShaderTarget::Msl).is_err(), "{src}");
+            let msl = effect(src).compile_to(ShaderTarget::Msl).unwrap();
+            assert!(
+                !msl.contains(" matrix(") && !msl.contains(" array "),
+                "{msl}"
+            );
         }
+    }
+
+    /// `src` in GLSL ES 3.00, GLSL 4.50 and MSL, each of which must accept it.
+    fn compile_c_like(src: &str) -> [String; 3] {
+        let e = effect(src);
+        [
+            ShaderTarget::GlslEs300,
+            ShaderTarget::Glsl450,
+            ShaderTarget::Msl,
+        ]
+        .map(|t| {
+            e.compile_to(t)
+                .unwrap_or_else(|err| panic!("{t:?}: {src}: {err}"))
+        })
+    }
+
+    #[test]
+    fn test_user_names_never_collide_on_glsl_and_msl() {
+        // Names of functions the generators call under a name `SkSL` does
+        // not have (`atan` for `atan2` in GLSL; `fabs`, `sign`, `rsqrt`,
+        // `atan2`, `all`, `any`, `discard_fragment` in MSL), of Metal
+        // library functions, keywords and types of either target, and of
+        // the generators' own `uniforms` / `Uniforms`.
+        let names = [
+            "atan",
+            "atan2",
+            "fabs",
+            "sign",
+            "rsqrt",
+            "all",
+            "any",
+            "discard_fragment",
+            "saturate",
+            "sin",
+            "floor",
+            "matrix",
+            "vec",
+            "array",
+            "device",
+            "thread",
+            "uniforms",
+            "Uniforms",
+            "texture",
+            "textureCoord",
+            "sampler3DRect",
+            "sample",
+            "input",
+            "filter",
+            "uvec2",
+            "gl_Thing",
+            "_x",
+            "x_",
+        ];
+        for name in names {
+            // Local and parameter.
+            let src = format!(
+                "float f(float {name}) {{ return {name} * 2.0; }} \
+                 vec4 main(vec2 c) {{ float {name} = f(c.x); return vec4({name}); }}"
+            );
+            for text in compile_c_like(&src) {
+                let renamed = super::user_ident(name);
+                assert!(text.contains(&format!("float {renamed}")), "{name}: {text}");
+            }
+            // Top-level constant.
+            compile_c_like(&format!(
+                "const float {name} = 2; vec4 main(vec2 c) {{ return vec4({name}); }}"
+            ));
+            // Function (a built-in's name stays refused).
+            if crate::sksl_validate::builtin_arity(name).is_none() {
+                compile_c_like(&format!(
+                    "float {name}(float x) {{ return x; }} \
+                     vec4 main(vec2 c) {{ return vec4({name}(c.x)); }}"
+                ));
+            }
+        }
+        // A local hiding a function the generator calls.
+        for src in [
+            "vec4 main(vec2 c) { float atan = 1; return vec4(atan2(c.y, c.x) + atan); }",
+            "vec4 main(vec2 c) { float all = 1; return (c == c) ? vec4(all) : vec4(0); }",
+            "vec4 main(vec2 c) { float any = 1; return (c != c) ? vec4(any) : vec4(0); }",
+            "vec4 main(vec2 c) { float fabs = 1; return vec4(length(c.x) + fabs); }",
+            "vec4 main(vec2 c) { float sign = 1; return vec4(normalize(c.x) + sign); }",
+            "vec4 main(vec2 c) { float rsqrt = 1; return vec4(inversesqrt(c.x) + rsqrt); }",
+            "vec4 main(vec2 c) { float discard_fragment = 1; \
+             if (c.x > discard_fragment) { discard; } return vec4(0); }",
+        ] {
+            let [glsl, _, msl] = compile_c_like(src);
+            for text in [glsl, msl] {
+                for name in [
+                    "atan",
+                    "all",
+                    "any",
+                    "fabs",
+                    "sign",
+                    "rsqrt",
+                    "discard_fragment",
+                ] {
+                    assert!(!text.contains(&format!("float {name} ")), "{text}");
+                }
+            }
+        }
+        // `sk_` stays the generators' own prefix, and `__` is reserved on
+        // both targets.
+        for name in ["sk_x", "a__b"] {
+            let e = effect(&format!(
+                "vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}"
+            ));
+            assert!(e.compile_to(ShaderTarget::GlslEs300).is_err(), "{name}");
+            assert!(e.compile_to(ShaderTarget::Msl).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_glsl_uniforms_cannot_hide_what_the_generator_calls() {
+        // GLSL uniforms are globals with their own names: one named `atan`
+        // would hide the `atan` that `atan2` is emitted as.
+        let e = effect(
+            "uniform float atan; vec4 main(vec2 c) { return vec4(atan2(c.y, c.x) + atan); }",
+        );
+        assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
+        // MSL reads it as `uniforms.atan`.
+        e.compile_to(ShaderTarget::Msl).unwrap();
+        // Without the call it is fine.
+        effect("uniform float atan; vec4 main(vec2 c) { return vec4(atan); }")
+            .compile_to(ShaderTarget::GlslEs300)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_glsl_identifiers_are_at_most_1024_characters() {
+        // GLSL ES 3.00 and 4.50 limit identifiers to 1024 characters; the
+        // renamed local carries the 5-character prefix.
+        let fits = "a".repeat(1019);
+        let long = "a".repeat(1020);
+        for (name, ok) in [(&fits, true), (&long, false)] {
+            let e = effect(&format!(
+                "vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}"
+            ));
+            assert_eq!(e.compile_to(ShaderTarget::GlslEs300).is_ok(), ok);
+            e.compile_to(ShaderTarget::Msl).unwrap();
+        }
+        let e = effect(&format!(
+            "uniform float {long}; vec4 main(vec2 c) {{ return vec4({long}); }}"
+        ));
+        e.compile_to(ShaderTarget::GlslEs300).unwrap();
+        let too_long = "a".repeat(1025);
+        let e = effect(&format!(
+            "uniform float {too_long}; vec4 main(vec2 c) {{ return vec4({too_long}); }}"
+        ));
+        assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
     }
 }

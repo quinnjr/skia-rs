@@ -1255,6 +1255,16 @@ impl Validator {
         name: &str,
         args: &mut [Expr],
     ) -> Result<SkslType, ValidationError> {
+        // A variable (local, parameter, uniform, child or constant) hides
+        // every function of its name in its scope, as in SkSL ("not a
+        // function"), GLSL and C++.
+        if let Some(ty) = self.lookup(name) {
+            return Err(ValidationError::TypeMismatch {
+                expected: "a function".to_string(),
+                actual: ty.to_string(),
+                context: format!("call of '{name}'"),
+            });
+        }
         // User-declared functions are looked up first so users can
         // shadow built-ins (the interpreter resolves in the same order).
         if let Some(sig) = self.functions.get(name) {
@@ -2056,6 +2066,33 @@ mod tests {
         let p = parse("vec4 main(vec2 coord) { return foo; }");
         let err = validate_program(&p).unwrap_err();
         assert!(matches!(err, ValidationError::UndeclaredVariable(ref n) if n == "foo"));
+    }
+
+    #[test]
+    fn flags_calls_of_names_that_resolve_to_variables() {
+        // A variable hides a function of the same name (built-in or user)
+        // in its scope, so calling it is an error (Skia: "not a function").
+        for src in [
+            "vec4 main(vec2 c) { float floor = 1; return vec4(floor(c.x)); }",
+            "const float floor = 1; vec4 main(vec2 c) { return vec4(floor(c.x)); }",
+            "uniform float floor; vec4 main(vec2 c) { return vec4(floor(c.x)); }",
+            "float f(float sin) { return sin(sin); } vec4 main(vec2 c) { return vec4(f(c.x)); }",
+            "float g(float x) { return x; } \
+             vec4 main(vec2 c) { float g = 1; return vec4(g(c.x)); }",
+            "vec4 main(vec2 c) { float atan = 1; { return vec4(atan(c.y, c.x)); } }",
+            "const float abs = 1; const float y = abs(-2.0); vec4 main(vec2 c) { return vec4(y); }",
+        ] {
+            let err = validate_program(&parse(src)).unwrap_err();
+            assert!(
+                matches!(err, ValidationError::TypeMismatch { ref expected, .. } if expected == "a function"),
+                "{src}: {err:?}"
+            );
+        }
+        // Out of the variable's scope, the function is visible again.
+        validate_program(&parse(
+            "vec4 main(vec2 c) { { float floor = 1; } return vec4(floor(c.x)); }",
+        ))
+        .unwrap();
     }
 
     #[test]
