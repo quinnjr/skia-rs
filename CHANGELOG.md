@@ -135,6 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: CSS tag-name tests were charged one step whatever the
+  name's length, and element names come from the document, so selectors
+  against very long tag names compared megabytes per step (a 36 MB document
+  styled for 22 s). Tag tests are now charged per 64 bytes of name, like
+  ids and classes.
 - `skia-rs-svg`: CSS selector matching could run for seconds despite the
   `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
   selector however many classes it required or the element had: a rule
