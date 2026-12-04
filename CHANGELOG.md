@@ -132,6 +132,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: a COLR v1 glyph's `PaintComposite` group layers are
+  the glyph's size rather than the device's, their pixels are charged to
+  the text call's `GlyphWorkBudget`, and the group layers one glyph keeps
+  open at once are capped, so a few kilobytes of `COLR` can no longer
+  take minutes or gigabytes to draw.
+- `skia-rs-canvas`: a COLR v1 glyph's `ClipList` boxes are applied once
+  per run of layers sharing them (as a single rect clip when they stay
+  axis-aligned), not once per box per layer, and their masks are charged
+  to the text call's budget.
 - `skia-rs-svg`: every statement at-rule in a `<style>` sheet (`@import x;`)
   scanned the rest of the sheet for a `{`, so a run of them took quadratic
   time: under 600 KB of `@x;` took 1.5 s to parse and a few MB took
