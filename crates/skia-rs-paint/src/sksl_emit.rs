@@ -2042,6 +2042,9 @@ pub struct Wgsl<'a> {
     /// 16-byte struct with the value in field `v`; see
     /// [`Self::set_wrapped_uniform_arrays`].
     wrapped_uniforms: HashSet<String>,
+    /// `<child>_eval` for every child: functions the host defines at
+    /// module scope.
+    child_evals: HashSet<String>,
 }
 
 impl<'a> Wgsl<'a> {
@@ -2051,7 +2054,45 @@ impl<'a> Wgsl<'a> {
             next_temp: 0,
             renamed: HashSet::new(),
             wrapped_uniforms: HashSet::new(),
+            child_evals: HashSet::new(),
         }
+    }
+
+    /// Name the children, whose `<child>_eval` functions the host defines
+    /// at module scope: no user name may be the same.
+    pub fn set_child_names<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        self.child_evals = names.into_iter().map(|n| format!("{n}_eval")).collect();
+    }
+
+    /// Check a name the host binds or defines that is not at module scope
+    /// in the generated code: a `Uniforms` field (read as `uniforms.<name>`,
+    /// so it may be named like a predeclared function) or a child's
+    /// `<child>_eval`.
+    pub fn check_member_ident(name: &str) -> EmitResult<()> {
+        if WGSL_KEYWORDS.contains(&name)
+            || name.starts_with("_sk")
+            || name.starts_with("__")
+            || name.contains("__")
+            || name == "_"
+        {
+            return Err(format!(
+                "the identifier '{name}' is reserved in WGSL (or used by the generated code); \
+                 rename it"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a user function or constant, which keeps its name at module
+    /// scope: it must be usable as it is and not be a child's `_eval`.
+    pub fn check_module_name(&self, name: &str) -> EmitResult<()> {
+        Self::check_module_ident(name)?;
+        if self.child_evals.contains(name) {
+            return Err(format!(
+                "'{name}' is the name of the function that evaluates a child in WGSL; rename it"
+            ));
+        }
+        Ok(())
     }
 
     /// Name the uniform arrays whose elements are wrapped: `u[i]` reads
@@ -2099,7 +2140,7 @@ impl<'a> Wgsl<'a> {
 
     /// The WGSL name of a local: its own, unless WGSL reserves it.
     fn local_name(&mut self, name: &str) -> String {
-        if Self::check_module_ident(name).is_err() {
+        if Self::check_module_ident(name).is_err() || self.child_evals.contains(name) {
             self.renamed.insert(name.to_string());
         }
         self.local_ref(name)
@@ -2115,7 +2156,7 @@ impl<'a> Wgsl<'a> {
 
     /// One function definition.
     pub fn function(&mut self, func: &FnDecl) -> EmitResult<String> {
-        Self::check_module_ident(&func.name)?;
+        self.check_module_name(&func.name)?;
         self.renamed.clear();
         self.env.scopes.clear();
         self.env.push();
@@ -4115,6 +4156,49 @@ mod tests {
         effect("uniform shader img; vec4 main(vec2 c) { return img.eval(c); }")
             .compile_to(ShaderTarget::Msl)
             .unwrap();
+    }
+
+    #[test]
+    fn test_wgsl_user_names_never_collide_with_child_eval_functions() {
+        // Module-scope names keep theirs in WGSL, so one that is a child's
+        // `_eval` is refused; locals and parameters are renamed.
+        for src in [
+            "uniform shader img; vec4 img_eval(vec2 p) { return vec4(p, 0, 1); } \
+             vec4 main(vec2 c) { return img.eval(c); }",
+            "uniform shader img; const float img_eval = 2.0; \
+             vec4 main(vec2 c) { return img.eval(c) * img_eval; }",
+        ] {
+            assert!(effect(src).compile_to(ShaderTarget::Wgsl).is_err(), "{src}");
+        }
+        for src in [
+            "uniform shader img; \
+             vec4 main(vec2 c) { float img_eval = 1; return img.eval(c) * img_eval; }",
+            "uniform shader img; vec4 f(vec2 img_eval) { return img.eval(img_eval); } \
+             vec4 main(vec2 c) { return f(c); }",
+        ] {
+            let wgsl = effect(src).compile_to(ShaderTarget::Wgsl).unwrap();
+            assert!(wgsl.contains("_skl_img_eval"), "{wgsl}");
+            assert!(
+                wgsl.contains("img_eval(_skl_img_eval)") || wgsl.contains("img_eval(c)"),
+                "{wgsl}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wgsl_uniforms_may_be_named_like_predeclared_functions() {
+        // Uniforms are fields of `Uniforms`, read as `uniforms.<name>`.
+        for name in ["length", "step", "floor", "abs", "min"] {
+            all_targets(&format!(
+                "uniform float {name}; vec4 main(vec2 c) {{ return vec4({name}); }}"
+            ));
+        }
+        // Keywords are still refused.
+        assert!(
+            effect("uniform float loop; vec4 main(vec2 c) { return vec4(loop); }")
+                .compile_to(ShaderTarget::Wgsl)
+                .is_err()
+        );
     }
 
     #[test]
