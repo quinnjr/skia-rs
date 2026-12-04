@@ -648,6 +648,14 @@ impl RuntimeEffect {
         }
         output.push('\n');
 
+        // The host defines `<child>_eval`, so it is checked like a name
+        // the host binds.
+        for child in &self.children {
+            emitter
+                .check_uniform_ident(&format!("{}_eval", child.name))
+                .map_err(err)?;
+        }
+
         // Uniforms
         for uniform in &self.uniforms {
             emitter.check_uniform_ident(&uniform.name).map_err(err)?;
@@ -1116,6 +1124,14 @@ impl RuntimeEffect {
         output.push_str("using namespace metal;\n\n");
         output.push_str(crate::sksl_emit::MSL_HELPERS);
         output.push('\n');
+
+        // The host defines `<child>_eval`, so it is checked like a name
+        // the host binds.
+        for child in &self.children {
+            emitter
+                .check_uniform_ident(&format!("{}_eval", child.name))
+                .map_err(err)?;
+        }
 
         // Uniforms as struct
         if has_uniforms {

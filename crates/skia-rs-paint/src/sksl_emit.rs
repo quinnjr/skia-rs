@@ -1594,7 +1594,9 @@ impl<'a> CLike<'a> {
         // named like the function emitted for another would hide it.
         if self.dialect == Dialect::Glsl
             && target_name != name
-            && matches!(self.env.lookup(target_name), Some((_, Binding::Uniform)))
+            // Locals are renamed, so only a uniform can hide it, whatever
+            // shadows the uniform in SkSL.
+            && self.env.uniforms.contains_key(target_name)
         {
             return Err(format!(
                 "the uniform '{target_name}' hides the GLSL function '{name}' is emitted \
@@ -4068,6 +4070,50 @@ mod tests {
         // Without a child of that name it is an ordinary uniform.
         effect("uniform float img_eval; vec4 main(vec2 c) { return vec4(img_eval); }")
             .compile_to(ShaderTarget::GlslEs300)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_glsl_uniforms_hide_emitted_functions_whatever_shadows_them() {
+        // The local is emitted as `sk_u_atan` and hides nothing; the
+        // uniform still hides the `atan` that `atan2` is emitted as.
+        let e = effect(
+            "uniform float atan; \
+             vec4 main(vec2 c) { float atan = 1; return vec4(atan2(c.y, c.x) + atan); }",
+        );
+        assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
+        e.compile_to(ShaderTarget::Msl).unwrap();
+    }
+
+    #[test]
+    fn test_child_eval_names_are_valid_and_distinct() {
+        // `<child>_eval` is a name the host defines, so it must be one it
+        // can define and must not collide with a generated name.
+        for (child, extra, msl_too) in [
+            ("gl_x", "", false),
+            (
+                "sk_u_foo",
+                "vec4 foo_eval(vec2 p) { return vec4(p, 0, 1); }",
+                true,
+            ),
+            ("a_", "", true),
+        ] {
+            let src = format!(
+                "uniform shader {child}; {extra} vec4 main(vec2 c) {{ return {child}.eval(c); }}"
+            );
+            let e = effect(&src);
+            assert!(
+                e.compile_to(ShaderTarget::GlslEs300).is_err(),
+                "GLSL: {src}"
+            );
+            assert_eq!(
+                e.compile_to(ShaderTarget::Msl).is_err(),
+                msl_too,
+                "MSL: {src}"
+            );
+        }
+        effect("uniform shader img; vec4 main(vec2 c) { return img.eval(c); }")
+            .compile_to(ShaderTarget::Msl)
             .unwrap();
     }
 
