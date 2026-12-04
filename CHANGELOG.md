@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The minimum supported Rust version is now 1.100 (was 1.94), and CI's
+  pinned lint toolchain is 1.100.1. This is a minor-version change under
+  `VERSIONING.md`.
 - `skia-rs-text`: `ColorGlyphLayer::clip_box` is replaced by `clip_boxes`
   (every active `ClipList` box as a `ColorClipBox` with its transform), and
   `ColorGlyphLayer` gains `groups` (the `PaintComposite` groups the layer is

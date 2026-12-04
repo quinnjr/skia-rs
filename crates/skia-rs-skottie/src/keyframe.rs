@@ -850,7 +850,7 @@ fn parse_path_object(value: &serde_json::Value) -> Option<PathData> {
     let get_points = |key: &str| -> Vec<Option<[Scalar; 2]>> {
         obj.get(key)
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .map(|p| {
                         let pa = p.as_array()?;
@@ -860,7 +860,6 @@ fn parse_path_object(value: &serde_json::Value) -> Option<PathData> {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     };
 
     let raw_vertices = get_points("v");

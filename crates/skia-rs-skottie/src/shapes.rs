@@ -187,18 +187,15 @@ impl RectangleShape {
             position: model
                 .position
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             size: model
                 .size
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             roundness: model
                 .roundness
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             direction: model
                 .direction
                 .as_ref()
@@ -319,13 +316,11 @@ impl EllipseShape {
             position: model
                 .position
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             size: model
                 .size
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             direction: model
                 .direction
                 .as_ref()
@@ -399,8 +394,7 @@ impl PathShape {
             path: model
                 .path
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             direction: model
                 .direction
                 .as_ref()
@@ -532,39 +526,32 @@ impl PolystarShape {
             position: model
                 .position
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             points: model
                 .points
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             outer_radius: model
                 .outer_radius
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             inner_radius: model
                 .inner_radius
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             outer_roundness: model
                 .outer_roundness
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             inner_roundness: model
                 .inner_roundness
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             star_type: model.star_type.unwrap_or(1),
             rotation: model
                 .roundness
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             direction: model
                 .direction
                 .as_ref()
@@ -719,8 +706,7 @@ impl FillShape {
             color: model
                 .color
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             opacity: model.opacity.as_ref().map_or_else(
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
                 AnimatedProperty::from_lottie,
@@ -812,8 +798,7 @@ impl StrokeShape {
             color: model
                 .color
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             opacity: model.opacity.as_ref().map_or_else(
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
                 AnimatedProperty::from_lottie,
@@ -941,8 +926,7 @@ fn gradient_point(
 ) -> AnimatedProperty {
     standard
         .or(fallback)
-        .map(AnimatedProperty::from_lottie)
-        .unwrap_or_default()
+        .map_or_default(AnimatedProperty::from_lottie)
 }
 
 /// Gradient fill shape.
@@ -981,8 +965,7 @@ impl GradientFillShape {
             colors: model
                 .gradient_colors
                 .as_ref()
-                .map(|gc| AnimatedProperty::from_lottie(&gc.colors))
-                .unwrap_or_default(),
+                .map_or_default(|gc| AnimatedProperty::from_lottie(&gc.colors)),
             color_count: model.gradient_colors.as_ref().map_or(2, |gc| gc.count),
             opacity: model.opacity.as_ref().map_or_else(
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
@@ -991,15 +974,13 @@ impl GradientFillShape {
             highlight_length: model
                 .gradient_highlight_length
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             // "a" is reused for group anchor elsewhere; on "gf"/"gs" shapes
             // it's the radial gradient highlight angle.
             highlight_angle: model
                 .transform
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             fill_rule: parse_fill_rule(model),
         }
     }
@@ -1066,8 +1047,7 @@ impl GradientStrokeShape {
             colors: model
                 .gradient_colors
                 .as_ref()
-                .map(|gc| AnimatedProperty::from_lottie(&gc.colors))
-                .unwrap_or_default(),
+                .map_or_default(|gc| AnimatedProperty::from_lottie(&gc.colors)),
             color_count: model.gradient_colors.as_ref().map_or(2, |gc| gc.count),
             opacity: model.opacity.as_ref().map_or_else(
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
@@ -1082,13 +1062,11 @@ impl GradientStrokeShape {
             highlight_length: model
                 .gradient_highlight_length
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             highlight_angle: model
                 .transform
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             miter_limit: model.miter_limit.unwrap_or(4.0),
             dashes: parse_dashes(model),
             dash_offset: parse_dash_offset(model),
@@ -1279,8 +1257,7 @@ impl TrimPathShape {
             start: model
                 .size
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             end: model.trim_end.as_ref().map_or_else(
                 || AnimatedProperty::static_value(KeyframeValue::Scalar(100.0)),
                 AnimatedProperty::from_lottie,
@@ -1288,8 +1265,7 @@ impl TrimPathShape {
             offset: model
                 .opacity
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
             mode: model.trim_mode.unwrap_or(1),
         }
     }
@@ -1360,8 +1336,7 @@ impl RoundCornersShape {
             radius: model
                 .roundness
                 .as_ref()
-                .map(AnimatedProperty::from_lottie)
-                .unwrap_or_default(),
+                .map_or_default(AnimatedProperty::from_lottie),
         }
     }
 }

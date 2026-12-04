@@ -1237,9 +1237,7 @@ fn enter_viewport(
     };
     // An unparseable or empty viewBox disables rendering.
     let view_box = parse_viewbox(spec).filter(|vb| vb.width() > 0.0 && vb.height() > 0.0)?;
-    let par = own("preserveAspectRatio")
-        .map(parse_preserve_aspect_ratio)
-        .unwrap_or_default();
+    let par = own("preserveAspectRatio").map_or_default(parse_preserve_aspect_ratio);
     canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
     Some((view_box.width(), view_box.height()))
 }
@@ -2369,8 +2367,7 @@ fn build_filter(filter: &SvgNode, primitive_bbox: Option<Rect>) -> Option<(Image
         let mut values = node
             .attributes
             .get("stdDeviation")
-            .map(String::as_str)
-            .unwrap_or_default()
+            .map_or_default(String::as_str)
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter_map(parse);
         let x = values.next().unwrap_or(0.0).max(0.0);
@@ -3586,8 +3583,7 @@ fn render_image(
     let par = node
         .attributes
         .get("preserveAspectRatio")
-        .map(|v| parse_preserve_aspect_ratio(v))
-        .unwrap_or_default();
+        .map_or_default(|v| parse_preserve_aspect_ratio(v));
     let natural = Rect::from_xywh(0.0, 0.0, natural_w, natural_h);
     let dst = compute_viewbox_matrix(&natural, &viewport, par).map_rect(&natural);
 
@@ -3813,9 +3809,7 @@ fn build_pattern_shader<'dom>(
             .and_then(parse_viewbox)
             .filter(|vb| is_positive(vb.width()) && is_positive(vb.height()));
         if let Some(view_box) = view_box {
-            let par = attr("preserveAspectRatio")
-                .map(parse_preserve_aspect_ratio)
-                .unwrap_or_default();
+            let par = attr("preserveAspectRatio").map_or_default(parse_preserve_aspect_ratio);
             let viewport = Rect::from_xywh(0.0, 0.0, tile_w, tile_h);
             canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
         } else if !is_user_space_value(attr("patternContentUnits"), true) {

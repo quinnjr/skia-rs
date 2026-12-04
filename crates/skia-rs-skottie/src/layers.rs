@@ -278,8 +278,7 @@ impl Layer {
         let transform = model
             .transform
             .as_ref()
-            .map(Transform::from_lottie)
-            .unwrap_or_default();
+            .map_or_default(Transform::from_lottie);
 
         let content = match layer_type {
             LayerType::Precomp => LayerContent::Precomp(PrecompContent {
@@ -314,7 +313,7 @@ impl Layer {
                             .document
                             .keyframes
                             .first()
-                            .map(|kf| TextDocument {
+                            .map_or_default(|kf| TextDocument {
                                 text: kf.data.text.clone(),
                                 font_size: kf.data.size,
                                 font_family: kf.data.font.clone(),
@@ -349,7 +348,6 @@ impl Layer {
                                 tracking: kf.data.tracking.unwrap_or(0.0),
                                 line_height: kf.data.line_height.unwrap_or(0.0),
                             })
-                            .unwrap_or_default()
                     });
                 LayerContent::Text(TextContent {
                     document: doc,

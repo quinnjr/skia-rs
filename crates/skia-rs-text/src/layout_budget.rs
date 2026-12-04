@@ -2248,7 +2248,7 @@ impl TableModel {
             }
             return Ok(systems);
         }
-        let mut candidates = key.script.map(script_tags).unwrap_or_default();
+        let mut candidates = key.script.map_or_default(script_tags);
         candidates.extend([*b"DFLT", *b"dflt", *b"latn"]);
         let Some(script) = candidates
             .into_iter()
@@ -2828,7 +2828,7 @@ impl RangeSums {
         let mut at = first + 1;
         while at < self.tree.len() {
             self.tree[at] = self.tree[at].wrapping_add(value);
-            at += at & at.wrapping_neg();
+            at += at.isolate_lowest_one();
         }
     }
 
@@ -2844,7 +2844,7 @@ impl RangeSums {
         let mut sum = 0u64;
         while at > 0 {
             sum = sum.wrapping_add(self.tree[at]);
-            at -= at & at.wrapping_neg();
+            at -= at.isolate_lowest_one();
         }
         sum
     }
@@ -2854,7 +2854,7 @@ impl RangeSums {
         // Undo the tree: each node then holds what was added at exactly
         // its id, and the running sum is the total.
         for at in (1..self.tree.len()).rev() {
-            let parent = at + (at & at.wrapping_neg());
+            let parent = at + at.isolate_lowest_one();
             if parent < self.tree.len() {
                 self.tree[parent] = self.tree[parent].wrapping_sub(self.tree[at]);
             }

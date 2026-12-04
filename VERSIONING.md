@@ -196,13 +196,13 @@ experimental (the GPU backends today) may change in any release.
 
 ## MSRV (Minimum Supported Rust Version)
 
-- Current MSRV: **1.94**
+- Current MSRV: **1.100**
 - MSRV bumps are considered **minor** version changes
 - MSRV is specified in `Cargo.toml`:
 
 ```toml
 [workspace.package]
-rust-version = "1.94"
+rust-version = "1.100"
 ```
 
 ## Version Compatibility Matrix
@@ -214,6 +214,7 @@ rust-version = "1.94"
 | 0.3.x | 1.85 | — | 23.x |
 | 0.4.x | 1.88¹ | — | 23.x |
 | 0.5.x | 1.94 | — | 23.x |
+| 0.6.x | 1.100 | — | 23.x |
 | 1.0.x | TBD | m135+ | TBD |
 
 (MSRV and wgpu versions are those in the root `Cargo.toml` at each release

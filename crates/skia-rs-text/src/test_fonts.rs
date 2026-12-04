@@ -1714,11 +1714,7 @@ fn packed_zero_deltas(pairs: usize) -> Vec<u8> {
 
 fn glyph_variation_data(glyph: &GvarGlyph, axes: u16) -> Vec<u8> {
     let mut headers = Vec::new();
-    let mut serialized = glyph
-        .shared
-        .as_deref()
-        .map(packed_points)
-        .unwrap_or_default();
+    let mut serialized = glyph.shared.as_deref().map_or_default(packed_points);
     for tuple in &glyph.tuples {
         let mut data = Vec::new();
         let mut index = 0x8000u16; // embedded peak

@@ -31,7 +31,7 @@ env:
   # Clippy runs with pedantic + nursery as errors, and those groups gain
   # lints with every release, so this is bumped deliberately (together with
   # any fixes the new lints require) rather than floating on `stable`.
-  LINT_TOOLCHAIN: 1.99.0
+  LINT_TOOLCHAIN: 1.100.1
 
 jobs:
   # ==========================================================================
@@ -329,7 +329,7 @@ jobs:
   # Blocking: `rust-version` in Cargo.toml is a promise to users, and a
   # check that cannot fail does not keep it.
   msrv:
-    name: MSRV (1.94)
+    name: MSRV (1.100)
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -344,7 +344,7 @@ jobs:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94"
+          toolchain: "1.100"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 

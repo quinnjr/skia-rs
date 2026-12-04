@@ -4031,8 +4031,7 @@ mod tests {
             .split("axis_scale: (")
             .nth(1)
             .and_then(|rest| rest.split(')').next())
-            .map(|pair| pair.split(", ").filter_map(|v| v.parse().ok()).collect())
-            .unwrap_or_default();
+            .map_or_default(|pair| pair.split(", ").filter_map(|v| v.parse().ok()).collect());
         assert!(
             scales.len() == 2 && (scales[0] - 10.0).abs() < 0.1 && (scales[1] - 30.0).abs() < 0.1,
             "{debug}"
@@ -4047,8 +4046,7 @@ mod tests {
             .split("axis_scale: (")
             .nth(1)
             .and_then(|rest| rest.split(')').next())
-            .map(|pair| pair.split(", ").filter_map(|v| v.parse().ok()).collect())
-            .unwrap_or_default();
+            .map_or_default(|pair| pair.split(", ").filter_map(|v| v.parse().ok()).collect());
         assert!(
             scales.len() == 2 && scales.iter().all(|v| (v.abs() - 10.0).abs() < 0.01),
             "{diagonal}"

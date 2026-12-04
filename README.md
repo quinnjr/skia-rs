@@ -6,7 +6,7 @@
 [![Documentation](https://docs.rs/skia-rs-safe/badge.svg)](https://docs.rs/skia-rs-safe)
 [![License](https://img.shields.io/crates/l/skia-rs-safe.svg)](https://github.com/quinnjr/skia-rs#license)
 [![Build Status](https://github.com/quinnjr/skia-rs/workflows/CI/badge.svg)](https://github.com/quinnjr/skia-rs/actions)
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue.svg)](https://releases.rs/docs/1.94.0/)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](https://releases.rs/docs/1.100.0/)
 
 **A 100% Rust implementation of the Skia 2D graphics library**
 

@@ -1290,12 +1290,10 @@ impl Validator {
                     op: name.to_string(),
                     lhs: arg_types
                         .first()
-                        .map(std::string::ToString::to_string)
-                        .unwrap_or_default(),
+                        .map_or_default(std::string::ToString::to_string),
                     rhs: arg_types
                         .get(1)
-                        .map(std::string::ToString::to_string)
-                        .unwrap_or_default(),
+                        .map_or_default(std::string::ToString::to_string),
                 }
             });
         }
