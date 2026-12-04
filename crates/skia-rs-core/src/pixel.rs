@@ -1028,7 +1028,9 @@ fn convert_row(
             }
         }
 
-        _ => return Err(PixelError::UnsupportedColorType),
+        // Any other source loads through f32, as Skia's raster pipeline
+        // loads every color type (`SkRasterPipeline::appendLoad`).
+        _ => return convert_row_float(src, src_type, dst, dst_type, width, alpha_conv),
     }
 
     apply_alpha_conversion(
@@ -1063,15 +1065,18 @@ fn convert_row_float(
     width: usize,
     alpha_conv: AlphaConversion,
 ) -> Result<(), PixelError> {
-    use ColorType::{Bgra8888, Rgba8888, RgbaF16, RgbaF16Norm, RgbaF32};
+    use ColorType::{Bgra8888, Rgba8888, RgbaF16, RgbaF16Norm, RgbaF32, Unknown};
 
-    let supported = |ct| matches!(ct, Rgba8888 | Bgra8888 | RgbaF16 | RgbaF16Norm | RgbaF32);
+    let supported_dst = matches!(
+        dst_type,
+        Rgba8888 | Bgra8888 | RgbaF16 | RgbaF16Norm | RgbaF32
+    );
     // F16 <-> F16Norm was never a supported pairing; keep it that way.
     let f16_pair = matches!(
         (src_type, dst_type),
         (RgbaF16, RgbaF16Norm) | (RgbaF16Norm, RgbaF16)
     );
-    if !supported(src_type) || !supported(dst_type) || f16_pair {
+    if src_type == Unknown || !supported_dst || f16_pair {
         return Err(PixelError::UnsupportedColorType);
     }
 
@@ -1079,11 +1084,8 @@ fn convert_row_float(
     let dst_bpp = dst_type.bytes_per_pixel();
     for i in 0..width {
         let s = &src[i * src_bpp..(i + 1) * src_bpp];
-        let mut px: [f32; 4] = match src_type {
-            Rgba8888 => [s[0], s[1], s[2], s[3]].map(|v| f32::from(v) / 255.0),
-            Bgra8888 => [s[2], s[1], s[0], s[3]].map(|v| f32::from(v) / 255.0),
-            RgbaF32 => [0, 1, 2, 3].map(|c| f32_from_le(&s[c * 4..c * 4 + 4])),
-            _ => [0, 1, 2, 3].map(|c| f16_from_bytes([s[c * 2], s[c * 2 + 1]])),
+        let Some(mut px) = load_pixel_f32(s, src_type) else {
+            return Err(PixelError::UnsupportedColorType);
         };
         apply_alpha_f32(&mut px, alpha_conv);
         let d = &mut dst[i * dst_bpp..(i + 1) * dst_bpp];
@@ -1119,6 +1121,75 @@ fn convert_row_float(
         }
     }
     Ok(())
+}
+
+/// Load one pixel of `color_type` from `s` (at least one pixel's bytes) as
+/// f32 RGBA, as stored (no alpha conversion), as Skia's raster-pipeline load
+/// stages do. Multi-byte channels are little-endian.
+///
+/// Alpha-only formats load as black with alpha (`load_a8`), color formats
+/// without alpha load with an opaque alpha, and red/green-only formats load
+/// with zero for the missing channels. `Srgba8888` loads its bytes as they
+/// are, as the rest of this crate stores it (no sRGB transfer function).
+/// `None` for [`ColorType::Unknown`].
+#[allow(
+    clippy::many_single_char_names,
+    reason = "r, g, b, a channel names intentionally match Skia's C++ source"
+)]
+fn load_pixel_f32(s: &[u8], color_type: ColorType) -> Option<[f32; 4]> {
+    use ColorType as C;
+    let unorm8 = |v: u8| f32::from(v) / 255.0;
+    let u16_at = |i: usize| u16::from_le_bytes([s[i], s[i + 1]]);
+    let unorm16 = |i: usize| f32::from(u16_at(i)) / 65535.0;
+    let half = |i: usize| f16_from_bytes([s[i], s[i + 1]]);
+    let packed_1010102 = |bgr: bool, opaque: bool| {
+        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "10-bit and 2-bit lanes are exact in f32"
+        )]
+        let lane = |shift: u32, mask: u32| ((v >> shift) & mask) as f32;
+        let (c0, c1, c2) = (lane(0, 0x3FF), lane(10, 0x3FF), lane(20, 0x3FF));
+        let (r, b) = if bgr { (c2, c0) } else { (c0, c2) };
+        let a = if opaque { 1.0 } else { lane(30, 0x3) / 3.0 };
+        [r / 1023.0, c1 / 1023.0, b / 1023.0, a]
+    };
+    Some(match color_type {
+        C::Unknown => return None,
+        C::Alpha8 => [0.0, 0.0, 0.0, unorm8(s[0])],
+        C::A16Unorm => [0.0, 0.0, 0.0, unorm16(0)],
+        C::A16Float => [0.0, 0.0, 0.0, half(0)],
+        C::Gray8 => {
+            let g = unorm8(s[0]);
+            [g, g, g, 1.0]
+        }
+        C::R8Unorm | C::R8Unorm2 => [unorm8(s[0]), 0.0, 0.0, 1.0],
+        C::Rgb565 => {
+            let v = u16_at(0);
+            [
+                f32::from(v >> 11) / 31.0,
+                f32::from((v >> 5) & 0x3F) / 63.0,
+                f32::from(v & 0x1F) / 31.0,
+                1.0,
+            ]
+        }
+        C::Argb4444 => {
+            let v = u16_at(0);
+            [12, 8, 4, 0].map(|shift| f32::from((v >> shift) & 0xF) / 15.0)
+        }
+        C::Rgba8888 | C::Srgba8888 => [s[0], s[1], s[2], s[3]].map(unorm8),
+        C::Bgra8888 => [s[2], s[1], s[0], s[3]].map(unorm8),
+        C::Rgb888x | C::Rgb888 => [unorm8(s[0]), unorm8(s[1]), unorm8(s[2]), 1.0],
+        C::Rgba1010102 => packed_1010102(false, false),
+        C::Bgra1010102 => packed_1010102(true, false),
+        C::Rgb101010x => packed_1010102(false, true),
+        C::Bgr101010x => packed_1010102(true, true),
+        C::R16G16Unorm => [unorm16(0), unorm16(2), 0.0, 1.0],
+        C::R16G16Float => [half(0), half(2), 0.0, 1.0],
+        C::R16G16B16A16Unorm => [0, 2, 4, 6].map(unorm16),
+        C::RgbaF16 | C::RgbaF16Norm => [0, 2, 4, 6].map(half),
+        C::RgbaF32 => [0, 1, 2, 3].map(|c| f32_from_le(&s[c * 4..c * 4 + 4])),
+    })
 }
 
 /// (Un)premultiply one f32 RGBA pixel in place, with the same edge handling
@@ -1982,6 +2053,118 @@ mod tests {
             px.extend_from_slice(&c.to_le_bytes());
         }
         assert_same_type_opaque_roundtrip(ColorType::R16G16B16A16Unorm, &px);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one table row per color type")]
+    fn test_convert_pixels_loads_every_color_type() {
+        // One opaque-red pixel (alpha-only: opaque alpha) per color type,
+        // converted to RgbaF32 and Rgba8888.
+        let cases: [(ColorType, Vec<u8>, [f32; 4]); 23] = [
+            (ColorType::Alpha8, vec![255], [0.0, 0.0, 0.0, 1.0]),
+            (ColorType::Rgb565, vec![0x00, 0xF8], [1.0, 0.0, 0.0, 1.0]),
+            (ColorType::Argb4444, vec![0x0F, 0xF0], [1.0, 0.0, 0.0, 1.0]),
+            (
+                ColorType::Rgba8888,
+                vec![255, 0, 0, 255],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (ColorType::Rgb888x, vec![255, 0, 0, 0], [1.0, 0.0, 0.0, 1.0]),
+            (
+                ColorType::Bgra8888,
+                vec![0, 0, 255, 255],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::Rgba1010102,
+                0xC000_03FF_u32.to_le_bytes().to_vec(),
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::Bgra1010102,
+                0xFFF0_0000_u32.to_le_bytes().to_vec(),
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::Rgb101010x,
+                0x0000_03FF_u32.to_le_bytes().to_vec(),
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::Bgr101010x,
+                0x3FF0_0000_u32.to_le_bytes().to_vec(),
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (ColorType::Gray8, vec![255], [1.0, 1.0, 1.0, 1.0]),
+            (
+                ColorType::RgbaF16,
+                vec![0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::RgbaF16Norm,
+                vec![0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::RgbaF32,
+                [1.0f32, 0.0, 0.0, 1.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (ColorType::R8Unorm, vec![255], [1.0, 0.0, 0.0, 1.0]),
+            (ColorType::A16Float, vec![0x00, 0x3C], [0.0, 0.0, 0.0, 1.0]),
+            (
+                ColorType::R16G16Float,
+                vec![0x00, 0x3C, 0, 0],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (ColorType::A16Unorm, vec![0xFF, 0xFF], [0.0, 0.0, 0.0, 1.0]),
+            (
+                ColorType::R16G16Unorm,
+                vec![0xFF, 0xFF, 0, 0],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::R16G16B16A16Unorm,
+                vec![0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (
+                ColorType::Srgba8888,
+                vec![255, 0, 0, 255],
+                [1.0, 0.0, 0.0, 1.0],
+            ),
+            (ColorType::R8Unorm2, vec![255], [1.0, 0.0, 0.0, 1.0]),
+            (ColorType::Rgb888, vec![255, 0, 0], [1.0, 0.0, 0.0, 1.0]),
+        ];
+        for (color_type, src, want) in cases {
+            let src_info = ImageInfo::new(1, 1, color_type, AlphaType::Premul).unwrap();
+            let f32_info = ImageInfo::new(1, 1, ColorType::RgbaF32, AlphaType::Premul).unwrap();
+            let mut dst = [0u8; 16];
+            convert_pixels(&src, &src_info, src.len(), &mut dst, &f32_info, 16)
+                .unwrap_or_else(|e| panic!("{color_type:?} -> RgbaF32: {e:?}"));
+            let got = [0, 1, 2, 3].map(|c| f32_from_le(&dst[c * 4..c * 4 + 4]));
+            assert_eq!(got, want, "{color_type:?} -> RgbaF32");
+
+            let rgba_info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+            let mut dst = [0u8; 4];
+            convert_pixels(&src, &src_info, src.len(), &mut dst, &rgba_info, 4)
+                .unwrap_or_else(|e| panic!("{color_type:?} -> Rgba8888: {e:?}"));
+            assert_eq!(
+                dst,
+                want.map(|v| f32_to_u8_sat(v * 255.0)),
+                "{color_type:?}"
+            );
+        }
+        // Mid-range Srgba8888 bytes convert unchanged (no transfer function).
+        let src_info = ImageInfo::new(1, 1, ColorType::Srgba8888, AlphaType::Premul).unwrap();
+        let rgba_info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
+        let mut dst = [0u8; 4];
+        convert_pixels(&[128, 64, 32, 200], &src_info, 4, &mut dst, &rgba_info, 4).unwrap();
+        assert_eq!(dst, [128, 64, 32, 200]);
     }
 
     #[test]

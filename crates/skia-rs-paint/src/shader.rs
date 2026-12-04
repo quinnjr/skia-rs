@@ -410,8 +410,8 @@ fn apply_image_tile(coord: Scalar, size: Scalar, mode: TileMode) -> Scalar {
 /// Read one texel at integer coordinates as a `Color4f`.
 ///
 /// Returns the texel as stored (premultiplied or not, per `info`'s alpha
-/// type) as a Color4f in [0, 1]; see `premultiply_sampled`. For non-RGBA8
-/// color types, the read is simplified (baseline support).
+/// type) as a Color4f; see `premultiply_sampled`. Every color type is
+/// decoded; alpha-only texels read as black with alpha.
 #[allow(
     clippy::many_single_char_names,
     reason = "r/g/b/a are the conventional names for color channel components"
@@ -472,7 +472,31 @@ fn read_pixel_rgba8(
             let g = f32::from(pixels[offset]) / 255.0;
             Color4f::new(g, g, g, 1.0)
         }
-        _ => Color4f::new(0.0, 0.0, 0.0, 0.0),
+        // Every other color type converts its one texel through
+        // `convert_pixels`, as `Image::read_pixel` does.
+        color_type => {
+            let one = |ct| skia_rs_core::pixel::ImageInfo::new(1, 1, ct, info.alpha_type).ok();
+            let (Some(src_info), Some(dst_info)) = (one(color_type), one(ColorType::RgbaF32))
+            else {
+                return Color4f::new(0.0, 0.0, 0.0, 0.0);
+            };
+            let mut dst = [0u8; 16];
+            if skia_rs_core::convert_pixels(
+                &pixels[offset..offset + bpp],
+                &src_info,
+                bpp,
+                &mut dst,
+                &dst_info,
+                16,
+            )
+            .is_err()
+            {
+                return Color4f::new(0.0, 0.0, 0.0, 0.0);
+            }
+            let chunks = dst.as_chunks::<4>().0;
+            let [r, g, b, a] = [0, 1, 2, 3].map(|c| f32::from_le_bytes(chunks[c]));
+            Color4f::new(r, g, b, a)
+        }
     }
 }
 
@@ -4583,6 +4607,49 @@ mod tests {
             (c_11.r - 1.0).abs() < 1e-3 && (c_11.g - 1.0).abs() < 1e-3,
             "expected white at (1.5, 1.5), got {c_11:?}"
         );
+    }
+
+    #[test]
+    fn test_image_shader_samples_every_color_type() {
+        use skia_rs_core::color::AlphaType;
+        use skia_rs_core::color::ColorType;
+        use skia_rs_core::pixel::ImageInfo;
+        // Opaque red in formats the shader used to read as transparent.
+        let cases: [(ColorType, AlphaType, Vec<u8>); 5] = [
+            (
+                ColorType::RgbaF16,
+                AlphaType::Premul,
+                vec![0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+            ),
+            (ColorType::Rgb565, AlphaType::Opaque, vec![0x00, 0xF8]),
+            (
+                ColorType::Srgba8888,
+                AlphaType::Premul,
+                vec![255, 0, 0, 255],
+            ),
+            (ColorType::Argb4444, AlphaType::Premul, vec![0x0F, 0xF0]),
+            (
+                ColorType::Rgba1010102,
+                AlphaType::Premul,
+                0xC000_03FF_u32.to_le_bytes().to_vec(),
+            ),
+        ];
+        for (color_type, alpha_type, pixels) in cases {
+            let info = ImageInfo::new(1, 1, color_type, alpha_type).unwrap();
+            let shader = ImageShader::with_pixels(
+                Arc::new(pixels),
+                info,
+                TileMode::Clamp,
+                TileMode::Clamp,
+                SamplingOptions::default(),
+            );
+            let c = shader.sample(0.5, 0.5);
+            let close = |v: f32, want: f32| (v - want).abs() < 1e-3;
+            assert!(
+                close(c.r, 1.0) && close(c.g, 0.0) && close(c.b, 0.0) && close(c.a, 1.0),
+                "{color_type:?}: {c:?}"
+            );
+        }
     }
 
     #[test]

@@ -512,6 +512,11 @@ impl Image {
     }
 
     /// Read a single pixel at (x, y).
+    ///
+    /// The color is returned as stored: premultiplied or not per the
+    /// image's alpha type. Every color type is decoded; alpha-only images
+    /// read as black with their alpha (drawing colors them with the paint).
+    /// `None` outside the image or for [`ColorType::Unknown`].
     #[must_use]
     pub fn read_pixel(&self, x: i32, y: i32) -> Option<skia_rs_core::Color4f> {
         if x < 0 || x >= self.width() || y < 0 || y >= self.height() {
@@ -547,7 +552,30 @@ impl Image {
                 let gray = f32::from(self.inner.pixels[offset]) / 255.0;
                 Some(skia_rs_core::Color4f::new(gray, gray, gray, 1.0))
             }
-            _ => None,
+            // Every other color type converts its one pixel through
+            // `convert_pixels`, so drawing and `read_pixels` decode alike.
+            color_type => {
+                let alpha_type = self.alpha_type();
+                let src_info = skia_rs_core::ImageInfo::new(1, 1, color_type, alpha_type).ok()?;
+                let dst_info =
+                    skia_rs_core::ImageInfo::new(1, 1, ColorType::RgbaF32, alpha_type).ok()?;
+                let src = self.inner.pixels.get(offset..offset + bytes_per_pixel)?;
+                let mut dst = [0u8; 16];
+                skia_rs_core::convert_pixels(
+                    src,
+                    &src_info,
+                    bytes_per_pixel,
+                    &mut dst,
+                    &dst_info,
+                    16,
+                )
+                .ok()?;
+                let chunks = dst.as_chunks::<4>().0;
+                let rgba = [0, 1, 2, 3].map(|c| f32::from_le_bytes(chunks[c]));
+                Some(skia_rs_core::Color4f::new(
+                    rgba[0], rgba[1], rgba[2], rgba[3],
+                ))
+            }
         }
     }
 
@@ -1507,6 +1535,31 @@ mod tests {
         let bounds = image.bounds();
         assert_eq!(bounds.width(), 100.0);
         assert_eq!(bounds.height(), 200.0);
+    }
+
+    #[test]
+    fn test_read_pixel_decodes_every_color_type() {
+        // Opaque red; read_pixel used to return None for these.
+        let cases: [(ColorType, AlphaType, Vec<u8>); 4] = [
+            (
+                ColorType::RgbaF16,
+                AlphaType::Premul,
+                vec![0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+            ),
+            (ColorType::Rgb565, AlphaType::Opaque, vec![0x00, 0xF8]),
+            (
+                ColorType::Srgba8888,
+                AlphaType::Premul,
+                vec![255, 0, 0, 255],
+            ),
+            (ColorType::Rgb888x, AlphaType::Opaque, vec![255, 0, 0, 0]),
+        ];
+        for (color_type, alpha_type, px) in cases {
+            let info = ImageInfo::new(1, 1, color_type, alpha_type);
+            let image = Image::from_raster_data(&info, &px, px.len()).unwrap();
+            let c = image.read_pixel(0, 0).unwrap();
+            assert_eq!((c.r, c.g, c.b, c.a), (1.0, 0.0, 0.0, 1.0), "{color_type:?}");
+        }
     }
 
     #[test]
