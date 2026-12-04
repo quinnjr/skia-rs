@@ -149,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **paint**: GLSL output refuses a uniform named `<child>_eval` for a child
+  of the effect, which would clash with the function the host supplies to
+  evaluate that child.
+
 - `skia-rs-paint`: SkSL calls of a name that a variable in scope (local,
   parameter, uniform, child or constant) hides, like
   `float floor = 1; floor(x)`, are rejected as in Skia ("not a function")

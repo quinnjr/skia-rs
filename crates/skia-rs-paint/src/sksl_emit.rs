@@ -4054,6 +4054,24 @@ mod tests {
     }
 
     #[test]
+    fn test_glsl_uniforms_cannot_hide_child_eval_functions() {
+        // The host supplies `<child>_eval` as a GLSL function; a uniform of
+        // that name would be a second global with the same name.
+        let src = "uniform shader img; uniform float img_eval; \
+                   vec4 main(vec2 c) { return img.eval(c) * img_eval; }";
+        let e = effect(src);
+        for target in [ShaderTarget::GlslEs300, ShaderTarget::Glsl450] {
+            assert!(e.compile_to(target).is_err(), "{target:?}");
+        }
+        // MSL reads it as `uniforms.img_eval`.
+        e.compile_to(ShaderTarget::Msl).unwrap();
+        // Without a child of that name it is an ordinary uniform.
+        effect("uniform float img_eval; vec4 main(vec2 c) { return vec4(img_eval); }")
+            .compile_to(ShaderTarget::GlslEs300)
+            .unwrap();
+    }
+
+    #[test]
     fn test_glsl_identifiers_are_at_most_1024_characters() {
         // GLSL ES 3.00 and 4.50 limit identifiers to 1024 characters; the
         // renamed local carries the 5-character prefix.
