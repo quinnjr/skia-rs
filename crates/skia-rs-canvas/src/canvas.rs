@@ -3539,14 +3539,32 @@ fn alpha_only_image_rgb(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> 
 /// shader's color (sampled in the draw's local space) scaled by the image
 /// alpha. `None` for an image with color channels or a paint without a
 /// shader.
+///
+/// A paint shader that is itself an alpha-only image shader takes its color
+/// from the paint (`SkImageShader` uses the paint color for alpha-only
+/// images), so it is wrapped as the paint's opaque color `DstIn` the shader.
 #[cfg(feature = "codec")]
-fn alpha_only_image_shader<'p>(
+fn alpha_only_image_shader(
     image: &skia_rs_codec::Image,
-    paint: Option<&'p Paint>,
-) -> Option<&'p std::sync::Arc<dyn skia_rs_paint::Shader>> {
-    paint
-        .and_then(Paint::shader)
-        .filter(|_| image.color_type().is_alpha_only())
+    paint: Option<&Paint>,
+) -> Option<std::sync::Arc<dyn skia_rs_paint::Shader>> {
+    let paint = paint.filter(|_| image.color_type().is_alpha_only())?;
+    let shader = paint.shader()?.clone();
+    if !crate::raster::is_alpha_only_image_shader(shader.as_ref()) {
+        return Some(shader);
+    }
+    let c = paint.color();
+    let rgb = [c.r, c.g, c.b].map(|v| v.clamp(0.0, 1.0));
+    let color = skia_rs_paint::shader::ColorShader::new(skia_rs_core::Color4f::new(
+        rgb[0], rgb[1], rgb[2], 1.0,
+    ));
+    Some(std::sync::Arc::new(
+        skia_rs_paint::shader::BlendShader::new(
+            skia_rs_paint::BlendMode::DstIn,
+            std::sync::Arc::new(color),
+            shader,
+        ),
+    ))
 }
 
 /// An image pixel as read by `Image::read_pixel`, premultiplied, with an
@@ -3673,7 +3691,8 @@ impl Canvas<'_> {
         let color_filter = paint.and_then(Paint::color_filter).map(AsRef::as_ref);
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
         let alpha_only_rgb = alpha_only_image_rgb(image, paint);
-        let alpha_only_shader = alpha_only_image_shader(image, paint).map(AsRef::as_ref);
+        let alpha_only_shader = alpha_only_image_shader(image, paint);
+        let alpha_only_shader = alpha_only_shader.as_deref();
 
         let dst_x_start = floor_to_i32(visible_dst.left);
         let dst_x_end = ceil_to_i32(visible_dst.right);
@@ -3886,7 +3905,7 @@ impl Canvas<'_> {
         let shader = match alpha_only_image_shader(image, Some(paint)) {
             Some(paint_shader) => std::sync::Arc::new(skia_rs_paint::shader::BlendShader::new(
                 skia_rs_paint::BlendMode::DstIn,
-                paint_shader.clone(),
+                paint_shader,
                 shader,
             )),
             None => shader,
@@ -11279,6 +11298,37 @@ mod image_color_type_tests {
             1.0,
         ))));
         let dst = Rect::from_xywh(4.0, 4.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "mask filter");
+    }
+
+    #[test]
+    fn alpha8_image_with_an_alpha8_image_shader_takes_the_paint_color() {
+        // The paint's shader is itself an alpha-only image shader, which
+        // Skia colors with the paint color: the draw matches draw_rect.
+        use skia_rs_paint::shader::ImageShader;
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle, TileMode};
+        let info =
+            skia_rs_core::ImageInfo::new(1, 1, ColorType::Alpha8, AlphaType::Premul).unwrap();
+        let shader = ImageShader::with_pixels(
+            std::sync::Arc::new(vec![255u8]),
+            info,
+            TileMode::Repeat,
+            TileMode::Repeat,
+            skia_rs_paint::SamplingOptions::default(),
+        );
+        let mut paint = red();
+        paint.set_shader(Some(std::sync::Arc::new(shader)));
+        let image = a8(4, 4, 255);
+        let dst = Rect::from_xywh(2.0, 2.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "blit");
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            1.0,
+        ))));
         let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
         let want = render(&|c| c.draw_rect(&dst, &paint));
         assert_same(&got, &want, "mask filter");

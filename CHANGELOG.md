@@ -154,6 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **canvas**: an alpha-only image drawn with a paint whose shader is itself
+  an alpha-only image shader takes the paint color again (it drew black
+  since the paint shader started coloring alpha-only images).
+
 - **canvas**: an alpha-only image drawn with a paint that has a shader
   (`draw_image`, `draw_image_rect`, nine-patch, lattice and mask-filter
   draws) takes the shader's color scaled by the image alpha, as Skia's

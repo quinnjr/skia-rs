@@ -366,7 +366,7 @@ enum PixelSource<'p> {
 /// through local-matrix wrappers), whose RGB Skia's `SkImageShader` takes
 /// from the paint color. An alpha-only image nested in a composite shader
 /// (blend, compose, runtime) still samples as black with alpha.
-fn is_alpha_only_image_shader(mut shader: &dyn skia_rs_paint::Shader) -> bool {
+pub(crate) fn is_alpha_only_image_shader(mut shader: &dyn skia_rs_paint::Shader) -> bool {
     use skia_rs_paint::shader::{ImageShader, LocalMatrixShader};
     loop {
         let Some(any) = shader.as_any() else {
