@@ -139,6 +139,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: an inherited `stroke-dasharray` or `url()` fill or stroke
+  was copied into the presentation state of every element rendered below
+  it, so a megabyte-long value on the root over thousands of (`<use>`-
+  instantiated) elements took a minute to render. Inherited values are now
+  shared; an element's own dash pattern and keyword attributes are charged
+  to the node budget when it is instantiated through `<use>` or as a mask
+  or pattern, a dashed stroke is charged the entries of its pattern, and a
+  `url()` longer than every id is not looked up.
 - `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
   not compile). They are now rejected, as in Skia ("break statement must be
