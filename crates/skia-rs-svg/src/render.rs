@@ -38,7 +38,8 @@
 //!   render. Its pixel work ([`SvgRenderOptions::max_pixel_work`]) counts
 //!   the device pixels it touches — shapes, decoded images, pattern tiles,
 //!   the layers of translucent, masked and filtered elements (bounded by
-//!   their content, mask region or filter region) and filter passes; an
+//!   their content, mask region or filter region and what the filter reads
+//!   around it) and filter passes; an
 //!   operation that no longer fits is skipped and the render goes on with
 //!   what does;
 //! - an optional deadline ([`SvgRenderOptions::deadline`]) after which no
@@ -169,7 +170,7 @@ pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// the clip (a stroke has two edges per segment, plus joins and caps as wide
 /// as the stroke), and a number of units per path point (more for strokes).
 /// Geometry outside the clip costs next to nothing; each draw also has a
-/// small fixed cost that grows with the height of the canvas. Each dash of
+/// small fixed cost. Each dash of
 /// a dashed stroke is charged too, as are the stops of every gradient
 /// shader built and the characters of every text shaped, and every element
 /// visited (and every resource applied) is charged by the size of its
@@ -203,17 +204,17 @@ pub const MAX_RENDER_DRAW_COST: u64 = 1 << 29;
 pub const MAX_CLIP_PATH_POINTS: usize = 1 << 18;
 
 // The draw-cost unit is the time the rasterizer takes to blend one pixel
-// of a solid fill (measured at 16 to 28 ns, growing with the canvas); the
+// of a solid fill (measured at 16 to 28 ns; about 19 ns); the
 // other costs are measured rasterization times in that unit, rounded up.
 
-/// Draw-cost units charged for any draw call, in addition to one unit for
-/// every [`ROWS_PER_UNIT`] rows of the canvas (a draw call has a set-up
-/// cost that grows with the height of the canvas).
-const DRAW_BASE_COST: u64 = 32;
-/// See [`DRAW_BASE_COST`].
-const ROWS_PER_UNIT: u64 = 2;
-/// Draw-cost units per point of a filled path.
-const FILL_POINT_COST: u64 = 24;
+/// Draw-cost units charged for any draw call: its set-up, whatever it
+/// covers (a 2x2 rectangle takes 0.6 to 0.8 µs to draw, on canvases from
+/// 100 to 30 000 rows: the set-up does not grow with the canvas).
+const DRAW_BASE_COST: u64 = 48;
+/// Draw-cost units per point of a filled path (measured at 80 ns a point
+/// for short lines, 120 ns for flat quadratic curves, which the rasterizer
+/// subdivides; glyph outlines are mostly such curves).
+const FILL_POINT_COST: u64 = 8;
 /// Draw-cost units per point of a stroked path (the stroker's own work).
 const STROKE_POINT_COST: u64 = 160;
 /// Additional draw-cost units per point of a stroke with round joins or
@@ -1786,11 +1787,6 @@ fn max_scale(matrix: &Matrix) -> Scalar {
     if scale.is_finite() { scale } else { 0.0 }
 }
 
-/// The fixed part of the cost of one draw call on `canvas`.
-fn base_cost(canvas: &Canvas<'_>) -> u64 {
-    DRAW_BASE_COST + u64::try_from(canvas.height()).unwrap_or(0) / ROWS_PER_UNIT
-}
-
 /// Intersect the clip of `canvas` with `rect` (in user space), anti-aliased
 /// where that makes a difference. `false` if the draw budget does not cover
 /// it (nothing is clipped then, and the render has ended).
@@ -1829,7 +1825,7 @@ fn clip_to_rect(rect: &Rect, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
         }
     }
     let area = covered_area(Some(device), &clip, 1.0);
-    if !ctx.spend_draw(base_cost(canvas).saturating_add(cost_units(area / CLIP_PIXELS_PER_UNIT))) {
+    if !ctx.spend_draw(DRAW_BASE_COST.saturating_add(cost_units(area / CLIP_PIXELS_PER_UNIT))) {
         return false;
     }
     ctx.mask_pixels.set(cost_units(area));
@@ -1852,7 +1848,7 @@ fn clip_to_path(path: &Path, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
     let clip = canvas.clip_bounds();
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 1.0);
-    let cost = base_cost(canvas)
+    let cost = DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
             extent
@@ -1874,7 +1870,7 @@ fn fill_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 0.0);
     let crossings = if area > 0.0 { extent.crossings } else { 0.0 };
-    base_cost(canvas)
+    DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
             crossings.mul_add(CROSSING_COST, area * pixel_cost(paint)),
@@ -1893,7 +1889,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let extent = path_extent(path, matrix, &clip, width / 2.0);
     let box_area = covered_area(extent.bounds, &clip, outset);
     if box_area <= 0.0 {
-        return base_cost(canvas).saturating_add(extent.points.saturating_mul(FILL_POINT_COST));
+        return DRAW_BASE_COST.saturating_add(extent.points.saturating_mul(FILL_POINT_COST));
     }
     // Two outline edges per leg; round joins and caps add arcs of about
     // the same height again, and dashing adds caps along the way.
@@ -1918,7 +1914,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
         .length
         .mul_add(width, points * width * width)
         .min(box_area);
-    base_cost(canvas)
+    DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(point_cost))
         .saturating_add(cost_units(
             (extent.crossings * edges).mul_add(CROSSING_COST, area * pixel_cost(paint)),
@@ -2316,12 +2312,14 @@ fn open_opacity_layer(
 
 /// Open the layer `node`'s filter applies through, if it has a supported
 /// filter (see [`build_filter`]): a save clipped to the filter region, and
-/// in it a layer bounded by the region. The layer is charged its area once
-/// plus once per pass of the filter over it. Returns the pixel work of the
-/// layer opened; `Ok(None)` when no filter applies (the element is then
-/// drawn unfiltered); `Err` when the element must not be drawn: its filter
-/// region is empty (`objectBoundingBox` units on an element without a
-/// bounding box) or the layer cannot be afforded.
+/// in it a layer bounded by the region. The layer is charged the area the
+/// canvas allocates for it ([`Canvas::layer_bounds`]: the clipped region
+/// plus what the filter reads from around it) once, plus once per pass of
+/// the filter over it. Returns the pixel work of the layer opened;
+/// `Ok(None)` when no filter applies (the element is then drawn
+/// unfiltered); `Err` when the element must not be drawn: its filter region
+/// is empty (`objectBoundingBox` units on an element without a bounding
+/// box) or the layer cannot be afforded.
 fn open_filter_layer(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
@@ -2331,23 +2329,29 @@ fn open_filter_layer(
     let Some((filter, passes, region)) = resolve_filter(node, ctx, state.viewport)? else {
         return Ok(None);
     };
-    let pixels = (1 + passes).saturating_mul(layer_area(canvas, Some(region)));
-    if !ctx.open_layer(pixels) {
-        return Err(());
-    }
     canvas.save();
     if !clip_to_rect(&region, canvas, ctx) {
         canvas.restore();
-        ctx.close_layer(pixels);
         return Err(());
     }
     let mut filter_paint = Paint::new();
     filter_paint.set_image_filter(Some(filter));
-    canvas.save_layer(&SaveLayerRec {
+    let rec = SaveLayerRec {
         bounds: Some(&region),
         paint: Some(&filter_paint),
         flags: SaveLayerFlags::default(),
-    });
+    };
+    // What the canvas will allocate and filter: the filter reads past the
+    // clip (a blur's margin, an offset's source), up to 3W x 3H.
+    let layer = canvas.layer_bounds(&rec);
+    let area =
+        u64::try_from(layer.width()).unwrap_or(0) * u64::try_from(layer.height()).unwrap_or(0);
+    let pixels = (1 + passes).saturating_mul(area);
+    if !ctx.open_layer(pixels) {
+        canvas.restore();
+        return Err(());
+    }
+    canvas.save_layer(&rec);
     Ok(Some(pixels))
 }
 
@@ -3820,7 +3824,7 @@ fn render_image(
         0.0,
     );
     if !ctx.charge(Work {
-        cost: base_cost(canvas).saturating_add(cost_units(covered * IMAGE_PIXEL_COST)),
+        cost: DRAW_BASE_COST.saturating_add(cost_units(covered * IMAGE_PIXEL_COST)),
         pixels: shape_pixels(canvas, state, node.bounds())
             .saturating_add(device_pixels(canvas, viewport)),
     }) {
@@ -7068,13 +7072,16 @@ mod tests {
     /// Raised, the budget lets a document complete that the default cuts.
     #[test]
     fn test_raised_draw_budget_completes_what_the_default_cuts() {
-        // On a canvas 8000 rows tall every draw costs some 4000 units, so
-        // 150 000 rects are about 6e8 > 2^29. They lie outside the canvas,
-        // which keeps the test quick; a visible rect follows them.
+        // An element with 100 kB of attributes (one the renderer does not
+        // read), visited 8^4 = 4096 times through `<use>`: each visit is
+        // charged 2 units a byte, about 8e8 > 2^29 in all. It draws
+        // nothing, which keeps the test quick; a visible rect follows.
         let dom = crate::parse_svg(&format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"8000\">{}\
-             <rect width=\"1\" height=\"8000\" fill=\"#00f\"/></svg>",
-            "<rect x=\"-9\" width=\"2\" height=\"2\"/>".repeat(150_000),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"8000\">\
+             <defs><switch id=\"l0\" data-pad=\"{}\"/>{}</defs>\
+             <use href=\"#l4\"/><rect width=\"1\" height=\"8000\" fill=\"#00f\"/></svg>",
+            "x".repeat(100_000),
+            use_tree(4, 8),
         ))
         .unwrap();
         let render = |options: &SvgRenderOptions| {
@@ -7293,12 +7300,68 @@ mod tests {
         assert!(filtered_cost >= plain_cost + 7 * 144);
     }
 
+    /// A filter layer is charged the area the canvas allocates and filters
+    /// for it — the clip plus what the filter reads from around it (up to
+    /// 3W x 3H) — not just the filter region inside the clip. A huge blur
+    /// over a huge region used to be charged the 100x100 clip while the
+    /// canvas blurred a 300x300 layer, nine times the work.
+    #[test]
+    fn test_filter_layer_is_charged_the_area_the_canvas_allocates() {
+        let svg = doc(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e6" y="-1e6" width="2e6" height="2e6">
+                 <feGaussianBlur stdDeviation="1000"/></filter>
+               <rect width="10" height="10" fill="red" filter="url(#f)"/>"#,
+        );
+        // The layer save_layer allocates: the 100x100 clip outset by the
+        // blur's reach, capped at the device outset by its own size.
+        let expected_layer = {
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let canvas = surface.canvas();
+            let mut paint = Paint::new();
+            paint.set_image_filter(Some(Arc::new(BlurImageFilter::new(
+                1000.0,
+                1000.0,
+                TileMode::Decal,
+            ))));
+            let region = Rect::from_xywh(-1e6, -1e6, 2e6, 2e6);
+            let layer = canvas.layer_bounds(&SaveLayerRec {
+                bounds: Some(&region),
+                paint: Some(&paint),
+                flags: SaveLayerFlags::default(),
+            });
+            u64::try_from(layer.width()).unwrap() * u64::try_from(layer.height()).unwrap()
+        };
+        assert_eq!(expected_layer, 300 * 300);
+        let mut spent = (0, 0);
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                spent = (
+                    DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get(),
+                    MAX_RENDER_DRAW_COST - ctx.draw_cost.get(),
+                );
+                assert!(!ctx.cut_short.get());
+            },
+        );
+        // The rect's 100 pixels, plus the layer and its six blur passes.
+        assert_eq!(spent.0, 100 + 7 * expected_layer);
+        assert!(spent.1 >= 7 * expected_layer);
+    }
+
     /// Masked and filtered elements fanned out through `<use>` on a large
     /// canvas run out of work budget (and say so) instead of compositing a
     /// canvas-sized layer each for free.
     #[test]
     fn test_layer_fan_out_runs_out_of_budget() {
-        for effect in [r#"mask="url(#m)""#, r#"filter="url(#f)""#] {
+        // The pixel work of one element's layers per pixel of the region:
+        // the mask layers; the filter layer and its six blur passes.
+        for (effect, per_pixel) in [
+            (r#"mask="url(#m)""#, MASK_LAYER_COST),
+            (r#"filter="url(#f)""#, 7),
+        ] {
             // The masked/filtered element is text, whose content is not
             // bounded cheaply: its layers span the region, here the canvas.
             let svg = format!(
@@ -7322,7 +7385,7 @@ mod tests {
             );
             // Spent down to less than one element's layers: each is charged
             // at least the canvas area (the region covers it).
-            assert!(left < 40_000 * 6, "{effect}: {left} left");
+            assert!(left < 40_000 * per_pixel, "{effect}: {left} left");
         }
     }
 
@@ -7691,6 +7754,84 @@ mod tests {
         body.push_str("</g>");
         let (_, cut) = draw_cost_spent(&doc(&body));
         assert!(!cut, "100k ordinary elements render fully");
+    }
+
+    /// Draw cost spent rendering `body` on an A4 page at 300 dpi (2480 x
+    /// 3508 pixels) with `options`, and whether the render was cut short.
+    fn a4_spent(body: &str, options: &SvgRenderOptions<'_>) -> (u64, bool) {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='2480' height='3508'>{body}</svg>"
+        );
+        let dom = crate::parse_svg(&svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let ctx = RenderContext::new(&working, options);
+        let mut surface = Surface::new_raster_n32_premul(2480, 3508).unwrap();
+        let viewport = Rect::from_xywh(0.0, 0.0, 2480.0, 3508.0);
+        walk_dom(
+            &working,
+            &mut surface.canvas(),
+            viewport,
+            viewport,
+            None,
+            &ctx,
+        );
+        (
+            options.draw_cost_budget - ctx.draw_cost.get(),
+            ctx.cut_short.get(),
+        )
+    }
+
+    /// A dense A4 page at 300 dpi — 400 000 small glyphs, or 300 000 small
+    /// rectangles — fits the default draw-cost budget (it renders in well
+    /// under a second). Each draw used to be charged a fixed cost growing
+    /// with the canvas height (1 786 units per draw on this page), which
+    /// the rasterizer does not spend: both pages were cut short. Charged on
+    /// a sample of each page, scaled up.
+    #[test]
+    fn test_dense_a4_pages_fit_the_default_budget() {
+        use std::fmt::Write;
+        let options = text_options();
+        assert_eq!(options.draw_cost_budget, MAX_RENDER_DRAW_COST);
+
+        // 2 000 glyphs: 25 lines of 80 characters at 8 px.
+        let line = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor";
+        assert_eq!(line.chars().count() + 2, 80);
+        let mut text = String::new();
+        for i in 0..25 {
+            write!(
+                text,
+                "<text x='{}' y='{}' font-size='8'>{line}..</text>",
+                (i % 8) * 310,
+                i * 137 % 3400 + 10
+            )
+            .unwrap();
+        }
+        let (glyphs, cut) = a4_spent(&text, &options);
+        assert!(!cut);
+        assert!(
+            glyphs * 200 <= MAX_RENDER_DRAW_COST,
+            "400k glyphs: {} units",
+            glyphs * 200
+        );
+
+        // 3 000 4x4 rectangles scattered over the page.
+        let mut rects = String::new();
+        for i in 0..3000_u64 {
+            write!(
+                rects,
+                "<rect x='{}' y='{}' width='4' height='4' fill='#c00'/>",
+                i * 7919 % 2476,
+                i * 104_729 % 3504
+            )
+            .unwrap();
+        }
+        let (shapes, cut) = a4_spent(&rects, &options);
+        assert!(!cut);
+        assert!(
+            shapes * 100 <= MAX_RENDER_DRAW_COST,
+            "300k rects: {} units",
+            shapes * 100
+        );
     }
 
     /// Graph paper: 400 lines 1000 units long, all dashed `2 3` (80 000
