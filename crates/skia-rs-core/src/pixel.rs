@@ -871,9 +871,7 @@ fn convert_row(
     width: usize,
     alpha_conv: AlphaConversion,
 ) -> Result<(), PixelError> {
-    use ColorType::{
-        Alpha8, Bgra8888, Gray8, Rgb565, Rgb888, Rgba8888, RgbaF16, RgbaF16Norm, RgbaF32,
-    };
+    use ColorType::{Alpha8, Bgra8888, Gray8, Rgb565, Rgb888, Rgba8888};
 
     // Same format - just copy
     if src_type == dst_type {
@@ -882,6 +880,12 @@ fn convert_row(
         dst[..row_len].copy_from_slice(&src[..row_len]);
         apply_alpha_conversion(&mut dst[..row_len], dst_type, width, alpha_conv);
         return Ok(());
+    }
+
+    // Any conversion involving a float format goes through f32 per pixel so
+    // alpha is (un)premultiplied before the single final quantization.
+    if is_float_rgba(src_type) || is_float_rgba(dst_type) {
+        return convert_row_float(src, src_type, dst, dst_type, width, alpha_conv);
     }
 
     match (src_type, dst_type) {
@@ -1015,126 +1019,6 @@ fn convert_row(
             }
         }
 
-        // ---- F16 (IEEE 754 binary16) ----
-        (Rgba8888, RgbaF16 | RgbaF16Norm) => {
-            for i in 0..width {
-                let si = i * 4;
-                let di = i * 8;
-                for c in 0..4 {
-                    let bytes = f16_to_bytes(f32::from(src[si + c]) / 255.0);
-                    dst[di + c * 2] = bytes[0];
-                    dst[di + c * 2 + 1] = bytes[1];
-                }
-            }
-        }
-        (RgbaF16 | RgbaF16Norm, Rgba8888) => {
-            for i in 0..width {
-                let si = i * 8;
-                let di = i * 4;
-                for c in 0..4 {
-                    let v = f16_from_bytes([src[si + c * 2], src[si + c * 2 + 1]]);
-                    dst[di + c] = f32_to_u8_sat(v * 255.0);
-                }
-            }
-        }
-        (Bgra8888, RgbaF16 | RgbaF16Norm) => {
-            for i in 0..width {
-                let si = i * 4;
-                let di = i * 8;
-                let channels = [src[si + 2], src[si + 1], src[si], src[si + 3]];
-                for c in 0..4 {
-                    let bytes = f16_to_bytes(f32::from(channels[c]) / 255.0);
-                    dst[di + c * 2] = bytes[0];
-                    dst[di + c * 2 + 1] = bytes[1];
-                }
-            }
-        }
-        (RgbaF16 | RgbaF16Norm, Bgra8888) => {
-            for i in 0..width {
-                let si = i * 8;
-                let di = i * 4;
-                let r = f16_from_bytes([src[si], src[si + 1]]);
-                let g = f16_from_bytes([src[si + 2], src[si + 3]]);
-                let b = f16_from_bytes([src[si + 4], src[si + 5]]);
-                let a = f16_from_bytes([src[si + 6], src[si + 7]]);
-                dst[di] = f32_to_u8_sat(b * 255.0);
-                dst[di + 1] = f32_to_u8_sat(g * 255.0);
-                dst[di + 2] = f32_to_u8_sat(r * 255.0);
-                dst[di + 3] = f32_to_u8_sat(a * 255.0);
-            }
-        }
-
-        // ---- F32 (IEEE 754 binary32) ----
-        (Rgba8888, RgbaF32) => {
-            for i in 0..width {
-                let si = i * 4;
-                let di = i * 16;
-                for c in 0..4 {
-                    let v = (f32::from(src[si + c]) / 255.0).to_le_bytes();
-                    dst[di + c * 4..di + c * 4 + 4].copy_from_slice(&v);
-                }
-            }
-        }
-        (RgbaF32, Rgba8888) => {
-            for i in 0..width {
-                let si = i * 16;
-                let di = i * 4;
-                for c in 0..4 {
-                    let v = f32_from_le(&src[si + c * 4..si + c * 4 + 4]);
-                    dst[di + c] = f32_to_u8_sat(v * 255.0);
-                }
-            }
-        }
-        (Bgra8888, RgbaF32) => {
-            for i in 0..width {
-                let si = i * 4;
-                let di = i * 16;
-                let channels = [src[si + 2], src[si + 1], src[si], src[si + 3]];
-                for c in 0..4 {
-                    let v = (f32::from(channels[c]) / 255.0).to_le_bytes();
-                    dst[di + c * 4..di + c * 4 + 4].copy_from_slice(&v);
-                }
-            }
-        }
-        (RgbaF32, Bgra8888) => {
-            for i in 0..width {
-                let si = i * 16;
-                let di = i * 4;
-                let r = f32_from_le(&src[si..si + 4]);
-                let g = f32_from_le(&src[si + 4..si + 8]);
-                let b = f32_from_le(&src[si + 8..si + 12]);
-                let a = f32_from_le(&src[si + 12..si + 16]);
-                dst[di] = f32_to_u8_sat(b * 255.0);
-                dst[di + 1] = f32_to_u8_sat(g * 255.0);
-                dst[di + 2] = f32_to_u8_sat(r * 255.0);
-                dst[di + 3] = f32_to_u8_sat(a * 255.0);
-            }
-        }
-
-        // ---- F16 <-> F32 ----
-        (RgbaF16 | RgbaF16Norm, RgbaF32) => {
-            for i in 0..width {
-                let si = i * 8;
-                let di = i * 16;
-                for c in 0..4 {
-                    let v = f16_from_bytes([src[si + c * 2], src[si + c * 2 + 1]]);
-                    dst[di + c * 4..di + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        (RgbaF32, RgbaF16 | RgbaF16Norm) => {
-            for i in 0..width {
-                let si = i * 16;
-                let di = i * 8;
-                for c in 0..4 {
-                    let v = f32_from_le(&src[si + c * 4..si + c * 4 + 4]);
-                    let bytes = f16_to_bytes(v);
-                    dst[di + c * 2] = bytes[0];
-                    dst[di + c * 2 + 1] = bytes[1];
-                }
-            }
-        }
-
         _ => return Err(PixelError::UnsupportedColorType),
     }
 
@@ -1146,6 +1030,106 @@ fn convert_row(
     );
 
     Ok(())
+}
+
+/// Returns true for the float RGBA formats handled by [`convert_row_float`].
+const fn is_float_rgba(color_type: ColorType) -> bool {
+    matches!(
+        color_type,
+        ColorType::RgbaF16 | ColorType::RgbaF16Norm | ColorType::RgbaF32
+    )
+}
+
+/// Convert a row where the source and/or destination is a float RGBA format.
+///
+/// Mirrors Skia's `SkConvertPixels` raster-pipeline path: each pixel is loaded
+/// to f32 RGBA, (un)premultiplied in f32, and quantized exactly once at the
+/// store. Converting alpha after quantizing to 8 bits (or to f16) instead
+/// rounds twice and loses low-alpha colours entirely.
+fn convert_row_float(
+    src: &[u8],
+    src_type: ColorType,
+    dst: &mut [u8],
+    dst_type: ColorType,
+    width: usize,
+    alpha_conv: AlphaConversion,
+) -> Result<(), PixelError> {
+    use ColorType::{Bgra8888, Rgba8888, RgbaF16, RgbaF16Norm, RgbaF32};
+
+    let supported = |ct| matches!(ct, Rgba8888 | Bgra8888 | RgbaF16 | RgbaF16Norm | RgbaF32);
+    // F16 <-> F16Norm was never a supported pairing; keep it that way.
+    let f16_pair = matches!(
+        (src_type, dst_type),
+        (RgbaF16, RgbaF16Norm) | (RgbaF16Norm, RgbaF16)
+    );
+    if !supported(src_type) || !supported(dst_type) || f16_pair {
+        return Err(PixelError::UnsupportedColorType);
+    }
+
+    let src_bpp = src_type.bytes_per_pixel();
+    let dst_bpp = dst_type.bytes_per_pixel();
+    for i in 0..width {
+        let s = &src[i * src_bpp..(i + 1) * src_bpp];
+        let mut px: [f32; 4] = match src_type {
+            Rgba8888 => [s[0], s[1], s[2], s[3]].map(|v| f32::from(v) / 255.0),
+            Bgra8888 => [s[2], s[1], s[0], s[3]].map(|v| f32::from(v) / 255.0),
+            RgbaF32 => [0, 1, 2, 3].map(|c| f32_from_le(&s[c * 4..c * 4 + 4])),
+            _ => [0, 1, 2, 3].map(|c| f16_from_bytes([s[c * 2], s[c * 2 + 1]])),
+        };
+        apply_alpha_f32(&mut px, alpha_conv);
+        let d = &mut dst[i * dst_bpp..(i + 1) * dst_bpp];
+        match dst_type {
+            Rgba8888 => {
+                for (o, v) in d.iter_mut().zip(px) {
+                    *o = f32_to_u8_sat(v * 255.0);
+                }
+            }
+            Bgra8888 => {
+                for (o, v) in d.iter_mut().zip([px[2], px[1], px[0], px[3]]) {
+                    *o = f32_to_u8_sat(v * 255.0);
+                }
+            }
+            RgbaF32 => {
+                for (o, v) in d.as_chunks_mut::<4>().0.iter_mut().zip(px) {
+                    *o = v.to_le_bytes();
+                }
+            }
+            _ => {
+                for (o, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(px) {
+                    *o = f16_to_bytes(v);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// (Un)premultiply one f32 RGBA pixel in place, with the same edge handling
+/// as the in-place float row helpers (alpha >= 1 is a no-op, unpremultiplying
+/// a zero alpha yields zero colour).
+#[inline]
+fn apply_alpha_f32(px: &mut [f32; 4], alpha_conv: AlphaConversion) {
+    let a = px[3];
+    match alpha_conv {
+        AlphaConversion::None => {}
+        AlphaConversion::Premultiply => {
+            if a < 1.0 || a.is_nan() {
+                for c in &mut px[..3] {
+                    *c *= a;
+                }
+            }
+        }
+        AlphaConversion::Unpremultiply => {
+            if a <= 0.0 {
+                px[..3].fill(0.0);
+            } else if a < 1.0 || a.is_nan() {
+                let inv = 1.0 / a;
+                for c in &mut px[..3] {
+                    *c *= inv;
+                }
+            }
+        }
+    }
 }
 
 /// Apply alpha premultiply / unpremultiply to a row, dispatching on the
@@ -1986,5 +1970,225 @@ mod tests {
         let dst_info = ImageInfo::new(1, 1, ColorType::Rgba8888, AlphaType::Premul).unwrap();
         convert_pixels(&src, &src_info, 1, &mut dst, &dst_info, 4).unwrap();
         assert_eq!(dst, [0, 0, 0, 64]);
+    }
+
+    // --- Float-source alpha conversion (SkConvertPixels semantics) ---
+    //
+    // Skia's SkConvertPixels runs every conversion that involves a float
+    // format through SkRasterPipeline: load to f32, (un)premultiply in f32
+    // (`premul`: c *= a; `unpremul`: c *= 1/a, 0 when a == 0), clamp to
+    // [0, 1] for normalized destinations, then store, rounding exactly once
+    // (8-bit: `to_unorm` = trunc(clamp(v) * 255 + 0.5); f16: round to
+    // nearest even). These helpers compute that reference result directly.
+
+    /// Skia's `to_unorm(v, 255)`: clamp to [0, 1], scale, round half up.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::suboptimal_flops,
+        reason = "reference port of Skia to_unorm"
+    )]
+    fn skia_to_unorm8(v: f32) -> u8 {
+        let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        (v * 255.0 + 0.5) as u8
+    }
+
+    /// Skia's `unpremul` stage for one channel.
+    fn skia_unpremul(c: f32, a: f32) -> f32 {
+        if a <= 0.0 { 0.0 } else { c * (1.0 / a) }
+    }
+
+    fn f16_pixel(rgba: [f32; 4]) -> Vec<u8> {
+        rgba.iter().flat_map(|&v| f16_to_bytes(v)).collect()
+    }
+
+    fn f32_pixel(rgba: [f32; 4]) -> Vec<u8> {
+        rgba.iter().flat_map(|&v| v.to_le_bytes()).collect()
+    }
+
+    fn convert_one(
+        src: &[u8],
+        src_ct: ColorType,
+        src_alpha: AlphaType,
+        dst_ct: ColorType,
+        dst_alpha: AlphaType,
+    ) -> Vec<u8> {
+        let si = ImageInfo::new(1, 1, src_ct, src_alpha).unwrap();
+        let di = ImageInfo::new(1, 1, dst_ct, dst_alpha).unwrap();
+        let mut dst = vec![0u8; dst_ct.bytes_per_pixel()];
+        let dst_len = dst.len();
+        convert_pixels(src, &si, src.len(), &mut dst, &di, dst_len).unwrap();
+        dst
+    }
+
+    /// Expected 8-bit unpremul result of unpremultiplying the (already
+    /// decoded) float premul pixel `[c, c, c, a]`.
+    fn expected_unpremul8(c: f32, a: f32) -> [u8; 4] {
+        let v = skia_to_unorm8(skia_unpremul(c, a));
+        [v, v, v, skia_to_unorm8(a)]
+    }
+
+    #[test]
+    fn test_f16_premul_low_alpha_to_rgba8_unpremul_rounds_once() {
+        // Reviewer case: premul colour 0.7/255 with alpha 1.4/255 (straight
+        // colour 0.5). Quantizing first gives c8 = 1, a8 = 1 -> 255; Skia
+        // unpremultiplies in float: round(0.5 * 255) ~= 128.
+        let src = f16_pixel([0.7 / 255.0, 0.7 / 255.0, 0.7 / 255.0, 1.4 / 255.0]);
+        let c = f16_from_bytes([src[0], src[1]]);
+        let a = f16_from_bytes([src[6], src[7]]);
+        let expected = expected_unpremul8(c, a);
+        assert!((i32::from(expected[0]) - 128).abs() <= 1, "{expected:?}");
+        assert_eq!(expected[3], 1);
+        for (dst_ct, swap) in [(ColorType::Rgba8888, false), (ColorType::Bgra8888, true)] {
+            for src_ct in [ColorType::RgbaF16, ColorType::RgbaF16Norm] {
+                let mut got =
+                    convert_one(&src, src_ct, AlphaType::Premul, dst_ct, AlphaType::Unpremul);
+                if swap {
+                    got.swap(0, 2);
+                }
+                assert_eq!(got, expected, "{src_ct:?} -> {dst_ct:?}");
+            }
+        }
+
+        // Moderate alpha: c = 3.4/255, a = 10.4/255 -> straight 0.327 -> 83
+        // (quantize-first gave 3/10 -> 77).
+        let src = f16_pixel([3.4 / 255.0, 3.4 / 255.0, 3.4 / 255.0, 10.4 / 255.0]);
+        let c = f16_from_bytes([src[0], src[1]]);
+        let a = f16_from_bytes([src[6], src[7]]);
+        let expected = expected_unpremul8(c, a);
+        assert_eq!(expected, [83, 83, 83, 10]);
+        let got = convert_one(
+            &src,
+            ColorType::RgbaF16,
+            AlphaType::Premul,
+            ColorType::Rgba8888,
+            AlphaType::Unpremul,
+        );
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_f32_premul_low_alpha_to_rgba8_unpremul_rounds_once() {
+        // Reviewer case: c = 0.3/255, a = 0.6/255. Quantizing first rounds
+        // the colour to 0 and loses it; Skia gives round(0.5 * 255) = 128.
+        let (c, a) = (0.3f32 / 255.0, 0.6f32 / 255.0);
+        let src = f32_pixel([c, c, c, a]);
+        let expected = expected_unpremul8(c, a);
+        assert_eq!(expected, [128, 128, 128, 1]);
+        let got = convert_one(
+            &src,
+            ColorType::RgbaF32,
+            AlphaType::Premul,
+            ColorType::Rgba8888,
+            AlphaType::Unpremul,
+        );
+        assert_eq!(got, expected);
+        let mut got = convert_one(
+            &src,
+            ColorType::RgbaF32,
+            AlphaType::Premul,
+            ColorType::Bgra8888,
+            AlphaType::Unpremul,
+        );
+        got.swap(0, 2);
+        assert_eq!(got, expected);
+    }
+
+    /// Grid of normalized test values in (0, 1].
+    fn grid() -> impl Iterator<Item = f32> + Clone {
+        (1..=64u16).map(|i| f32::from(i) / 64.0 - 0.003)
+    }
+
+    #[test]
+    fn test_float_unpremul_to_rgba8_premul_rounds_once() {
+        // Skia: premul in float, then store: to_unorm(c * a).
+        for src_ct in [ColorType::RgbaF32, ColorType::RgbaF16] {
+            for c in grid() {
+                for a in grid() {
+                    let (src, c, a) = if src_ct == ColorType::RgbaF32 {
+                        (f32_pixel([c, c, c, a]), c, a)
+                    } else {
+                        let p = f16_pixel([c, c, c, a]);
+                        let (cd, ad) = (f16_from_bytes([p[0], p[1]]), f16_from_bytes([p[6], p[7]]));
+                        (p, cd, ad)
+                    };
+                    let v = skia_to_unorm8(c * a);
+                    let expected = [v, v, v, skia_to_unorm8(a)];
+                    let got = convert_one(
+                        &src,
+                        src_ct,
+                        AlphaType::Unpremul,
+                        ColorType::Rgba8888,
+                        AlphaType::Premul,
+                    );
+                    assert_eq!(got, expected, "{src_ct:?} c={c} a={a}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_float_premul_to_rgba8_unpremul_grid() {
+        for c in grid() {
+            for a in grid() {
+                let c = c * a; // valid premul colour
+                let got = convert_one(
+                    &f32_pixel([c, c, c, a]),
+                    ColorType::RgbaF32,
+                    AlphaType::Premul,
+                    ColorType::Rgba8888,
+                    AlphaType::Unpremul,
+                );
+                assert_eq!(got, expected_unpremul8(c, a), "c={c} a={a}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_float_to_f16_alpha_conversion_rounds_once() {
+        // F32 / RGBA8 -> F16 with premul: Skia multiplies in f32 and rounds
+        // to f16 once at the store (no intermediate f16 rounding).
+        for c in grid() {
+            for a in grid() {
+                let expected: Vec<u8> = f16_pixel([c * a, c * a, c * a, a]);
+                let got = convert_one(
+                    &f32_pixel([c, c, c, a]),
+                    ColorType::RgbaF32,
+                    AlphaType::Unpremul,
+                    ColorType::RgbaF16,
+                    AlphaType::Premul,
+                );
+                assert_eq!(got, expected, "F32 -> F16 c={c} a={a}");
+
+                let pc = c * a;
+                let expected = f16_pixel([pc / a, pc / a, pc / a, a]);
+                let expected_alt = f16_pixel([pc * (1.0 / a), pc * (1.0 / a), pc * (1.0 / a), a]);
+                let got = convert_one(
+                    &f32_pixel([pc, pc, pc, a]),
+                    ColorType::RgbaF32,
+                    AlphaType::Premul,
+                    ColorType::RgbaF16,
+                    AlphaType::Unpremul,
+                );
+                assert!(
+                    got == expected || got == expected_alt,
+                    "F32 -> F16 unpremul pc={pc} a={a}"
+                );
+            }
+        }
+        for c8 in 0..=255u8 {
+            for a8 in 0..=255u8 {
+                let (c, a) = (f32::from(c8) / 255.0, f32::from(a8) / 255.0);
+                let expected = f16_pixel([c * a, c * a, c * a, a]);
+                let got = convert_one(
+                    &[c8, c8, c8, a8],
+                    ColorType::Rgba8888,
+                    AlphaType::Unpremul,
+                    ColorType::RgbaF16,
+                    AlphaType::Premul,
+                );
+                assert_eq!(got, expected, "RGBA8 -> F16 c={c8} a={a8}");
+            }
+        }
     }
 }
