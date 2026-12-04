@@ -153,6 +153,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **core**: converting `RgbaF16Norm` to `RgbaF16Norm` with an alpha
+  change clamps to [0, 1] too, as the conversions from other formats do.
+
 - **paint**: WGSL output renames a user function or constant named like a
   word WGSL or naga reserves (`handle`, `sampler`, `filter`, ...) or like
   a child's `<child>_eval` to `_skm_<name>` instead of refusing the
