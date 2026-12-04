@@ -411,7 +411,9 @@ fn apply_image_tile(coord: Scalar, size: Scalar, mode: TileMode) -> Scalar {
 ///
 /// Returns the texel as stored (premultiplied or not, per `info`'s alpha
 /// type) as a Color4f; see `premultiply_sampled`. Every color type is
-/// decoded; alpha-only texels read as black with alpha.
+/// decoded; alpha-only texels read as black with alpha, as this shader has
+/// no paint. Skia's `SkImageShader` takes their RGB from the paint color;
+/// the raster canvas does so when it draws with such a shader.
 #[allow(
     clippy::many_single_char_names,
     reason = "r/g/b/a are the conventional names for color channel components"
@@ -463,8 +465,8 @@ fn read_pixel_rgba8(
             Color4f::new(r, g, b, 1.0)
         }
         ColorType::Alpha8 => {
-            // Alpha-only sources decode as black with alpha (0,0,0,a);
-            // upstream colorizes by the paint color at draw time.
+            // Alpha-only sources decode as black with alpha (0,0,0,a); the
+            // drawing canvas sets their RGB from the paint color.
             let a = f32::from(pixels[offset]) / 255.0;
             Color4f::new(0.0, 0.0, 0.0, a)
         }
@@ -1712,9 +1714,10 @@ impl ImageShader {
     /// Create an `ImageShader` with owned pixel data.
     ///
     /// Pixels are read in the sRGB color space as `image_info`'s color type
-    /// (`Rgba8888`, `Bgra8888`, `Rgb888x`, `Rgb888`, `Alpha8` and `Gray8`
-    /// are decoded; other color types sample as transparent), premultiplied
-    /// (texels of an `Unpremul` image are premultiplied when sampled).
+    /// (every color type is decoded), premultiplied (texels of an `Unpremul`
+    /// image are premultiplied when sampled). [`Shader::sample`] returns an
+    /// alpha-only image's texels as black with alpha; as in Skia's
+    /// `SkImageShader`, the raster canvas draws them in the paint's color.
     /// Rows must be tightly packed: row `y` starts at
     /// `y * width * bytes_per_pixel` (`ImageInfo` has no row stride).
     #[must_use]
