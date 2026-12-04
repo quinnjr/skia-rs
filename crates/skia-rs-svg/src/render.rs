@@ -1064,7 +1064,9 @@ impl<'a> RenderContext<'a> {
     /// three things:
     ///
     /// - **memory**, its area in device pixels ([`LayerCharge::area`]),
-    ///   held from its opening until it closes;
+    ///   held from its opening until it closes: the area the canvas
+    ///   allocates for it ([`layer_allocation`]), which inside a filter
+    ///   layer may extend past the surface;
     /// - **work at close** ([`LayerCharge::work`]): compositing it, plus
     ///   compositing a mask's luminance into it or running a filter's
     ///   passes over it. It runs as the layer closes, which is after the
@@ -2362,12 +2364,6 @@ fn close_effect_layers(
     close_effect_layers_unwinding(layers, canvas, ctx);
 }
 
-/// The device pixels `bounds` (in the current local coordinates) covers
-/// within the clip on `canvas`; the whole clip when `bounds` is `None`.
-fn layer_area(canvas: &Canvas<'_>, bounds: Option<Rect>) -> u64 {
-    bounds.map_or_else(|| layer_pixels(canvas), |b| device_pixels(canvas, b))
-}
-
 /// What [`open_opacity_layer`] did.
 enum OpacityLayer {
     /// The layer is open, at this charge.
@@ -2393,18 +2389,21 @@ fn open_opacity_layer(
     state: &PresentationState,
     opacity: Scalar,
 ) -> OpacityLayer {
-    let clip = canvas.clip_bounds();
     let content = layer_content_bounds(node, state, ctx, canvas.total_matrix());
-    let device = match content {
-        LayerBounds::Rect(bounds) => canvas.total_matrix().map_rect(&bounds).intersect(&clip),
+    let hint = match content {
+        LayerBounds::Rect(bounds) => Some(bounds),
         // Content with no extent at all: an empty layer.
-        LayerBounds::Empty => None,
-        LayerBounds::Unknown => Some(clip),
+        LayerBounds::Empty => Some(Rect::EMPTY),
+        LayerBounds::Unknown => None,
     };
-    let area = device.map_or(0, |r| {
-        let r = r.round_out();
-        u64::try_from(r.width().max(0)).unwrap_or(0) * u64::try_from(r.height().max(0)).unwrap_or(0)
-    });
+    let mut layer_paint = Paint::new();
+    layer_paint.set_alpha(opacity);
+    let rec = SaveLayerRec {
+        bounds: hint.as_ref(),
+        paint: Some(&layer_paint),
+        flags: SaveLayerFlags::default(),
+    };
+    let area = layer_allocation(canvas, &rec);
     // Held while open, composited as it closes.
     let charge = LayerCharge::new(area, 1);
     if !ctx.open_layer(charge) {
@@ -2417,18 +2416,7 @@ fn open_opacity_layer(
     }
 
     ctx.layers.set(ctx.layers.get() + 1);
-    let mut layer_paint = Paint::new();
-    layer_paint.set_alpha(opacity);
-    let hint = match content {
-        LayerBounds::Rect(bounds) => Some(bounds),
-        LayerBounds::Empty => Some(Rect::EMPTY),
-        LayerBounds::Unknown => None,
-    };
-    canvas.save_layer(&SaveLayerRec {
-        bounds: hint.as_ref(),
-        paint: Some(&layer_paint),
-        flags: SaveLayerFlags::default(),
-    });
+    canvas.save_layer(&rec);
     OpacityLayer::Opened(charge)
 }
 
@@ -2466,9 +2454,7 @@ fn open_filter_layer(
     };
     // What the canvas will allocate and filter: the filter reads past the
     // clip (a blur's margin, an offset's source), up to 3W x 3H.
-    let layer = canvas.layer_bounds(&rec);
-    let area =
-        u64::try_from(layer.width()).unwrap_or(0) * u64::try_from(layer.height()).unwrap_or(0);
+    let area = layer_allocation(canvas, &rec);
     // Held while open; filtered, pass by pass, and composited as it closes.
     let charge = LayerCharge::new(area, 1 + passes);
     if !ctx.open_layer(charge) {
@@ -2529,7 +2515,8 @@ fn resolve_filter(
 }
 
 /// Open the layer `node` is drawn into for its mask, if it has one: bounded
-/// by the mask region and the element's content, holding twice that area
+/// by the mask region and the element's content, holding twice the area the
+/// canvas allocates for it ([`layer_allocation`])
 /// (the element layer, and the mask's beside it as it closes) and charged
 /// [`MASK_LAYER_COST`] times that area. Masks nested deeper than
 /// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
@@ -2583,9 +2570,15 @@ fn open_mask_layer<'dom>(
         (None, LayerBounds::Rect(content)) => Some(content),
         (region, LayerBounds::Unknown) => region,
     };
+    let rec = SaveLayerRec {
+        bounds: bounds.as_ref(),
+        paint: None,
+        flags: SaveLayerFlags::default(),
+    };
     // The element layer, held while open; as it closes, the mask layer
-    // beside it and compositing the mask.
-    let area = layer_area(canvas, bounds);
+    // beside it (`composite_mask` opens it unbounded inside the element
+    // layer, whose clip is this layer's area) and compositing the mask.
+    let area = layer_allocation(canvas, &rec);
     let charge = LayerCharge {
         area: area.saturating_mul(2),
         work: area.saturating_mul(MASK_LAYER_COST),
@@ -2593,11 +2586,7 @@ fn open_mask_layer<'dom>(
     if !ctx.open_layer(charge) {
         return Err(());
     }
-    canvas.save_layer(&SaveLayerRec {
-        bounds: bounds.as_ref(),
-        paint: None,
-        flags: SaveLayerFlags::default(),
-    });
+    canvas.save_layer(&rec);
     Ok(Some(MaskLayer {
         mask,
         region,
@@ -2841,21 +2830,48 @@ fn own_attr<'a>(node: &'a SvgNode) -> impl Fn(&str) -> Option<&'a str> {
 }
 
 /// The device rectangle drawing on `canvas` can reach: the clip, within
-/// the canvas.
+/// the pixels drawn into — the surface, or the layer open on it, which may
+/// extend past the surface (a filter layer holds what its filter reads
+/// from around the clip, up to 3W x 3H). Asked of the canvas
+/// ([`layer_pixel_bounds`]) so it cannot drift from what the canvas does.
 fn drawable_rect(canvas: &Canvas<'_>) -> Rect {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "canvas dimensions are pixel counts far below 2^24; exact in f32"
-    )]
-    let surface = Rect::from_xywh(
-        0.0,
-        0.0,
-        canvas.width() as Scalar,
-        canvas.height() as Scalar,
+    use skia_rs_core::cast::scalar_from_i32;
+
+    let r = layer_pixel_bounds(
+        canvas,
+        &SaveLayerRec {
+            bounds: None,
+            paint: None,
+            flags: SaveLayerFlags::default(),
+        },
     );
-    surface
-        .intersect(&canvas.clip_bounds())
-        .unwrap_or(Rect::EMPTY)
+    Rect::new(
+        scalar_from_i32(r.left),
+        scalar_from_i32(r.top),
+        scalar_from_i32(r.right),
+        scalar_from_i32(r.bottom),
+    )
+}
+
+/// The device rectangle of the layer `canvas` allocates for `rec` now
+/// ([`Canvas::layer_bounds`]: the hint within the clip within the pixels
+/// drawn into, plus with an image filter what it reads from around them),
+/// empty when it allocates none. Every layer and draw is measured through
+/// it, so what the render charges is what the canvas really uses.
+fn layer_pixel_bounds(canvas: &Canvas<'_>, rec: &SaveLayerRec<'_>) -> skia_rs_core::IRect {
+    let r = canvas.layer_bounds(rec);
+    if r.width() > 0 && r.height() > 0 {
+        r
+    } else {
+        skia_rs_core::IRect::new(0, 0, 0, 0)
+    }
+}
+
+/// The device pixels the layer `canvas` allocates for `rec` now (see
+/// [`layer_pixel_bounds`]).
+fn layer_allocation(canvas: &Canvas<'_>, rec: &SaveLayerRec<'_>) -> u64 {
+    let r = layer_pixel_bounds(canvas, rec);
+    u64::try_from(r.width()).unwrap_or(0) * u64::try_from(r.height()).unwrap_or(0)
 }
 
 /// The number of whole pixels `rect` covers, at least 1.
@@ -7485,6 +7501,131 @@ mod tests {
         // The rect's 100 pixels, plus the layer and its six blur passes.
         assert_eq!(spent.0, 100 + 7 * expected_layer);
         assert!(spent.1 >= 7 * expected_layer);
+    }
+
+    /// A paint whose image filter offsets by (`dx`, `dx`): a layer drawn
+    /// through it over a huge region reads from that far away, so the
+    /// canvas allocates it past the surface.
+    fn offset_filter_paint(dx: Scalar) -> Paint {
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(OffsetImageFilter::new(dx, dx, None))));
+        paint
+    }
+
+    /// The area of `rect`, in pixels.
+    fn irect_area(rect: skia_rs_core::IRect) -> u64 {
+        u64::try_from(rect.width().max(0)).unwrap() * u64::try_from(rect.height().max(0)).unwrap()
+    }
+
+    /// Inside a filter layer that extends past the surface, the layers an
+    /// element opens (its mask's element layer and the mask layer beside
+    /// it, a group-opacity layer) are charged the area the canvas
+    /// allocates for them — the extended clip — not just its part on the
+    /// surface (pass 17: ten nested masks inside an offset filter held
+    /// 18 M pixels each while charged 2 M). The filter is never run: the
+    /// layers are opened and measured, and the surface dropped.
+    #[test]
+    fn test_layers_in_an_extended_layer_are_charged_what_the_canvas_allocates() {
+        let svg = doc(
+            r##"<mask id="m" maskUnits="userSpaceOnUse" x="-1e6" y="-1e6" width="2e6" height="2e6">
+                 <rect x="-1e5" y="-1e5" width="2e5" height="2e5" fill="#fff"/></mask>
+               <g id="g" mask="url(#m)" opacity="0.5">
+                 <rect x="-3000" y="-3000" width="6000" height="6000" fill="red"/></g>"##,
+        );
+        let dom = crate::parse_svg(&svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let options = SvgRenderOptions::default();
+        let ctx = RenderContext::new(&working, &options);
+        let node = working.root.find_by_id("g").unwrap();
+        let state = PresentationState::initial((100.0, 100.0)).resolve(node);
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        let mut canvas = surface.canvas();
+        let region = Rect::from_xywh(-1e6, -1e6, 2e6, 2e6);
+        let paint = offset_filter_paint(200.0);
+        canvas.save_layer(&SaveLayerRec {
+            bounds: Some(&region),
+            paint: Some(&paint),
+            flags: SaveLayerFlags::default(),
+        });
+        // What a layer opened in it now gets: the filter's input area.
+        let inner = SaveLayerRec {
+            bounds: None,
+            paint: None,
+            flags: SaveLayerFlags::default(),
+        };
+        let extended = irect_area(canvas.layer_bounds(&inner));
+        assert!(
+            extended > 2 * 100 * 100,
+            "the layer extends past the surface"
+        );
+
+        let OpacityLayer::Opened(opacity) =
+            open_opacity_layer(node, &mut canvas, &ctx, &state, 0.5)
+        else {
+            panic!("opacity layer refused");
+        };
+        assert_eq!(opacity, LayerCharge::new(extended, 1));
+        // Inside the opacity layer, the mask's element layer, and then the
+        // mask layer composite_mask opens in it (unbounded).
+        let mask = open_mask_layer(node, &mut canvas, &ctx, &state)
+            .unwrap()
+            .unwrap();
+        let beside = irect_area(canvas.layer_bounds(&inner));
+        assert_eq!(beside, extended);
+        assert_eq!(
+            mask.charge,
+            LayerCharge {
+                area: 2 * extended,
+                work: MASK_LAYER_COST * extended,
+            }
+        );
+        // A draw covering the layer is charged its pixels there, too.
+        let rect = Rect::from_xywh(-3000.0, -3000.0, 6000.0, 6000.0);
+        assert_eq!(shape_pixels(&canvas, &state, rect), extended);
+    }
+
+    /// A shape drawn inside a filter layer that extends past the surface is
+    /// charged the pixels it covers in that layer, not just those on the
+    /// surface (pass 17: 300 full-cover rects in an offset filter).
+    #[test]
+    fn test_draws_in_an_extended_layer_are_charged_their_clipped_area() {
+        let svg = doc(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e6" y="-1e6" width="2e6" height="2e6">
+                 <feOffset dx="200" dy="200"/></filter>
+               <g filter="url(#f)">
+                 <rect x="-3000" y="-3000" width="6000" height="6000" fill="red"/></g>"#,
+        );
+        let (layer, content) = {
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let canvas = surface.canvas();
+            let paint = offset_filter_paint(200.0);
+            let region = Rect::from_xywh(-1e6, -1e6, 2e6, 2e6);
+            let rec = SaveLayerRec {
+                bounds: Some(&region),
+                paint: Some(&paint),
+                flags: SaveLayerFlags::default(),
+            };
+            let (layer, content) = canvas
+                .layer_bounds_and_content_within(&rec, &Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+            (irect_area(layer), irect_area(content))
+        };
+        assert!(
+            content > 2 * 100 * 100,
+            "the layer extends past the surface"
+        );
+        let mut spent = 0;
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                spent = DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get();
+                assert!(!ctx.cut_short.get());
+            },
+        );
+        // The rect's pixels in the layer, plus the layer and its one pass.
+        assert_eq!(spent, content + 2 * layer);
     }
 
     /// Masked and filtered elements fanned out through `<use>` on a large
