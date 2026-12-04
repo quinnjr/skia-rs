@@ -153,6 +153,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **svg**: a filter over a whole page (a drop shadow on an A4 page at
+  300 dpi, a wide blur over a 4K frame) is drawn again: its layer counted
+  every pass of the filter against the layers open at once, which on a
+  canvas over 8.4 megapixels refused any page-size drop shadow. The layer
+  now holds the area it allocates open; its passes are charged as pixel
+  work.
+- **svg**: filling a path with many edges crossing one another (a zigzag of
+  a million random legs) is charged for the sorting the rasterizer does
+  on every scanline, up to about twice as much per crossing, instead of
+  rendering for up to 1.6 times its draw-cost budget.
 - **paint**: WGSL output never uses a name naga (wgpu's WGSL compiler)
   reserves: such locals are renamed and such uniforms, functions and
   constants are refused, so `compile_to_spirv` and wgpu accept every WGSL

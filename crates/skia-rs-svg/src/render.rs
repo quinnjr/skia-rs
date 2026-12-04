@@ -222,6 +222,15 @@ const STROKE_POINT_COST: u64 = 160;
 const ROUND_STROKE_POINT_COST: u64 = 96;
 /// Draw-cost units per scanline crossed by one edge.
 const CROSSING_COST: f64 = 12.0;
+/// A path whose legs crossing the clip's scanlines number more than two to
+/// this power has each crossing charged [`CROSSING_COST`] times the base-2
+/// logarithm of that number over this. The rasterizer sorts the edges
+/// crossing each scanline: in close to linear time while their order
+/// barely changes from one scanline to the next, but in `a log a` for `a`
+/// edges whose order does change (a zigzag of a million random legs across
+/// a few rows measured at 24 to 31 ns a unit when charged
+/// [`CROSSING_COST`] alone).
+const SORTED_CROSSINGS_LOG2: f64 = 11.0;
 /// Draw-cost units per covered device pixel for a gradient paint.
 const GRADIENT_PIXEL_COST: f64 = 4.0;
 /// Draw-cost units per covered device pixel for an image.
@@ -1007,7 +1016,10 @@ impl<'a> RenderContext<'a> {
     /// element rather than the canvas). In addition, the layers open at
     /// once, nested inside one another, may together cost at most
     /// `max_open_layer_pixels`: their work all runs as they close, after the
-    /// deadline may have passed. Pair with [`Self::close_layer`].
+    /// deadline may have passed. (A filter layer counts here the area it
+    /// holds open; its passes over it are charged with [`Self::charge`]
+    /// alone, so a page-size filter fits on a large canvas.) Pair with
+    /// [`Self::close_layer`].
     fn open_layer(&self, pixels: u64) -> bool {
         let open = self.open_layer_pixels.get();
         if open.saturating_add(pixels) > self.max_open_layer_pixels.get() {
@@ -1022,6 +1034,17 @@ impl<'a> RenderContext<'a> {
         }
         self.open_layer_pixels.set(open + pixels);
         true
+    }
+
+    /// Let the layers open at once cost at least
+    /// [`MIN_OPEN_LAYER_CANVASES`] times the area of `canvas` (see
+    /// [`Self::max_open_layer_pixels`]).
+    fn fit_open_layers_to(&self, canvas: &Canvas<'_>) {
+        self.max_open_layer_pixels.set(
+            self.max_open_layer_pixels
+                .get()
+                .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(layer_pixels(canvas))),
+        );
     }
 
     /// Close layers that [`Self::open_layer`] opened, costing `pixels`
@@ -1330,11 +1353,7 @@ fn walk_dom(
     only_id: Option<&str>,
     ctx: &RenderContext<'_>,
 ) {
-    ctx.max_open_layer_pixels.set(
-        ctx.max_open_layer_pixels
-            .get()
-            .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(layer_pixels(canvas))),
-    );
+    ctx.fit_open_layers_to(canvas);
     let content_matrix =
         compute_viewbox_matrix(&view_box, &viewport, working.preserve_aspect_ratio);
     let initial = PresentationState::initial((view_box.width(), view_box.height()));
@@ -1668,6 +1687,9 @@ struct PathExtent {
     /// path's control polygon (each widened by the outset it was measured
     /// with).
     crossings: f64,
+    /// Number of legs crossing at least part of a scanline inside the clip:
+    /// a bound on how many edges cross one scanline.
+    legs: u64,
     /// Length of the control polygon.
     length: f64,
     /// Bounding box of the points; `None` for an empty path.
@@ -1681,6 +1703,7 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
     let mut extent = PathExtent {
         points: u64::try_from(path.point_count()).unwrap_or(u64::MAX),
         crossings: 0.0,
+        legs: 0,
         length: 0.0,
         bounds: None,
     };
@@ -1690,7 +1713,10 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
         // `f32::min`/`max` return the other operand for a NaN.
         let top = (from.y.min(to.y) - outset).max(clip.top);
         let bottom = (from.y.max(to.y) + outset).min(clip.bottom);
-        extent.crossings += f64::from((bottom - top).max(0.0));
+        if bottom > top {
+            extent.crossings += f64::from(bottom - top);
+            extent.legs += 1;
+        }
         let length = f64::from((to.x - from.x).hypot(to.y - from.y));
         if length.is_finite() {
             extent.length += length;
@@ -1742,6 +1768,21 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
         }
     }
     extent
+}
+
+impl PathExtent {
+    /// Draw-cost units for the scanline crossings of the edges the
+    /// rasterizer makes of the path, `edges` per leg (see
+    /// [`SORTED_CROSSINGS_LOG2`]).
+    fn crossing_cost(&self, edges: f64) -> f64 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "an estimate; leg counts are far below 2^53"
+        )]
+        let legs = self.legs as f64 * edges;
+        let sorting = (legs.log2() / SORTED_CROSSINGS_LOG2).max(1.0);
+        self.crossings * edges * CROSSING_COST * sorting
+    }
 }
 
 /// Area, in device pixels, of `bounds` grown by `outset` inside `clip`.
@@ -1851,9 +1892,7 @@ fn clip_to_path(path: &Path, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
     let cost = DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
-            extent
-                .crossings
-                .mul_add(CROSSING_COST, area / CLIP_PIXELS_PER_UNIT),
+            extent.crossing_cost(1.0) + area / CLIP_PIXELS_PER_UNIT,
         ));
     if !ctx.spend_draw(cost) {
         return false;
@@ -1869,12 +1908,14 @@ fn fill_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let clip = canvas.clip_bounds();
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 0.0);
-    let crossings = if area > 0.0 { extent.crossings } else { 0.0 };
+    let crossings = if area > 0.0 {
+        extent.crossing_cost(1.0)
+    } else {
+        0.0
+    };
     DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
-        .saturating_add(cost_units(
-            crossings.mul_add(CROSSING_COST, area * pixel_cost(paint)),
-        ))
+        .saturating_add(cost_units(area.mul_add(pixel_cost(paint), crossings)))
 }
 
 /// Draw cost (see [`MAX_RENDER_DRAW_COST`]) of stroking `path` with `paint`
@@ -1917,7 +1958,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(point_cost))
         .saturating_add(cost_units(
-            (extent.crossings * edges).mul_add(CROSSING_COST, area * pixel_cost(paint)),
+            area.mul_add(pixel_cost(paint), extent.crossing_cost(edges)),
         ))
 }
 
@@ -2312,10 +2353,11 @@ fn open_opacity_layer(
 
 /// Open the layer `node`'s filter applies through, if it has a supported
 /// filter (see [`build_filter`]): a save clipped to the filter region, and
-/// in it a layer bounded by the region. The layer is charged the area the
-/// canvas allocates for it ([`Canvas::layer_bounds`]: the clipped region
-/// plus what the filter reads from around it) once, plus once per pass of
-/// the filter over it. Returns the pixel work of the layer opened;
+/// in it a layer bounded by the region. The layer is opened
+/// ([`RenderContext::open_layer`]) for the area the canvas allocates for it
+/// ([`Canvas::layer_bounds`]: the clipped region plus what the filter reads
+/// from around it), and that area is charged as work once more per pass of
+/// the filter over it. Returns the area of the layer opened;
 /// `Ok(None)` when no filter applies (the element is then drawn
 /// unfiltered); `Err` when the element must not be drawn: its filter region
 /// is empty (`objectBoundingBox` units on an element without a bounding
@@ -2346,13 +2388,23 @@ fn open_filter_layer(
     let layer = canvas.layer_bounds(&rec);
     let area =
         u64::try_from(layer.width()).unwrap_or(0) * u64::try_from(layer.height()).unwrap_or(0);
-    let pixels = (1 + passes).saturating_mul(area);
-    if !ctx.open_layer(pixels) {
+    // The layer is held open (allocated) while the element draws into it;
+    // the filter's passes over it are work like any other.
+    if !ctx.open_layer(area) {
+        canvas.restore();
+        return Err(());
+    }
+    let filtering = passes.saturating_mul(area);
+    if !ctx.charge(Work {
+        cost: filtering,
+        pixels: filtering,
+    }) {
+        ctx.close_layer(area);
         canvas.restore();
         return Err(());
     }
     canvas.save_layer(&rec);
-    Ok(Some(pixels))
+    Ok(Some(area))
 }
 
 /// The filter `node` is drawn through, if it has a supported one (see
@@ -7337,7 +7389,9 @@ mod tests {
             &svg,
             100,
             100,
-            |_| {},
+            // The layer is held open once; its passes are work, not open
+            // layers.
+            |ctx| ctx.max_open_layer_pixels.set(expected_layer),
             |ctx, _| {
                 spent = (
                     DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get(),
@@ -7347,7 +7401,7 @@ mod tests {
             },
         );
         // The rect's 100 pixels, plus the layer and its six blur passes.
-        assert_eq!(spent.0, 100 + 7 * expected_layer);
+        assert_eq!(spent.0, 100 + expected_layer + 6 * expected_layer);
         assert!(spent.1 >= 7 * expected_layer);
     }
 
@@ -7831,6 +7885,137 @@ mod tests {
             shapes * 100 <= MAX_RENDER_DRAW_COST,
             "300k rects: {} units",
             shapes * 100
+        );
+    }
+
+    /// Open the filter layer of the element with id `e` in `svg` on a
+    /// `width` x `height` canvas sized for as [`walk_dom`] does, and leave
+    /// it open (closing it would run the filter): what it returned, and
+    /// whether the render was cut short.
+    fn open_page_filter(svg: &str, width: i32, height: i32) -> (Result<Option<u64>, ()>, bool) {
+        let dom = crate::parse_svg(svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let options = SvgRenderOptions::default();
+        let ctx = RenderContext::new(&working, &options);
+        let mut surface = Surface::new_raster_n32_premul(width, height).unwrap();
+        let mut canvas = surface.canvas();
+        ctx.fit_open_layers_to(&canvas);
+        let node = ctx.lookup("e").unwrap();
+        let state = PresentationState::initial((scalar_from(width), scalar_from(height)));
+        let opened = open_filter_layer(node, &mut canvas, &ctx, &state.resolve(node));
+        (opened, ctx.cut_short.get())
+    }
+
+    /// A drop shadow on a whole A4 page at 300 dpi, or a wide blur over a
+    /// whole 4K frame, fits the default budget. The filter layer used to
+    /// count all of its passes against the layers open at once, which a
+    /// canvas over 8.4 megapixels caps at eight times its area: any
+    /// page-size drop shadow (seven passes over a layer a little larger
+    /// than the page) was refused, and the element not drawn at all.
+    #[test]
+    fn test_page_size_filters_fit_the_open_layer_cap() {
+        for (width, height, filter, element) in [
+            (
+                2480,
+                3508,
+                "<feDropShadow dx='1' dy='1' stdDeviation='2'/>",
+                "<g id='e' filter='url(#f)'><rect x='50' y='50' width='2380' height='3408' fill='#fff'/></g>",
+            ),
+            (
+                3840,
+                2160,
+                "<feGaussianBlur stdDeviation='50'/>",
+                "<rect id='e' width='100%' height='100%' fill='teal' filter='url(#f)'/>",
+            ),
+        ] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>\
+                 <filter id='f'>{filter}</filter>{element}</svg>"
+            );
+            let (opened, cut_short) = open_page_filter(&svg, width, height);
+            let area = opened.expect("drawn").expect("filtered");
+            assert!(area > 8 * 1_000_000, "{width}x{height}: {area}");
+            assert!(!cut_short, "{width}x{height}");
+        }
+    }
+
+    /// The same, end to end, on a small canvas with a pixel-work budget
+    /// small enough that the open-layer cap is eight canvases, as on a
+    /// page: the filtered element is drawn, and nothing is reported
+    /// missing.
+    #[test]
+    fn test_canvas_size_filters_are_drawn() {
+        for (filter, element) in [
+            (
+                "<feDropShadow dx='1' dy='1' stdDeviation='2'/>",
+                "<g filter='url(#f)'><rect x='5' y='5' width='90' height='90' fill='blue'/></g>",
+            ),
+            (
+                "<feGaussianBlur stdDeviation='2'/>",
+                "<rect width='100%' height='100%' fill='blue' filter='url(#f)'/>",
+            ),
+        ] {
+            let svg = doc(&format!("<filter id='f'>{filter}</filter>{element}"));
+            let dom = crate::parse_svg(&svg).unwrap();
+            let options = SvgRenderOptions::new().with_max_pixel_work(300_000);
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let outcome = render_svg_to_surface_with_options(&dom, &mut surface, &options);
+            assert!(!outcome.budget_exceeded, "{filter}");
+            let center = pixel_at(&surface, 50, 50).unwrap();
+            assert!(
+                center.blue() > 200 && center.red() < 50,
+                "{filter}: {center:?}"
+            );
+        }
+    }
+
+    /// A zigzag `legs` long between random points of the top and bottom
+    /// rows of a 16 000 x 4 canvas: its fill cost, scanline crossings and
+    /// area.
+    fn zigzag_fill_cost(legs: u64) -> (u64, f64, f64) {
+        let mut surface = Surface::new_raster_n32_premul(16_000, 4).unwrap();
+        let canvas = surface.canvas();
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        let mut seed = 1_u64;
+        for i in 0..legs {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let x = scalar_from(i32::try_from((seed >> 33) % 16_000).unwrap());
+            builder.line_to(x, if i % 2 == 0 { 4.0 } else { 0.0 });
+        }
+        let mut path = builder.build();
+        path.set_fill_type(FillType::EvenOdd);
+        let cost = fill_cost(&path, &Paint::new(), &canvas);
+        #[allow(clippy::cast_precision_loss, reason = "small test counts")]
+        let crossings = (legs * 4) as f64;
+        let area = covered_area(Some(path.bounds()), &canvas.clip_bounds(), 0.0);
+        (cost, crossings, area)
+    }
+
+    /// Edges crossing one another between scanlines make the rasterizer
+    /// sort them anew on every scanline, in `a log a` for `a` of them: a
+    /// path with many such legs is charged more per crossing. A million
+    /// random legs across four rows ran at 26 ns a unit (the unit is about
+    /// 19 ns) when every crossing was charged [`CROSSING_COST`]; a path
+    /// with few legs still is.
+    #[test]
+    fn test_crossing_heavy_fills_are_charged_their_sorting() {
+        let base = |legs: u64| DRAW_BASE_COST + (legs + 1) * FILL_POINT_COST;
+
+        let (cost, crossings, area) = zigzag_fill_cost(1000);
+        assert_eq!(
+            cost,
+            base(1000) + cost_units(crossings.mul_add(CROSSING_COST, area))
+        );
+
+        let legs = 1 << 16;
+        let (cost, crossings, area) = zigzag_fill_cost(legs);
+        let sorting = 16.0 / SORTED_CROSSINGS_LOG2;
+        assert!(
+            cost >= base(legs) + cost_units((crossings * CROSSING_COST).mul_add(sorting, area)),
+            "{cost}"
         );
     }
 
