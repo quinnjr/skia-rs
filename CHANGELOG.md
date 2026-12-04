@@ -158,6 +158,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   palette, as Skia does, instead of rejecting a valid file (or, on 32-bit
   targets such as wasm32, overflowing the palette size and panicking).
 
+- **paint**, **canvas**: an alpha-only image shader takes the paint's color
+  wherever it is nested in the paint's shader (blend, compose and
+  local-matrix shaders, runtime-effect children), as in Skia; nested ones
+  drew black. `ImageShader::sample` now colors alpha-only images with the
+  paint color in context, set per draw through the new
+  `shader::enter_paint_color` (black when none is set).
 - **canvas**: an alpha-only image drawn with a paint whose shader is itself
   an alpha-only image shader takes the paint color again (it drew black
   since the paint shader started coloring alpha-only images).

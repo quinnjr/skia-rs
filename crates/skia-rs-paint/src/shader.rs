@@ -640,6 +640,58 @@ pub fn sample_with_local_matrix(shader: &dyn Shader, x: Scalar, y: Scalar) -> Co
     )
 }
 
+thread_local! {
+    /// The opaque RGB of the paint whose draw is sampling shaders on this
+    /// thread, if any (see [`enter_paint_color`]).
+    static PAINT_COLOR: std::cell::Cell<Option<[Scalar; 3]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores the paint color in context before [`enter_paint_color`] when
+/// dropped (also on unwind).
+#[derive(Debug)]
+#[must_use = "the paint color is in context only while the guard is alive"]
+pub struct PaintColorGuard {
+    previous: Option<[Scalar; 3]>,
+    /// Tied to the thread whose context it restores.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for PaintColorGuard {
+    fn drop(&mut self) {
+        PAINT_COLOR.set(self.previous);
+    }
+}
+
+/// Put the color of the paint being drawn in context for shader sampling on
+/// this thread, until the returned guard is dropped.
+///
+/// `None` takes any color out of context (for a draw that has no paint
+/// color, so an outer draw's color cannot leak into it).
+///
+/// This is the `fPaintColor` of Skia's `SkStageRec`, which every shader in a
+/// paint's shader tree sees: [`ImageShader`] uses it as the color of an
+/// alpha-only image, wherever the image shader is nested (blend, compose,
+/// local-matrix and runtime-effect children). Only the RGB is kept, clamped
+/// to `[0, 1]`: the paint's alpha is the drawer's to apply. Renderers set it
+/// around each draw's sampling; with no color in context alpha-only images
+/// sample as black.
+pub fn enter_paint_color(color: Option<Color4f>) -> PaintColorGuard {
+    let clamp = |v: Scalar| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let rgb = color.map(|c| [clamp(c.r), clamp(c.g), clamp(c.b)]);
+    PaintColorGuard {
+        previous: PAINT_COLOR.replace(rgb),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// The paint color in context on this thread (see [`enter_paint_color`]):
+/// opaque RGB clamped to `[0, 1]`, or `None` outside a draw.
+#[must_use]
+pub fn paint_color() -> Option<[Scalar; 3]> {
+    PAINT_COLOR.get()
+}
+
 /// Kind of shader (for debugging/inspection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1715,9 +1767,11 @@ impl ImageShader {
     ///
     /// Pixels are read in the sRGB color space as `image_info`'s color type
     /// (every color type is decoded), premultiplied (texels of an `Unpremul`
-    /// image are premultiplied when sampled). [`Shader::sample`] returns an
-    /// alpha-only image's texels as black with alpha; as in Skia's
-    /// `SkImageShader`, the raster canvas draws them in the paint's color.
+    /// image are premultiplied when sampled). As in Skia's
+    /// `SkImageShader`, [`Shader::sample`] returns an alpha-only image's
+    /// texels in the color of the paint being drawn (see
+    /// [`enter_paint_color`]) scaled by their alpha, or black with alpha when
+    /// no paint color is in context.
     /// Rows must be tightly packed: row `y` starts at
     /// `y * width * bytes_per_pixel` (`ImageInfo` has no row stride).
     #[must_use]
@@ -1806,12 +1860,10 @@ impl ImageShader {
     }
 }
 
-impl Shader for ImageShader {
-    fn local_matrix(&self) -> Option<&Matrix> {
-        self.local_matrix.as_ref()
-    }
-
-    fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
+impl ImageShader {
+    /// The texel color at `(x, y)` (alpha-only images as black with
+    /// alpha), premultiplied.
+    fn sample_texels(&self, x: Scalar, y: Scalar) -> Color4f {
         let (pixels, info) = match (&self.pixels, &self.image_info) {
             (Some(p), Some(i)) => (p.as_ref(), i),
             _ => return Color4f::new(0.0, 0.0, 0.0, 0.0),
@@ -1886,6 +1938,28 @@ impl Shader for ImageShader {
                 premultiply_sampled(info, mixed)
             }
         }
+    }
+}
+
+impl Shader for ImageShader {
+    fn local_matrix(&self) -> Option<&Matrix> {
+        self.local_matrix.as_ref()
+    }
+
+    fn sample(&self, x: Scalar, y: Scalar) -> Color4f {
+        let texel = self.sample_texels(x, y);
+        if !self
+            .image_info
+            .as_ref()
+            .is_some_and(|info| info.color_type.is_alpha_only())
+        {
+            return texel;
+        }
+        // SkImageShader: an alpha-only image takes its color from the
+        // paint (append_set_rgb(rec.fPaintColor), then premul).
+        let alpha = texel.a;
+        let [red, green, blue] = paint_color().unwrap_or([0.0; 3]);
+        Color4f::new(red * alpha, green * alpha, blue * alpha, alpha)
     }
 
     fn is_opaque(&self) -> bool {
@@ -5842,5 +5916,39 @@ mod tests {
             assert_eq!(shader.sample(-100.0, 37.0), red);
             assert!(shader.is_opaque());
         }
+    }
+
+    #[test]
+    fn alpha_only_image_takes_the_paint_color_in_context() {
+        let info = skia_rs_core::pixel::ImageInfo::new(
+            1,
+            1,
+            skia_rs_core::ColorType::Alpha8,
+            skia_rs_core::AlphaType::Premul,
+        )
+        .unwrap();
+        let shader = ImageShader::with_pixels(
+            Arc::new(vec![128]),
+            info,
+            TileMode::Repeat,
+            TileMode::Repeat,
+            SamplingOptions::default(),
+        );
+        let rgba = |c: Color4f| [c.r, c.g, c.b, c.a];
+        let a = 128.0 / 255.0;
+        assert_eq!(rgba(shader.sample(0.5, 0.5)), [0.0, 0.0, 0.0, a]);
+        {
+            // Clamped, opaque: the paint alpha is not the shader's to apply.
+            let _red = enter_paint_color(Some(Color4f::new(2.0, 0.0, -1.0, 0.25)));
+            assert_eq!(rgba(shader.sample(0.5, 0.5)), [a, 0.0, 0.0, a]);
+            {
+                // A nested draw without a paint color sees none.
+                let _none = enter_paint_color(None);
+                assert_eq!(rgba(shader.sample(0.5, 0.5)), [0.0, 0.0, 0.0, a]);
+            }
+            assert_eq!(rgba(shader.sample(0.5, 0.5)), [a, 0.0, 0.0, a]);
+        }
+        assert_eq!(paint_color(), None);
+        assert_eq!(rgba(shader.sample(0.5, 0.5)), [0.0, 0.0, 0.0, a]);
     }
 }
