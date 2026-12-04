@@ -23,10 +23,13 @@ pub const MAX_STYLESHEET_RULES: usize = 10_000;
 /// Maximum selector-matching work in one [`apply_stylesheet`] call.
 ///
 /// Counted in elementary steps: one step is one compound selector (`g`, `.a`,
-/// `rect#b.c`) tested against one element. A simple rule costs one step per
-/// candidate element; a complex selector (`g g rect`, `a > b`) costs one
-/// step for its subject and, only if that matches, one per ancestor it has
-/// to inspect. Applying a matching rule costs one step per declaration.
+/// `rect#b.c`) tested against one element. A class test scans the
+/// element's class list, so a compound requiring classes costs instead one
+/// step per class it requires per entry of that list (more for names over
+/// 64 bytes); a compound has at most [`MAX_COMPOUND_SIMPLE_SELECTORS`]
+/// parts. A simple rule costs one such test per candidate element; a
+/// complex selector (`g g rect`, `a > b`) costs one test for its subject
+/// and, only if that matches, one per ancestor it has to inspect. Applying a matching rule costs one step per declaration.
 ///
 /// Rules are indexed by the tag, class or id their subject must
 /// have, so only documents built to defeat the index (for example thousands
@@ -57,7 +60,8 @@ impl Stylesheet {
     /// Comments are stripped before parsing, and all selectors of a
     /// comma-separated selector list share a single copy of the rule's
     /// declarations. Selectors with more than [`MAX_SELECTOR_COMPOUNDS`]
-    /// compound parts are dropped, as are all rules after the first
+    /// compound parts, or a compound of more than
+    /// [`MAX_COMPOUND_SIMPLE_SELECTORS`] simple selectors, are dropped, as are all rules after the first
     /// [`MAX_STYLESHEET_RULES`].
     ///
     /// The rules inside an `@media` block are included when its media query
@@ -240,7 +244,9 @@ impl CssSelector {
     /// Combinators are parsed iteratively into a left-nested tree, so
     /// `a > b c` is `Descendant(Child(a, b), c)`. Whitespace around `>` is
     /// optional. A selector with more than [`MAX_SELECTOR_COMPOUNDS`]
-    /// compound parts yields a selector that matches nothing.
+    /// compound parts, or a compound of more than
+    /// [`MAX_COMPOUND_SIMPLE_SELECTORS`] simple selectors, yields a selector
+    /// that matches nothing.
     #[must_use]
     pub fn parse(s: &str) -> Self {
         // Class names never contain whitespace, so this matches no node.
@@ -248,7 +254,8 @@ impl CssSelector {
     }
 
     /// Like [`CssSelector::parse`] but returns `None` for selectors with
-    /// more than [`MAX_SELECTOR_COMPOUNDS`] compound parts.
+    /// more than [`MAX_SELECTOR_COMPOUNDS`] compound parts or a compound of
+    /// more than [`MAX_COMPOUND_SIMPLE_SELECTORS`] simple selectors.
     pub(crate) fn parse_checked(s: &str) -> Option<Self> {
         let s = s.trim();
 
@@ -282,7 +289,7 @@ impl CssSelector {
 
         let mut acc: Option<Self> = None;
         for (is_child, text) in parts {
-            let compound = parse_compound_selector(text);
+            let compound = parse_compound_selector(text)?;
             acc = Some(match acc {
                 None => compound,
                 Some(left) if is_child => Self::Child(Box::new(left), Box::new(compound)),
@@ -385,6 +392,37 @@ fn compound_matches(selector: &CssSelector, node: &SvgNode, ancestors: &[&SvgNod
     }
 }
 
+/// Bytes of a name compared per matching step: a test against a longer
+/// class or id name costs one more step per this many bytes.
+const NAME_BYTES_PER_STEP: usize = 64;
+
+/// Steps [`compound_matches`] may take testing `selector` against `node`:
+/// at least one, plus, for each class it requires, one per entry of the
+/// node's class list it may have to compare (more for long names), and
+/// for an id one per [`NAME_BYTES_PER_STEP`] bytes. A compound of plain
+/// tags and few classes against a short class list costs one step.
+fn compound_cost(selector: &CssSelector, node: &SvgNode) -> u64 {
+    fn work(selector: &CssSelector, node: &SvgNode) -> u64 {
+        let name = |s: &str| u64::try_from(s.len() / NAME_BYTES_PER_STEP).unwrap_or(u64::MAX);
+        match selector {
+            // Combinators nested in an `And` are only constructible by
+            // hand; `matches` evaluates them unmetered.
+            CssSelector::Universal
+            | CssSelector::Element(_)
+            | CssSelector::Descendant(..)
+            | CssSelector::Child(..) => 0,
+            CssSelector::Class(class) => u64::try_from(node.classes.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(name(class).saturating_add(1)),
+            CssSelector::Id(id) => name(id),
+            CssSelector::And(selectors) => selectors
+                .iter()
+                .fold(0, |sum: u64, s| sum.saturating_add(work(s, node))),
+        }
+    }
+    work(selector, node).max(1)
+}
+
 /// Reusable working storage of [`match_parts`], so that evaluating a
 /// selector allocates nothing once the buffers have grown to the depth of
 /// the tree.
@@ -408,23 +446,24 @@ struct MatchScratch {
 /// parent of the next one keeps every candidate position. The work is at
 /// most one step per compound per chain element, with no backtracking.
 ///
-/// Every compound-against-element test takes one step from `steps`;
-/// `None` means the budget ran out before the answer was known.
+/// Every compound-against-element test takes [`compound_cost`] steps
+/// (usually one) from `steps`; `None` means the budget ran out before the
+/// answer was known.
 fn match_parts(
     parts: &[SelectorPart<'_>],
     chain: &[&SvgNode],
     scratch: &mut MatchScratch,
     steps: &mut u64,
 ) -> Option<bool> {
-    let mut step = || -> Option<()> {
-        *steps = steps.checked_sub(1)?;
+    let mut step = |compound: &CssSelector, node: &SvgNode| -> Option<()> {
+        *steps = steps.checked_sub(compound_cost(compound, node))?;
         Some(())
     };
     let (Some((subject, left)), Some(last)) = (parts.split_last(), chain.len().checked_sub(1))
     else {
         return Some(false);
     };
-    step()?;
+    step(subject.compound, chain[last])?;
     if !compound_matches(subject.compound, chain[last], &chain[..last]) {
         return Some(false);
     }
@@ -451,7 +490,7 @@ fn match_parts(
                 if !current[at] {
                     continue;
                 }
-                step()?;
+                step(parts[i].compound, chain[at - 1])?;
                 if compound_matches(parts[i].compound, chain[at - 1], &chain[..at - 1]) {
                     next[at - 1] = true;
                     found = found.or(Some(at - 1));
@@ -463,7 +502,7 @@ fn match_parts(
         } else {
             // Any ancestor of the highest placement will do.
             for at in (0..highest).rev() {
-                step()?;
+                step(parts[i].compound, chain[at])?;
                 if compound_matches(parts[i].compound, chain[at], &chain[..at]) {
                     next[at] = true;
                     found = found.or(Some(at));
@@ -487,8 +526,13 @@ fn match_parts(
 /// parsed selector tree.
 pub const MAX_SELECTOR_COMPOUNDS: usize = 32;
 
-/// Parse a compound selector such as `rect.classname#id`.
-fn parse_compound_selector(s: &str) -> CssSelector {
+/// Maximum number of simple selectors (`rect`, `.a`, `#b`) in one compound
+/// selector. Selectors with a longer compound are dropped.
+pub const MAX_COMPOUND_SIMPLE_SELECTORS: usize = 32;
+
+/// Parse a compound selector such as `rect.classname#id`; `None` if it has
+/// more than [`MAX_COMPOUND_SIMPLE_SELECTORS`] simple selectors.
+fn parse_compound_selector(s: &str) -> Option<CssSelector> {
     let mut selectors = Vec::new();
     let mut current = String::new();
 
@@ -496,6 +540,9 @@ fn parse_compound_selector(s: &str) -> CssSelector {
         match c {
             '.' | '#' => {
                 if !current.is_empty() {
+                    if selectors.len() == MAX_COMPOUND_SIMPLE_SELECTORS {
+                        return None;
+                    }
                     selectors.push(parse_simple_selector(&current));
                     current.clear();
                 }
@@ -506,14 +553,17 @@ fn parse_compound_selector(s: &str) -> CssSelector {
     }
 
     if !current.is_empty() {
+        if selectors.len() == MAX_COMPOUND_SIMPLE_SELECTORS {
+            return None;
+        }
         selectors.push(parse_simple_selector(&current));
     }
 
-    match selectors.len() {
+    Some(match selectors.len() {
         0 => CssSelector::Universal,
         1 => selectors.swap_remove(0),
         _ => CssSelector::And(selectors),
-    }
+    })
 }
 
 /// Remove `/* ... */` comments, replacing each with a single space. An
@@ -806,10 +856,12 @@ impl<'a> RuleIndex<'a> {
         for &i in candidates.into_iter().flatten() {
             let parts = &self.parts[i];
             let verdict = if let [only] = parts.as_slice() {
-                steps.checked_sub(1).map(|left| {
-                    steps = left;
-                    compound_matches(only.compound, node, ancestors)
-                })
+                steps
+                    .checked_sub(compound_cost(only.compound, node))
+                    .map(|left| {
+                        steps = left;
+                        compound_matches(only.compound, node, ancestors)
+                    })
             } else {
                 if chain.is_empty() {
                     chain.reserve_exact(ancestors.len() + 1);
@@ -1961,6 +2013,90 @@ mod tests {
         for property in ["alignment-baseline", "stroke-miterlimit", "y"] {
             assert!(is_presentation_property(property), "{property}");
         }
+    }
+
+    /// A compound selector is capped in simple selectors like a complex
+    /// one is in compounds: `.a.a.a...` with 300k classes used to be one
+    /// evaluation step per element however long it was.
+    #[test]
+    fn test_compound_with_too_many_simple_selectors_is_dropped() {
+        let long = ".a".repeat(300_000);
+        assert!(CssSelector::parse_checked(&long).is_none());
+        assert!(CssSelector::parse_checked(&format!("g {long} rect")).is_none());
+        let sheet = Stylesheet::parse(&format!("{long}{{fill:red}} rect{{fill:blue}}"));
+        assert_eq!(sheet.rules.len(), 1, "only the sane rule survives");
+
+        let at_cap = format!("rect{}", ".a".repeat(MAX_COMPOUND_SIMPLE_SELECTORS - 1));
+        assert!(CssSelector::parse_checked(&at_cap).is_some());
+        let over = format!("rect{}", ".a".repeat(MAX_COMPOUND_SIMPLE_SELECTORS));
+        assert!(CssSelector::parse_checked(&over).is_none());
+    }
+
+    /// Ordinary compound selectors still match after the cap and the
+    /// class-list charging.
+    #[test]
+    fn test_compound_selector_matches_tag_classes_and_id() {
+        let mut dom = tree(
+            "<svg xmlns='http://www.w3.org/2000/svg'>\
+             <style>rect.a.b#r { fill: red } rect.a.c { fill: blue }</style>\
+             <rect id='r' class='x b a'/><rect id='s' class='a b'/></svg>",
+        );
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        let rects: Vec<&SvgNode> = dom
+            .root
+            .children
+            .iter()
+            .filter(|c| node_tag_name(c) == "rect")
+            .collect();
+        assert_eq!(fill_of(rects[0]), Some(Color::from_rgb(255, 0, 0)));
+        assert_eq!(fill_of(rects[1]), None);
+    }
+
+    /// A class test scans the element's class list, so it is charged by
+    /// the list's length: many `.a` rules against elements with thousands
+    /// of classes used to cost `rules x classes` per element at one step
+    /// per rule.
+    #[test]
+    fn test_class_tests_are_charged_by_class_list_length() {
+        use std::fmt::Write as _;
+        let classes = (0..1000).fold(String::new(), |mut classes, i| {
+            let _ = write!(classes, "b{i} ");
+            classes
+        });
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{}</style>{}</svg>",
+            ".a{fill:red}".repeat(MAX_STYLESHEET_RULES),
+            format!("<rect class='{classes}a'/>").repeat(10)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        assert_eq!(sheet.rules.len(), MAX_STYLESHEET_RULES);
+
+        let index = RuleIndex::new(&sheet);
+        let rect = dom
+            .root
+            .children
+            .iter()
+            .find(|c| node_tag_name(c) == "rect")
+            .unwrap();
+        let before = index.budget.get();
+        assert_eq!(
+            index.matching(rect, &[&dom.root]).len(),
+            MAX_STYLESHEET_RULES
+        );
+        let charged = before - index.budget.get();
+        assert!(
+            charged >= 1001 * u64::try_from(MAX_STYLESHEET_RULES).unwrap(),
+            "charged {charged} for 10k tests over 1001 classes"
+        );
+
+        // 10k rules x 1001 classes per element: the budget runs out on
+        // the second element and the rest are left unstyled.
+        let index = RuleIndex::new(&sheet);
+        apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+        assert_eq!(index.budget.get(), 0, "budget exhausted, work stopped");
+        assert!(dom.root.children.last().unwrap().fill.is_none());
     }
 
     /// A rejected subject costs a single step however long the selector.
