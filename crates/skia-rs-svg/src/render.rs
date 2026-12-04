@@ -56,8 +56,13 @@
 //!   bound (else to the clip) and charged by area against
 //!   [`MAX_LAYER_PIXELS`]; a translucent group over that budget, or nested
 //!   in more than 16 others, is not drawn;
-//! - dash patterns are charged by the number of dashes they would produce
-//!   against [`MAX_RENDER_DASHES`]; a stroke over budget is drawn solid.
+//! - a dashed stroke is charged draw cost for every dash it produces (and
+//!   for the entries of its pattern); a stroke that would produce more than
+//!   [`MAX_DASH_COUNT`] dashes is drawn solid, as Skia does;
+//! - every element visit, and every application of a resource element, is
+//!   charged draw cost by the size of the element's attributes, so that
+//!   re-reading them however often references repeat an element stays
+//!   within the budget.
 
 use crate::css::apply_stylesheet;
 use crate::dom::{
@@ -164,7 +169,9 @@ pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// the clip (a stroke has two edges per segment, plus joins and caps as wide
 /// as the stroke), and a number of units per path point (more for strokes).
 /// Geometry outside the clip costs next to nothing; each draw also has a
-/// small fixed cost that grows with the height of the canvas.
+/// small fixed cost that grows with the height of the canvas. Each dash of
+/// a dashed stroke is charged too, and every element visited (and every
+/// resource applied) is charged by the size of its attributes.
 ///
 /// Clipping is charged too: an anti-aliased clip (a `clip-path`, or the
 /// viewport of a nested `<svg>`) is a coverage mask, charged by its area
@@ -231,11 +238,35 @@ const MASK_PIXELS_PER_UNIT: u64 = 2048;
 /// reports it ([`SvgRenderOutcome::budget_exceeded`]).
 pub const MAX_LAYER_PIXELS: u64 = 1 << 27;
 
-/// Maximum number of dashes all dashed strokes of one render may produce
-/// (each stroke is also charged the entries of its pattern).
-///
-/// A stroke whose pattern does not fit the remaining budget is drawn solid.
+/// Formerly the most dashes all dashed strokes of one render could
+/// produce. No longer used: each stroke is bounded by [`MAX_DASH_COUNT`]
+/// (as in Skia), and dashes are charged to the draw cost.
+#[deprecated(
+    since = "0.5.2",
+    note = "dashes are bounded per stroke by MAX_DASH_COUNT and charged to the draw cost"
+)]
 pub const MAX_RENDER_DASHES: u64 = 50_000;
+
+/// Maximum number of dashes one dashed stroke may produce.
+///
+/// Skia's `SkDashPath` `kMaxDashCount`. A stroke whose pattern would
+/// produce more is drawn solid, and the render reports it
+/// ([`SvgRenderOutcome::budget_exceeded`]).
+pub const MAX_DASH_COUNT: u64 = 1_000_000;
+
+/// Draw-cost units charged per dash of a dashed stroke, besides the pixels
+/// the stroke covers: each dash is a separate contour the dasher emits and
+/// the stroker outlines and caps (measured at about 20 units a dash, 60
+/// with round caps).
+const DASH_COST: u64 = 128;
+
+/// Draw-cost units charged per byte of an element's attributes and other
+/// text each time it is visited or applied (see
+/// [`RenderContext::charge_node`]). Reading a byte costs far less than a
+/// unit, so this bounds the renderer's attribute work at a small fraction
+/// of the time the draw-cost budget allows; ordinary documents spend a
+/// negligible share of the budget on it.
+const ATTRIBUTE_BYTE_COST: u64 = 2;
 
 /// Node-budget units charged per character of text instantiated through
 /// `<use>` (a path is charged one unit per point; a glyph outline is a few
@@ -262,11 +293,6 @@ const MAX_GRADIENT_HREF_DEPTH: usize = 16;
 
 /// Maximum `<use>` indirection followed while collecting clip geometry.
 const MAX_CLIP_USE_DEPTH: usize = 32;
-
-/// A dash pattern whose period is less than `1 / MAX_DASHES_PER_EXTENT` of
-/// the shape's extent is not applied (the stroke is drawn solid): it would
-/// be invisible and would cost an enormous number of dash segments.
-const MAX_DASHES_PER_EXTENT: Scalar = 100_000.0;
 
 /// Elements that are never rendered directly; their children must not be
 /// drawn by the normal walk (`<symbol>` is handled separately because it
@@ -334,27 +360,35 @@ struct PresentationState<'a> {
 /// The initial fill: black.
 const INITIAL_FILL: &SvgPaint = &SvgPaint::Color(Color::BLACK);
 
-/// The presentation attributes [`PresentationState::resolve`] reads from an
-/// element (besides the parsed paint, color and opacity fields).
-const RESOLVED_ATTRIBUTES: [&str; 6] = [
-    "fill-rule",
-    "stroke-linecap",
-    "stroke-linejoin",
-    "stroke-dasharray",
-    "stroke-dashoffset",
-    "visibility",
-];
-
-/// Bytes of an element's own presentation attributes that
-/// [`PresentationState::resolve`] trims or parses each time the element is
-/// rendered. Elements that can be rendered any number of times (through
-/// `<use>`, or as a mask or pattern) are charged for them.
-fn resolved_attribute_bytes(node: &SvgNode) -> usize {
-    RESOLVED_ATTRIBUTES
+/// The bytes of the text an element carries that rendering it may read
+/// again each time: its attributes (names and values), id and classes, the
+/// reference of a `<use>`, the tag of an element without a typed kind, and
+/// the content and font family of a `<text>`. See
+/// [`RenderContext::charge_node`].
+///
+/// Geometry (charged as points), image data (decoded once per render) and
+/// paint references (charged where they are resolved, since they are
+/// inherited) are not counted.
+fn node_bytes(node: &SvgNode) -> u64 {
+    let attributes: usize = node
+        .attributes
         .iter()
-        .filter_map(|key| node.attributes.get(*key))
-        .map(String::len)
-        .sum()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    let classes: usize = node.classes.iter().map(String::len).sum();
+    let kind = match &node.kind {
+        SvgNodeKind::Use(href) => href.len(),
+        SvgNodeKind::Unknown(tag) => tag.len(),
+        SvgNodeKind::Text(text) => {
+            text.content.len() + text.font_family.as_ref().map_or(0, String::len)
+        }
+        _ => 0,
+    };
+    let total = attributes
+        .saturating_add(classes)
+        .saturating_add(kind)
+        .saturating_add(node.id.as_ref().map_or(0, String::len));
+    u64::try_from(total).unwrap_or(u64::MAX)
 }
 
 impl<'a> PresentationState<'a> {
@@ -579,9 +613,10 @@ pub struct SvgRenderOutcome {
     ///
     /// So does a translucent, masked or filtered element whose layer the
     /// layer limits ([`MAX_LAYER_PIXELS`], the nesting and the area of the
-    /// layers open at once) refused. Elements dropped individually by
-    /// another limit (an oversized image, dash pattern or clip path) do not
-    /// set this.
+    /// layers open at once) refused, and a dashed stroke drawn solid because
+    /// it would produce more than [`MAX_DASH_COUNT`] dashes. Elements
+    /// dropped individually by another limit (an oversized image or clip
+    /// path) do not set this.
     pub budget_exceeded: bool,
 }
 
@@ -735,8 +770,6 @@ struct RenderContext<'a> {
     image_pixels: Cell<u64>,
     /// Remaining layer area (see [`MAX_LAYER_PIXELS`]).
     layer_pixels: Cell<u64>,
-    /// Remaining dashes (see [`MAX_RENDER_DASHES`]).
-    dashes: Cell<u64>,
     /// Remaining draw cost (see [`SvgRenderOptions::draw_cost_budget`]).
     draw_cost: Cell<u64>,
     /// Remaining pixel work (see [`SvgRenderOptions::max_pixel_work`]).
@@ -785,7 +818,6 @@ impl<'a> RenderContext<'a> {
             budget: Cell::new(MAX_RENDER_NODES),
             image_pixels: Cell::new(MAX_IMAGE_PIXELS),
             layer_pixels: Cell::new(MAX_LAYER_PIXELS),
-            dashes: Cell::new(MAX_RENDER_DASHES),
             draw_cost: Cell::new(options.draw_cost_budget),
             pixel_work: Cell::new(pixel_work),
             cut_short: Cell::new(false),
@@ -854,6 +886,44 @@ impl<'a> RenderContext<'a> {
             self.cut_short.set(true);
         }
         rest.is_some()
+    }
+
+    /// Charge a visit of `node` its text: [`ATTRIBUTE_BYTE_COST`] draw-cost
+    /// units per byte of [`node_bytes`]. `false` if the budget does not
+    /// cover it (the render then ends).
+    ///
+    /// Every element visit is charged this before the element is looked at
+    /// — rendered (directly, through `<use>`, or as mask or pattern
+    /// content), walked for bounds or clip geometry — and so is every
+    /// resource element (mask, clip path, filter and its primitives,
+    /// pattern or gradient and their templates) each time it is applied.
+    /// Whatever the renderer reads of an element's attributes, it reads a
+    /// bounded number of times per visit, so the work of reading them —
+    /// trimming, parsing, resolving references — is bounded by the
+    /// draw-cost budget however often references make it repeat.
+    fn charge_node(&self, node: &SvgNode) -> bool {
+        self.spend_draw(node_bytes(node).saturating_mul(ATTRIBUTE_BYTE_COST))
+    }
+
+    /// Charge a resource chain: `node` and the templates its `href_key`
+    /// attribute names, followed at most [`MAX_GRADIENT_HREF_DEPTH`] links
+    /// as the renderer does (see [`Self::charge_node`]).
+    fn charge_chain(&self, node: &SvgNode, href_key: &str) -> bool {
+        let mut current = node;
+        for _ in 0..=MAX_GRADIENT_HREF_DEPTH {
+            if !self.charge_node(current) {
+                return false;
+            }
+            match current
+                .attributes
+                .get(href_key)
+                .and_then(|href| self.lookup(href))
+            {
+                Some(next) if !std::ptr::eq(next, current) => current = next,
+                _ => break,
+            }
+        }
+        true
     }
 
     /// Charge `work` to the render's work budget before doing it; `false`
@@ -1807,7 +1877,7 @@ fn render_node(
         ctx.cut_short.set(true);
         return;
     }
-    if ctx.out_of_time() || !ctx.spend() {
+    if ctx.out_of_time() || !ctx.spend() || !ctx.charge_node(node) {
         return;
     }
 
@@ -1836,11 +1906,7 @@ fn render_node_inner(
     via: Option<&SvgNode>,
 ) {
     // Resolve this element's presentation state against the inherited one
-    // (an instantiated element pays for the attributes it parses).
-    let parsed = resolved_attribute_bytes(node);
-    if !ctx.spend_instanced(u32::try_from(parsed).unwrap_or(u32::MAX)) {
-        return;
-    }
+    // (the visit has been charged the attributes it parses).
     let mut state = parent.resolve(node);
 
     canvas.concat(&node.transform);
@@ -1958,6 +2024,9 @@ fn apply_clip_path(node: &SvgNode, canvas: &mut Canvas<'_>, ctx: &RenderContext<
     let Some(clip_node) = clip_node else {
         return true;
     };
+    if !ctx.charge_node(clip_node) {
+        return false;
+    }
     let path = ctx.clip_path_for(clip_node);
     if path.is_empty() {
         // A clip path with no geometry clips everything away.
@@ -2227,6 +2296,13 @@ fn resolve_filter(
     let Some(filter_node) = ctx.lookup_unknown(node, "filter", "filter") else {
         return Ok(None);
     };
+    // Applying the filter reads its attributes and its primitives'.
+    let charged = ctx.charge_node(filter_node)
+        && (filter_node.children.len() > MAX_FILTER_PRIMITIVES
+            || filter_node.children.iter().all(|p| ctx.charge_node(p)));
+    if !charged {
+        return Err(());
+    }
     let user_space = is_user_space(filter_node, "filterUnits", false);
     let primitive_bbox = !is_user_space(filter_node, "primitiveUnits", true);
     let bbox = if user_space && !primitive_bbox {
@@ -2272,7 +2348,9 @@ fn open_mask_layer<'dom>(
     let Some(mask) = ctx.lookup_unknown(node, "mask", "mask") else {
         return Ok(None);
     };
-    if ctx.is_active(mask) {
+    // Applying the mask reads its attributes (here and in
+    // `composite_mask`).
+    if ctx.is_active(mask) || !ctx.charge_node(mask) {
         return Err(());
     }
 
@@ -2352,11 +2430,6 @@ fn composite_mask(
     if clipped {
         if !is_user_space(mask, "maskContentUnits", true) {
             canvas.concat(&obb_matrix(layer.bbox));
-        }
-        if !ctx.spend_units(resolved_attribute_bytes(mask)) {
-            ctx.mask_pixels.set(clip_mask);
-            canvas.restore();
-            return;
         }
         let content = PresentationState::initial(state.viewport).resolve(mask);
         ctx.with_resource(mask, || {
@@ -2692,7 +2765,7 @@ fn layer_bounds_walk(
     w: &mut LayerBoundsWalk<'_, '_>,
 ) -> Result<Option<Rect>, ()> {
     w.count += 1;
-    if w.count > MAX_LAYER_BOUNDS_NODES {
+    if w.count > MAX_LAYER_BOUNDS_NODES || !w.ctx.charge_node(node) {
         return Err(());
     }
     if !node.visible {
@@ -2954,7 +3027,7 @@ fn object_bounds(node: &SvgNode, ctx: &RenderContext<'_>) -> Rect {
         uses: &mut Vec<*const SvgNode>,
         via_use: bool,
     ) -> Option<Rect> {
-        if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() {
+        if !node.visible || depth > MAX_RENDER_DEPTH || !ctx.spend() || !ctx.charge_node(node) {
             return None;
         }
         let children = |uses: &mut Vec<*const SvgNode>| {
@@ -3066,6 +3139,8 @@ fn draw_leaf(
         None
     };
 
+    // The draw cost of the dashes the stroke produces, if dashed.
+    let mut dash_cost = 0;
     let stroke_paint = if has_stroke {
         build_paint(
             state.stroke,
@@ -3078,8 +3153,9 @@ fn draw_leaf(
             paint.set_stroke_width(state.stroke_width);
             paint.set_stroke_cap(state.stroke_cap);
             paint.set_stroke_join(state.stroke_join);
-            if let Some(effect) = build_dash_effect(node, state, bounds, ctx) {
+            if let Some((effect, cost)) = build_dash_effect(node, state, ctx) {
                 paint.set_path_effect(Some(effect));
+                dash_cost = cost;
             }
             paint
         })
@@ -3097,7 +3173,7 @@ fn draw_leaf(
             let stroke = stroke_paint
                 .as_ref()
                 .map_or(0, |paint| stroke_cost(path, paint, canvas));
-            fill.saturating_add(stroke)
+            fill.saturating_add(stroke).saturating_add(dash_cost)
         });
         if !ctx.charge(Work {
             cost: cost.unwrap_or(0),
@@ -3249,36 +3325,35 @@ fn draw_leaf(
     }
 }
 
-/// Build a dash [`PathEffectRef`] from the resolved presentation state, or
-/// `None` — the stroke is then drawn solid — when dashing is disabled, the
-/// pattern is degenerate relative to the shape (`bounds`, see
-/// [`MAX_DASHES_PER_EXTENT`]), or the dashes it would produce do not fit
-/// the render's remaining dash budget ([`MAX_RENDER_DASHES`]).
+/// Build a dash [`PathEffectRef`] from the resolved presentation state,
+/// with the draw cost of the dashes it produces ([`DASH_COST`] each), or
+/// `None` — the stroke is then drawn solid — when dashing is disabled or
+/// invalid, or the stroke would produce more than [`MAX_DASH_COUNT`] dashes
+/// (`SkDashPath`'s `kMaxDashCount`; the render then reports it). The
+/// pattern's entries are charged too: the pattern may be inherited and is
+/// read for every stroke.
 fn build_dash_effect(
     node: &SvgNode,
     state: &PresentationState,
-    bounds: Rect,
     ctx: &RenderContext<'_>,
-) -> Option<PathEffectRef> {
+) -> Option<(PathEffectRef, u64)> {
     let intervals = state.dash_array.as_ref()?;
+    if !ctx.spend_draw(u64::try_from(intervals.len()).unwrap_or(u64::MAX)) {
+        return None;
+    }
     let period: Scalar = intervals.iter().sum();
-    let extent = bounds.width().abs().max(bounds.height().abs());
-    if !period.is_finite()
-        || !extent.is_finite()
-        || !state.dash_offset.is_finite()
-        || period * MAX_DASHES_PER_EXTENT < extent
-    {
+    if !period.is_finite() || !state.dash_offset.is_finite() {
         return None;
     }
 
-    // Charge the dashes this stroke will produce: its outline length over
+    // Count the dashes this stroke will produce: its outline length over
     // the pattern period, times the dashes per period (half the entries
     // are gaps; an odd-length list repeats itself, which doubles both the
-    // period and the dashes in it). The extent alone does not bound that —
-    // a path can run back and forth across it.
+    // period and the dashes in it).
     let length = match &node.kind {
         // Glyph outlines are not known here; a few box perimeters each.
         SvgNodeKind::Text(text) => {
+            let bounds = node.bounds();
             (bounds.width().abs() + bounds.height().abs())
                 * 8.0
                 * count_to_scalar(text.content.len())
@@ -3286,20 +3361,19 @@ fn build_dash_effect(
         _ => shape_path(node).map_or(0.0, |path| outline_length(&path)),
     };
     let dashes = (length / period * count_to_scalar(intervals.len()) / 2.0).ceil();
-    if !dashes.is_finite() {
+    #[allow(clippy::cast_precision_loss, reason = "MAX_DASH_COUNT is exact in f32")]
+    let max_dashes = MAX_DASH_COUNT as Scalar;
+    if dashes.is_nan() || dashes > max_dashes {
+        // Too many (or not a number): Skia gives up dashing.
+        ctx.cut_short.set(true);
         return None;
     }
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "finite and non-negative; a float-to-int cast saturates, which is what a budget charge wants"
+        reason = "at most MAX_DASH_COUNT; a negative or zero count saturates to 0"
     )]
     let dashes = dashes.max(0.0) as u64;
-    // The pattern itself is copied into the effect: its entries count too.
-    let entries = u64::try_from(intervals.len()).unwrap_or(u64::MAX);
-    if !RenderContext::take(&ctx.dashes, dashes.saturating_add(entries)) {
-        return None;
-    }
 
     // SVG repeats an odd stroke-dasharray to make it even (as SkSVG does
     // before SkDashPathEffect::Make, which rejects odd counts).
@@ -3308,7 +3382,10 @@ fn build_dash_effect(
         intervals.extend_from_within(..);
     }
     let dash = DashEffect::new(intervals, state.dash_offset)?;
-    Some(Arc::new(dash) as PathEffectRef)
+    Some((
+        Arc::new(dash) as PathEffectRef,
+        dashes.saturating_mul(DASH_COST),
+    ))
 }
 
 /// A small count as a [`Scalar`] (saturating far beyond anything exact).
@@ -3422,7 +3499,7 @@ fn add_node_geometry(
     if !node.visible || depth > MAX_RENDER_DEPTH {
         return;
     }
-    if !ctx.spend() {
+    if !ctx.spend() || !ctx.charge_node(node) {
         *points = None;
         return;
     }
@@ -3715,7 +3792,19 @@ fn build_paint(
             base_alpha = Scalar::from(state.color.alpha()) / 255.0;
         }
         SvgPaint::Url(url, fallback) => {
+            // The reference (possibly inherited) is resolved for every
+            // draw, and so is the paint server's template chain.
+            if !ctx.spend_draw(u64::try_from(url.len()).unwrap_or(u64::MAX)) {
+                return None;
+            }
             let server = ctx.lookup(url);
+            let href_key = match server.map(|r| &r.kind) {
+                Some(SvgNodeKind::Unknown(_)) => "href",
+                _ => GRADIENT_HREF_ATTR,
+            };
+            if server.is_some_and(|r| !ctx.charge_chain(r, href_key)) {
+                return None;
+            }
             // A pattern that cannot be drawn (an empty tile, a reference
             // cycle, nesting past MAX_RESOURCE_DEPTH, or no pixel work left
             // for its tile) paints nothing; it does not fall back.
@@ -3865,9 +3954,6 @@ fn build_pattern_shader<'dom>(
             canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
         } else if !is_user_space_value(attr("patternContentUnits"), true) {
             canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
-        }
-        if !ctx.spend_units(resolved_attribute_bytes(pattern)) {
-            return None;
         }
         let state = PresentationState::initial(env.state.viewport).resolve(pattern);
         // The tile canvas has no clip mask of its own.
@@ -6201,56 +6287,24 @@ mod tests {
         assert!((40 * 30..=42 * 32).contains(&spent) && !cut, "{spent}");
     }
 
-    /// Dashes are charged by the number the stroke would produce; a stroke
-    /// that does not fit is drawn solid.
+    /// A dashed stroke is dashed along its outline; every dashed stroke of
+    /// a document is (there is no per-document dash cap).
     #[test]
-    fn test_dashes_are_budgeted_by_outline_length() {
+    fn test_dashes_follow_the_outline() {
         // 100 units of line, dash 10 / gap 10: five dashes, five periods.
         let dashed = doc(
             "<line x1=\"0\" y1=\"50\" x2=\"100\" y2=\"50\" stroke=\"red\" stroke-width=\"10\" \
              stroke-dasharray=\"10\"/>",
         );
-        let surface = walk_with_context(
-            &dashed,
-            100,
-            100,
-            |_| {},
-            |ctx, _| assert_eq!(MAX_RENDER_DASHES - ctx.dashes.get(), 6, "5 dashes + 1"),
-        );
+        let surface = walk_with_context(&dashed, 100, 100, |_| {}, |_, _| {});
         assert!(is_red(pixel_at(&surface, 5, 50).unwrap()));
         assert!(is_white(pixel_at(&surface, 15, 50).unwrap()));
 
-        // A path that runs back and forth across a small extent: its
-        // bounding box is 100 wide, its outline 900 000 long, and at a
-        // period of 2.2 that is ~409 000 dashes. Not applied; drawn solid.
-        let mut d = String::from("M0 50");
-        for i in 0..9 {
-            d.push_str(if i % 2 == 0 { "H100000" } else { "H0" });
-        }
-        let zigzag = doc(&format!(
-            "<path d=\"{d}\" fill=\"none\" stroke=\"red\" stroke-width=\"10\" \
-             stroke-linecap=\"round\" stroke-dasharray=\"1.1\"/>"
-        ));
-        let surface = walk_with_context(
-            &zigzag,
-            100,
-            100,
-            |_| {},
-            |ctx, _| assert_eq!(ctx.dashes.get(), MAX_RENDER_DASHES, "nothing charged"),
-        );
-        for x in [3, 4, 5, 6, 7, 50, 51, 52] {
-            assert!(is_red(pixel_at(&surface, x, 50).unwrap()), "solid at x={x}");
-        }
-
-        // The budget is per render, across elements.
-        let many = doc(&dashed_lines(10));
-        walk_with_context(
-            &many,
-            100,
-            100,
-            |ctx| ctx.dashes.set(20),
-            |ctx, _| assert_eq!(ctx.dashes.get(), 2, "three lines dashed, the rest solid"),
-        );
+        // Many dashed lines, each charged its dashes; all are dashed.
+        let one = draw_cost_spent(&doc(&dashed_lines(1))).0;
+        let (many, cut) = draw_cost_spent(&doc(&dashed_lines(10)));
+        assert!(!cut && many >= 10 * (one - 1), "{one} {many}");
+        assert!(one > 5 * DASH_COST, "{one}");
     }
 
     fn dashed_lines(count: usize) -> String {
@@ -7280,7 +7334,8 @@ mod tests {
 
     /// An element's own dash array is parsed each time it is rendered; an
     /// element instantiated through `<use>` (any number of times) is
-    /// charged for it by size.
+    /// charged for it by size, like every attribute (see
+    /// [`RenderContext::charge_node`]).
     #[test]
     fn test_instanced_dash_array_is_charged() {
         let dashes = "1 ".repeat(5_000);
@@ -7301,11 +7356,288 @@ mod tests {
             0,
             None,
         );
-        let spent = MAX_RENDER_NODES - ctx.budget.get();
+        let spent = MAX_RENDER_DRAW_COST - ctx.draw_cost.get();
         assert!(
-            spent as usize >= dashes.trim().len() / 2,
-            "{spent} node units for {} dash bytes",
+            spent >= u64::try_from(dashes.len()).unwrap(),
+            "{spent} draw cost for {} dash bytes",
             dashes.len()
         );
+    }
+
+    /// Draw cost spent rendering `svg` (on a 100×100 canvas) and whether
+    /// the render was cut short.
+    fn draw_cost_spent(svg: &str) -> (u64, bool) {
+        let mut out = (0, false);
+        walk_with_context(
+            svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                out = (
+                    MAX_RENDER_DRAW_COST - ctx.draw_cost.get(),
+                    ctx.cut_short.get(),
+                );
+            },
+        );
+        out
+    }
+
+    /// Whitespace padding: what the per-visit readers trim or scan.
+    fn pad() -> String {
+        " ".repeat(4096)
+    }
+
+    /// Every time an element is rendered — however it is reached — it is
+    /// charged the bytes of its attributes, whichever of them the renderer
+    /// reads (pass 11: `clip-path`, `mask`, `filter`, `font-style` were
+    /// re-read per `<use>` instance uncharged).
+    #[test]
+    fn test_instanced_elements_are_charged_their_attribute_bytes() {
+        let pad = pad();
+        let mut leaves: Vec<String> = [
+            "clip-path",
+            "mask",
+            "filter",
+            "font-style",
+            "stroke-dasharray",
+        ]
+        .iter()
+        .map(|a| format!("<rect id='r' width='1' height='1' fill='none' {a}='{pad}'/>"))
+        .collect();
+        // An element without a typed kind keeps every attribute.
+        leaves.push(format!("<switch id='r' data-anything='{pad}'/>"));
+        for leaf in &leaves {
+            let svg = doc(&format!(
+                "<defs>{leaf}</defs>{}",
+                "<use href='#r'/>".repeat(100)
+            ));
+            let (spent, _) = draw_cost_spent(&svg);
+            assert!(
+                spent >= 100 * 4096,
+                "{}: {spent} draw cost for 100 visits of 4 KiB",
+                &leaf[..30]
+            );
+        }
+    }
+
+    /// Mask and pattern content is rendered again for every element the
+    /// resource is applied to, without any `<use>`: each visit is charged.
+    #[test]
+    fn test_mask_and_pattern_content_is_charged_per_application() {
+        let pad = pad();
+        let mask = doc(&format!(
+            "<defs><mask id='m'><rect width='1' height='1' fill='white' \
+             stroke-dasharray='{pad}'/></mask></defs>{}",
+            "<rect width='1' height='1' mask='url(#m)'/>".repeat(50)
+        ));
+        let (spent, _) = draw_cost_spent(&mask);
+        assert!(spent >= 50 * 4096, "mask content: {spent}");
+
+        let pattern = doc(&format!(
+            "<defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>\
+             <rect width='1' height='1' fill='white' stroke-dasharray='{pad}'/></pattern>\
+             </defs>{}",
+            "<rect width='1' height='1' fill='url(#p)'/>".repeat(50)
+        ));
+        let (spent, _) = draw_cost_spent(&pattern);
+        assert!(spent >= 50 * 4096, "pattern content: {spent}");
+    }
+
+    /// Applying a resource reads the resource element's own attributes (its
+    /// units, region, template `href`, primitives…): each application is
+    /// charged their bytes.
+    #[test]
+    fn test_resource_attributes_are_charged_per_application() {
+        let pad = pad();
+        let cases = [
+            (
+                format!(
+                    "<mask id='m' maskUnits='{pad}userSpaceOnUse'><rect width='1' height='1' fill='white'/></mask>"
+                ),
+                "mask='url(#m)'",
+            ),
+            (
+                format!(
+                    "<clipPath id='c' clipPathUnits='{pad}userSpaceOnUse'><rect width='1' height='1'/></clipPath>"
+                ),
+                "clip-path='url(#c)'",
+            ),
+            (
+                format!(
+                    "<filter id='f' filterUnits='{pad}userSpaceOnUse'><feOffset dx='1'/></filter>"
+                ),
+                "filter='url(#f)'",
+            ),
+            (
+                format!("<filter id='f'><feGaussianBlur stdDeviation='{pad}1'/></filter>"),
+                "filter='url(#f)'",
+            ),
+            (
+                format!(
+                    "<pattern id='t' width='1' height='1'><rect width='1' height='1'/></pattern>\
+                     <pattern id='p' href='{pad}#t' patternUnits='userSpaceOnUse'/>"
+                ),
+                "fill='url(#p)'",
+            ),
+            (
+                format!(
+                    "<linearGradient id='g'><stop offset='0' stop-color='red'/>\
+                     <stop offset='1' stop-color='blue'/></linearGradient>\
+                     <linearGradient id='h' href='{pad}#g'/>"
+                ),
+                "fill='url(#h)'",
+            ),
+        ];
+        for (resource, reference) in &cases {
+            let svg = doc(&format!(
+                "<defs>{resource}</defs>{}",
+                format!("<rect width='1' height='1' {reference}/>").repeat(50)
+            ));
+            let (spent, _) = draw_cost_spent(&svg);
+            assert!(
+                spent >= 50 * 4096,
+                "{reference} ({}): {spent}",
+                resource.len()
+            );
+        }
+    }
+
+    /// Values inherited from an ancestor and read again for every
+    /// descendant drawn — a paint server reference, a dash array — are
+    /// charged per draw.
+    #[test]
+    fn test_inherited_values_are_charged_per_draw() {
+        let pad = pad();
+        let paint = doc(&format!(
+            "<linearGradient id='g'><stop offset='0' stop-color='red'/></linearGradient>\
+             <g fill='url({pad}#g)'>{}</g>",
+            "<rect width='1' height='1'/>".repeat(50)
+        ));
+        let (spent, _) = draw_cost_spent(&paint);
+        assert!(spent >= 50 * 4096, "inherited paint: {spent}");
+
+        let pattern = "1 ".repeat(2048);
+        let dashed = doc(&format!(
+            "<g stroke='black' stroke-dasharray='{pattern}'>{}</g>",
+            "<line x1='0' y1='1' x2='1' y2='1'/>".repeat(50)
+        ));
+        let (spent, _) = draw_cost_spent(&dashed);
+        assert!(spent >= 50 * 2048, "inherited dash array: {spent}");
+    }
+
+    /// With the charge in place, repeated attribute work ends the render
+    /// once the draw-cost budget is spent, and reports it.
+    #[test]
+    fn test_attribute_work_is_bounded_by_the_draw_cost_budget() {
+        let pad = pad();
+        let svg = doc(&format!(
+            "<defs><rect id='r' width='1' height='1' clip-path='{pad}'/></defs>{}",
+            "<use href='#r'/>".repeat(100)
+        ));
+        let dom = crate::parse_svg(&svg).unwrap();
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        let outcome = render_svg_to_surface_with_options(
+            &dom,
+            &mut surface,
+            &SvgRenderOptions::new().with_draw_cost_budget(10 * 4096),
+        );
+        assert!(outcome.budget_exceeded);
+    }
+
+    /// An ordinary document with many elements of typical attribute sizes
+    /// renders in full.
+    #[test]
+    fn test_large_ordinary_document_renders_fully() {
+        use std::fmt::Write;
+        let mut body = String::from("<g fill='#336699' stroke='none'>");
+        for i in 0..100_000 {
+            let (x, y) = (i % 100, (i / 100) % 100);
+            write!(
+                body,
+                "<rect class='cell c{i}' x='{x}' y='{y}' width='1' height='1' \
+                 fill-rule='evenodd' visibility='visible' opacity='1'/>"
+            )
+            .unwrap();
+        }
+        body.push_str("</g>");
+        let (_, cut) = draw_cost_spent(&doc(&body));
+        assert!(!cut, "100k ordinary elements render fully");
+    }
+
+    /// Graph paper: 400 lines 1000 units long, all dashed `2 3` (80 000
+    /// dashes). Every line is dashed — there is no per-document dash cap —
+    /// and nothing is reported missing.
+    #[test]
+    fn test_graph_paper_is_dashed_throughout() {
+        use std::fmt::Write;
+        let mut body = String::from(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>\
+             <g stroke='black' stroke-dasharray='2 3'>",
+        );
+        for i in 0..200 {
+            let p = i * 5;
+            write!(
+                body,
+                "<line x1='{p}' y1='0' x2='{p}' y2='1000'/><line x1='0' y1='{p}' x2='1000' y2='{p}'/>"
+            )
+            .unwrap();
+        }
+        body.push_str("</g></svg>");
+        let surface = walk_with_context(
+            &body,
+            1000,
+            1000,
+            |_| {},
+            |ctx, _| assert!(!ctx.cut_short.get(), "graph paper fits the budgets"),
+        );
+        // The last vertical line (x = 995) is dashed: ink in the dashes,
+        // none in the gaps.
+        let column = |x: i32| {
+            (0..1000)
+                .filter(|&y| !is_white(pixel_at(&surface, x, y).unwrap()))
+                .count()
+        };
+        let (first, last) = (column(5), column(995));
+        assert!(first < 900 && last < 900, "dashed: {first} {last}");
+    }
+
+    /// A stroke whose pattern would produce more than [`MAX_DASH_COUNT`]
+    /// dashes is drawn solid, like Skia, and the render reports it.
+    #[test]
+    fn test_stroke_over_dash_count_is_solid_and_reported() {
+        let mut d = String::from("M0 50");
+        for i in 0..9 {
+            d.push_str(if i % 2 == 0 { "H100000" } else { "H0" });
+        }
+        // 900 000 units at a period of 0.4 (one dash each): 2.25 M dashes.
+        let svg = doc(&format!(
+            "<path d='{d}' fill='none' stroke='red' stroke-width='10' stroke-dasharray='0.2'/>"
+        ));
+        let surface = walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| assert!(ctx.cut_short.get(), "falling back to solid is reported"),
+        );
+        for x in [3, 50, 97] {
+            assert!(is_red(pixel_at(&surface, x, 50).unwrap()), "solid at x={x}");
+        }
+    }
+
+    /// Dashes are charged to the draw cost, one [`DASH_COST`] each.
+    #[test]
+    fn test_dashes_are_charged_draw_cost() {
+        let line = |dash: &str| {
+            doc(&format!(
+                "<line x1='0' y1='50' x2='100' y2='50' stroke='red' {dash}/>"
+            ))
+        };
+        let (solid, _) = draw_cost_spent(&line(""));
+        let (dashed, cut) = draw_cost_spent(&line("stroke-dasharray='1'"));
+        assert!(!cut);
+        // 100 units at a period of 2 (dash 1, gap 1): 50 dashes.
+        assert!(dashed >= solid + 50 * DASH_COST, "{solid} {dashed}");
     }
 }
