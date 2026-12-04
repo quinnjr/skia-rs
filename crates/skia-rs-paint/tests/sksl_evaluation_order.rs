@@ -138,6 +138,13 @@ const STATEMENTS: &[&str] = &[
     "r = vec2(A, B)",
     "put(v[int(A) & 3], B)",
     "r.x = mid(A, v.y, B)",
+    // An `out`/`inout` argument writing the assignment's own target.
+    "x = bump2(x, A + B)",
+    "x = bump(x) * A + B",
+    "v.x = mid(A, v.y, B)",
+    "v.y = mid(A, v.y, B)",
+    "v[int(A) & 3] = bump(v.w) + B",
+    "v.zw = vec2(bump2(v.z, A), B)",
 ];
 
 /// A corpus program: `body` runs with `x`, `i`, `v` and `r` in scope;
@@ -356,6 +363,17 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         "float y = h(v.x, v.y);",
         "float y = h(v[0], v.y);",
         "float y = h(v.yx.x, v.x);",
+        // An `out`/`inout` argument may write the assignment's target:
+        // copy-back (GLSL) and the reference write (MSL) both come before
+        // the store.
+        "x = g(x);",
+        "x = g(x) * 2.0;",
+        "v.x = g(v.x);",
+        "v.x = g(v.y);",
+        "v = vec2(g(v.x), 1.0);",
+        "v.x = m(c, v.y);",
+        "x = (v.x = g(x));",
+        "v[i] = g(v[i]);",
     ];
     let refused = [
         "x = x++;",
@@ -375,6 +393,15 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         "float y = v[int(v.x = 1.0)];",
         "int j = i++ + i++;",
         "float y = (x > 1.0 ? x++ : 0.0) + x;",
+        // The target's index against a write by the value.
+        "v[i] = float(k(i));",
+        "v[int(v.x)] = g(v.y);",
+        // A write that is not through an argument, and a compound
+        // assignment's read of its target.
+        "x = (x = 2.0) + 1.0;",
+        "x = g(x) + x;",
+        "x += g(x);",
+        "v.x += g(v.x);",
     ];
     for (statement, ok) in accepted
         .iter()
@@ -384,6 +411,8 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         let src = format!(
             "float g(inout float a) {{ a += 1.0; return a; }}
              float h(inout float a, inout float b) {{ a += 1.0; b += 2.0; return a; }}
+             int k(inout int a) {{ a += 1; return a; }}
+             float m(vec2 p, out float id) {{ id = 3.0; return p.x + 1.0; }}
              vec4 main(vec2 c) {{ float x = 1.0; int i = 0; vec2 v = vec2(0);
              {statement} return vec4(x, float(i), v); }}"
         );
@@ -399,6 +428,40 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         // WGSL takes every one of them.
         effect.compile_to(ShaderTarget::Wgsl).unwrap();
     }
+}
+
+/// Ordinary shaders whose `out`/`inout` argument writes (part of) the
+/// variable the call's result is assigned to, like a raymarcher's
+/// `d.x = map(p, d.y)`, compile on every target and mean what the
+/// interpreter computes: the argument is written back, then the result
+/// stored.
+#[test]
+fn test_out_argument_into_assignment_target_compiles_everywhere() {
+    let src = "
+        float map(vec2 p, out float id) { id = 2.0; return length(p) - 1.0; }
+        float grow(inout float a) { a += 1.0; return a * 3.0; }
+        vec4 main(vec2 c) {
+            vec2 d = vec2(0.0);
+            d.x = map(vec2(3.0, 4.0), d.y);
+            float t = 1.0;
+            t = grow(t);
+            return vec4(d, t, 1.0);
+        }";
+    let effect = Arc::new(RuntimeEffect::make_for_shader(src).unwrap());
+    assert_eq!(interpret(&effect)[0], [4.0, 2.0, 6.0, 1.0]);
+    for target in [
+        ShaderTarget::GlslEs300,
+        ShaderTarget::Msl,
+        ShaderTarget::Wgsl,
+    ] {
+        effect
+            .compile_to(target)
+            .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+    }
+    let mut tally = Tally::default();
+    check(src, &mut tally);
+    finish(&tally);
+    assert_eq!(tally.c_like_refused, 0);
 }
 
 /// A small evaluator of naga's IR: enough of it to run the WGSL that the
