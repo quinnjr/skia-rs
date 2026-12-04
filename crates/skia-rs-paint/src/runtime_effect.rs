@@ -486,7 +486,9 @@ impl RuntimeEffect {
     /// - WGSL: uniforms are fields of `uniforms: Uniforms` (group 0,
     ///   binding 0) and are read as `uniforms.<name>`; `half` is `f32`.
     /// - MSL: uniforms are fields of `struct Uniforms`, which every
-    ///   function takes as its first parameter (`const Uniforms& uniforms`).
+    ///   function takes as its first parameter (`constant Uniforms& uniforms`,
+    ///   bound from a buffer in the `constant` address space); `out` and
+    ///   `inout` parameters are `thread` references.
     /// - WGSL, MSL and SPIR-V: `Uniforms` follows the target's own layout
     ///   rules, which differ from the tightly packed uniform data
     ///   ([`Self::uniforms`] offsets, [`UniformData`]) wherever a member
