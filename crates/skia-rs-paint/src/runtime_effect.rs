@@ -1103,7 +1103,7 @@ impl RuntimeEffect {
         if has_uniforms {
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
-                emitter.check_ident(&uniform.name).map_err(err)?;
+                emitter.check_scoped_ident(&uniform.name).map_err(err)?;
                 let _ = writeln!(
                     output,
                     "    {} {}{};",

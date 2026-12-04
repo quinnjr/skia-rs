@@ -745,13 +745,30 @@ fn is_glsl_type_name(name: &str) -> bool {
     {
         return matrix(rest);
     }
+    // The opaque types are a kind followed by exactly one of the GLSL
+    // dimension suffixes, so `textureCoord` or `imageSize` stay ordinary
+    // names.
     let opaque = |rest: Option<&str>| {
-        rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()))
+        rest.is_some_and(|r| {
+            let r = r.strip_suffix("Shadow").unwrap_or(r);
+            let r = r.strip_suffix("Array").unwrap_or(r);
+            matches!(
+                r,
+                "" | "1D" | "2D" | "3D" | "Cube" | "2DRect" | "Buffer" | "2DMS" | "ExternalOES"
+            )
+        })
     };
     let base = name.strip_prefix(['i', 'u']).unwrap_or(name);
-    ["sampler", "image", "texture", "subpassInput"]
-        .iter()
-        .any(|kind| opaque(name.strip_prefix(kind)) || opaque(base.strip_prefix(kind)))
+    for kind in ["sampler", "image", "texture"] {
+        for rest in [name.strip_prefix(kind), base.strip_prefix(kind)] {
+            // A bare kind (`texture`, `image`) is an ordinary name; only
+            // `sampler` alone and suffixed kinds are types.
+            if rest.is_some_and(|r| !r.is_empty() || kind == "sampler") && opaque(rest) {
+                return true;
+            }
+        }
+    }
+    matches!(base.strip_prefix("subpassInput"), Some("" | "MS"))
 }
 
 /// Words an MSL (C++14) identifier may not be, and names the generated
@@ -873,15 +890,18 @@ const MSL_RESERVED: &[&str] = &[
     "uint16_t",
     "uint32_t",
     "uint64_t",
-    "vec",
-    "matrix",
-    "array",
     "texture1d",
     "texture2d_array",
     "texture3d",
     "texturecube",
     "depth2d",
 ];
+
+/// Templates in `namespace metal`. The emitted code never names them, so a
+/// local, parameter or uniform field of that name just shadows them; only a
+/// function or global of that name is ambiguous under `using namespace
+/// metal`.
+const MSL_MODULE_RESERVED: &[&str] = &["vec", "matrix", "array"];
 
 /// Whether `name` is a Metal scalar, vector or matrix type name: `bool2`,
 /// `ushort`, `half3x2`, `packed_float3`, ...
@@ -1111,8 +1131,20 @@ impl<'a> CLike<'a> {
         }
     }
 
-    /// Check that `name` can be declared on the target.
+    /// Check that `name` can be declared at module scope (a function or a
+    /// global) on the target.
     pub fn check_ident(&self, name: &str) -> EmitResult<()> {
+        if self.dialect == Dialect::Msl && MSL_MODULE_RESERVED.contains(&name) {
+            return Err(format!(
+                "the identifier '{name}' is reserved in MSL; rename it"
+            ));
+        }
+        self.check_scoped_ident(name)
+    }
+
+    /// Check that `name` can be declared as a local, a parameter or a
+    /// uniform on the target.
+    pub fn check_scoped_ident(&self, name: &str) -> EmitResult<()> {
         let (reserved, target) = match self.dialect {
             Dialect::Glsl => (GLSL_RESERVED, "GLSL"),
             Dialect::Msl => (MSL_RESERVED, "MSL"),
@@ -1162,7 +1194,7 @@ impl<'a> CLike<'a> {
         self.env.scopes.clear();
         self.env.push();
         for param in &func.params {
-            self.check_ident(&param.name)?;
+            self.check_scoped_ident(&param.name)?;
             if !first {
                 output.push_str(", ");
             }
@@ -1332,7 +1364,7 @@ impl<'a> CLike<'a> {
         let mut parts = Vec::with_capacity(decls.len());
         for decl in decls {
             if let Stmt::VarDecl { ty, name, init, .. } = decl {
-                self.check_ident(name)?;
+                self.check_scoped_ident(name)?;
                 ty_name = self.type_name(ty);
                 let part = match init {
                     Some(init) => format!("{name} = {}", self.expr(init)?),
@@ -3755,5 +3787,48 @@ mod tests {
         all_targets(
             "vec4 main(vec2 c) { float images = c.x; float matter = 1; return vec4(images, matter, 0, 1); }",
         );
+    }
+
+    #[test]
+    fn test_ordinary_names_that_start_like_type_names_compile_everywhere() {
+        // Only the real opaque-type suffixes are GLSL type names.
+        for name in [
+            "textureCoord",
+            "imageColor",
+            "samplerOffset",
+            "texture0",
+            "image1",
+            "imageSize",
+            "subpassInputValue",
+            "sampler2Dx",
+        ] {
+            all_targets(&format!(
+                "vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}"
+            ));
+        }
+        all_targets("uniform float imageSize; vec4 main(vec2 c) { return vec4(imageSize); }");
+        // `vec`, `matrix` and `array` are templates in `namespace metal`: a
+        // local, parameter or uniform field of that name shadows them.
+        for name in ["vec", "matrix", "array"] {
+            all_targets(&format!(
+                "float f(float {name}) {{ return {name}; }} \
+                 vec4 main(vec2 c) {{ float {name} = f(c.x); return vec4({name}); }}"
+            ));
+            // A uniform is a field of `struct Uniforms` in MSL. (WGSL keeps
+            // its own module-scope keywords, `array` among them.)
+            let uniform = effect(&format!(
+                "uniform float {name}; vec4 main(vec2 c) {{ return vec4({name}); }}"
+            ));
+            for target in [ShaderTarget::Msl, ShaderTarget::GlslEs300] {
+                assert!(uniform.compile_to(target).is_ok(), "uniform {name}");
+            }
+        }
+        // At module scope they would be ambiguous with the templates.
+        for src in [
+            "float matrix(float x) { return x; } vec4 main(vec2 c) { return vec4(matrix(c.x)); }",
+            "const float array = 1; vec4 main(vec2 c) { return vec4(array); }",
+        ] {
+            assert!(effect(src).compile_to(ShaderTarget::Msl).is_err(), "{src}");
+        }
     }
 }
