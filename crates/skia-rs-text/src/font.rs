@@ -183,9 +183,22 @@ const EMBOLDEN_WORK_FACTOR: u64 = 16;
 /// should create one budget per drawing operation and use the
 /// `*_with_budget` variants ([`Font::glyph_path_with_budget`],
 /// [`Font::glyph_color_layers_with_budget`], …).
+///
+/// A renderer may also [grant](Self::grant_pixel_allowance) the budget a
+/// pixel-work allowance (what drawing the glyphs' colour layers may cost
+/// in pixels, which grows with the font size rather than the text
+/// length) and [charge](Self::charge_pixels) pixel work to it before the
+/// rest of the budget. The allowance belongs to the budget, not to the
+/// call that grants it: grants do not add up, so the glyphs of every call
+/// that shares one budget together spend at most its limit plus the
+/// largest allowance granted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlyphWorkBudget {
     remaining: u64,
+    /// The largest pixel-work allowance granted.
+    pixel_allowance: u64,
+    /// The pixel work charged to that allowance.
+    pixels_spent: u64,
 }
 
 impl Default for GlyphWorkBudget {
@@ -204,7 +217,11 @@ impl GlyphWorkBudget {
     /// A budget of `limit` units.
     #[must_use]
     pub const fn with_limit(limit: u64) -> Self {
-        Self { remaining: limit }
+        Self {
+            remaining: limit,
+            pixel_allowance: 0,
+            pixels_spent: 0,
+        }
     }
 
     /// A budget that never runs out, for callers that bound the work
@@ -259,6 +276,35 @@ impl GlyphWorkBudget {
             self.remaining -= work;
             true
         }
+    }
+
+    /// Grant the budget a pixel-work allowance of `allowance` units, for
+    /// [`charge_pixels`](Self::charge_pixels) to spend first.
+    ///
+    /// Grants do not add up: the allowance becomes the largest granted so
+    /// far, of which what earlier charges spent stays spent. A renderer
+    /// grants one per drawing call (sized for its target); calls sharing
+    /// a budget then share one allowance.
+    pub const fn grant_pixel_allowance(&mut self, allowance: u64) {
+        if allowance > self.pixel_allowance {
+            self.pixel_allowance = allowance;
+        }
+    }
+
+    /// Pixel-work allowance left ([`grant_pixel_allowance`](Self::grant_pixel_allowance)).
+    #[must_use]
+    pub const fn pixel_allowance_remaining(&self) -> u64 {
+        self.pixel_allowance - self.pixels_spent
+    }
+
+    /// Take `work` units of pixel work: from the pixel allowance first,
+    /// the rest as [`charge`](Self::charge) takes it. Returns `false`
+    /// (exhausting the budget) when they cannot cover it.
+    pub const fn charge_pixels(&mut self, work: u64) -> bool {
+        let left = self.pixel_allowance_remaining();
+        let allowed = if work < left { work } else { left };
+        self.pixels_spent += allowed;
+        self.charge(work - allowed)
     }
 }
 
@@ -4988,6 +5034,30 @@ mod tests {
             font.text_path("A=A").bounds(),
             plain.text_path("A=A").bounds()
         );
+    }
+
+    #[test]
+    fn pixel_allowances_are_shared_not_added() {
+        let mut budget = GlyphWorkBudget::with_limit(10);
+        budget.grant_pixel_allowance(100);
+        assert!(budget.charge_pixels(60));
+        assert_eq!(
+            (budget.pixel_allowance_remaining(), budget.remaining()),
+            (40, 10)
+        );
+        // A second grant of the same allowance adds nothing; a larger one
+        // only raises it.
+        budget.grant_pixel_allowance(100);
+        assert_eq!(budget.pixel_allowance_remaining(), 40);
+        budget.grant_pixel_allowance(120);
+        assert_eq!(budget.pixel_allowance_remaining(), 60);
+        // Past the allowance, pixel work is charged to the budget.
+        assert!(budget.charge_pixels(65));
+        assert_eq!(
+            (budget.pixel_allowance_remaining(), budget.remaining()),
+            (0, 5)
+        );
+        assert!(!budget.charge_pixels(6) && budget.is_exhausted());
     }
 
     #[test]
