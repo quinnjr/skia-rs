@@ -2953,8 +2953,10 @@ impl<'a> Canvas<'a> {
     ///
     /// When `paint` is not opaque `SrcOver` without filters, the whole
     /// glyph is drawn into one more glyph-sized layer composited with the
-    /// paint's alpha, blend mode and filters, as Skia draws the glyph's
-    /// image (or drawable) with the paint.
+    /// paint's alpha, blend mode and color filter, as Skia draws the
+    /// glyph's image (or drawable) with the paint. An image filter runs
+    /// over that in an unclipped layer around it, so that its output
+    /// (an offset, a shadow) may reach past the glyph.
     ///
     /// The `ClipList` boxes of a run of consecutive layers that share them
     /// (and their groups) are applied once for the whole run, as one rect
@@ -2973,6 +2975,26 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         budget: &mut ColrBudget<'_>,
     ) {
+        // An image filter (which reaches here on canvases that do not draw
+        // pixels: a raster canvas applied it around the whole draw) runs
+        // over the composed glyph in a layer of its own, outside the
+        // glyph-bounds clip below, as SkCanvas's AutoLayerForImageFilter
+        // wraps the draw on playback: its output may reach past the glyph.
+        if let Some(filter) = paint.image_filter() {
+            let mut restore_paint = Paint::new();
+            restore_paint.set_image_filter(Some(filter.clone()));
+            restore_paint.set_blend_mode(paint.blend_mode());
+            let mut glyph_paint = paint.clone();
+            glyph_paint.set_image_filter(None);
+            glyph_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+            let count = self.save_layer(&SaveLayerRec {
+                paint: Some(&restore_paint),
+                ..SaveLayerRec::default()
+            });
+            self.draw_colr_layers(layers, origin, font, &glyph_paint, budget);
+            self.restore_to_count(count);
+            return;
+        }
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
         let units_to_glyph = colr_units_to_glyph(font);
         // Every layer's outline in canvas space (layers the budget does not
@@ -3018,7 +3040,6 @@ impl<'a> Canvas<'a> {
             glyph_paint.set_alpha(paint.alpha());
             glyph_paint.set_blend_mode(paint.blend_mode());
             glyph_paint.set_color_filter(paint.color_filter().cloned());
-            glyph_paint.set_image_filter(paint.image_filter().cloned());
             // Skia draws the glyph as an image (or a drawable clipped to
             // its bounds): a color filter that makes transparent black
             // visible tints the glyph's rect, not the whole clip.
@@ -5195,15 +5216,15 @@ impl ColrBudget<'_> {
     }
 }
 
-/// Whether a COLR glyph drawn with `paint` needs a layer to apply the
-/// paint to the composed glyph: anything but opaque `SrcOver` without
-/// color or image filter.
+/// Whether a COLR glyph drawn with `paint` (without an image filter,
+/// which gets a layer of its own) needs a layer to apply the paint to
+/// the composed glyph: anything but opaque `SrcOver` without a color
+/// filter.
 #[cfg(feature = "text")]
 fn colr_glyph_needs_layer(paint: &Paint) -> bool {
     paint.alpha() < 1.0
         || paint.blend_mode() != skia_rs_paint::BlendMode::SrcOver
         || paint.color_filter().is_some()
-        || paint.image_filter().is_some()
 }
 
 /// Most device pixels the open `PaintComposite` group layers of one COLR
@@ -9619,6 +9640,33 @@ mod colr_layer_tests {
             }
         }
         assert!(tinted >= 100 * 20);
+    }
+
+    #[test]
+    fn colr_image_filters_reach_past_the_glyph_when_recorded() {
+        // An offset image filter moves the glyph 100 px right, out of its
+        // own bounds. Drawn directly or recorded and played back, the
+        // moved glyph is drawn: the glyph-bounds clip applies inside the
+        // filter, not to its output.
+        let font = layered_font(1, 20.0);
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+            100.0, 0.0, None,
+        ))));
+        let mut direct = PixelBuffer::new(200, 50);
+        Canvas::new_raster(&mut direct).draw_string("A", 10.0, 30.0, &font, &paint);
+        let mut commands = Vec::new();
+        Canvas::new_recording(&mut commands, 200, 50).draw_string("A", 10.0, 30.0, &font, &paint);
+        let mut played = PixelBuffer::new(200, 50);
+        crate::Picture::from_parts(commands, Rect::from_xywh(0.0, 0.0, 200.0, 50.0))
+            .playback(&mut Canvas::new_raster(&mut played));
+        // The glyph covers x 10..30, y 10..30; moved, x 110..130.
+        assert!(rgba_at(&direct, 120, 20).3 == 255, "drawn directly");
+        assert_eq!(rgba_at(&direct, 20, 20).3, 0, "moved off the glyph");
+        assert!(
+            direct.pixels == played.pixels,
+            "played back as drawn directly"
+        );
     }
 
     #[test]

@@ -154,6 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   emoji at 256 px; glyphs of thousands of layers stay bounded.
 - `skia-rs-canvas`: a COLR glyph drawn with a color filter that affects
   transparent black tints only the glyph's rect, not the whole clip.
+- `skia-rs-canvas`: a COLR glyph drawn with an image filter on a recording
+  canvas is no longer cut to the glyph's bounds on playback: the filter
+  runs in a layer of its own outside the glyph-bounds clip, as when drawn
+  directly, so an offset, shadow or blur may reach past the glyph.
 - `skia-rs-canvas`: under a perspective matrix, a COLR layer, clip box or
   clip glyph that crosses the w = 0 plane is charged for the device area it
   actually covers.
