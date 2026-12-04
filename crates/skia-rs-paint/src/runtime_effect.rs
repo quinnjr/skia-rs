@@ -776,6 +776,10 @@ impl RuntimeEffect {
         let err = |message: String| Self::emit_error("WGSL", &message);
         let mut emitter = Wgsl::new(&self.program);
         emitter.set_int_constants(self.int_constants());
+        emitter.set_child_names(self.children.iter().map(|c| c.name.as_str()));
+        for child in &self.children {
+            Wgsl::check_member_ident(&format!("{}_eval", child.name)).map_err(err)?;
+        }
         let mut output = String::new();
 
         // Uniforms as struct
@@ -796,7 +800,7 @@ impl RuntimeEffect {
             }
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
-                Wgsl::check_module_ident(&uniform.name).map_err(err)?;
+                Wgsl::check_member_ident(&uniform.name).map_err(err)?;
                 let align = if self.is_array_uniform(uniform) {
                     "@align(16) "
                 } else {
@@ -823,7 +827,7 @@ impl RuntimeEffect {
         // Top-level constants, by value: WGSL constant expressions allow
         // less than SkSL's, and the values are already known.
         for global in &self.program.globals {
-            Wgsl::check_module_ident(&global.name).map_err(err)?;
+            emitter.check_module_name(&global.name).map_err(err)?;
             let value = if let Some(value) = self.globals.get(&global.name) {
                 wgsl_value(value).ok_or_else(|| {
                     err(format!(

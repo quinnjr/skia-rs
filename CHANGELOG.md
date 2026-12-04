@@ -153,6 +153,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **paint**: WGSL output refuses a user function or constant named like a
+  child's `<child>_eval` and renames such locals and parameters, so they
+  cannot collide with the function the host defines; and WGSL accepts
+  uniforms named like predeclared functions (`length`, `step`, ...),
+  which are fields of `Uniforms` and never hide them, as GLSL and MSL do.
+
 - **svg**: a gradient's shader is built once per gradient (and object
   bounding box) instead of on every draw, and building it is charged to the
   draw-cost budget per stop, so a gradient with hundreds of thousands of
