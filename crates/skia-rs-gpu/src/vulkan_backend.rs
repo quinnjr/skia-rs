@@ -40,9 +40,7 @@ use std::ffi::CString;
 fn parse_device_name(name: &[std::os::raw::c_char]) -> String {
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len()) };
-    std::ffi::CStr::from_bytes_until_nul(bytes)
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    std::ffi::CStr::from_bytes_until_nul(bytes).map_or_default(|c| c.to_string_lossy().into_owned())
 }
 
 /// Convert a caller-supplied name into a `CString`, reporting an interior NUL
