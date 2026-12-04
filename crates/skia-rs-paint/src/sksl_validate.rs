@@ -290,6 +290,9 @@ struct Validator {
     current_fn: Option<String>,
     /// Declared return type of the function currently being checked.
     current_ret: SkslType,
+    /// Functions defined so far, including the current one: as in `SkSL`,
+    /// a function can only be called after its definition.
+    defined: HashSet<String>,
 }
 
 /// Value of an expression built only from integer literals and integer
@@ -462,6 +465,7 @@ impl Validator {
             in_global_init: false,
             current_fn: None,
             current_ret: SkslType::Void,
+            defined: HashSet::new(),
         })
     }
 
@@ -579,6 +583,9 @@ impl Validator {
         }
         self.current_fn = Some(f.name.clone());
         self.current_ret = f.return_type.clone();
+        // Its own name is visible in its body (a call of it is rejected
+        // as recursion), later functions' names are not.
+        self.defined.insert(f.name.clone());
         self.clear_scopes();
         self.push_scope();
         for p in &f.params {
@@ -1234,6 +1241,12 @@ impl Validator {
                 return Err(ValidationError::Unsupported(format!(
                     "a constant initializer cannot call the user function '{name}'"
                 )));
+            }
+            // SkSL has no implicit forward declarations (and this parser
+            // no prototypes): a function defined further down is not yet
+            // declared here, and the C-like targets need it declared.
+            if !self.defined.contains(name) {
+                return Err(ValidationError::UndeclaredVariable(name.to_string()));
             }
             if args.len() != sig.params.len() {
                 return Err(ValidationError::ArityMismatch {
@@ -2022,6 +2035,36 @@ mod tests {
         let p = parse("vec4 main(vec2 coord) { return foo; }");
         let err = validate_program(&p).unwrap_err();
         assert!(matches!(err, ValidationError::UndeclaredVariable(ref n) if n == "foo"));
+    }
+
+    #[test]
+    fn flags_calls_to_functions_defined_later() {
+        // SkSL has no implicit forward declarations: a function is only
+        // visible after its definition (Skia: "unknown identifier 'f'").
+        let p = parse(
+            "vec4 main(vec2 c) { vec2 v = c; f(v.x); return vec4(v, 0, 1); } \
+             void f(out float a) { a = 1.0; }",
+        );
+        let err = validate_program(&p).unwrap_err();
+        assert!(
+            matches!(err, ValidationError::UndeclaredVariable(ref n) if n == "f"),
+            "{err:?}"
+        );
+        let p = parse(
+            "float g(float x) { return h(x); } float h(float x) { return x; } \
+             vec4 main(vec2 c) { return vec4(g(c.x)); }",
+        );
+        let err = validate_program(&p).unwrap_err();
+        assert!(
+            matches!(err, ValidationError::UndeclaredVariable(ref n) if n == "h"),
+            "{err:?}"
+        );
+        // Defined first, then called: fine.
+        let p = parse(
+            "void f(out float a) { a = 1.0; } \
+             vec4 main(vec2 c) { vec2 v = c; f(v.x); return vec4(v, 0, 1); }",
+        );
+        validate_program(&p).unwrap();
     }
 
     #[test]

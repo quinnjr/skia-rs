@@ -135,6 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: the SkSL validator rejects a call of a function that is
+  defined further down (as SkSL does); the GLSL and MSL generated for it
+  called an undeclared function.
 - `skia-rs-svg`: CSS selector matching could run for seconds despite the
   `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
   selector however many classes it required or the element had: a rule

@@ -274,6 +274,7 @@ One rule holds across the validator, the interpreter and the code generators: a 
 - `int` values do not convert to `float` implicitly: `int < float`, `int * vec2` and the like need a `float(...)`. Integer *literals* do coerce, also through `?:` (`c.x > 1 ? 1 : 0`) and in built-in arguments (`max(0.5, 1)`); the result of an integer built-in (`clamp(5, 0, 1)`) is an `int` like any other.
 - A name cannot be declared twice in one scope. Parameters share the scope of the function body and a `for` variable that of the loop body; shadowing in a nested block (including shadowing a uniform) is fine.
 - `const` locals need an initializer and cannot be assigned, incremented or passed as `out`.
+- A function can only be called after its definition (there are no prototypes): a call of a function defined further down is an undeclared identifier, as in SkSL.
 - A float literal that overflows (`1e999`) is a parse error.
 - The order in which the operands of one operator are evaluated is unspecified when they have side effects on each other (`i++ + i`, `f(x) + (x = 1)`), as in GLSL. `&&`, `||` and `?:` do evaluate only what they must on every target.
 
