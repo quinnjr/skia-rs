@@ -487,6 +487,15 @@ impl RuntimeEffect {
     ///   both targets reserve `main`. The host supplies the stage entry
     ///   point (GLSL `void main()`, a Metal `fragment` function) that calls
     ///   `sk_main`. WGSL keeps `fn main`.
+    /// - GLSL and MSL: every other name the host never sees (locals,
+    ///   parameters, top-level constants, other functions) is emitted as
+    ///   `sk_u_<name>` (`sk_v_<rest>` for a name `_<rest>`), so no user name
+    ///   can collide with a keyword, type or library function of the target
+    ///   or with the generated code's own names. Such names are refused only
+    ///   if they start with `sk_` or contain `__`, or (GLSL) if the prefixed
+    ///   name would exceed 1024 characters. Uniforms keep their names (the
+    ///   host binds them by name) and are refused if the target reserves
+    ///   them. Generated names start with `sk_`, which users cannot declare.
     /// - GLSL: uniforms and constants are globals.
     /// - WGSL: uniforms are fields of `uniforms: Uniforms` (group 0,
     ///   binding 0) and are read as `uniforms.<name>`; `half` is `f32`.
@@ -641,7 +650,7 @@ impl RuntimeEffect {
 
         // Uniforms
         for uniform in &self.uniforms {
-            emitter.check_ident(&uniform.name).map_err(err)?;
+            emitter.check_uniform_ident(&uniform.name).map_err(err)?;
             let _ = writeln!(
                 output,
                 "uniform {} {}{};",
@@ -656,12 +665,11 @@ impl RuntimeEffect {
 
         // Top-level constants
         for global in &self.program.globals {
-            emitter.check_ident(&global.name).map_err(err)?;
+            let name = emitter.user_name(&global.name).map_err(err)?;
             let _ = writeln!(
                 output,
-                "const {} {} = {};",
+                "const {} {name} = {};",
                 global.ty.glsl_name(),
-                global.name,
                 self.constant_initializer(&mut emitter, global)
                     .map_err(err)?
             );
@@ -1103,7 +1111,7 @@ impl RuntimeEffect {
         if has_uniforms {
             output.push_str("struct Uniforms {\n");
             for uniform in &self.uniforms {
-                emitter.check_scoped_ident(&uniform.name).map_err(err)?;
+                emitter.check_uniform_ident(&uniform.name).map_err(err)?;
                 let _ = writeln!(
                     output,
                     "    {} {}{};",
@@ -1117,12 +1125,11 @@ impl RuntimeEffect {
 
         // Top-level constants (program scope: `constant` address space)
         for global in &self.program.globals {
-            emitter.check_ident(&global.name).map_err(err)?;
+            let name = emitter.user_name(&global.name).map_err(err)?;
             let _ = writeln!(
                 output,
-                "constant {} {} = {};",
+                "constant {} {name} = {};",
                 emitter.type_name(&global.ty),
-                global.name,
                 self.constant_initializer(&mut emitter, global)
                     .map_err(err)?
             );
@@ -2465,7 +2472,7 @@ mod tests {
         // The effect's `main` under the generated name; the stage's own
         // `void main()` is the host's.
         assert!(
-            glsl.contains("vec4 sk_main(vec2 p)") && !glsl.contains(" main("),
+            glsl.contains("vec4 sk_main(vec2 sk_u_p)") && !glsl.contains(" main("),
             "GLSL should contain the effect's main as sk_main:\n{glsl}"
         );
         assert_eq!(
@@ -3585,17 +3592,23 @@ mod tests {
         )
         .unwrap();
         let glsl = effect.compile_to(ShaderTarget::GlslEs300).unwrap();
-        assert!(glsl.contains("const float PI = 3.0;"), "{glsl}");
+        assert!(glsl.contains("const float sk_u_PI = 3.0;"), "{glsl}");
         assert!(
-            glsl.contains("const vec3 PHASE = vec3(0.0, 2.0, 4.0);"),
+            glsl.contains("const vec3 sk_u_PHASE = vec3(0.0, 2.0, 4.0);"),
             "{glsl}"
         );
-        assert!(glsl.contains("float a = 1.0, b = (PI * 2.0);"), "{glsl}");
-        assert!(glsl.contains("for (int i = 0, n = 2;"), "{glsl}");
-        assert!(glsl.contains("clamp(col, 0.0, 1.0)"), "{glsl}");
+        assert!(
+            glsl.contains("float sk_u_a = 1.0, sk_u_b = (sk_u_PI * 2.0);"),
+            "{glsl}"
+        );
+        assert!(glsl.contains("for (int sk_u_i = 0, sk_u_n = 2;"), "{glsl}");
+        assert!(glsl.contains("clamp(sk_u_col, 0.0, 1.0)"), "{glsl}");
         let msl = effect.compile_to(ShaderTarget::Msl).unwrap();
-        assert!(msl.contains("constant float PI = 3.0;"), "{msl}");
-        assert!(msl.contains("float a = 1.0, b = (PI * 2.0);"), "{msl}");
+        assert!(msl.contains("constant float sk_u_PI = 3.0;"), "{msl}");
+        assert!(
+            msl.contains("float sk_u_a = 1.0, sk_u_b = (sk_u_PI * 2.0);"),
+            "{msl}"
+        );
         let wgsl = effect.compile_to(ShaderTarget::Wgsl).unwrap();
         assert!(wgsl.contains("const PI: f32 = 3.0f;"), "{wgsl}");
         assert!(wgsl.contains("var a: f32 = 1.0f;"), "{wgsl}");

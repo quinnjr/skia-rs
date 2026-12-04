@@ -487,6 +487,56 @@ fn test_out_argument_into_assignment_target_compiles_everywhere() {
     assert_eq!(tally.c_like_refused, 0);
 }
 
+/// User names the host never sees (locals, parameters, functions, constants)
+/// cannot collide with anything the generated MSL names: Metal's library
+/// functions (which the generator calls under names `SkSL` does not have,
+/// like `fabs`, `rsqrt`, `atan2`, `all` and `discard_fragment`), C++ and
+/// Metal keywords, or the generator's own `uniforms`.
+#[test]
+fn test_user_names_never_collide_with_msl_names() {
+    let programs = [
+        // A local hiding a function the generator calls.
+        "vec4 main(vec2 c) { float all = 1; return (c == c) ? vec4(all) : vec4(0); }",
+        "vec4 main(vec2 c) { float any = 1; return (c != c) ? vec4(any) : vec4(0); }",
+        "vec4 main(vec2 c) { float fabs = 1; return vec4(length(c.x) + fabs); }",
+        "vec4 main(vec2 c) { float fabs = 1; return vec4(distance(c.x, c.y) + fabs); }",
+        "vec4 main(vec2 c) { float sign = 1; return vec4(normalize(c.x) + sign); }",
+        "vec4 main(vec2 c) { float rsqrt = 1; return vec4(inversesqrt(c.x) + rsqrt); }",
+        "vec4 main(vec2 c) { float atan2 = 1; return vec4(atan(c.y, c.x) + atan2); }",
+        "vec4 main(vec2 c) { float discard_fragment = 1; \
+         if (c.x > discard_fragment) { discard; } return vec4(0); }",
+        // A parameter.
+        "float f(float fabs) { return length(fabs) * fabs; } \
+         vec4 main(vec2 c) { return vec4(f(c.x)); }",
+        // Module-scope names: ambiguous with `metal::` under `using
+        // namespace metal`.
+        "const float fabs = 2; vec4 main(vec2 c) { return vec4(fabs); }",
+        "const float sin = 2; vec4 main(vec2 c) { return vec4(sin); }",
+        "const float saturate = 2; vec4 main(vec2 c) { return vec4(saturate); }",
+        "const float vec = 1; vec4 main(vec2 c) { return vec4(vec); }",
+        "float saturate(float x) { return x; } vec4 main(vec2 c) { return vec4(saturate(c.x)); }",
+        "float fabs(float x) { return x; } vec4 main(vec2 c) { return vec4(fabs(c.x)); }",
+        "float matrix(float x) { return x; } vec4 main(vec2 c) { return vec4(matrix(c.x)); }",
+        // Keywords, address spaces, type names and the generator's names.
+        "uniform float u; vec4 main(vec2 c) { float uniforms = u; float Uniforms = 2; \
+         float device = c.x; float thread = 1; float and = 3; float int2 = 4; \
+         float constant = 5; float metal = 6; float main = 7; \
+         return vec4(uniforms + Uniforms + device + thread, and + int2, constant + metal, main); }",
+        // Through an `out`-argument helper.
+        "uniform float u; void put(out float matrix) { matrix = u; } \
+         vec4 main(vec2 c) { vec2 vec = c; put(vec.y); return vec4(vec, 0, 1); }",
+    ];
+    let mut sources = Vec::new();
+    for src in programs {
+        let effect = RuntimeEffect::make_for_shader(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let source = effect
+            .compile_to(ShaderTarget::Msl)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        sources.push(source);
+    }
+    msl::check_syntax(&sources);
+}
+
 /// Every function of an effect with uniforms takes them by a `constant`
 /// reference, which is how a Metal entry point receives a buffer.
 #[test]
