@@ -293,6 +293,9 @@ struct Validator {
     /// Functions defined so far, including the current one: as in `SkSL`,
     /// a function can only be called after its definition.
     defined: HashSet<String>,
+    /// Number of loops enclosing the statement being checked: `break`
+    /// and `continue` are only legal inside one.
+    loop_depth: usize,
 }
 
 /// Value of an expression built only from integer literals and integer
@@ -466,6 +469,7 @@ impl Validator {
             current_fn: None,
             current_ret: SkslType::Void,
             defined: HashSet::new(),
+            loop_depth: 0,
         })
     }
 
@@ -713,6 +717,17 @@ impl Validator {
                 }
                 Ok(Some(ty))
             }
+            Stmt::Break | Stmt::Continue if self.loop_depth == 0 => {
+                // Skia: "break statement must be inside a loop".
+                let word = if matches!(stmt, Stmt::Break) {
+                    "break"
+                } else {
+                    "continue"
+                };
+                Err(ValidationError::Unsupported(format!(
+                    "{word} statement must be inside a loop"
+                )))
+            }
             Stmt::Break | Stmt::Continue | Stmt::Discard => Ok(None),
         }
     }
@@ -781,6 +796,7 @@ impl Validator {
         // definitely-returning. A braced body shares the scope of the
         // loop header (as in GLSL, where it cannot redeclare the loop
         // variable); a bare statement gets a scope of its own.
+        self.loop_depth += 1;
         match body {
             Stmt::Block(stmts) => {
                 let _ = self.validate_stmts(stmts)?;
@@ -791,6 +807,7 @@ impl Validator {
                 self.pop_scope();
             }
         }
+        self.loop_depth -= 1;
         self.pop_scope();
         Ok(None)
     }
@@ -809,7 +826,9 @@ impl Validator {
             });
         }
         self.push_scope();
+        self.loop_depth += 1;
         let _ = self.validate_stmt(body)?;
+        self.loop_depth -= 1;
         self.pop_scope();
         Ok(None)
     }
@@ -820,7 +839,9 @@ impl Validator {
         cond: &mut Expr,
     ) -> Result<ReturnSignal, ValidationError> {
         self.push_scope();
+        self.loop_depth += 1;
         let _ = self.validate_stmt(body)?;
+        self.loop_depth -= 1;
         self.pop_scope();
         let ct = self.validate_expr(cond)?;
         if !matches!(ct, SkslType::Bool) {
@@ -2518,5 +2539,37 @@ mod tests {
             ..SkslProgram::default()
         };
         validate_program(&program).unwrap();
+    }
+
+    #[test]
+    fn rejects_break_and_continue_outside_a_loop() {
+        // Skia: "break statement must be inside a loop" (SkSL has no
+        // `switch` here, so a loop is the only place they may appear).
+        for body in [
+            "if (coord.x > 0.5) break; return vec4(1);",
+            "if (coord.x > 0.5) continue; return vec4(1);",
+            "{ break; } return vec4(1);",
+        ] {
+            assert!(
+                matches!(check(body), Err(ValidationError::Unsupported(_))),
+                "should reject: {body}"
+            );
+        }
+        let helper = "void f() { continue; } vec4 main(vec2 coord) { return vec4(1); }";
+        assert!(validate_program(&parse(helper)).is_err());
+        for body in [
+            "for (int i = 0; i < 4; i++) { if (coord.x > 0.5) break; continue; } return vec4(1);",
+            "float x = 0; while (x < 4) { x += 1; if (x > 2) break; } return vec4(x);",
+            "float x = 0; do { x += 1; if (x > 2) continue; } while (x < 4); return vec4(x);",
+            "for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) break; return vec4(1);",
+        ] {
+            assert!(
+                check(body).is_ok(),
+                "should accept: {body}: {:?}",
+                check(body)
+            );
+        }
+        // The loop's end restores the depth.
+        assert!(check("for (int i = 0; i < 2; i++) {} break; return vec4(1);").is_err());
     }
 }

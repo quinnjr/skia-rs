@@ -139,6 +139,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
+  accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
+  not compile). They are now rejected, as in Skia ("break statement must be
+  inside a loop").
 - `skia-rs-svg`: CSS tag-name tests were charged one step whatever the
   name's length, and element names come from the document, so selectors
   against very long tag names compared megabytes per step (a 36 MB document
