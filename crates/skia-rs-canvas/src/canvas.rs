@@ -1328,6 +1328,55 @@ impl<'a> Canvas<'a> {
         true
     }
 
+    /// [`Self::draw_with_image_filter`] for a text call, on raster and
+    /// recording canvases alike: when `paint` has an image filter, runs
+    /// `draw` with the filter and the blend mode taken off the paint, in
+    /// one layer around the whole call that applies them, as Skia's
+    /// `drawTextBlob` wraps the blob in one `AutoLayerForImageFilter`.
+    /// The layer's bounds hint is `bounds` (the text's local bounds, see
+    /// [`text_bounds`]) with the rest of the paint's reach; `None` covers
+    /// the clip. A recording keeps the layer, so its glyphs (drawn one by
+    /// one) are filtered together on playback, as drawn directly.
+    ///
+    /// The layer's pixels are charged to `budget`
+    /// ([`TEXT_FILTER_LAYER_PIXEL_WORK`] each); when it cannot cover them
+    /// nothing is drawn. Returns `None` (doing nothing) when there is no
+    /// filter or the canvas has no backing, else whether `draw` (which
+    /// returns whether the budget covered the text) drew it all.
+    #[cfg(feature = "text")]
+    fn draw_text_with_image_filter(
+        &mut self,
+        paint: &Paint,
+        bounds: impl FnOnce() -> Option<Rect>,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+        draw: impl FnOnce(&mut Self, &Paint, &mut skia_rs_text::GlyphWorkBudget) -> bool,
+    ) -> Option<bool> {
+        let filter = paint.image_filter()?;
+        if matches!(self.backing, Backing::Null) {
+            return None;
+        }
+        let mut restore_paint = Paint::new();
+        restore_paint.set_image_filter(Some(filter.clone()));
+        restore_paint.set_blend_mode(paint.blend_mode());
+        let mut draw_paint = paint.clone();
+        draw_paint.set_image_filter(None);
+        draw_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+        let hint = bounds().and_then(|b| paint_fast_bounds(&draw_paint, &b, false));
+        let rec = SaveLayerRec {
+            bounds: hint.as_ref(),
+            paint: Some(&restore_paint),
+            flags: SaveLayerFlags::NONE,
+        };
+        let pixels = irect_pixels(&self.layer_bounds(&rec));
+        if !budget.charge_pixels(pixels.saturating_mul(TEXT_FILTER_LAYER_PIXEL_WORK)) {
+            return Some(false);
+        }
+        let count = self.save_layer(&rec);
+        let drawn = draw(self, &draw_paint, budget);
+        self.restore_to_count(count);
+        Some(drawn)
+    }
+
     // =========================================================================
     // Draw methods
     // =========================================================================
@@ -2496,24 +2545,52 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
-        // SkCanvas's AutoLayerForImageFilter.
-        if self.draw_with_image_filter(paint, None, |c, p| {
-            c.draw_glyphs(glyph_ids, positions, origin, font, p);
-        }) {
-            return;
-        }
         let mut budget = font.work_budget();
         budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        // SkCanvas's AutoLayerForImageFilter, bounded by the glyphs.
+        let at = |i: usize| {
+            let pos = positions.get(i).copied().unwrap_or(Point::zero());
+            Point::new(origin.x + pos.x, origin.y + pos.y)
+        };
+        if self
+            .draw_text_with_image_filter(
+                paint,
+                || text_bounds(font, (0..glyph_ids.len()).map(at)),
+                &mut budget,
+                |c, p, budget| {
+                    c.draw_glyphs_budgeted(glyph_ids, positions, origin, font, p, budget);
+                    true
+                },
+            )
+            .is_some()
+        {
+            return;
+        }
+        self.draw_glyphs_budgeted(glyph_ids, positions, origin, font, paint, &mut budget);
+    }
+
+    /// [`Self::draw_glyphs`] with `paint`'s image filter (if any) applied
+    /// by the caller, charging `budget`.
+    #[cfg(feature = "text")]
+    fn draw_glyphs_budgeted(
+        &mut self,
+        glyph_ids: &[u16],
+        positions: &[Point],
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
         for (i, &glyph) in glyph_ids.iter().enumerate() {
             if budget.is_exhausted() {
                 break;
             }
             let pos = positions.get(i).copied().unwrap_or(Point::zero());
             let at = Point::new(origin.x + pos.x, origin.y + pos.y);
-            if self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget) {
+            if self.draw_color_glyph_budgeted(glyph, at, font, paint, budget) {
                 continue;
             }
-            if let Some(path) = plain_glyph_path(font, glyph, &mut budget) {
+            if let Some(path) = plain_glyph_path(font, glyph, budget) {
                 self.draw_glyph_outline(&path, at.x, at.y, font, paint);
             }
         }
@@ -2736,12 +2813,7 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
-        // SkCanvas's AutoLayerForImageFilter.
-        if self.draw_with_image_filter(paint, None, |c, p| {
-            c.draw_text_aligned(text, x, y, align, font, p);
-        }) {
-            return;
-        }
+        // (draw_string applies an image filter, around the text.)
         let text_width = font.measure_text(text);
         let adjusted_x = match align {
             TextAlign::Left => x,
@@ -2806,22 +2878,54 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
     ) -> bool {
-        // SkCanvas's AutoLayerForImageFilter.
-        let mut finished = true;
-        if self.draw_with_image_filter(paint, None, |c, p| {
-            finished = c.draw_string_with_budget(text, x, y, font, p, budget);
-        }) {
-            return finished;
-        }
+        budget.grant_pixel_allowance(self.colr_pixel_allowance());
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
-        budget.grant_pixel_allowance(self.colr_pixel_allowance());
-        let shaper = skia_rs_text::Shaper::new();
-        if let Some(runs) = shaper.shape_auto(text, font) {
+        let runs = skia_rs_text::Shaper::new().shape_auto(text, font);
+        // SkCanvas's AutoLayerForImageFilter, bounded by the text.
+        let bounds = || {
+            let runs = runs.as_ref()?;
+            let mut pen = Point::new(x, y);
+            let mut at = Vec::new();
+            for g in runs.iter().flat_map(|run| &run.glyphs) {
+                at.push(Point::new(pen.x + g.x_offset, pen.y + g.y_offset));
+                pen = Point::new(pen.x + g.x_advance, pen.y + g.y_advance);
+            }
+            text_bounds(font, at.into_iter())
+        };
+        if let Some(finished) =
+            self.draw_text_with_image_filter(paint, bounds, budget, |c, p, budget| {
+                c.draw_shaped_string(text, runs.as_deref(), x, y, font, p, budget)
+            })
+        {
+            return finished;
+        }
+        self.draw_shaped_string(text, runs.as_deref(), x, y, font, paint, budget)
+    }
+
+    /// [`Self::draw_string_with_budget`] of `text` shaped into `runs`
+    /// (`None`: not shaped), with `paint`'s image filter (if any) applied
+    /// by the caller.
+    #[cfg(feature = "text")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "draw_string_with_budget's arguments and its shaping"
+    )]
+    fn draw_shaped_string(
+        &mut self,
+        text: &str,
+        runs: Option<&[skia_rs_text::ShapedRun]>,
+        x: Scalar,
+        y: Scalar,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        if let Some(runs) = runs {
             let mut pen_x = x;
             let mut pen_y = y;
             for run in runs {
-                for g in run.glyphs {
+                for g in &run.glyphs {
                     if budget.is_exhausted() {
                         return false;
                     }
@@ -2884,18 +2988,27 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) -> bool {
-        // SkCanvas's AutoLayerForImageFilter (only around a glyph this
-        // draws: a plain one is left to the caller).
-        if font.glyph_is_color(glyph) {
-            let mut drawn = false;
-            if self.draw_with_image_filter(paint, None, |c, p| {
-                drawn = c.draw_color_glyph(glyph, origin, font, p);
-            }) {
-                return drawn;
-            }
+        if !font.glyph_is_color(glyph) {
+            return false;
         }
         let mut budget = skia_rs_text::GlyphWorkBudget::new();
         budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        // SkCanvas's AutoLayerForImageFilter, bounded by the glyph (only
+        // around a glyph this draws: a plain one is left to the caller).
+        if self
+            .draw_text_with_image_filter(
+                paint,
+                || text_bounds(font, std::iter::once(origin)),
+                &mut budget,
+                |c, p, budget| {
+                    c.draw_color_glyph_budgeted(glyph, origin, font, p, budget);
+                    true
+                },
+            )
+            .is_some()
+        {
+            return true;
+        }
         self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget)
     }
 
@@ -2951,12 +3064,12 @@ impl<'a> Canvas<'a> {
     /// [`MAX_COLR_OPEN_GROUP_PIXELS`], drawing stops there. So are the
     /// pixels every layer fills.
     ///
-    /// When `paint` is not opaque `SrcOver` without filters, the whole
-    /// glyph is drawn into one more glyph-sized layer composited with the
-    /// paint's alpha, blend mode and color filter, as Skia draws the
-    /// glyph's image (or drawable) with the paint. An image filter runs
-    /// over that in an unclipped layer around it, so that its output
-    /// (an offset, a shadow) may reach past the glyph.
+    /// When `paint` is not opaque `SrcOver` without a color filter, the
+    /// whole glyph is drawn into one more glyph-sized layer composited
+    /// with the paint's alpha, blend mode and color filter, as Skia draws
+    /// the glyph's image (or drawable) with the paint. The paint's image
+    /// filter is not applied here: the text call runs it once around all
+    /// its glyphs ([`Self::draw_text_with_image_filter`]).
     ///
     /// The `ClipList` boxes of a run of consecutive layers that share them
     /// (and their groups) are applied once for the whole run, as one rect
@@ -2975,26 +3088,6 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
     ) {
-        // An image filter (which reaches here on canvases that do not draw
-        // pixels: a raster canvas applied it around the whole draw) runs
-        // over the composed glyph in a layer of its own, outside the
-        // glyph-bounds clip below, as SkCanvas's AutoLayerForImageFilter
-        // wraps the draw on playback: its output may reach past the glyph.
-        if let Some(filter) = paint.image_filter() {
-            let mut restore_paint = Paint::new();
-            restore_paint.set_image_filter(Some(filter.clone()));
-            restore_paint.set_blend_mode(paint.blend_mode());
-            let mut glyph_paint = paint.clone();
-            glyph_paint.set_image_filter(None);
-            glyph_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
-            let count = self.save_layer(&SaveLayerRec {
-                paint: Some(&restore_paint),
-                ..SaveLayerRec::default()
-            });
-            self.draw_colr_layers(layers, origin, font, &glyph_paint, budget);
-            self.restore_to_count(count);
-            return;
-        }
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
         let units_to_glyph = colr_units_to_glyph(font);
         // Every layer's outline in canvas space (layers the budget does not
@@ -4268,10 +4361,6 @@ impl Canvas<'_> {
         y: Scalar,
         paint: &Paint,
     ) {
-        // SkCanvas's AutoLayerForImageFilter.
-        if self.draw_with_image_filter(paint, None, |c, p| c.draw_text_blob(blob, x, y, p)) {
-            return;
-        }
         // Unlimited when every font of the blob is trusted.
         let trusted = |run: &skia_rs_text::GlyphRun| {
             run.font
@@ -4284,38 +4373,55 @@ impl Canvas<'_> {
             skia_rs_text::GlyphWorkBudget::new()
         };
         budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        // SkCanvas's AutoLayerForImageFilter, bounded by the blob.
+        let bounds = || {
+            blob.runs()
+                .iter()
+                .map(|run| {
+                    let at = (0..run.glyphs.len()).map(|i| blob_glyph_at(run, i, x, y));
+                    text_bounds(&run.font, at)
+                })
+                .try_fold(None, |acc: Option<Rect>, b| {
+                    let b = b?;
+                    Some(Some(acc.map_or(b, |a| a.union(&b))))
+                })
+                .flatten()
+        };
+        if self
+            .draw_text_with_image_filter(paint, bounds, &mut budget, |c, p, budget| {
+                c.draw_text_blob_budgeted(blob, x, y, p, budget);
+                true
+            })
+            .is_some()
+        {
+            return;
+        }
+        self.draw_text_blob_budgeted(blob, x, y, paint, &mut budget);
+    }
+
+    /// [`Self::draw_text_blob`] with `paint`'s image filter (if any)
+    /// applied by the caller, charging `budget`.
+    #[cfg(feature = "text")]
+    fn draw_text_blob_budgeted(
+        &mut self,
+        blob: &skia_rs_text::TextBlob,
+        x: Scalar,
+        y: Scalar,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
         for run in blob.runs() {
             let font = &run.font;
             for (i, &glyph) in run.glyphs.iter().enumerate() {
                 if budget.is_exhausted() {
                     return;
                 }
-                // `i` is a glyph index; the precision loss of the usize->f32
-                // cast is irrelevant for this fallback position estimate (only
-                // matters beyond 2^24 glyphs in a single run).
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "glyph index for a fallback position estimate"
-                )]
-                let pos = run
-                    .positions
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| Point::new(i as Scalar * font.size() * 0.5, 0.0));
-
-                let gx = x + run.origin.x + pos.x;
-                let gy = y + run.origin.y + pos.y;
+                let Point { x: gx, y: gy } = blob_glyph_at(run, i, x, y);
                 // Colour glyphs first, as draw_glyphs and draw_string do.
-                if self.draw_color_glyph_budgeted(
-                    glyph,
-                    Point::new(gx, gy),
-                    font,
-                    paint,
-                    &mut budget,
-                ) {
+                if self.draw_color_glyph_budgeted(glyph, Point::new(gx, gy), font, paint, budget) {
                     continue;
                 }
-                if let Some(path) = plain_glyph_path(font, glyph, &mut budget) {
+                if let Some(path) = plain_glyph_path(font, glyph, budget) {
                     self.draw_glyph_outline(&path, gx, gy, font, paint);
                 }
             }
@@ -5213,6 +5319,70 @@ fn colr_glyph_needs_layer(paint: &Paint) -> bool {
 /// A glyph nesting more stops drawing there.
 #[cfg(feature = "text")]
 const MAX_COLR_OPEN_GROUP_PIXELS: u64 = 1 << 25;
+
+/// Per pixel of the layer a text call with an image filter draws into
+/// ([`Canvas::draw_text_with_image_filter`]): a layer
+/// ([`COLR_GROUP_PIXEL_WORK`]) that a filter runs over
+/// ([`COLR_FILTER_PIXEL_WORK`]).
+#[cfg(feature = "text")]
+const TEXT_FILTER_LAYER_PIXEL_WORK: u64 = COLR_GROUP_PIXEL_WORK + COLR_FILTER_PIXEL_WORK;
+
+/// The local bounds glyphs of `font` drawn at `origins` may cover: the
+/// font's bounding box (`head`), as `scale_x`, `skew_x` and fake bold
+/// shape the outlines, at each finite origin, as Skia bounds a run of
+/// positioned glyphs (`SkTextBlobBuilder::ConservativeRunBounds`).
+/// `None` (unknown) when the font has no bounding box, as Skia then
+/// falls back to the glyphs' own bounds; and when no origin is finite.
+#[cfg(feature = "text")]
+fn text_bounds(font: &skia_rs_text::Font, origins: impl Iterator<Item = Point>) -> Option<Rect> {
+    let raw = font.typeface()?.raw_metrics()?;
+    if raw.units_per_em == 0 {
+        return None;
+    }
+    let (x_min, y_min, x_max, y_max) = raw.bbox;
+    if x_min >= x_max || y_min >= y_max {
+        return None;
+    }
+    let scale = font.size() / Scalar::from(raw.units_per_em);
+    let map = |x: i16, y: i16| {
+        let (px, py) = (Scalar::from(x) * scale, -Scalar::from(y) * scale);
+        Point::new(font.scale_x().mul_add(px, font.skew_x() * py), py)
+    };
+    let corners = [
+        map(x_min, y_min),
+        map(x_min, y_max),
+        map(x_max, y_min),
+        map(x_max, y_max),
+    ];
+    let glyph = points_bounds(&corners)?;
+    let grow_y = font.embolden_extra() / 2.0;
+    let grow_x = (font.scale_x().abs() + font.skew_x().abs()) * grow_y;
+    let glyph = glyph.inset(-grow_x, -grow_y);
+    let mut bounds: Option<Rect> = None;
+    for o in origins.filter(|o| o.x.is_finite() && o.y.is_finite()) {
+        let r = glyph.offset(o.x, o.y);
+        bounds = Some(bounds.map_or(r, |b| b.union(&r)));
+    }
+    bounds.filter(Rect::is_finite)
+}
+
+/// Where `draw_text_blob` at `(x, y)` draws glyph `i` of `run`.
+#[cfg(feature = "text")]
+fn blob_glyph_at(run: &skia_rs_text::GlyphRun, i: usize, x: Scalar, y: Scalar) -> Point {
+    // `i` is a glyph index; the precision loss of the usize->f32 cast is
+    // irrelevant for this fallback position estimate (only matters beyond
+    // 2^24 glyphs in a single run).
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "glyph index for a fallback position estimate"
+    )]
+    let pos = run
+        .positions
+        .get(i)
+        .copied()
+        .unwrap_or_else(|| Point::new(i as Scalar * run.font.size() * 0.5, 0.0));
+    Point::new(x + run.origin.x + pos.x, y + run.origin.y + pos.y)
+}
 
 /// The number of pixels in `r` (0 when empty).
 #[cfg(feature = "text")]
@@ -8951,6 +9121,13 @@ mod colr_layer_tests {
     /// A COLR v0 font whose "A" (glyph 2, advance one em) is `layers`
     /// layers of glyph 1, a full-em square, in opaque blue.
     fn layered_square_colour_font(layers: u16) -> Vec<u8> {
+        square_colour_font(layers, false)
+    }
+
+    /// [`layered_square_colour_font`]; with `real`, the font also has a
+    /// bounding box in its `head` (the full-em square) and maps "B" to
+    /// glyph 1, the plain square outline.
+    fn square_colour_font(layers: u16, real: bool) -> Vec<u8> {
         fn be16(out: &mut Vec<u8>, v: u16) {
             out.extend_from_slice(&v.to_be_bytes());
         }
@@ -8973,6 +9150,11 @@ mod colr_layer_tests {
         head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
         head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
         head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        if real {
+            // xMin, yMin, xMax, yMax.
+            head[40..42].copy_from_slice(&1000u16.to_be_bytes());
+            head[42..44].copy_from_slice(&1000u16.to_be_bytes());
+        }
         head[50..52].copy_from_slice(&1u16.to_be_bytes());
         let mut hhea = vec![0u8; 36];
         hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
@@ -8988,7 +9170,12 @@ mod colr_layer_tests {
         be32(&mut cmap, 12);
         be16(&mut cmap, 12);
         be16(&mut cmap, 0);
-        for v in [28u32, 0, 1, 0x41, 0x41, 2] {
+        let groups: &[u32] = if real {
+            &[40, 0, 2, 0x41, 0x41, 2, 0x42, 0x42, 1]
+        } else {
+            &[28, 0, 1, 0x41, 0x41, 2]
+        };
+        for &v in groups {
             be32(&mut cmap, v);
         }
         // CPAL: one palette, one colour (BGRA): opaque blue.
@@ -9695,6 +9882,248 @@ mod colr_layer_tests {
             direct.pixels == played.pixels,
             "played back as drawn directly"
         );
+    }
+
+    /// A [`square_colour_font`] with a bounding box at `size`: "A" is a
+    /// colour glyph of `layers` layers, "B" a plain square outline.
+    fn real_font(layers: u16, size: Scalar) -> Font {
+        let typeface = Typeface::from_data(square_colour_font(layers, true)).unwrap();
+        Font::new(Arc::new(typeface), size)
+    }
+
+    /// The ways text reaches the canvas: `draw_string`, `draw_glyphs`
+    /// (glyph ids from `font`) and `draw_text_blob`, `text` at `(x, y)`.
+    #[derive(Clone, Copy, Debug)]
+    enum TextDraw {
+        String,
+        Glyphs,
+        Blob,
+    }
+
+    fn draw_text(canvas: &mut Canvas<'_>, how: TextDraw, text: &str, font: &Font, paint: &Paint) {
+        let (x, y) = (10.0, 30.0);
+        match how {
+            TextDraw::String => canvas.draw_string(text, x, y, font, paint),
+            TextDraw::Glyphs => {
+                let glyphs = font.text_to_glyphs(text);
+                #[allow(clippy::cast_precision_loss, reason = "small glyph indices")]
+                let positions: Vec<Point> = (0..glyphs.len())
+                    .map(|i| Point::new(i as Scalar * font.size(), 0.0))
+                    .collect();
+                canvas.draw_glyphs(&glyphs, &positions, Point::new(x, y), font, paint);
+            }
+            TextDraw::Blob => {
+                let blob = skia_rs_text::TextBlob::from_text(text, font, Point::zero());
+                canvas.draw_text_blob(&blob, x, y, paint);
+            }
+        }
+    }
+
+    /// `text` drawn with `paint` over grey on a 200 x 60 canvas: directly,
+    /// and recorded and played back.
+    fn drawn_and_played(
+        how: TextDraw,
+        text: &str,
+        font: &Font,
+        paint: &Paint,
+    ) -> (PixelBuffer, PixelBuffer) {
+        let mut grey = Paint::new();
+        grey.set_color32(Color::from_argb(255, 128, 128, 128));
+        let mut direct = PixelBuffer::new(200, 60);
+        {
+            let mut canvas = Canvas::new_raster(&mut direct);
+            canvas.draw_paint(&grey);
+            draw_text(&mut canvas, how, text, font, paint);
+        }
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 200, 60);
+            canvas.draw_paint(&grey);
+            draw_text(&mut canvas, how, text, font, paint);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        let mut played = PixelBuffer::new(200, 60);
+        crate::Picture::from_parts(commands, Rect::from_xywh(0.0, 0.0, 200.0, 60.0))
+            .playback(&mut Canvas::new_raster(&mut played));
+        (direct, played)
+    }
+
+    #[test]
+    fn colr_text_with_image_filters_plays_back_as_drawn() {
+        // Colour glyphs (and plain ones next to them) drawn with an image
+        // filter, whatever the blend mode, alpha and color filter: the
+        // filter runs once over the whole text, in a layer bounded by it,
+        // recorded or not.
+        use skia_rs_paint::BlendMode;
+        let swap: skia_rs_paint::ColorFilterRef =
+            Arc::new(skia_rs_paint::ColorMatrixFilter::new([
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ]));
+        let offset: skia_rs_paint::ImageFilterRef =
+            Arc::new(skia_rs_paint::OffsetImageFilter::new(5.0, 3.0, None));
+        let blur: skia_rs_paint::ImageFilterRef = Arc::new(skia_rs_paint::BlurImageFilter::new(
+            1.5,
+            1.5,
+            skia_rs_paint::TileMode::Decal,
+        ));
+        let fonts = [(real_font(3, 20.0), true), (layered_font(3, 20.0), false)];
+        for (font, real) in &fonts {
+            let texts: &[&str] = if *real { &["AA", "ABA", "B"] } else { &["AA"] };
+            for &text in texts {
+                for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+                    for filter in [&offset, &blur] {
+                        for blend in [
+                            BlendMode::SrcOver,
+                            BlendMode::Src,
+                            BlendMode::DstIn,
+                            BlendMode::Multiply,
+                        ] {
+                            for alpha in [1.0, 0.5] {
+                                for color_filter in [None, Some(&swap)] {
+                                    let mut paint = Paint::new();
+                                    paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                                    paint.set_image_filter(Some(filter.clone()));
+                                    paint.set_blend_mode(blend);
+                                    paint.set_alpha(alpha);
+                                    paint.set_color_filter(color_filter.cloned());
+                                    let (direct, played) =
+                                        drawn_and_played(how, text, font, &paint);
+                                    let case = format!(
+                                        "{how:?} {text:?} bbox {real} {blend:?} alpha {alpha} \
+                                         cf {}",
+                                        color_filter.is_some()
+                                    );
+                                    assert!(
+                                        direct.pixels == played.pixels,
+                                        "{case}: played back as drawn"
+                                    );
+                                    if *real {
+                                        // The text covers x 10..70 (at
+                                        // most), y 10..30: far from it
+                                        // the grey is left alone.
+                                        assert_eq!(
+                                            rgba_at(&direct, 150, 50),
+                                            (128, 128, 128, 255),
+                                            "{case}: the layer is bounded by the text"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colr_text_image_filters_open_one_layer_bounded_by_the_text() {
+        // 300 colour glyphs of 12 px with a blur, recorded on a large
+        // canvas: one filter layer for the whole call, as big as the
+        // text, and nothing else.
+        let font = real_font(3, 12.0);
+        let text = "A".repeat(300);
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::BlurImageFilter::new(
+            2.0,
+            2.0,
+            skia_rs_paint::TileMode::Decal,
+        ))));
+        for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+            let mut commands = Vec::new();
+            draw_text(
+                &mut Canvas::new_recording(&mut commands, 2000, 2000),
+                how,
+                &text,
+                &font,
+                &paint,
+            );
+            let layers: Vec<_> = commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::SaveLayer { bounds, paint, .. } => Some((bounds, paint)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(layers.len(), 1, "{how:?}: one layer");
+            let (bounds, layer_paint) = layers[0];
+            assert!(
+                layer_paint
+                    .as_ref()
+                    .is_some_and(|p| p.image_filter().is_some()),
+                "{how:?}: the layer runs the filter"
+            );
+            // The glyphs cover x 10..3610, y 18..30.
+            let b = bounds.expect("bounded by the text");
+            assert!(
+                b.left >= 9.0 && b.right <= 3611.0 && b.top >= 17.0 && b.bottom <= 31.0,
+                "{how:?}: layer bounds {b:?}"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        DrawCommand::DrawPath { paint, .. } => Some(paint),
+                        _ => None,
+                    })
+                    .all(|p| p.image_filter().is_none()),
+                "{how:?}: the glyphs are drawn without the filter"
+            );
+            assert_eq!(fills(&commands), 300 * 3, "{how:?}: every layer drawn");
+        }
+    }
+
+    #[test]
+    fn colr_text_image_filter_layers_are_charged() {
+        // The filter layer's pixels are charged to the call's budget, from
+        // the pixel allowance first: here a 20 px glyph, about 20 x 20.
+        let font = real_font(1, 20.0);
+        let spent = |filtered: bool| {
+            let mut paint = Paint::new();
+            if filtered {
+                paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+                    0.0, 0.0, None,
+                ))));
+            }
+            let mut budget = font.work_budget_for("A");
+            let limit = budget.remaining();
+            let mut commands = Vec::new();
+            assert!(
+                Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+                    "A",
+                    10.0,
+                    30.0,
+                    &font,
+                    &paint,
+                    &mut budget
+                )
+            );
+            let allowance = 1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL;
+            (limit - budget.remaining()) + (allowance - budget.pixel_allowance_remaining())
+        };
+        let layer = 20 * 20 * COLR_GROUP_PIXEL_WORK;
+        assert!(
+            spent(true) >= spent(false) + layer,
+            "{} vs {}",
+            spent(true),
+            spent(false)
+        );
+
+        // A budget that cannot cover the layer draws nothing.
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+            0.0, 0.0, None,
+        ))));
+        let mut budget = skia_rs_text::GlyphWorkBudget::with_limit(10);
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+        // Spend the allowance on an earlier call sharing the budget.
+        budget.grant_pixel_allowance(canvas.colr_pixel_allowance());
+        assert!(budget.charge_pixels(budget.pixel_allowance_remaining()));
+        assert!(!canvas.draw_string_with_budget("A", 10.0, 30.0, &font, &paint, &mut budget));
+        drop(canvas);
+        assert_eq!(fills(&commands), 0);
     }
 
     #[test]

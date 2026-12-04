@@ -140,6 +140,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and globals of those names are still refused).
 
+- `skia-rs-canvas`: text drawn with an image filter (`draw_string`,
+  `draw_glyphs`, `draw_text_blob`, `draw_color_glyph`) on a recording
+  canvas opened an unbounded, uncharged filter layer per colour glyph and
+  filtered plain glyphs one by one, so playback was slow (one clip-sized
+  blur per glyph) and differed from drawing directly under `Src`, `DstIn`
+  and other destructive blend modes. Every text call now runs the filter
+  once, in one layer around the whole text bounded by its font bounding
+  boxes (as Skia's `AutoLayerForImageFilter` around `drawTextBlob`),
+  recorded or not; the layer's pixels are charged to the call's glyph
+  work budget.
 - `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
   not compile). They are now rejected, as in Skia ("break statement must be
