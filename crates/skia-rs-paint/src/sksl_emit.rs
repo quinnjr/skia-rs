@@ -2136,16 +2136,16 @@ impl<'a> Wgsl<'a> {
         Ok(())
     }
 
-    /// Check a user function or constant, which keeps its name at module
-    /// scope: it must be usable as it is and not be a child's `_eval`.
-    pub fn check_module_name(&self, name: &str) -> EmitResult<()> {
-        Self::check_module_ident(name)?;
-        if self.child_evals.contains(name) {
-            return Err(format!(
-                "'{name}' is the name of the function that evaluates a child in WGSL; rename it"
-            ));
+    /// The WGSL name of a user function or constant: its own, unless WGSL
+    /// (or naga) reserves it or it is a child's `_eval`, which the host
+    /// defines; those are renamed `_skm_<name>`, which no user name can be
+    /// (names starting `_sk` are renamed too).
+    pub fn module_name(&self, name: &str) -> String {
+        if Self::check_module_ident(name).is_err() || self.child_evals.contains(name) {
+            format!("_skm_{name}")
+        } else {
+            name.to_string()
         }
-        Ok(())
     }
 
     /// Name the uniform arrays whose elements are wrapped: `u[i]` reads
@@ -2209,11 +2209,10 @@ impl<'a> Wgsl<'a> {
 
     /// One function definition.
     pub fn function(&mut self, func: &FnDecl) -> EmitResult<String> {
-        self.check_module_name(&func.name)?;
         self.renamed.clear();
         self.env.scopes.clear();
         self.env.push();
-        let mut output = format!("fn {}(", func.name);
+        let mut output = format!("fn {}(", self.module_name(&func.name));
         let mut copies = String::new();
         for (i, param) in func.params.iter().enumerate() {
             if i > 0 {
@@ -2949,7 +2948,7 @@ impl<'a> Wgsl<'a> {
                 }
             }
         }
-        let call = format!("{}({})", func.name, texts.join(", "));
+        let call = format!("{}({})", self.module_name(&func.name), texts.join(", "));
         if copy_back.is_empty() {
             return Ok(call);
         }
@@ -3039,7 +3038,8 @@ impl<'a> Wgsl<'a> {
                 Some((_, Binding::Uniform)) => format!("uniforms.{name}"),
                 Some((_, Binding::Pointer)) => format!("(*{})", self.local_ref(name)),
                 Some((_, Binding::Local)) => self.local_ref(name),
-                Some((_, Binding::Global)) | None => name.clone(),
+                Some((_, Binding::Global)) => self.module_name(name),
+                None => name.clone(),
             },
             Expr::Binary { left, op, right } => {
                 let lt = self.env.type_of(left);
@@ -3483,14 +3483,17 @@ mod tests {
 
     #[test]
     fn test_what_a_target_cannot_express_is_an_error() {
-        // A name the target reserves, at module scope.
+        // A name the target reserves, at module scope, is renamed.
         let e = effect(
             "float filter(float x) { return x; } vec4 main(vec2 c) { return vec4(filter(c.x)); }",
         );
+        let wgsl = e.compile_to(ShaderTarget::Wgsl).unwrap();
         assert!(
-            matches!(e.compile_to(ShaderTarget::Wgsl), Err(RuntimeEffectError::CompileError(m)) if m.contains("'filter'"))
+            wgsl.contains("fn _skm_filter(") && wgsl.contains("_skm_filter("),
+            "{wgsl}"
         );
-        assert!(e.compile_to_spirv().is_err());
+        #[cfg(feature = "spirv")]
+        e.compile_to_spirv().unwrap();
         let e = effect("uniform float gl_x; vec4 main(vec2 c) { return vec4(gl_x); }");
         assert!(e.compile_to(ShaderTarget::GlslEs300).is_err());
         assert!(e.compile_to(ShaderTarget::Glsl450).is_err());
@@ -4213,28 +4216,33 @@ mod tests {
 
     #[test]
     fn test_wgsl_user_names_never_collide_with_child_eval_functions() {
-        // Module-scope names keep theirs in WGSL, so one that is a child's
-        // `_eval` is refused; locals and parameters are renamed.
-        for src in [
-            "uniform shader img; vec4 img_eval(vec2 p) { return vec4(p, 0, 1); } \
-             vec4 main(vec2 c) { return img.eval(c); }",
-            "uniform shader img; const float img_eval = 2.0; \
-             vec4 main(vec2 c) { return img.eval(c) * img_eval; }",
-        ] {
-            assert!(effect(src).compile_to(ShaderTarget::Wgsl).is_err(), "{src}");
-        }
-        for src in [
-            "uniform shader img; \
-             vec4 main(vec2 c) { float img_eval = 1; return img.eval(c) * img_eval; }",
-            "uniform shader img; vec4 f(vec2 img_eval) { return img.eval(img_eval); } \
-             vec4 main(vec2 c) { return f(c); }",
+        // A user function, constant, local or parameter named like a
+        // child's `_eval` is renamed; the host's function keeps the name.
+        for (src, renamed) in [
+            (
+                "uniform shader img; vec4 img_eval(vec2 p) { return vec4(p, 0, 1); } \
+                 vec4 main(vec2 c) { return img.eval(c) + img_eval(c); }",
+                "_skm_img_eval(c)",
+            ),
+            (
+                "uniform shader img; const float img_eval = 2.0; \
+                 vec4 main(vec2 c) { return img.eval(c) * img_eval; }",
+                "* _skm_img_eval",
+            ),
+            (
+                "uniform shader img; \
+                 vec4 main(vec2 c) { float img_eval = 1; return img.eval(c) * img_eval; }",
+                "* _skl_img_eval",
+            ),
+            (
+                "uniform shader img; vec4 f(vec2 img_eval) { return img.eval(img_eval); } \
+                 vec4 main(vec2 c) { return f(c); }",
+                "img_eval(_skl_img_eval)",
+            ),
         ] {
             let wgsl = effect(src).compile_to(ShaderTarget::Wgsl).unwrap();
-            assert!(wgsl.contains("_skl_img_eval"), "{wgsl}");
-            assert!(
-                wgsl.contains("img_eval(_skl_img_eval)") || wgsl.contains("img_eval(c)"),
-                "{wgsl}"
-            );
+            assert!(wgsl.contains(renamed), "{renamed}: {wgsl}");
+            assert!(wgsl.contains("img_eval(c)") || wgsl.contains("img_eval(_skl_img_eval)"));
         }
     }
 
@@ -4254,19 +4262,29 @@ mod tests {
         );
     }
 
-    /// Every word naga reserves is refused as a uniform (read as
-    /// `uniforms.<name>`) and renamed as a local, so the WGSL always parses.
+    /// No word naga reserves reaches the WGSL as a name: locals, functions
+    /// and constants are renamed (and compile through naga), uniforms, which
+    /// the host binds by name, are refused.
     #[cfg(feature = "spirv")]
     #[test]
     fn test_wgsl_never_uses_a_name_naga_reserves() {
         for &word in naga::keywords::wgsl::RESERVED {
-            let local = format!("vec4 main(vec2 c) {{ float {word} = c.x; return vec4({word}); }}");
             // Words SkSL itself does not take as identifiers are not reachable.
-            let Ok(local) = RuntimeEffect::make_for_shader(&local) else {
+            let local = format!("vec4 main(vec2 c) {{ float {word} = c.x; return vec4({word}); }}");
+            if RuntimeEffect::make_for_shader(&local).is_err() {
                 continue;
-            };
-            if let Err(e) = local.compile_to_spirv() {
-                panic!("local '{word}': {e}");
+            }
+            for src in [
+                local,
+                format!(
+                    "float {word}(float x) {{ return x; }} vec4 main(vec2 c) {{ return vec4({word}(c.x)); }}"
+                ),
+                format!("const float {word} = 1.0; vec4 main(vec2 c) {{ return vec4({word}); }}"),
+            ] {
+                let e = RuntimeEffect::make_for_shader(&src).unwrap();
+                if let Err(e) = e.compile_to_spirv() {
+                    panic!("{src}: {e}");
+                }
             }
             let uniform = effect(&format!(
                 "uniform float {word}; vec4 main(vec2 c) {{ return vec4({word}); }}"

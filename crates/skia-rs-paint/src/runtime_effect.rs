@@ -827,7 +827,6 @@ impl RuntimeEffect {
         // Top-level constants, by value: WGSL constant expressions allow
         // less than SkSL's, and the values are already known.
         for global in &self.program.globals {
-            emitter.check_module_name(&global.name).map_err(err)?;
             let value = if let Some(value) = self.globals.get(&global.name) {
                 wgsl_value(value).ok_or_else(|| {
                     err(format!(
@@ -849,7 +848,7 @@ impl RuntimeEffect {
             let _ = writeln!(
                 output,
                 "const {}: {} = {};",
-                global.name,
+                emitter.module_name(&global.name),
                 wgsl_type(&global.ty),
                 value
             );

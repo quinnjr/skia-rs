@@ -1095,7 +1095,15 @@ fn convert_row_float(
                 }
             }
             _ => {
+                // A normalized destination holds [0, 1], as Skia clamps
+                // (`appendClampIfNormalized`); NaN becomes 0.
+                let norm = dst_type == RgbaF16Norm;
                 for (o, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(px) {
+                    let v = if norm {
+                        if v > 0.0 { v.min(1.0) } else { 0.0 }
+                    } else {
+                        v
+                    };
                     *o = f16_to_bytes(v);
                 }
             }
@@ -1540,6 +1548,41 @@ pub fn premultiply_in_place(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_float_to_f16_norm_clamps_to_unit_range() {
+        let src: Vec<u8> = [2.0f32, -0.5, f32::NAN, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut dst = [0u8; 8];
+        let info = |ct| ImageInfo::new(1, 1, ct, AlphaType::Unpremul).unwrap();
+        convert_pixels(
+            &src,
+            &info(ColorType::RgbaF32),
+            16,
+            &mut dst,
+            &info(ColorType::RgbaF16Norm),
+            8,
+        )
+        .unwrap();
+        let out: Vec<f32> = (0..4)
+            .map(|c| f16_from_bytes([dst[c * 2], dst[c * 2 + 1]]))
+            .collect();
+        assert_eq!(out, [1.0, 0.0, 0.0, 1.0]);
+        // F16 keeps the extended range.
+        let mut dst = [0u8; 8];
+        convert_pixels(
+            &src,
+            &info(ColorType::RgbaF32),
+            16,
+            &mut dst,
+            &info(ColorType::RgbaF16),
+            8,
+        )
+        .unwrap();
+        assert_eq!(f16_from_bytes([dst[0], dst[1]]), 2.0);
+    }
 
     #[test]
     fn test_image_info() {
