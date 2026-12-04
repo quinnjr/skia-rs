@@ -81,9 +81,11 @@ struct Conditional {
 fn strip_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
-    // Where the current output line starts, and the line breaks owed to
-    // block comments inside a directive on it.
-    let mut line_start = 0;
+    // Whether the current output line is a directive (`None` while it has
+    // only blanks so far), and the line breaks owed to block comments
+    // inside a directive on it. Tracked as the output grows: rescanning
+    // the line at each comment would be quadratic.
+    let mut directive: Option<bool> = None;
     let mut deferred = 0usize;
     while let Some(c) = chars.next() {
         if c == '/' && chars.peek() == Some(&'/') {
@@ -93,7 +95,7 @@ fn strip_comments(src: &str) -> String {
         } else if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
             out.push(' ');
-            let in_directive = out[line_start..].trim_start().starts_with('#');
+            let in_directive = directive == Some(true);
             let mut previous = '\0';
             for n in chars.by_ref() {
                 if n == '/' && previous == '*' {
@@ -104,7 +106,7 @@ fn strip_comments(src: &str) -> String {
                         deferred += 1;
                     } else {
                         out.push('\n');
-                        line_start = out.len();
+                        directive = None;
                     }
                 }
                 previous = n;
@@ -116,7 +118,9 @@ fn strip_comments(src: &str) -> String {
                     out.push('\n');
                 }
                 deferred = 0;
-                line_start = out.len();
+                directive = None;
+            } else if directive.is_none() && !c.is_whitespace() {
+                directive = Some(c == '#');
             }
         }
     }
@@ -2390,6 +2394,55 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strip_comments_is_linear() {
+        // Each block comment used to rescan its whole output line to see
+        // whether the line is a directive: quadratic on one long line.
+        // 256 KiB (the runtime-effect source limit) of blanks and comments
+        // took seconds; a linear pass takes about a millisecond.
+        let src = format!("{}{}", " ".repeat(128 * 1024), "/**/".repeat(32 * 1024));
+        let start = std::time::Instant::now();
+        let out = strip_comments(&src);
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), 160 * 1024);
+        assert!(out.bytes().all(|b| b == b' '));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_strip_comments_around_directives() {
+        // A block comment's line breaks inside a directive are deferred to
+        // the end of the directive's line, also after leading blanks, a
+        // leading comment and an earlier comment on the line.
+        assert_eq!(
+            strip_comments("  #define A 1 /* x\ny */ + 2\nB"),
+            "  #define A 1   + 2\n\nB"
+        );
+        assert_eq!(
+            strip_comments("/* c */ #define A /* x\n */ 1\nB"),
+            "  #define A   1\n\nB"
+        );
+        // A block comment before the `#` that spans lines ends that line:
+        // the `#` then starts a directive on the next one. (Line breaks
+        // still owed at the end of the input are dropped.)
+        assert_eq!(strip_comments("x /*\n*/ #y /*\n*/ z"), "x  \n #y   z");
+        // Not a directive: the comment's line breaks stay in place.
+        assert_eq!(strip_comments("a /* \n */ # b"), "a  \n # b");
+        assert_eq!(strip_comments("a # /* \n */ b"), "a #  \n b");
+        // A line comment does not end the line; the next line is fresh.
+        assert_eq!(
+            strip_comments("x // c\n#define A /* \n */ 1"),
+            "x \n#define A   1"
+        );
+        assert_eq!(
+            strip_comments("#define A // c\n  y /* \n */ z"),
+            "#define A \n  y  \n z"
+        );
+    }
 
     #[test]
     fn test_lexer_basic() {

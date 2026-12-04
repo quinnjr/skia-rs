@@ -383,12 +383,26 @@ fn has_effects(expr: &Expr, functions: &HashMap<&str, &FnDecl>) -> bool {
 struct Footprint<'e> {
     reads: HashSet<&'e str>,
     writes: HashSet<&'e str>,
+    /// The writes not made through a call's `out`/`inout` argument (by an
+    /// assignment or `++`/`--`): a subset of `writes`. A call's argument
+    /// writes are complete when the call yields its value (GLSL copies
+    /// back on return; MSL writes through a reference inside the call), so
+    /// they come before the store of an assignment whose value contains
+    /// the call. These may not.
+    raw_writes: HashSet<&'e str>,
 }
 
 impl<'e> Footprint<'e> {
     fn absorb(&mut self, other: Self) {
         self.reads.extend(other.reads);
         self.writes.extend(other.writes);
+        self.raw_writes.extend(other.raw_writes);
+    }
+
+    /// Record a write by an assignment or `++`/`--`.
+    fn write_raw(&mut self, name: Option<&'e str>) {
+        self.writes.extend(name);
+        self.raw_writes.extend(name);
     }
 
     /// A variable this footprint writes and `other` reads or writes, or
@@ -494,14 +508,31 @@ fn footprint<'e>(
                 .extend(by_ref.into_iter().flatten().map(|(root, _)| root));
             Ok(out)
         }
-        Expr::Assign { target, value } | Expr::CompoundAssign { target, value, .. } => {
+        // A simple assignment stores after its value is computed, and
+        // that includes the writes of calls in it: only the target's
+        // indices are unsequenced with the value, and the target itself
+        // with the value's other writes (`x = x++`).
+        Expr::Assign { target, value } => {
+            let root = root_var(target);
+            let value = fp(value)?;
+            if let Some(root) = root.filter(|root| value.raw_writes.contains(root)) {
+                return Err(root);
+            }
+            let mut out = unsequenced(vec![index_footprint(target, functions)?, value])?;
+            out.reads.extend(root);
+            out.write_raw(root);
+            Ok(out)
+        }
+        // A compound assignment also reads its target, unsequenced with
+        // the value (`x += g(x)`).
+        Expr::CompoundAssign { target, value, .. } => {
             let mut out = unsequenced(vec![place_footprint(target, functions)?, fp(value)?])?;
-            out.writes.extend(root_var(target));
+            out.write_raw(root_var(target));
             Ok(out)
         }
         Expr::PostIncDec { expr, .. } | Expr::PreIncDec { expr, .. } => {
             let mut out = place_footprint(expr, functions)?;
-            out.writes.extend(root_var(expr));
+            out.write_raw(root_var(expr));
             Ok(out)
         }
     }
@@ -590,6 +621,23 @@ fn place_footprint<'e>(
         Expr::Field { expr, .. } => place_footprint(expr, functions),
         Expr::Index { expr, index } => unsequenced(vec![
             place_footprint(expr, functions)?,
+            footprint(index, functions)?,
+        ]),
+        other => footprint(other, functions),
+    }
+}
+
+/// The footprint of the index expressions of an assignment target (what
+/// locating it evaluates besides naming its variable).
+fn index_footprint<'e>(
+    target: &'e Expr,
+    functions: &HashMap<&str, &FnDecl>,
+) -> Result<Footprint<'e>, &'e str> {
+    match target {
+        Expr::Var(_) => Ok(Footprint::default()),
+        Expr::Field { expr, .. } => index_footprint(expr, functions),
+        Expr::Index { expr, index } => unsequenced(vec![
+            index_footprint(expr, functions)?,
             footprint(index, functions)?,
         ]),
         other => footprint(other, functions),

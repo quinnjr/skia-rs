@@ -226,6 +226,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `inout` argument was copied back, so side effects in an index ran twice
   and the value was read from a different element. The target is now
   evaluated once, with computed indices held in temporaries.
+- `skia-rs-paint`: the GLSL and MSL generators refused an assignment whose
+  value calls a function with an `out`/`inout` argument writing the
+  assignment's own variable (`d.x = map(p, d.y);`, `x = g(x);`), although
+  the argument is written back before the store on every target. Only the
+  target's indices, other writes to the target (`x = x++`) and compound
+  assignments (`x += g(x)`) are still refused.
+- `skia-rs-paint`: `SkSL` comment stripping rescanned the current line at
+  every block comment, so one long line of comments took seconds within the
+  source size limit; it is now linear.
 - `skia-rs-paint`: side effects inside an expression now happen in the same
   order on every target, the interpreter's: operands and arguments left to
   right; an indexed variable is read after its index (the interpreter read
