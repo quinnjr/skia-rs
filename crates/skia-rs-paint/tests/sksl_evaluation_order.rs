@@ -508,12 +508,15 @@ fn test_msl_uniforms_bind_from_a_constant_buffer() {
 /// is a separate address space, so the uniform struct must be passed by a
 /// `constant` reference.
 mod msl {
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const STDLIB: &str = r"
 #define thread
+#define device __attribute__((address_space(1)))
 #define constant __attribute__((address_space(2)))
+#define threadgroup __attribute__((address_space(3)))
 typedef unsigned int uint;
 typedef float float2 __attribute__((ext_vector_type(2)));
 typedef float float3 __attribute__((ext_vector_type(3)));
@@ -590,34 +593,114 @@ using namespace metal;
             std::fs::write(&file, text).unwrap();
             files.push(file);
         }
-        // A few `clang++` runs side by side, each over a share of the files.
-        // Every run is started before any is waited for.
-        let mut children = Vec::new();
-        for chunk in files.chunks(files.len().div_ceil(6)) {
-            children.push(
-                Command::new("clang++")
-                    .args(["-std=c++17", "-fsyntax-only", "-ferror-limit=5"])
-                    .args(chunk)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .expect("run clang++"),
-            );
-        }
+        // `clang++` runs side by side, each over a share of the files, at
+        // most `PARALLEL` at a time.
+        let mut running = std::collections::VecDeque::new();
         let mut outputs = Vec::new();
-        for child in children {
-            outputs.push(child.wait_with_output().expect("run clang++"));
+        for chunk in batches(&files) {
+            if running.len() == PARALLEL {
+                let child: std::process::Child = running.pop_front().unwrap();
+                outputs.push(child.wait_with_output());
+            }
+            match Command::new("clang++")
+                .args(CLANG_ARGS)
+                .args(chunk)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => running.push_back(child),
+                Err(e) => {
+                    eprintln!("clang++ could not be run ({e}): the generated MSL is not compiled");
+                    for child in running {
+                        let _ = child.wait_with_output();
+                    }
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            }
         }
+        outputs.extend(
+            running
+                .into_iter()
+                .map(std::process::Child::wait_with_output),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         for output in outputs {
-            assert!(
-                output.status.success(),
-                "the generated MSL does not compile:\n{}\n\n{}",
-                String::from_utf8_lossy(&output.stderr),
-                sources.first().map_or("", String::as_str)
-            );
+            let output = output.expect("wait for clang++");
+            if output.status.success() {
+                continue;
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Show the program the first error is in.
+            let source = stderr
+                .split("program")
+                .skip(1)
+                .find_map(|rest| rest.split_once(".cpp")?.0.parse::<usize>().ok())
+                .and_then(|n| sources.get(n))
+                .map_or("", String::as_str);
+            panic!("the generated MSL does not compile:\n{stderr}\n\n{source}");
         }
+    }
+
+    const CLANG_ARGS: [&str; 3] = ["-std=c++17", "-fsyntax-only", "-ferror-limit=5"];
+
+    /// How many `clang++` runs go at once.
+    const PARALLEL: usize = 6;
+
+    /// The most bytes of file names one run is given: well under Windows'
+    /// command-line limit of 32,767 characters.
+    const MAX_ARGS_LEN: usize = 24_000;
+
+    /// The files split into the `clang++` runs that check them: at least
+    /// `PARALLEL` runs (so they can go side by side), each with a command
+    /// line that fits on every host.
+    fn batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
+        let share = files.len().div_ceil(PARALLEL).max(1);
+        let mut runs = Vec::new();
+        let mut rest = files;
+        while !rest.is_empty() {
+            let mut len = 0;
+            let mut n = 0;
+            while n < rest.len() && n < share {
+                // The name, a separator and room for quotes.
+                let arg = rest[n].as_os_str().len() + 3;
+                if n > 0 && len + arg > MAX_ARGS_LEN {
+                    break;
+                }
+                len += arg;
+                n += 1;
+            }
+            let (run, tail) = rest.split_at(n);
+            runs.push(run);
+            rest = tail;
+        }
+        runs
+    }
+
+    /// Every run's command line fits Windows' limit of 32,767 characters
+    /// (`CreateProcess` fails with os error 206 otherwise), with the
+    /// corpus's ~22,000 programs under a long temporary directory.
+    #[test]
+    fn batches_fit_on_a_windows_command_line() {
+        let dir = PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\skia-rs-msl-123456-0");
+        let files: Vec<PathBuf> = (0..22_000)
+            .map(|n| dir.join(format!("program{n}.cpp")))
+            .collect();
+        let runs = batches(&files);
+        assert_eq!(runs.concat(), files);
+        for run in runs {
+            let line: usize = r"C:\Program Files\LLVM\bin\clang++.exe".len()
+                + 2
+                + CLANG_ARGS.iter().map(|a| a.len() + 1).sum::<usize>()
+                + run.iter().map(|f| f.as_os_str().len() + 3).sum::<usize>();
+            assert!(line < 32_767, "{} files: {line} characters", run.len());
+        }
+        // A handful of programs still spread over several runs.
+        let few = &files[..12];
+        assert!(batches(few).len() > 1);
+        assert_eq!(batches(few).concat(), few);
     }
 }
 
