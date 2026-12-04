@@ -52,7 +52,52 @@ pub const MAX_SELECTOR_EVALUATIONS: u64 = 20_000_000;
 /// is reached, the remaining elements receive their inline `style` only
 /// (and `<text>` elements keep only the family they specify). Ordinary
 /// documents copy a few megabytes at most.
+///
+/// Each copy is charged the memory it takes rather than only its bytes:
+/// a declaration stored in the element's attribute map is charged 64
+/// bytes more than its property and value (their two strings) and 80
+/// bytes per slot the map grows by; an inherited family 32 bytes more
+/// than its name. What the copies hold
+/// therefore stays within the cap: 64 MB for one [`apply_stylesheet`] call
+/// (measured with glibc's allocator, one to twenty one-byte declarations
+/// over a million elements, the worst case, hold at most 61 MB; long
+/// values cost little more than their bytes) and 64 MB for the families.
 pub const MAX_COPIED_STYLE_BYTES: usize = 64 << 20;
+
+/// Memory a declaration copied into an element's attribute map takes
+/// beyond its property and value bytes, charged against
+/// [`MAX_COPIED_STYLE_BYTES`]: two heap strings, each at least a 32-byte
+/// allocation. The map's own growth is charged separately
+/// ([`MAP_SLOT_BYTES`]).
+const DECLARATION_OVERHEAD_BYTES: u64 = 64;
+
+/// Memory charged against [`MAX_COPIED_STYLE_BYTES`] per unit of capacity
+/// an element's attribute map grows by while a rule is applied: a 48-byte
+/// `(String, String)` slot and its control byte, with up to 8/7 slots per
+/// unit of capacity, plus the table's fixed control bytes (the first
+/// allocation, three entries, takes about 220 bytes).
+const MAP_SLOT_BYTES: u64 = 80;
+
+/// [`DECLARATION_OVERHEAD_BYTES`] for a declaration of `property` that
+/// [`apply_style_property`] copies into the element's attribute map;
+/// nothing for one that sets a field of the element (replacing its previous
+/// value) or is dropped.
+fn declaration_overhead(property: &str) -> u64 {
+    if is_presentation_property(property)
+        || matches!(
+            property,
+            "font-family" | "font-size" | "font-weight" | "text-anchor"
+        )
+    {
+        DECLARATION_OVERHEAD_BYTES
+    } else {
+        0
+    }
+}
+
+/// Memory a copied string takes beyond its bytes (one allocation, at least
+/// 32 bytes), charged against [`MAX_COPIED_STYLE_BYTES`].
+const STRING_OVERHEAD_BYTES: usize = 32;
 
 /// Maximum nesting of `@media` blocks [`Stylesheet::parse`] descends into.
 const MAX_MEDIA_NESTING: usize = 8;
@@ -824,7 +869,11 @@ impl<'a> RuleIndex<'a> {
                 .map(|rule| {
                     rule.declarations
                         .iter()
-                        .map(|(p, v)| u64::try_from(p.len() + v.len()).unwrap_or(u64::MAX))
+                        .map(|(p, v)| {
+                            u64::try_from(p.len() + v.len())
+                                .unwrap_or(u64::MAX)
+                                .saturating_add(declaration_overhead(p))
+                        })
                         .fold(0, u64::saturating_add)
                 })
                 .collect(),
@@ -861,13 +910,19 @@ impl<'a> RuleIndex<'a> {
     /// per declaration and their bytes to the byte cap. `false` (spending
     /// both) if either does not cover them.
     fn charge_declarations(&self, i: usize) -> bool {
-        let bytes = self.bytes.get().checked_sub(self.declaration_bytes[i]);
-        self.bytes.set(bytes.unwrap_or(0));
-        if bytes.is_none() {
+        self.charge_bytes(self.declaration_bytes[i])
+            && self.charge(self.rules[i].declarations.len())
+    }
+
+    /// Charge `bytes` to the byte cap; `false` (spending it and the
+    /// budget) if it does not cover them.
+    fn charge_bytes(&self, bytes: u64) -> bool {
+        let left = self.bytes.get().checked_sub(bytes);
+        self.bytes.set(left.unwrap_or(0));
+        if left.is_none() {
             self.budget.set(0);
-            return false;
         }
-        self.charge(self.rules[i].declarations.len())
+        left.is_some()
     }
 
     /// Positions of the rules matching `node`, in cascade order (ascending
@@ -1009,7 +1064,11 @@ fn relative_font_size(value: &str) -> Option<Scalar> {
 /// [`MAX_COPIED_STYLE_BYTES`] have been copied, the remaining ones keep only
 /// a family they specify themselves.
 pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
-    let mut family_bytes = MAX_COPIED_STYLE_BYTES;
+    resolve_text_properties_within(root, MAX_COPIED_STYLE_BYTES);
+}
+
+/// [`resolve_text_properties`] with `family_bytes` to copy font families.
+fn resolve_text_properties_within(root: &mut SvgNode, mut family_bytes: usize) {
     let mut stack: Vec<(&mut SvgNode, TextProperties)> = vec![(root, TextProperties::default())];
     while let Some((node, mut props)) = stack.pop() {
         let own = |key: &str| {
@@ -1034,7 +1093,7 @@ pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
 
         if let crate::dom::SvgNodeKind::Text(text) = &mut node.kind {
             if let (None, Some(family)) = (&own_family, &props.family) {
-                if let Some(left) = family_bytes.checked_sub(family.len()) {
+                if let Some(left) = family_bytes.checked_sub(family.len() + STRING_OVERHEAD_BYTES) {
                     family_bytes = left;
                     text.font_family = Some(family.to_string());
                 } else {
@@ -1073,7 +1132,18 @@ fn apply_stylesheet_to_node(node: &mut SvgNode, index: &RuleIndex<'_>, ancestors
         if !index.charge_declarations(i) {
             break;
         }
+        let slots = node.attributes.capacity();
         apply_declarations_to_node(node, &index.rules[i].declarations);
+        // The map's growth is charged too (after the fact: it is known only
+        // now); for short declarations its slots are most of their memory.
+        let grown = node.attributes.capacity().saturating_sub(slots);
+        if !index.charge_bytes(
+            u64::try_from(grown)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(MAP_SLOT_BYTES),
+        ) {
+            break;
+        }
     }
 
     // Also parse and apply inline style attribute if present
@@ -1911,7 +1981,8 @@ mod tests {
             .iter()
             .map(|c| c.attributes.contains_key("d"))
             .collect();
-        let copied = (styled.iter().filter(|s| **s).count() + 1) * (value.len() + 1);
+        let applied = styled.iter().filter(|s| **s).count() + 1;
+        let copied = applied * (value.len() + 1);
         assert!(
             copied <= MAX_COPIED_STYLE_BYTES,
             "{copied} bytes copied, the cap is {MAX_COPIED_STYLE_BYTES}"
@@ -1919,7 +1990,9 @@ mod tests {
         // Applied in document order until the cap: the first groups are
         // styled, the tail is not.
         assert!(styled[1] && !styled[groups]);
-        assert!(copied + 2 * (value.len() + 1) > MAX_COPIED_STYLE_BYTES);
+        // Close to the cap: the memory charged beyond the bytes (strings,
+        // map slots) is small next to a long value.
+        assert!(applied >= MAX_COPIED_STYLE_BYTES / (value.len() + 1 + 512));
     }
 
     /// The byte cap stops a long `transform` from being parsed again for
@@ -1973,6 +2046,60 @@ mod tests {
             && r.attributes.get("stroke-linecap").map(String::as_str) == Some("round")
             && r.attributes.get("font-family").map(String::as_str) == Some("Some Sans")));
         assert_eq!(rects.count(), 5000);
+    }
+
+    /// Each copied declaration is charged the memory it takes, not only
+    /// its bytes: a property and a value string (each at least a 32-byte
+    /// allocation) and a 48-byte hash-map slot. Short declarations over
+    /// many elements used to be charged a few bytes each, about a
+    /// thirtieth of their memory.
+    #[test]
+    fn test_copied_declarations_are_charged_their_memory() {
+        const MIN_MEMORY: u64 = 2 * 32 + 48;
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>*{{x:1;y:1;r:1;cx:1;cy:1}}</style>{}</svg>",
+            "<g/>".repeat(1000)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        let index = RuleIndex::new(&sheet);
+        index.bytes.set(1000 * MIN_MEMORY);
+        apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+        let copied: usize = std::iter::once(&dom.root)
+            .chain(&dom.root.children)
+            .map(|n| {
+                ["x", "y", "r", "cx", "cy"]
+                    .iter()
+                    .filter(|p| n.attributes.contains_key(**p))
+                    .count()
+            })
+            .sum();
+        assert!(copied > 0);
+        assert!(
+            copied <= 1000,
+            "{copied} declarations copied for {} bytes",
+            1000 * MIN_MEMORY
+        );
+    }
+
+    /// Inherited font families are charged their allocation too, not
+    /// only their bytes.
+    #[test]
+    fn test_inherited_font_family_copies_are_charged_their_memory() {
+        let mut dom = tree(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' font-family='A'>{}</svg>",
+            "<text/>".repeat(1000)
+        ));
+        let has_family = |n: &SvgNode| matches!(&n.kind, crate::dom::SvgNodeKind::Text(t) if t.font_family.is_some());
+        for child in &mut dom.root.children {
+            if let crate::dom::SvgNodeKind::Text(t) = &mut child.kind {
+                t.font_family = None;
+            }
+        }
+        resolve_text_properties_within(&mut dom.root, 100 * 32);
+        let copies = dom.root.children.iter().filter(|c| has_family(c)).count();
+        assert!(copies > 0);
+        assert!(copies <= 100, "{copies} one-byte families copied");
     }
 
     /// An inherited `font-family` is copied into every descendant `<text>`;

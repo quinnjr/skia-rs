@@ -147,6 +147,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the node budget when it is instantiated through `<use>` or as a mask
   or pattern, a dashed stroke is charged the entries of its pattern, and a
   `url()` longer than every id is not looked up.
+- `skia-rs-svg`: `MAX_COPIED_STYLE_BYTES` charged a copied declaration only
+  its property and value bytes, about a thirtieth of the memory it takes
+  for short declarations (`*{x:1;y:1;...}` over a million elements grew
+  the heap by about 1.7 GB). Each copied declaration (and inherited font
+  family) is now also charged its allocations and map slot.
 - `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
   not compile). They are now rejected, as in Skia ("break statement must be
