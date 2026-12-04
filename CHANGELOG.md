@@ -135,6 +135,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-canvas`: a line of large colour emoji is drawn whole again: the
+  pixels COLR glyphs draw are charged first to a per-call allowance that
+  grows with the clip area (capped), then to the text budget, which grows
+  only with the number of characters, so it no longer stops after one
+  emoji at 256 px; glyphs of thousands of layers stay bounded.
+- `skia-rs-canvas`: a COLR glyph drawn with a color filter that affects
+  transparent black tints only the glyph's rect, not the whole clip.
+- `skia-rs-canvas`: under a perspective matrix, a COLR layer, clip box or
+  clip glyph that crosses the w = 0 plane is charged for the device area it
+  actually covers.
 - `skia-rs-svg`: CSS selector matching could run for seconds despite the
   `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
   selector however many classes it required or the element had: a rule

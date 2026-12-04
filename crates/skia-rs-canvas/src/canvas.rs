@@ -2503,13 +2503,14 @@ impl<'a> Canvas<'a> {
             return;
         }
         let mut budget = font.work_budget();
+        let mut pixels = self.colr_pixel_allowance();
         for (i, &glyph) in glyph_ids.iter().enumerate() {
             if budget.is_exhausted() {
                 break;
             }
             let pos = positions.get(i).copied().unwrap_or(Point::zero());
             let at = Point::new(origin.x + pos.x, origin.y + pos.y);
-            if self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget) {
+            if self.draw_color_glyph_budgeted(glyph, at, font, paint, &mut budget, &mut pixels) {
                 continue;
             }
             if let Some(path) = plain_glyph_path(font, glyph, &mut budget) {
@@ -2803,6 +2804,7 @@ impl<'a> Canvas<'a> {
         }
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
+        let mut pixels = self.colr_pixel_allowance();
         let shaper = skia_rs_text::Shaper::new();
         if let Some(runs) = shaper.shape_auto(text, font) {
             let mut pen_x = x;
@@ -2815,8 +2817,14 @@ impl<'a> Canvas<'a> {
                     let glyph_x = pen_x + g.x_offset;
                     let glyph_y = pen_y + g.y_offset;
                     let at = Point::new(glyph_x, glyph_y);
-                    if !self.draw_color_glyph_budgeted(g.glyph_id.0, at, font, paint, budget)
-                        && let Some(path) = plain_glyph_path(font, g.glyph_id.0, budget)
+                    if !self.draw_color_glyph_budgeted(
+                        g.glyph_id.0,
+                        at,
+                        font,
+                        paint,
+                        budget,
+                        &mut pixels,
+                    ) && let Some(path) = plain_glyph_path(font, g.glyph_id.0, budget)
                     {
                         self.draw_glyph_outline(&path, glyph_x, glyph_y, font, paint);
                     }
@@ -2836,7 +2844,7 @@ impl<'a> Canvas<'a> {
             }
             let glyph = font.char_to_glyph(c);
             let at = Point::new(pen_x, y);
-            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, budget)
+            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, budget, &mut pixels)
                 && let Some(path) = plain_glyph_path(font, glyph, budget)
             {
                 self.draw_glyph_outline(&path, pen_x, y, font, paint);
@@ -2882,12 +2890,15 @@ impl<'a> Canvas<'a> {
             }
         }
         let mut budget = skia_rs_text::GlyphWorkBudget::new();
-        self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget)
+        let mut pixels = self.colr_pixel_allowance();
+        self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget, &mut pixels)
     }
 
     /// [`Self::draw_color_glyph`], charging the paint-graph walk and every
-    /// layer outline to the drawing operation's shared `budget`. Layers
-    /// the budget does not cover are not drawn.
+    /// layer outline to the drawing operation's shared `budget`, and the
+    /// pixels the layers draw to its `pixels` allowance
+    /// ([`Self::colr_pixel_allowance`]) and, past that, to `budget`.
+    /// Layers they do not cover are not drawn.
     #[cfg(feature = "text")]
     fn draw_color_glyph_budgeted(
         &mut self,
@@ -2896,6 +2907,7 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
+        pixels: &mut u64,
     ) -> bool {
         if !font.glyph_is_color(glyph) {
             return false;
@@ -2913,7 +2925,11 @@ impl<'a> Canvas<'a> {
         // The paint's alpha applies to the glyph as a whole, once.
         let foreground: u32 = u32::from(paint.color32()) | 0xFF00_0000;
         if let Some(layers) = font.glyph_color_layers_with_budget(glyph, 0, foreground, budget) {
-            self.draw_colr_layers(&layers, origin, font, paint, budget);
+            let mut colr_budget = ColrBudget {
+                text: budget,
+                pixels,
+            };
+            self.draw_colr_layers(&layers, origin, font, paint, &mut colr_budget);
             return true;
         }
 
@@ -2955,7 +2971,7 @@ impl<'a> Canvas<'a> {
         origin: Point,
         font: &skia_rs_text::Font,
         paint: &Paint,
-        budget: &mut skia_rs_text::GlyphWorkBudget,
+        budget: &mut ColrBudget<'_>,
     ) {
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
         let units_to_glyph = colr_units_to_glyph(font);
@@ -2968,14 +2984,14 @@ impl<'a> Canvas<'a> {
         let mut outlines = Vec::with_capacity(layers.len());
         let mut bounds = Rect::EMPTY;
         for layer in layers {
-            if budget.is_exhausted() {
+            if budget.text.is_exhausted() {
                 break;
             }
             if layer.paint.is_transparent() {
                 outlines.push(None);
                 continue;
             }
-            let outline = plain_glyph_path(font, layer.glyph, budget)
+            let outline = plain_glyph_path(font, layer.glyph, budget.text)
                 .map(|o| o.transformed(&place.concat(&layer.transform)));
             if let Some(o) = &outline {
                 let mut reach = Some(o.bounds());
@@ -3003,6 +3019,11 @@ impl<'a> Canvas<'a> {
             glyph_paint.set_blend_mode(paint.blend_mode());
             glyph_paint.set_color_filter(paint.color_filter().cloned());
             glyph_paint.set_image_filter(paint.image_filter().cloned());
+            // Skia draws the glyph as an image (or a drawable clipped to
+            // its bounds): a color filter that makes transparent black
+            // visible tints the glyph's rect, not the whole clip.
+            let count = self.save();
+            self.clip_colr_glyph_bounds(&bounds);
             let rec = SaveLayerRec {
                 bounds: Some(&bounds),
                 paint: Some(&glyph_paint),
@@ -3010,12 +3031,16 @@ impl<'a> Canvas<'a> {
             };
             let pixels = irect_pixels(&self.layer_bounds(&rec));
             let work = colr_group_pixel_work(&glyph_paint);
-            if pixels > MAX_COLR_OPEN_GROUP_PIXELS || !budget.charge(pixels.saturating_mul(work)) {
-                let _ = budget.charge(u64::MAX);
+            if pixels > MAX_COLR_OPEN_GROUP_PIXELS
+                || !budget.charge_pixels(pixels.saturating_mul(work))
+            {
+                self.restore_to_count(count);
+                let _ = budget.text.charge(u64::MAX);
                 return;
             }
             open_pixels = pixels;
-            Some(self.save_layer(&rec))
+            self.save_layer(&rec);
+            Some(count)
         } else {
             None
         };
@@ -3026,7 +3051,7 @@ impl<'a> Canvas<'a> {
         // they came from, save count to restore them to).
         let mut clipped: Option<(usize, usize)> = None;
         'layers: for (i, (layer, outline)) in layers.iter().zip(&outlines).enumerate() {
-            if budget.is_exhausted() {
+            if budget.text.is_exhausted() {
                 break;
             }
             let shared = open
@@ -3056,10 +3081,11 @@ impl<'a> Canvas<'a> {
                 };
                 let pixels = irect_pixels(&self.layer_bounds(&rec));
                 if open_pixels.saturating_add(pixels) > MAX_COLR_OPEN_GROUP_PIXELS
-                    || !budget.charge(pixels.saturating_mul(colr_group_pixel_work(&group_paint)))
+                    || !budget
+                        .charge_pixels(pixels.saturating_mul(colr_group_pixel_work(&group_paint)))
                 {
                     // Out of budget: stop the glyph (and the text) here.
-                    let _ = budget.charge(u64::MAX);
+                    let _ = budget.text.charge(u64::MAX);
                     break 'layers;
                 }
                 let count = self.save_layer(&rec);
@@ -3080,7 +3106,7 @@ impl<'a> Canvas<'a> {
                 && !self.draw_colr_layer(layer, outline, &place, font, &layer_paint, budget)
             {
                 // Out of budget: stop the glyph (and the text) here.
-                let _ = budget.charge(u64::MAX);
+                let _ = budget.text.charge(u64::MAX);
                 break;
             }
         }
@@ -3089,6 +3115,44 @@ impl<'a> Canvas<'a> {
         if let Some(count) = glyph_layer.into_iter().chain(first).chain(clip).min() {
             self.restore_to_count(count);
         }
+    }
+
+    /// Intersect the clip with the device pixels a COLR glyph with
+    /// (canvas-space) `bounds` covers: its bounds mapped to the device and
+    /// rounded out, the rect of the image Skia draws the glyph as (under
+    /// rotation, the local bounds of that rect; under perspective, the
+    /// bounds themselves).
+    #[cfg(feature = "text")]
+    fn clip_colr_glyph_bounds(&mut self, bounds: &Rect) {
+        let ctm = *self.total_matrix();
+        let local = if ctm.has_perspective() {
+            None
+        } else {
+            let device = Rect::from(ctm.map_rect(bounds).round_out());
+            ctm.invert().map(|inverse| inverse.map_rect(&device))
+        };
+        self.clip_rect(&local.unwrap_or(*bounds), ClipOp::Intersect, false);
+    }
+
+    /// The pixel work a text-drawing call may spend on COLR glyphs before
+    /// charging it to the call's [`skia_rs_text::GlyphWorkBudget`]:
+    /// [`COLR_PIXEL_WORK_PER_CLIP_PIXEL`] per device pixel of the current
+    /// clip, at most [`MAX_COLR_PIXEL_ALLOWANCE`].
+    ///
+    /// A glyph's layer, group and clip-mask pixels grow with the square of
+    /// the font size, while the text budget grows with the number of
+    /// characters: a line of large emoji would run out of it. What the
+    /// glyphs can draw is bounded by the clip instead: this covers every
+    /// clip pixel drawn by many layers (emoji of 20 to 50 layers, each
+    /// about the glyph's size), and bounds what glyphs of thousands of
+    /// layers can draw.
+    #[cfg(feature = "text")]
+    fn colr_pixel_allowance(&self) -> u64 {
+        let device = self.clip_mask_bounds();
+        let clip = self.clip_stack.bounds().round_out();
+        let area = device.intersect(&clip).map_or(0, |r| irect_pixels(&r));
+        area.saturating_mul(COLR_PIXEL_WORK_PER_CLIP_PIXEL)
+            .min(MAX_COLR_PIXEL_ALLOWANCE)
     }
 
     /// Intersect the clip with every COLR `ClipList` box of `boxes`, in
@@ -3105,7 +3169,7 @@ impl<'a> Canvas<'a> {
         place: &Matrix,
         units_to_glyph: &Matrix,
         paint: &Paint,
-        budget: &mut skia_rs_text::GlyphWorkBudget,
+        budget: &mut ColrBudget<'_>,
     ) -> bool {
         let anti_alias = paint.is_anti_alias();
         let maps: Vec<Matrix> = boxes
@@ -3117,9 +3181,9 @@ impl<'a> Canvas<'a> {
             for (b, m) in boxes.iter().zip(&maps).skip(1) {
                 rect = rect.intersect(&m.map_rect(&b.rect)).unwrap_or(Rect::EMPTY);
             }
-            let device = self.total_matrix().map_rect(&rect);
+            let device = self.total_matrix().map_rect_clipped(&rect);
             let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
                 return false;
             }
             self.clip_rect(&rect, ClipOp::Intersect, anti_alias);
@@ -3129,9 +3193,9 @@ impl<'a> Canvas<'a> {
             let mut builder = skia_rs_path::PathBuilder::new();
             builder.add_rect(&b.rect);
             let clip = builder.build().transformed(m);
-            let device = self.total_matrix().map_rect(&clip.bounds());
+            let device = self.total_matrix().map_rect_clipped(&clip.bounds());
             let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
                 return false;
             }
             self.clip_path(&clip, ClipOp::Intersect, anti_alias);
@@ -3152,7 +3216,7 @@ impl<'a> Canvas<'a> {
         place: &Matrix,
         font: &skia_rs_text::Font,
         layer_paint: &Paint,
-        budget: &mut skia_rs_text::GlyphWorkBudget,
+        budget: &mut ColrBudget<'_>,
     ) -> bool {
         // The paint's geometry (gradient points) is in glyph space but has
         // its own transform: a PaintTransform inside the layer's PaintGlyph
@@ -3162,13 +3226,13 @@ impl<'a> Canvas<'a> {
         let mut restore_to = None;
         // Clip the outline by clip_glyph's outline if set.
         if let Some(clip_id) = layer.clip_glyph {
-            let Some(clip_path) = plain_glyph_path(font, clip_id, budget) else {
-                return !budget.is_exhausted();
+            let Some(clip_path) = plain_glyph_path(font, clip_id, budget.text) else {
+                return !budget.text.is_exhausted();
             };
             let clip = clip_path.transformed(&place.concat(&layer.clip_transform));
-            let device = self.total_matrix().map_rect(&clip.bounds());
+            let device = self.total_matrix().map_rect_clipped(&clip.bounds());
             let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
                 return false;
             }
             restore_to = Some(self.save());
@@ -3187,9 +3251,9 @@ impl<'a> Canvas<'a> {
         } else {
             COLR_SOLID_FILL_PIXEL_WORK
         };
-        let device = self.total_matrix().map_rect(&outline.bounds());
+        let device = self.total_matrix().map_rect_clipped(&outline.bounds());
         let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-        let covered = budget.charge(area.saturating_mul(work));
+        let covered = budget.charge_pixels(area.saturating_mul(work));
         if covered {
             self.fill_colr_layer(
                 outline,
@@ -4195,6 +4259,7 @@ impl Canvas<'_> {
         } else {
             skia_rs_text::GlyphWorkBudget::new()
         };
+        let mut pixels = self.colr_pixel_allowance();
         for run in blob.runs() {
             let font = &run.font;
             for (i, &glyph) in run.glyphs.iter().enumerate() {
@@ -4223,6 +4288,7 @@ impl Canvas<'_> {
                     font,
                     paint,
                     &mut budget,
+                    &mut pixels,
                 ) {
                     continue;
                 }
@@ -5084,6 +5150,19 @@ const COLR_SOLID_FILL_PIXEL_WORK: u64 = 16;
 #[cfg(feature = "text")]
 const COLR_SHADER_FILL_PIXEL_WORK: u64 = 48;
 
+/// The pixel work a text-drawing call may spend on COLR glyphs per device
+/// pixel of the clip ([`Canvas::colr_pixel_allowance`]): about 20 layers
+/// of 48 units (a gradient fill) over every pixel. Measured, Segoe UI
+/// Emoji glyphs are charged up to about 800 per pixel of their em square.
+#[cfg(feature = "text")]
+const COLR_PIXEL_WORK_PER_CLIP_PIXEL: u64 = 1 << 10;
+
+/// Most pixel work a text-drawing call may spend on COLR glyphs before
+/// charging it to its text budget (about four seconds of work at most:
+/// a 1000 x 1000 clip allows a quarter of it).
+#[cfg(feature = "text")]
+const MAX_COLR_PIXEL_ALLOWANCE: u64 = 1 << 32;
+
 /// The work charged per pixel of a COLR layer composited with `paint`.
 #[cfg(feature = "text")]
 fn colr_group_pixel_work(paint: &Paint) -> u64 {
@@ -5091,6 +5170,28 @@ fn colr_group_pixel_work(paint: &Paint) -> u64 {
         COLR_GROUP_PIXEL_WORK + COLR_FILTER_PIXEL_WORK
     } else {
         COLR_GROUP_PIXEL_WORK
+    }
+}
+
+/// The budgets a COLR glyph is drawn under: the drawing operation's
+/// shared `text` budget (outlines, the paint graph, and pixel work past
+/// the allowance) and what is left of its pixel-work allowance
+/// ([`Canvas::colr_pixel_allowance`]).
+#[cfg(feature = "text")]
+struct ColrBudget<'a> {
+    text: &'a mut skia_rs_text::GlyphWorkBudget,
+    pixels: &'a mut u64,
+}
+
+#[cfg(feature = "text")]
+impl ColrBudget<'_> {
+    /// Charge `work` units of pixel work: to the pixel allowance first,
+    /// the rest to the text budget. Returns `false` (the text budget then
+    /// exhausted) when they cannot cover it.
+    fn charge_pixels(&mut self, work: u64) -> bool {
+        let allowed = work.min(*self.pixels);
+        *self.pixels -= allowed;
+        self.text.charge(work - allowed)
     }
 }
 
@@ -8600,7 +8701,10 @@ mod colr_layer_tests {
                 ORIGIN,
                 &font,
                 &Paint::new(),
-                &mut budget,
+                &mut ColrBudget {
+                    text: &mut budget,
+                    pixels: &mut 0,
+                },
             );
         }
         buffer
@@ -8804,7 +8908,16 @@ mod colr_layer_tests {
                 let mut canvas = Canvas::new_raster(&mut buffer);
                 canvas.clear(Color::WHITE);
                 let mut budget = font.work_budget();
-                canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+                canvas.draw_colr_layers(
+                    layers,
+                    ORIGIN,
+                    &font,
+                    &Paint::new(),
+                    &mut ColrBudget {
+                        text: &mut budget,
+                        pixels: &mut 0,
+                    },
+                );
             }
             buffer
         };
@@ -8842,6 +8955,12 @@ mod colr_layer_tests {
     /// A COLR v0 font whose "A" (glyph 2, no outline of its own) is one
     /// layer of glyph 1, a full-em square, in opaque blue.
     fn blue_square_colour_font() -> Vec<u8> {
+        layered_square_colour_font(1)
+    }
+
+    /// A COLR v0 font whose "A" (glyph 2, advance one em) is `layers`
+    /// layers of glyph 1, a full-em square, in opaque blue.
+    fn layered_square_colour_font(layers: u16) -> Vec<u8> {
         fn be16(out: &mut Vec<u8>, v: u16) {
             out.extend_from_slice(&v.to_be_bytes());
         }
@@ -8890,15 +9009,20 @@ mod colr_layer_tests {
         be32(&mut cpal, 14);
         be16(&mut cpal, 0);
         cpal.extend_from_slice(&[0xFF, 0, 0, 0xFF]);
-        // COLR v0: base glyph 2, one layer of glyph 1 in palette entry 0.
+        // COLR v0: base glyph 2, `layers` layers of glyph 1 in palette
+        // entry 0.
         let mut colr = Vec::new();
         be16(&mut colr, 0);
         be16(&mut colr, 1);
         be32(&mut colr, 14);
         be32(&mut colr, 20);
-        be16(&mut colr, 1);
-        for v in [2u16, 0, 1, 1, 0] {
+        be16(&mut colr, layers);
+        for v in [2u16, 0, layers] {
             be16(&mut colr, v);
+        }
+        for _ in 0..layers {
+            be16(&mut colr, 1);
+            be16(&mut colr, 0);
         }
         let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"COLR", colr),
@@ -8998,7 +9122,16 @@ mod colr_layer_tests {
         let mut budget = skia_rs_text::GlyphWorkBudget::with_limit(limit);
         {
             let mut canvas = Canvas::new_recording(&mut commands, size, size);
-            canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+            canvas.draw_colr_layers(
+                layers,
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut ColrBudget {
+                    text: &mut budget,
+                    pixels: &mut 0,
+                },
+            );
             assert_eq!(canvas.save_count(), 1, "every save is restored");
         }
         (commands, limit - budget.remaining())
@@ -9133,7 +9266,16 @@ mod colr_layer_tests {
             canvas.clear(background);
             let font = demo_font();
             let mut budget = font.work_budget();
-            canvas.draw_colr_layers(layers, ORIGIN, &font, paint, &mut budget);
+            canvas.draw_colr_layers(
+                layers,
+                ORIGIN,
+                &font,
+                paint,
+                &mut ColrBudget {
+                    text: &mut budget,
+                    pixels: &mut 0,
+                },
+            );
             assert_eq!(canvas.save_count(), 1, "every save is restored");
         }
         buffer
@@ -9327,6 +9469,214 @@ mod colr_layer_tests {
             opaque(&erased).len() == 400 * 400
                 && opaque(&erased).iter().all(|p| p.2 == Color::WHITE),
             "the backdrop is erased"
+        );
+    }
+
+    /// "A" of [`layered_square_colour_font`] with `layers` layers at
+    /// `size`.
+    fn layered_font(layers: u16, size: Scalar) -> Font {
+        let typeface = Typeface::from_data(layered_square_colour_font(layers)).unwrap();
+        Font::new(Arc::new(typeface), size)
+    }
+
+    fn fills(commands: &[DrawCommand]) -> usize {
+        count(commands, |c| matches!(c, DrawCommand::DrawPath { .. }))
+    }
+
+    #[test]
+    fn colr_emoji_lines_are_drawn_whole_at_any_size() {
+        // 50 emoji-like glyphs of 48 full-em layers each (Segoe UI Emoji's
+        // are charged up to about as much) in one line on a 1000 x 1000
+        // canvas, with the budget made for the text: all drawn, however
+        // large, as Skia draws them.
+        for (size, on_canvas) in [(32.0, 32), (64.0, 16), (128.0, 8), (256.0, 4)] {
+            let font = layered_font(48, size);
+            let text = "A".repeat(50);
+            let mut commands = Vec::new();
+            let mut budget = font.work_budget_for(&text);
+            let drawn = Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+                &text,
+                0.0,
+                size,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
+            assert!(drawn, "{size} px: the whole line is drawn");
+            // Every glyph on the canvas is drawn whole.
+            assert!(
+                fills(&commands) >= on_canvas * 48,
+                "{size} px: {} layers drawn",
+                fills(&commands)
+            );
+        }
+    }
+
+    #[test]
+    fn colr_pixel_allowance_scales_with_the_clip() {
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+        assert_eq!(
+            canvas.colr_pixel_allowance(),
+            1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL
+        );
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 100.0, 50.0),
+            ClipOp::Intersect,
+            false,
+        );
+        assert_eq!(
+            canvas.colr_pixel_allowance(),
+            100 * 50 * COLR_PIXEL_WORK_PER_CLIP_PIXEL
+        );
+        let mut huge = Vec::new();
+        let canvas = Canvas::new_recording(&mut huge, 100_000, 100_000);
+        assert_eq!(canvas.colr_pixel_allowance(), MAX_COLR_PIXEL_ALLOWANCE);
+    }
+
+    #[test]
+    fn colr_glyphs_of_many_layers_stay_bounded() {
+        // Glyphs of 1024 layers, each filling the whole 1000 x 1000
+        // canvas (16 M units): 64 of them in one call stop once the pixel
+        // allowance and the call's budget are spent.
+        let font = layered_font(1024, 2000.0);
+        let layer_work = 1000 * 1000 * COLR_SOLID_FILL_PIXEL_WORK;
+        let allowance = 1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL;
+        let text = "A".repeat(64);
+        let most = |budget: u64| usize::try_from((allowance + budget) / layer_work).unwrap();
+
+        let mut commands = Vec::new();
+        Canvas::new_recording(&mut commands, 1000, 1000).draw_glyphs(
+            &[2; 64],
+            &[Point::zero(); 64],
+            Point::new(0.0, 1000.0),
+            &font,
+            &Paint::new(),
+        );
+        let drawn = fills(&commands);
+        assert!(
+            drawn > 0 && drawn <= most(font.work_budget().remaining()),
+            "{drawn} layers"
+        );
+
+        let mut commands = Vec::new();
+        let mut budget = font.work_budget_for(&text);
+        let limit = budget.remaining();
+        let finished = Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+            &text,
+            0.0,
+            1000.0,
+            &font,
+            &Paint::new(),
+            &mut budget,
+        );
+        let drawn = fills(&commands);
+        assert!(!finished && budget.is_exhausted());
+        assert!(drawn > 0 && drawn <= most(limit), "{drawn} layers");
+    }
+
+    #[test]
+    fn colr_color_filters_tint_only_the_glyph_rect() {
+        // A color filter that makes transparent black visible (adds half
+        // red and half alpha) applies to the glyph's image, as in Skia:
+        // its rect, not the whole canvas.
+        let font = layered_font(1, 20.0);
+        let mut matrix = [0.0; 20];
+        for i in [0, 6, 12, 18] {
+            matrix[i] = 1.0;
+        }
+        matrix[4] = 0.5;
+        matrix[19] = 0.5;
+        let mut paint = Paint::new();
+        paint.set_color_filter(Some(Arc::new(skia_rs_paint::ColorMatrixFilter::new(
+            matrix,
+        ))));
+        let mut buffer = PixelBuffer::new(200, 200);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut budget = font.work_budget_for("AAAAA");
+            assert!(canvas.draw_string_with_budget(
+                "AAAAA",
+                10.0,
+                30.0,
+                &font,
+                &paint,
+                &mut budget
+            ));
+        }
+        // The glyphs cover x 10..110, y 10..30.
+        assert!(rgba_at(&buffer, 20, 20).3 == 255, "the glyph is drawn");
+        let mut tinted = 0;
+        for y in 0..200 {
+            for x in 0..200 {
+                if buffer.get_pixel(x, y).unwrap().alpha() > 0 {
+                    tinted += 1;
+                    assert!(
+                        (9..=110).contains(&x) && (9..=30).contains(&y),
+                        "tinted outside the glyphs at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        assert!(tinted >= 100 * 20);
+    }
+
+    #[test]
+    fn colr_layer_charges_follow_the_w_plane() {
+        // Under a perspective whose w = 0 line crosses the layer, the fill
+        // reaches the device edge: it is charged for that, not for the
+        // flipped corners' sliver.
+        // The glyph spans x 101..208 and y 169..300; w = 0 at x = 166.7,
+        // and its y range is centred on the canvas, so near w = 0 it
+        // spreads over the whole height out to the right edge.
+        let mut persp = Matrix::IDENTITY;
+        persp.values[Matrix::PERSP_0] = -0.006;
+        let m = Matrix::translate(0.0, 500.0)
+            .concat(&persp)
+            .concat(&Matrix::translate(0.0, -235.0));
+        let one = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        let font = demo_font();
+        let mut buffer = PixelBuffer::new(1000, 1000);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.set_matrix(&m);
+            let mut budget = skia_rs_text::GlyphWorkBudget::unlimited();
+            canvas.draw_colr_layers(
+                std::slice::from_ref(&one),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut ColrBudget {
+                    text: &mut budget,
+                    pixels: &mut 0,
+                },
+            );
+        }
+        let filled = (0..1000)
+            .flat_map(|y| (0..1000).map(move |x| (x, y)))
+            .filter(|&(x, y)| buffer.get_pixel(x, y).unwrap().alpha() > 0)
+            .count() as u64;
+        let mut commands = Vec::new();
+        let mut budget = skia_rs_text::GlyphWorkBudget::unlimited();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+            canvas.set_matrix(&m);
+            canvas.draw_colr_layers(
+                std::slice::from_ref(&one),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut ColrBudget {
+                    text: &mut budget,
+                    pixels: &mut 0,
+                },
+            );
+        }
+        let spent = u64::MAX - budget.remaining();
+        assert!(filled > 10_000, "{filled} pixels filled");
+        assert!(
+            spent >= filled * COLR_SOLID_FILL_PIXEL_WORK,
+            "charged {spent} for {filled} pixels"
         );
     }
 }
