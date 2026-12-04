@@ -158,6 +158,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   canvas is no longer cut to the glyph's bounds on playback: the filter
   runs in a layer of its own outside the glyph-bounds clip, as when drawn
   directly, so an offset, shadow or blur may reach past the glyph.
+- `skia-rs-text`, `skia-rs-canvas`: the COLR pixel allowance now belongs to
+  the `GlyphWorkBudget` (`GlyphWorkBudget::grant_pixel_allowance`,
+  `charge_pixels`, `pixel_allowance_remaining`): text-drawing calls that
+  share one budget share one allowance (the largest any of them granted)
+  instead of each getting its own, so a shared budget bounds their total
+  work, pixels included. A grid of colour emoji drawn one per call under a
+  budget made for all of them is still drawn whole.
 - `skia-rs-canvas`: under a perspective matrix, a COLR layer, clip box or
   clip glyph that crosses the w = 0 plane is charged for the device area it
   actually covers.
