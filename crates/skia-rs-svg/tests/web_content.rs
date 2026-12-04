@@ -476,7 +476,12 @@ fn finishes_within<T: Send + 'static>(
     result
 }
 
-const SECONDS_30: std::time::Duration = std::time::Duration::from_secs(30);
+/// The wall-clock bound for the "finishes" tests: 30 s, or 20 times that
+/// in an instrumented build (`cargo llvm-cov` sets `cfg(coverage)`), where
+/// rendering runs tens of times slower and the coverage job's own timeout
+/// guards against a hang.
+const SECONDS_30: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(coverage) { 600 } else { 30 });
 
 #[test]
 fn long_filter_chain_is_ignored_instead_of_overflowing_the_stack() {
