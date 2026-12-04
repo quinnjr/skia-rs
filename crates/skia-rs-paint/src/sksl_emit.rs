@@ -786,6 +786,20 @@ const MSL_RESERVED: &[&str] = &[
     "metal",
 ];
 
+/// The name the effect's `main` is emitted under in GLSL and MSL.
+///
+/// Both targets reserve `main`: GLSL for the stage's own `void main()`,
+/// which the host writes to call this one, and Metal (C++) for the
+/// program entry point, which must return `int`. The `sk_` prefix is
+/// reserved for generated names (see [`CLike::check_ident`]), so no user
+/// identifier can collide with it.
+pub const ENTRY_POINT: &str = "sk_main";
+
+/// The name `name`, a user function, is emitted under in GLSL and MSL.
+fn entry_name(name: &str) -> &str {
+    if name == "main" { ENTRY_POINT } else { name }
+}
+
 /// Generator for the C-like targets.
 pub struct CLike<'a> {
     dialect: Dialect,
@@ -1010,7 +1024,7 @@ impl<'a> CLike<'a> {
         let mut output = String::new();
         output.push_str(self.type_name(&func.return_type));
         output.push(' ');
-        output.push_str(&func.name);
+        output.push_str(entry_name(&func.name));
         output.push('(');
         let mut first = !self.pass_uniforms;
         if self.pass_uniforms {
@@ -1113,7 +1127,7 @@ impl<'a> CLike<'a> {
             }
         }
         let ret = self.type_name(&func.return_type);
-        let call = format!("{}({})", func.name, inner.join(", "));
+        let call = format!("{}({})", entry_name(&func.name), inner.join(", "));
         let void = matches!(func.return_type, SkslType::Void);
         let mut text = format!("{ret} {helper}({}) {{\n{copy_in}", params.join(", "));
         if void {
@@ -1424,7 +1438,7 @@ impl<'a> CLike<'a> {
                     if self.pass_uniforms {
                         texts.insert(0, "uniforms".to_string());
                     }
-                    format!("{name}({})", texts.join(", "))
+                    format!("{}({})", entry_name(name), texts.join(", "))
                 } else {
                     self.builtin(name, args)?
                 }
@@ -3024,6 +3038,35 @@ mod tests {
             .compile_to(ShaderTarget::Wgsl)
             .unwrap();
         assert!(wgsl.contains("(c.x * uniforms.u)"), "{wgsl}");
+    }
+
+    #[test]
+    fn test_glsl_and_msl_name_the_entry_point_sk_main() {
+        // GLSL reserves `main` for the stage entry point (`void main()`),
+        // and Metal (C++) for the program's: the effect's `main` is emitted
+        // as `sk_main`, and so is every call of it.
+        let e = effect(
+            "uniform float u; vec4 main(vec2 c) { return vec4(c, u, 1); }
+             vec4 g(vec2 c) { return main(c) * 2.0; }",
+        );
+        for target in [
+            ShaderTarget::GlslEs300,
+            ShaderTarget::Glsl450,
+            ShaderTarget::Msl,
+        ] {
+            let text = e.compile_to(target).unwrap();
+            assert!(!text.contains(" main("), "{target:?}\n{text}");
+            assert!(text.contains(" sk_main("), "{target:?}\n{text}");
+        }
+        let glsl = e.compile_to(ShaderTarget::GlslEs300).unwrap();
+        assert!(glsl.contains("vec4 sk_main(vec2 c)"), "{glsl}");
+        assert!(glsl.contains("return (sk_main(c) * 2.0);"), "{glsl}");
+        let msl = e.compile_to(ShaderTarget::Msl).unwrap();
+        assert!(
+            msl.contains("float4 sk_main(constant Uniforms& uniforms, float2 c)"),
+            "{msl}"
+        );
+        assert!(msl.contains("sk_main(uniforms, c)"), "{msl}");
     }
 
     #[test]

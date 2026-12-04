@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `skia-rs-paint`: `RuntimeEffect::compile_to` for GLSL and MSL emits the
+  effect's `main` as `sk_main` (and calls it so): both targets reserve
+  `main`, so the output never compiled on its target. The host's stage
+  entry point calls `sk_main`. WGSL is unchanged.
 - The minimum supported Rust version is now 1.100 (was 1.94), and CI's
   pinned lint toolchain is 1.100.1. This is a minor-version change under
   `VERSIONING.md`.
@@ -140,6 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against very long tag names compared megabytes per step (a 36 MB document
   styled for 22 s). Tag tests are now charged per 64 bytes of name, like
   ids and classes.
+- `skia-rs-paint`: the SkSL validator rejects a call of a function that is
+  defined further down (as SkSL does); the GLSL and MSL generated for it
+  called an undeclared function.
 - `skia-rs-svg`: CSS selector matching could run for seconds despite the
   `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
   selector however many classes it required or the element had: a rule
