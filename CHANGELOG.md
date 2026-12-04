@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `skia-rs-svg`: `MAX_RENDER_DASHES` is deprecated and unused; see
+  `MAX_DASH_COUNT`. Dash patterns are no longer refused for being fine
+  relative to the shape's extent, only for exceeding `MAX_DASH_COUNT`.
+
 - `skia-rs-paint`: `RuntimeEffect::compile_to` for GLSL and MSL emits the
   effect's `main` as `sk_main` (and calls it so): both targets reserve
   `main`, so the output never compiled on its target. The host's stage
@@ -167,6 +171,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sampler3DRect` (reserved in GLSL ES 3.00 and 4.50) or `main` (the
   host's stage entry point), and identifiers longer than 1024 characters.
 - **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and constants of those names are emitted under a prefix since; see Changed).
+- `skia-rs-svg`: attribute text re-read every time an element was rendered
+  or a resource applied (a `clip-path`, `mask` or `filter` reference, a
+  dash array, a resource's units or template `href`, an inherited paint
+  reference) was charged nothing outside `<use>`, so `<use>` fan-out or a
+  mask or pattern applied 100 000 times to content with megabyte-long
+  attributes rendered for over a minute. Every element visit and resource
+  application is now charged draw cost by the size of the element's
+  attributes; such documents stop within a fraction of a second and report
+  `budget_exceeded`.
+- `skia-rs-svg`: dashed strokes beyond 50 000 dashes per document were
+  silently drawn solid (graph paper of 400 dashed lines lost its last
+  lines). Dashing is now bounded per stroke like Skia (`MAX_DASH_COUNT`,
+  one million dashes) and each dash is charged draw cost; a stroke drawn
+  solid for exceeding it sets `budget_exceeded`.
+- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and globals of those names are still refused).
 
 - `skia-rs-canvas`: text drawn with an image filter (`draw_string`,
   `draw_glyphs`, `draw_text_blob`, `draw_color_glyph`) on a recording
