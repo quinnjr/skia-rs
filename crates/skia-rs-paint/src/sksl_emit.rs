@@ -3489,7 +3489,7 @@ mod tests {
         );
         let wgsl = e.compile_to(ShaderTarget::Wgsl).unwrap();
         assert!(
-            wgsl.contains("fn _skm_filter(") && wgsl.contains("_skm_filter("),
+            wgsl.contains("fn _skm_filter(") && wgsl.contains("_skm_filter(c.x)"),
             "{wgsl}"
         );
         #[cfg(feature = "spirv")]

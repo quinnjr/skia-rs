@@ -873,6 +873,15 @@ fn convert_row(
 ) -> Result<(), PixelError> {
     use ColorType::{Alpha8, Bgra8888, Gray8, Rgb565, Rgb888, Rgba8888};
 
+    // A normalized float format clamps after converting alpha, which the
+    // in-place helpers do not: go through f32, as for mixed formats.
+    if src_type == ColorType::RgbaF16Norm
+        && dst_type == ColorType::RgbaF16Norm
+        && !matches!(alpha_conv, AlphaConversion::None)
+    {
+        return convert_row_float(src, src_type, dst, dst_type, width, alpha_conv);
+    }
+
     // Same format - just copy
     if src_type == dst_type {
         let bpp = src_type.bytes_per_pixel();
@@ -1548,6 +1557,43 @@ pub fn premultiply_in_place(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_f16_norm_alpha_conversion_clamps_to_unit_range() {
+        let px = |v: [f32; 4]| -> Vec<u8> { v.iter().flat_map(|&c| f16_to_bytes(c)).collect() };
+        let info = |at| ImageInfo::new(1, 1, ColorType::RgbaF16Norm, at).unwrap();
+        // Premul colour above alpha unpremultiplies past 1.
+        let mut dst = [0u8; 8];
+        convert_pixels(
+            &px([0.8, 0.2, 0.0, 0.5]),
+            &info(AlphaType::Premul),
+            8,
+            &mut dst,
+            &info(AlphaType::Unpremul),
+            8,
+        )
+        .unwrap();
+        let out: Vec<f32> = (0..4)
+            .map(|c| f16_from_bytes([dst[c * 2], dst[c * 2 + 1]]))
+            .collect();
+        assert_eq!(out[0], 1.0, "{out:?}");
+        assert!((out[1] - 0.4).abs() < 1e-3, "{out:?}");
+        assert_eq!([out[2], out[3]], [0.0, 0.5]);
+        // An out-of-range or NaN unpremul source clamps when premultiplied.
+        convert_pixels(
+            &px([3.0, f32::NAN, 0.5, 0.5]),
+            &info(AlphaType::Unpremul),
+            8,
+            &mut dst,
+            &info(AlphaType::Premul),
+            8,
+        )
+        .unwrap();
+        let out: Vec<f32> = (0..4)
+            .map(|c| f16_from_bytes([dst[c * 2], dst[c * 2 + 1]]))
+            .collect();
+        assert_eq!(out, [1.0, 0.0, 0.25, 0.5]);
+    }
 
     #[test]
     fn test_float_to_f16_norm_clamps_to_unit_range() {
