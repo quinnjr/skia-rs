@@ -169,6 +169,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the filtering that can run after `SvgRenderOptions::deadline` stays
   bounded (about a second on a 1000 x 1000 canvas) instead of up to the
   whole remaining pixel work.
+- **svg**: what a page-size filter holds is drawn again: a translucent
+  group, a translucent shape with both a fill and a stroke, a mask or a
+  nested filter inside a drop shadow on an A4 page at 300 dpi or a
+  4096 x 4096 canvas was refused, since only filter layers had an
+  allowance past the cap on the layers open at once. The layers open at
+  once are now bounded, whatever their kind, by two caps: the memory they
+  hold (eight canvases, or a quarter of the pixel work) and the work they
+  leave for when they close (that plus twelve canvases), which is what can
+  run after `SvgRenderOptions::deadline` (still about a second on a
+  1000 x 1000 canvas).
 - **svg**: filling a path with many edges crossing one another (a zigzag of
   a million random legs) is charged for the sorting the rasterizer does
   on every scanline, up to about twice as much per crossing, instead of
