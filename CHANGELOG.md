@@ -132,6 +132,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: CSS selector matching could run for seconds despite the
+  `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
+  selector however many classes it required or the element had: a rule
+  `.a.a.a...` with 300,000 classes, or thousands of class rules against
+  elements with thousands of classes, cost up to `10^11` comparisons per
+  render. A compound selector now has at most
+  `MAX_COMPOUND_SIMPLE_SELECTORS` (32) simple selectors (longer ones are
+  dropped), and a class test is charged by the length of the element's
+  class list.
 - `skia-rs-codec`: `Image::make_scaled_with` with `Mitchell`, `CatmullRom` or
   `Lanczos3` left premultiplied pixels whose color exceeded their alpha
   where color changes across an edge of constant alpha (the kernels'
