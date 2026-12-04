@@ -651,6 +651,16 @@ impl RuntimeEffect {
         // Uniforms
         for uniform in &self.uniforms {
             emitter.check_uniform_ident(&uniform.name).map_err(err)?;
+            // The host supplies `<child>_eval` as a global function.
+            if let Some(child) = uniform.name.strip_suffix("_eval")
+                && self.children.iter().any(|c| c.name == child)
+            {
+                return Err(err(format!(
+                    "the uniform '{}' has the name of the GLSL function that \
+                     evaluates the child '{child}'; rename it",
+                    uniform.name
+                )));
+            }
             let _ = writeln!(
                 output,
                 "uniform {} {}{};",
