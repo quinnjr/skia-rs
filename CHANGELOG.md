@@ -132,6 +132,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-core`: `Matrix::invert` computed the bottom row of an affine
+  matrix's inverse from rounded products, so it could come out as
+  `0.99999994` and the inverse of a rotation read as perspective
+  (`has_perspective`, `is_similarity`, `max_scale`, lattice culling in
+  `Path2DEffect`). The row is now written as exactly `0, 0, 1`, as
+  `SkMatrix::invert` does.
 - `skia-rs-gpu`: `VertexFormat::Unorm8x4.size()` returned 16 bytes for the
   4-byte packed RGBA8 format, so strides and offsets computed from it were
   wrong.

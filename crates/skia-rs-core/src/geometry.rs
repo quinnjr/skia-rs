@@ -1999,7 +1999,7 @@ impl Matrix {
 
         let inv_det = (1.0 / det) as Scalar;
 
-        let inv = Self {
+        let mut inv = Self {
             values: [
                 (m[4] * m[8] - m[5] * m[7]) * inv_det,
                 (m[2] * m[7] - m[1] * m[8]) * inv_det,
@@ -2012,6 +2012,15 @@ impl Matrix {
                 (m[0] * m[4] - m[1] * m[3]) * inv_det,
             ],
         };
+        // The inverse of an affine matrix is affine. Like SkMatrix's
+        // ComputeInv, write its bottom row exactly instead of from rounded
+        // products, which can leave 0.99999994 there and make the inverse
+        // read as perspective.
+        if !self.has_perspective() {
+            inv.values[Self::PERSP_0] = 0.0;
+            inv.values[Self::PERSP_1] = 0.0;
+            inv.values[Self::PERSP_2] = 1.0;
+        }
 
         // Reject a non-finite inverse, matching SkMatrix::invert's isFinite check.
         if inv.values.iter().all(|v| v.is_finite()) {
@@ -2363,6 +2372,24 @@ mod tests {
         assert!(!empty_outer.contains_rect(&Rect::new(5.0, 5.0, 6.0, 6.0)));
         // Genuine containment still works.
         assert!(outer.contains_rect(&Rect::new(1.0, 1.0, 9.0, 9.0)));
+    }
+
+    #[test]
+    fn test_matrix_invert_of_affine_stays_affine() {
+        for i in 1..1000_u16 {
+            let a = 0.013 * Scalar::from(i);
+            let m = Matrix::rotate(a)
+                .concat(&Matrix::scale(1.0 + a, 0.7))
+                .concat(&Matrix::translate(3.0, 4.0));
+            let inv = m.invert().expect("invertible");
+            assert!(!inv.has_perspective(), "i = {i}: {:?}", inv.values);
+        }
+        let inv = Matrix::rotate(0.013)
+            .concat(&Matrix::scale(2.0, 2.0))
+            .invert()
+            .unwrap();
+        assert!(inv.is_similarity());
+        assert!(inv.max_scale().is_some());
     }
 
     #[test]
