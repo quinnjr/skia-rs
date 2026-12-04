@@ -154,6 +154,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names on one `clang++` command line, over Windows' 32,767-character
   limit; runs are now sized to fit and a `clang++` that cannot be started
   skips the check.
+- `skia-rs-svg`: the bytes of style declarations copied onto elements by
+  `apply_stylesheet` (and of an inherited `font-family` copied into `<text>`)
+  are capped by the new `MAX_COPIED_STYLE_BYTES` (64 MiB); a megabyte-long
+  value in a `*` rule over a thousand elements used to copy (and, for
+  `transform`, re-parse) a gigabyte.
+- `skia-rs-codec`: RAW decoding accepts linear DNGs (three samples per pixel,
+  such as ProRAW): their RGB samples are scaled by the black and white levels
+  instead of being rejected as a mismatched mosaic.
 - `skia-rs-svg`: CSS tag-name tests were charged one step whatever the
   name's length, and element names come from the document, so selectors
   against very long tag names compared megabytes per step (a 36 MB document

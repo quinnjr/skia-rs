@@ -29,7 +29,8 @@ pub const MAX_STYLESHEET_RULES: usize = 10_000;
 /// 64 bytes); a compound has at most [`MAX_COMPOUND_SIMPLE_SELECTORS`]
 /// parts. A simple rule costs one such test per candidate element; a
 /// complex selector (`g g rect`, `a > b`) costs one test for its subject
-/// and, only if that matches, one per ancestor it has to inspect. Applying a matching rule costs one step per declaration.
+/// and, only if that matches, one per ancestor it has to inspect. Applying a matching rule costs one step per declaration
+/// (and its bytes count against [`MAX_COPIED_STYLE_BYTES`]).
 ///
 /// Rules are indexed by the tag, class or id their subject must
 /// have, so only documents built to defeat the index (for example thousands
@@ -37,6 +38,21 @@ pub const MAX_STYLESHEET_RULES: usize = 10_000;
 /// deep nesting) get near this; once it is spent the remaining elements
 /// receive their inline `style` only.
 pub const MAX_SELECTOR_EVALUATIONS: u64 = 20_000_000;
+
+/// Maximum bytes of style values copied onto elements by one
+/// [`apply_stylesheet`] call, and separately by the inheritance of
+/// `font-family` into `<text>` elements.
+///
+/// Applying a rule copies each of its declarations (property and value)
+/// onto every element it matches, and parses some of them (`transform`,
+/// paints) again for each; an inherited `font-family` is copied into every
+/// descendant `<text>`. The work and memory are proportional to these
+/// bytes, so a long value over many elements (a megabyte-long `d` in a `*`
+/// rule over thousands of elements) would amount to gigabytes. Once the cap
+/// is reached, the remaining elements receive their inline `style` only
+/// (and `<text>` elements keep only the family they specify). Ordinary
+/// documents copy a few megabytes at most.
+pub const MAX_COPIED_STYLE_BYTES: usize = 64 << 20;
 
 /// Maximum nesting of `@media` blocks [`Stylesheet::parse`] descends into.
 const MAX_MEDIA_NESTING: usize = 8;
@@ -783,6 +799,11 @@ struct RuleIndex<'a> {
     parts: Vec<Vec<SelectorPart<'a>>>,
     /// Remaining matching steps (see [`MAX_SELECTOR_EVALUATIONS`]).
     budget: Cell<u64>,
+    /// Bytes of every rule's declarations (properties and values),
+    /// parallel to `rules`.
+    declaration_bytes: Vec<u64>,
+    /// Remaining declaration bytes (see [`MAX_COPIED_STYLE_BYTES`]).
+    bytes: Cell<u64>,
     /// Working storage shared by every complex-selector evaluation.
     scratch: std::cell::RefCell<MatchScratch>,
 }
@@ -797,7 +818,18 @@ impl<'a> RuleIndex<'a> {
             by_tag: HashMap::new(),
             any: Vec::new(),
             parts: Vec::with_capacity(stylesheet.rules.len()),
+            declaration_bytes: stylesheet
+                .rules
+                .iter()
+                .map(|rule| {
+                    rule.declarations
+                        .iter()
+                        .map(|(p, v)| u64::try_from(p.len() + v.len()).unwrap_or(u64::MAX))
+                        .fold(0, u64::saturating_add)
+                })
+                .collect(),
             budget: Cell::new(MAX_SELECTOR_EVALUATIONS),
+            bytes: Cell::new(MAX_COPIED_STYLE_BYTES as u64),
             scratch: std::cell::RefCell::new(MatchScratch::default()),
         };
         for (i, rule) in stylesheet.rules.iter().enumerate() {
@@ -823,6 +855,19 @@ impl<'a> RuleIndex<'a> {
             .and_then(|steps| self.budget.get().checked_sub(steps));
         self.budget.set(left.unwrap_or(0));
         left.is_some()
+    }
+
+    /// Charge applying rule `i`'s declarations to one element: one step
+    /// per declaration and their bytes to the byte cap. `false` (spending
+    /// both) if either does not cover them.
+    fn charge_declarations(&self, i: usize) -> bool {
+        let bytes = self.bytes.get().checked_sub(self.declaration_bytes[i]);
+        self.bytes.set(bytes.unwrap_or(0));
+        if bytes.is_none() {
+            self.budget.set(0);
+            return false;
+        }
+        self.charge(self.rules[i].declarations.len())
     }
 
     /// Positions of the rules matching `node`, in cascade order (ascending
@@ -890,7 +935,7 @@ impl<'a> RuleIndex<'a> {
 ///
 /// Every element gets the declarations of the rules matching it (in cascade
 /// order) and then those of its inline `style` attribute. The work is
-/// bounded by [`MAX_SELECTOR_EVALUATIONS`].
+/// bounded by [`MAX_SELECTOR_EVALUATIONS`] and [`MAX_COPIED_STYLE_BYTES`].
 pub fn apply_stylesheet(dom: &mut SvgDom, stylesheet: &Stylesheet) {
     let index = RuleIndex::new(stylesheet);
     apply_stylesheet_to_node(&mut dom.root, &index, &[]);
@@ -959,7 +1004,12 @@ fn relative_font_size(value: &str) -> Option<Scalar> {
 /// element specifies itself is left as it is, except that a relative
 /// `font-size` (`em`, `%`) is resolved against the inherited size. Iterative,
 /// so safe on arbitrarily deep trees; idempotent.
+///
+/// The inherited family is copied into each `<text>`; once
+/// [`MAX_COPIED_STYLE_BYTES`] have been copied, the remaining ones keep only
+/// a family they specify themselves.
 pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
+    let mut family_bytes = MAX_COPIED_STYLE_BYTES;
     let mut stack: Vec<(&mut SvgNode, TextProperties)> = vec![(root, TextProperties::default())];
     while let Some((node, mut props)) = stack.pop() {
         let own = |key: &str| {
@@ -984,7 +1034,12 @@ pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
 
         if let crate::dom::SvgNodeKind::Text(text) = &mut node.kind {
             if let (None, Some(family)) = (&own_family, &props.family) {
-                text.font_family = Some(family.to_string());
+                if let Some(left) = family_bytes.checked_sub(family.len()) {
+                    family_bytes = left;
+                    text.font_family = Some(family.to_string());
+                } else {
+                    family_bytes = 0;
+                }
             }
             match (own_size, props.size) {
                 (Some(size), _) if relative.is_some() => text.font_size = size,
@@ -1011,14 +1066,14 @@ pub(crate) fn resolve_text_properties(root: &mut SvgNode) {
 
 fn apply_stylesheet_to_node(node: &mut SvgNode, index: &RuleIndex<'_>, ancestors: &[&SvgNode]) {
     // Apply the matching rules' declarations in cascade order, each charged
-    // to the budget: a rule's declarations are applied to every element it
-    // matches, so their number multiplies the work.
+    // to the budget and the byte cap: a rule's declarations are copied onto
+    // (and partly parsed for) every element it matches, so their number
+    // and size multiply the work and memory.
     for i in index.matching(node, ancestors) {
-        let declarations = &index.rules[i].declarations;
-        if !index.charge(declarations.len()) {
+        if !index.charge_declarations(i) {
             break;
         }
-        apply_declarations_to_node(node, declarations);
+        apply_declarations_to_node(node, &index.rules[i].declarations);
     }
 
     // Also parse and apply inline style attribute if present
@@ -1835,6 +1890,119 @@ mod tests {
             "`defs rect` must not match"
         );
     }
+    /// The bytes of the declarations a rule copies onto every element it
+    /// matches are bounded, not only their number: one long value over
+    /// many elements used to be copied onto each of them (1 MB x 1000
+    /// elements, a gigabyte of attribute strings).
+    #[test]
+    fn test_applied_declaration_bytes_are_bounded() {
+        let value = "M".repeat(64 * 1024);
+        let groups = 1200;
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>*{{d:{value}}}</style>{}</svg>",
+            "<g/>".repeat(groups)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        let styled: Vec<bool> = dom
+            .root
+            .children
+            .iter()
+            .map(|c| c.attributes.contains_key("d"))
+            .collect();
+        let copied = (styled.iter().filter(|s| **s).count() + 1) * (value.len() + 1);
+        assert!(
+            copied <= MAX_COPIED_STYLE_BYTES,
+            "{copied} bytes copied, the cap is {MAX_COPIED_STYLE_BYTES}"
+        );
+        // Applied in document order until the cap: the first groups are
+        // styled, the tail is not.
+        assert!(styled[1] && !styled[groups]);
+        assert!(copied + 2 * (value.len() + 1) > MAX_COPIED_STYLE_BYTES);
+    }
+
+    /// The byte cap stops a long `transform` from being parsed again for
+    /// every element it applies to; ordinary stylesheets (many rules, short
+    /// values, thousands of elements) are far below it and fully applied.
+    #[test]
+    fn test_transform_bytes_are_charged_ordinary_sheets_unaffected() {
+        use std::fmt::Write as _;
+        let value = vec!["translate(1)"; 1000].join(" ");
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>g{{transform:{value}}}</style>{}</svg>",
+            "<g/>".repeat(100)
+        );
+        let mut dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        let index = RuleIndex::new(&sheet);
+        // Room for ten applications (property and value bytes each).
+        index
+            .bytes
+            .set(10 * (value.len() + "transform".len()) as u64);
+        apply_stylesheet_to_node(&mut dom.root, &index, &[]);
+        assert_eq!(index.bytes.get(), 0, "transform bytes charged");
+        let moved = dom
+            .root
+            .children
+            .iter()
+            .filter(|c| c.transform != Matrix::IDENTITY)
+            .count();
+        assert_eq!(moved, 10);
+
+        // 500 class rules with a few short declarations each over 5000
+        // elements: every element gets its rule.
+        let rules = (0..500).fold(String::new(), |mut s, i| {
+            let _ = write!(
+                s,
+                ".c{i}{{fill:#123456;stroke-linecap:round;font-family:Some Sans}}"
+            );
+            s
+        });
+        let body = (0..5000).fold(String::new(), |mut s, i| {
+            let _ = write!(s, "<rect class='c{}'/>", i % 500);
+            s
+        });
+        let mut dom = tree(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{rules}</style>{body}</svg>"
+        ));
+        let sheet = dom.stylesheet.clone();
+        apply_stylesheet(&mut dom, &sheet);
+        let rects = dom.root.children.iter().skip(1);
+        assert!(rects.clone().all(|r| r.fill.is_some()
+            && r.attributes.get("stroke-linecap").map(String::as_str) == Some("round")
+            && r.attributes.get("font-family").map(String::as_str) == Some("Some Sans")));
+        assert_eq!(rects.count(), 5000);
+    }
+
+    /// An inherited `font-family` is copied into every descendant `<text>`;
+    /// the bytes copied are bounded like those of applied declarations.
+    #[test]
+    fn test_inherited_font_family_bytes_are_bounded() {
+        let family = "M".repeat(64 * 1024);
+        let texts = 1200;
+        let dom = tree(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' font-family='{family}'>{}</svg>",
+            "<text>a</text>".repeat(texts)
+        ));
+        let families: Vec<usize> = dom
+            .root
+            .children
+            .iter()
+            .map(|c| match &c.kind {
+                crate::dom::SvgNodeKind::Text(t) => t.font_family.as_ref().map_or(0, String::len),
+                _ => 0,
+            })
+            .collect();
+        let copied: usize = families.iter().sum();
+        assert!(
+            copied <= MAX_COPIED_STYLE_BYTES,
+            "{copied} bytes copied, the cap is {MAX_COPIED_STYLE_BYTES}"
+        );
+        // Copied until the cap; the remaining texts have no family.
+        assert!(families.contains(&family.len()) && families.contains(&0));
+    }
+
     fn tree(svg: &str) -> SvgDom {
         crate::parser::parse_svg(svg).unwrap()
     }
@@ -1971,6 +2139,9 @@ mod tests {
         let mut dom = tree(&svg);
         let sheet = dom.stylesheet.clone();
         let index = RuleIndex::new(&sheet);
+        // Steps only: the declarations' bytes would reach
+        // `MAX_COPIED_STYLE_BYTES` first.
+        index.bytes.set(u64::MAX);
         apply_stylesheet_to_node(&mut dom.root, &index, &[]);
         // 5002 elements (root, style, 5000 groups) x (1 match + 4001
         // declarations) is more than the budget: it runs out part-way.

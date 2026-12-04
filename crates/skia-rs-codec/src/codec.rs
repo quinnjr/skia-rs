@@ -2895,22 +2895,10 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
     let width = raw.width;
     let height = raw.height;
 
-    // Get the raw data
-    let data = match &raw.data {
-        rawloader::RawImageData::Integer(d) => d,
-        rawloader::RawImageData::Float(_) => {
-            return Err(CodecError::Unsupported(
-                "Float RAW data not yet supported".into(),
-            ));
-        }
-    };
+    let data = raw_samples(raw)?;
 
-    // The demosaic loops index one sample per sensor pixel; a decoder that
-    // hands back fewer samples than its header declared must not panic.
-    if width.checked_mul(height) != Some(data.len()) || data.is_empty() {
-        return Err(CodecError::InvalidData(
-            "RAW sample count does not match the sensor dimensions".into(),
-        ));
+    if raw.cpp == 3 {
+        return Ok(linear_raw_to_rgba(raw, data));
     }
 
     if let Some(pattern) = detect_bayer_pattern(&raw.cfa) {
@@ -3018,6 +3006,70 @@ fn demosaic_raw(raw: &rawloader::RawImage) -> CodecResult<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+/// The integer samples of `raw`, checked to hold `cpp` (one or three)
+/// samples per pixel.
+#[cfg(feature = "raw")]
+fn raw_samples(raw: &rawloader::RawImage) -> CodecResult<&[u16]> {
+    let data = match &raw.data {
+        rawloader::RawImageData::Integer(d) => d,
+        rawloader::RawImageData::Float(_) => {
+            return Err(CodecError::Unsupported(
+                "Float RAW data not yet supported".into(),
+            ));
+        }
+    };
+
+    // One sample per pixel is a color filter array mosaic; three is RGB
+    // already (a linear DNG, `PhotometricInterpretation` LinearRaw, such as
+    // ProRAW), which needs no demosaic.
+    if raw.cpp != 1 && raw.cpp != 3 {
+        return Err(CodecError::Unsupported(format!(
+            "RAW images with {} samples per pixel are not supported",
+            raw.cpp
+        )));
+    }
+
+    // The loops below index `cpp` samples per pixel; a decoder that hands
+    // back fewer samples than its header declared must not panic.
+    if raw
+        .width
+        .checked_mul(raw.height)
+        .and_then(|n| n.checked_mul(raw.cpp))
+        != Some(data.len())
+        || data.is_empty()
+    {
+        return Err(CodecError::InvalidData(
+            "RAW sample count does not match the sensor dimensions".into(),
+        ));
+    }
+    Ok(data)
+}
+
+/// RGBA from the RGB samples of a linear RAW image (three per pixel),
+/// each channel scaled from its black..white range to 0..255 as the mosaic
+/// paths of [`demosaic_raw`] do.
+#[cfg(feature = "raw")]
+fn linear_raw_to_rgba(raw: &rawloader::RawImage, data: &[u16]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len() / 3 * 4);
+    for rgb in data.as_chunks::<3>().0 {
+        for (c, &v) in rgb.iter().enumerate() {
+            let black = f32::from(raw.blacklevels[c]);
+            let white = f32::from(raw.whitelevels[c]);
+            let range = if white > black {
+                white - black
+            } else {
+                65535.0
+            };
+            // `floor` keeps the truncating conversion: the helper rounds.
+            output.push(skia_rs_core::cast::f32_to_u8_sat(
+                ((f32::from(v) - black) / range * 255.0).floor(),
+            ));
+        }
+        output.push(255);
+    }
+    output
 }
 
 /// The sensor samples and normalization parameters shared by every
@@ -5051,6 +5103,48 @@ mod tests {
         );
         assert_eq!(detect_bayer_pattern(&xtrans), None);
         assert_eq!(bayer(""), None, "monochrome");
+    }
+
+    /// A linear DNG (`PhotometricInterpretation` `LinearRaw`: `ProRAW` and
+    /// other demosaiced DNGs) comes from `rawloader` as three samples per
+    /// pixel (`cpp == 3`, no CFA). It is RGB already, not a mosaic; it used
+    /// to be rejected because its sample count is `3 * width * height`.
+    #[cfg(feature = "raw")]
+    #[test]
+    fn test_linear_raw_rgb_is_mapped_without_demosaic() {
+        let raw = rawloader::RawImage {
+            make: String::new(),
+            model: String::new(),
+            clean_make: String::new(),
+            clean_model: String::new(),
+            width: 2,
+            height: 1,
+            cpp: 3,
+            wb_coeffs: [f32::NAN; 4],
+            whitelevels: [1100; 4],
+            blacklevels: [100; 4],
+            xyz_to_cam: [[0.0; 3]; 4],
+            cfa: rawloader::CFA::new(""),
+            crops: [0; 4],
+            blackareas: Vec::new(),
+            orientation: rawloader::Orientation::Normal,
+            // (red, mid-green, black) then (white, black, over-white).
+            data: rawloader::RawImageData::Integer(vec![1100, 600, 100, 1100, 0, 4000]),
+        };
+        assert_eq!(
+            demosaic_raw(&raw).unwrap(),
+            vec![255, 127, 0, 255, 255, 0, 255, 255]
+        );
+
+        // A sample count that is not `cpp * width * height` is still an
+        // error, as is an unsupported sample layout.
+        let mut short = raw.clone();
+        short.data = rawloader::RawImageData::Integer(vec![0; 5]);
+        assert!(demosaic_raw(&short).is_err());
+        let mut two = raw;
+        two.cpp = 2;
+        two.data = rawloader::RawImageData::Integer(vec![0; 4]);
+        assert!(demosaic_raw(&two).is_err());
     }
 
     /// An ICO wrapping `image` whose directory entry announces `w` x `h`.
