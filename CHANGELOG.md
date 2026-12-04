@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs in CI (Linux).
 
 ### Fixed
+- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and globals of those names are still refused).
 
 - `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
