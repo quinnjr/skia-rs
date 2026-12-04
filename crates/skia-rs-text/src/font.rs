@@ -1635,6 +1635,7 @@ impl Font {
             clip_stack: Vec::new(),
             layer_stack: Vec::new(),
             next_group_id: 0,
+            layer_starts: Vec::new(),
         };
 
         face.paint_color_glyph(gid, palette, fg, &mut walker)?;
@@ -2621,6 +2622,23 @@ impl GlyphPaint {
     pub const fn is_gradient(&self) -> bool {
         !matches!(self, Self::Solid(_))
     }
+
+    /// Returns `true` if the paint is fully transparent everywhere (a solid
+    /// colour, or every stop of a gradient, with zero alpha), so a layer
+    /// filling with it draws nothing. [`Font::glyph_color_layers`] emits
+    /// such a layer to record a `PaintComposite` group that has no layer
+    /// of its own (see [`ColorGlyphLayer::groups`]).
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        match self {
+            Self::Solid(c) => c >> 24 == 0,
+            Self::LinearGradient { stops, .. }
+            | Self::RadialGradient { stops, .. }
+            | Self::SweepGradient { stops, .. } => {
+                !stops.is_empty() && stops.iter().all(|s| s.color >> 24 == 0)
+            }
+        }
+    }
 }
 
 /// Composite mode for a COLR v1 layer.
@@ -2687,6 +2705,25 @@ pub enum CompositeMode {
     Color,
     /// `Luminosity` blend.
     Luminosity,
+}
+
+impl CompositeMode {
+    /// Whether compositing an empty (fully transparent) source with this
+    /// mode changes the backdrop: `Clear`, `Source`, `SourceIn`,
+    /// `DestinationIn`, `SourceOut` and `DestinationAtop` erase it; every
+    /// other mode leaves it as it is.
+    #[must_use]
+    pub const fn erases_without_source(self) -> bool {
+        matches!(
+            self,
+            Self::Clear
+                | Self::Source
+                | Self::SourceIn
+                | Self::DestinationIn
+                | Self::SourceOut
+                | Self::DestinationAtop
+        )
+    }
 }
 
 impl From<ttf_parser::colr::CompositeMode> for CompositeMode {
@@ -2784,6 +2821,13 @@ pub struct ColorGlyphLayer {
     /// group composited onto the backdrop with the composite mode; the
     /// layers themselves are drawn with `SourceOver`. Empty outside any
     /// `PaintComposite` (always for COLR v0).
+    ///
+    /// A group that has no layer of its own but changes its parent when
+    /// composited empty (`Clear`, `Source`, `SourceIn`, `DestinationIn`,
+    /// `SourceOut`, `DestinationAtop` erase the backdrop) is recorded by
+    /// a layer of glyph 0 with a [transparent](GlyphPaint::is_transparent)
+    /// paint, which renderers should draw as nothing but whose groups they
+    /// should open and composite like any other.
     pub groups: Vec<ColorLayerGroup>,
 }
 
@@ -2978,6 +3022,9 @@ struct ColorLayerWalker {
     layer_stack: Vec<ColorLayerGroup>,
     /// The id the next pushed layer group gets.
     next_group_id: u32,
+    /// For every open group of `layer_stack`, the number of layers
+    /// emitted before it was pushed.
+    layer_starts: Vec<usize>,
 }
 
 impl ColorLayerWalker {
@@ -3215,9 +3262,32 @@ impl<'a> ttf_parser::colr::Painter<'a> for ColorLayerWalker {
             id,
             mode: mode.into(),
         });
+        self.layer_starts.push(self.layers.len());
     }
 
     fn pop_layer(&mut self) {
+        // A group that emitted no layer is still composited (as Skia's
+        // `saveLayer`/`restore` pair is): record it with a transparent
+        // layer when compositing it empty changes its parent.
+        let start = self.layer_starts.pop();
+        if let Some(group) = self.layer_stack.last().copied()
+            && start == Some(self.layers.len())
+            && group.mode.erases_without_source()
+            && self.layers.len() < MAX_COLOR_GLYPH_LAYERS
+        {
+            let transform = self.current_transform();
+            self.layers.push(ColorGlyphLayer {
+                glyph: 0,
+                paint: GlyphPaint::Solid(0),
+                transform,
+                paint_transform: transform,
+                clip_glyph: None,
+                clip_transform: Matrix::IDENTITY,
+                clip_boxes: self.clip_boxes(),
+                composite_mode: group.mode,
+                groups: self.layer_stack.clone(),
+            });
+        }
         self.layer_stack.pop();
     }
 
@@ -3585,6 +3655,7 @@ mod tests {
             clip_stack: Vec::new(),
             layer_stack: Vec::new(),
             next_group_id: 0,
+            layer_starts: Vec::new(),
         }
     }
 
@@ -3795,6 +3866,55 @@ mod tests {
         );
         assert_eq!(boxes[1].transform, Matrix::translate(500.0, 0.0));
         assert_eq!(boxes[1].transform, w.layers[0].transform);
+    }
+
+    #[test]
+    fn colr_empty_erasing_composite_groups_are_recorded() {
+        use ttf_parser::colr::CompositeMode as Mode;
+        use ttf_parser::colr::Painter;
+        // PaintComposite{backdrop: glyph 1, SourceIn, source: an empty
+        // PaintColrLayers}: the source group emits no layer, but it erases
+        // the backdrop, so a transparent marker layer records it.
+        let mut w = new_walker();
+        w.push_layer(Mode::SourceOver);
+        w.outline_glyph(ttf_parser::GlyphId(1));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.push_layer(Mode::SourceIn);
+        w.pop_layer();
+        w.pop_layer();
+        assert_eq!(w.layers.len(), 2);
+        let marker = &w.layers[1];
+        assert!(marker.paint.is_transparent());
+        assert_eq!(marker.composite_mode, CompositeMode::SourceIn);
+        assert_eq!(marker.groups.len(), 2);
+        assert_eq!(marker.groups[0], w.layers[0].groups[0]);
+        assert_eq!(marker.groups[1].mode, CompositeMode::SourceIn);
+
+        // An empty source that leaves the backdrop as it is (Xor, DestOut,
+        // Multiply, ...) needs no marker; nor does a group with layers.
+        for mode in [Mode::Xor, Mode::DestinationOut, Mode::Multiply] {
+            let mut w = new_walker();
+            w.push_layer(Mode::SourceOver);
+            w.outline_glyph(ttf_parser::GlyphId(1));
+            w.push_clip();
+            w.paint(solid());
+            w.pop_clip();
+            w.push_layer(mode);
+            w.pop_layer();
+            w.pop_layer();
+            assert_eq!(w.layers.len(), 1, "{mode:?}");
+        }
+        let mut w = new_walker();
+        w.push_layer(Mode::Clear);
+        w.outline_glyph(ttf_parser::GlyphId(1));
+        w.push_clip();
+        w.paint(solid());
+        w.pop_clip();
+        w.pop_layer();
+        assert_eq!(w.layers.len(), 1);
+        assert!(!w.layers[0].paint.is_transparent());
     }
 
     #[test]

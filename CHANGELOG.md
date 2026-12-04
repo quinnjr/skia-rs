@@ -166,6 +166,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per run of layers sharing them (as a single rect clip when they stay
   axis-aligned), not once per box per layer, and their masks are charged
   to the text call's budget.
+- `skia-rs-canvas`: the pixels every COLR layer fills, and the masks of
+  its clip glyphs, are charged to the text call's `GlyphWorkBudget`, and
+  composite groups and clip masks are charged what they were measured to
+  cost (about ten times more than before), so a glyph of tens of thousands
+  of full-size layers can no longer take seconds to draw.
+- `skia-rs-canvas`: a COLR glyph drawn with a translucent paint, a blend
+  mode or a color filter applies it to the composed glyph as a whole, as
+  Skia does, instead of replacing every solid layer's alpha and every
+  layer's blend mode (composite groups faded twice, `Dst` or `Clear` drew
+  the glyph opaque). The foreground color takes the paint's alpha once.
+- `skia-rs-canvas`: COLR glyph layers are always filled: a stroke, path
+  effect or mask filter on the text paint grew plain layers but was cut
+  off at the bounds of composite groups.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `PaintComposite` whose source
+  draws nothing now still erases its backdrop with `Clear`, `Source`,
+  `SourceIn`, `DestinationIn`, `SourceOut` and `DestinationAtop`:
+  `Font::glyph_color_layers` records the empty group with a transparent
+  layer (`GlyphPaint::is_transparent`), which the canvas composites
+  without drawing.
 - `skia-rs-svg`: every statement at-rule in a `<style>` sheet (`@import x;`)
   scanned the rest of the sheet for a `{`, so a run of them took quadratic
   time: under 600 KB of `@x;` took 1.5 s to parse and a few MB took

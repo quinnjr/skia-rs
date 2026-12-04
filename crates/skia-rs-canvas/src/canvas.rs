@@ -2480,9 +2480,9 @@ impl<'a> Canvas<'a> {
     /// with no outline (e.g. space, .notdef without data) are skipped.
     ///
     /// Colored glyphs (COLR v0/v1, SVG-in-OpenType) are rendered via
-    /// [`Canvas::draw_color_glyph`]; the `paint` is honoured for alpha,
-    /// blend mode, and filters, but the glyph's own fill data overrides
-    /// the color/shader of `paint`.
+    /// [`Canvas::draw_color_glyph`]: the glyph's own fill data overrides
+    /// the color/shader of `paint`, whose alpha, blend mode and color and
+    /// image filters apply to the composed glyph as a whole.
     ///
     /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]: the
     /// outlines and colour layers of all its glyphs together may cost
@@ -2855,10 +2855,14 @@ impl<'a> Canvas<'a> {
     /// Returns `true` when color-glyph rendering happened, `false` when the
     /// glyph is a plain outline (caller should fall back to `draw_path`).
     ///
-    /// The base `paint` supplies alpha scaling, blend mode, anti-aliasing,
-    /// and filters. The glyph's own paint data (colors, gradient stops,
-    /// composite modes, transforms) overrides the base paint's color and
-    /// shader.
+    /// The glyph's own paint data (colors, gradient stops, composite modes,
+    /// transforms) overrides the base paint's color and shader. As Skia
+    /// draws a colour glyph as one image (or, at large sizes, a drawable in
+    /// a layer) with the text paint, the base `paint`'s alpha, blend mode,
+    /// color filter and image filter apply to the composed glyph as a
+    /// whole, its anti-aliasing to every layer, and its color (made opaque)
+    /// is the COLR foreground color. Its style, stroke, path effect and mask
+    /// filter do not apply: colour glyph layers are always filled.
     #[cfg(feature = "text")]
     pub fn draw_color_glyph(
         &mut self,
@@ -2906,7 +2910,8 @@ impl<'a> Canvas<'a> {
         // renderer lives in `skia-rs-svg`, which depends on canvas — pulling
         // it in from here would create a dependency cycle. The umbrella
         // `skia-rs` crate wires SVG glyphs through a thin adapter instead.
-        let foreground: u32 = paint.color32().into();
+        // The paint's alpha applies to the glyph as a whole, once.
+        let foreground: u32 = u32::from(paint.color32()) | 0xFF00_0000;
         if let Some(layers) = font.glyph_color_layers_with_budget(glyph, 0, foreground, budget) {
             self.draw_colr_layers(&layers, origin, font, paint, budget);
             return true;
@@ -2927,13 +2932,23 @@ impl<'a> Canvas<'a> {
     /// glyph into a glyph-sized image, or clipped to its bounds), and its
     /// pixels are charged to `budget`: when the budget cannot cover a
     /// group, or the open groups would hold more than
-    /// [`MAX_COLR_OPEN_GROUP_PIXELS`], drawing stops there.
+    /// [`MAX_COLR_OPEN_GROUP_PIXELS`], drawing stops there. So are the
+    /// pixels every layer fills.
+    ///
+    /// When `paint` is not opaque `SrcOver` without filters, the whole
+    /// glyph is drawn into one more glyph-sized layer composited with the
+    /// paint's alpha, blend mode and filters, as Skia draws the glyph's
+    /// image (or drawable) with the paint.
     ///
     /// The `ClipList` boxes of a run of consecutive layers that share them
     /// (and their groups) are applied once for the whole run, as one rect
     /// when they map to axis-aligned rects; their mask area is charged to
     /// `budget` too.
     #[cfg(feature = "text")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass over the layers keeping the group, clip and budget state in step"
+    )]
     fn draw_colr_layers(
         &mut self,
         layers: &[skia_rs_text::ColorGlyphLayer],
@@ -2945,15 +2960,20 @@ impl<'a> Canvas<'a> {
         let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
         let units_to_glyph = colr_units_to_glyph(font);
         // Every layer's outline in canvas space (layers the budget does not
-        // cover are not drawn), and the glyph's bounds: the union of what
-        // the layers can cover. A group's content never reaches past it,
-        // and as every group's backdrop is an isolated group, compositing
-        // its transparent remainder changes nothing outside it either.
+        // cover, and those that draw nothing, have none), and the glyph's
+        // bounds: the union of what the layers can cover. A group's content
+        // never reaches past it, and as every group's backdrop is an
+        // isolated group, compositing its transparent remainder changes
+        // nothing outside it either.
         let mut outlines = Vec::with_capacity(layers.len());
         let mut bounds = Rect::EMPTY;
         for layer in layers {
             if budget.is_exhausted() {
                 break;
+            }
+            if layer.paint.is_transparent() {
+                outlines.push(None);
+                continue;
             }
             let outline = plain_glyph_path(font, layer.glyph, budget)
                 .map(|o| o.transformed(&place.concat(&layer.transform)));
@@ -2972,9 +2992,36 @@ impl<'a> Canvas<'a> {
             outlines.push(outline);
         }
 
+        // Layers are filled opaque with `SrcOver` (only anti-aliasing comes
+        // from `paint`); the rest of `paint` applies to the glyph as a whole.
+        let mut layer_paint = Paint::new();
+        layer_paint.set_anti_alias(paint.is_anti_alias());
+        let mut open_pixels = 0u64;
+        let glyph_layer = if colr_glyph_needs_layer(paint) {
+            let mut glyph_paint = Paint::new();
+            glyph_paint.set_alpha(paint.alpha());
+            glyph_paint.set_blend_mode(paint.blend_mode());
+            glyph_paint.set_color_filter(paint.color_filter().cloned());
+            glyph_paint.set_image_filter(paint.image_filter().cloned());
+            let rec = SaveLayerRec {
+                bounds: Some(&bounds),
+                paint: Some(&glyph_paint),
+                ..SaveLayerRec::default()
+            };
+            let pixels = irect_pixels(&self.layer_bounds(&rec));
+            let work = colr_group_pixel_work(&glyph_paint);
+            if pixels > MAX_COLR_OPEN_GROUP_PIXELS || !budget.charge(pixels.saturating_mul(work)) {
+                let _ = budget.charge(u64::MAX);
+                return;
+            }
+            open_pixels = pixels;
+            Some(self.save_layer(&rec))
+        } else {
+            None
+        };
+
         // Open groups: (group id, save count to restore it to, pixels).
         let mut open: Vec<(u32, usize, u64)> = Vec::new();
-        let mut open_pixels = 0u64;
         // The clip boxes applied for the current run: (index of the layer
         // they came from, save count to restore them to).
         let mut clipped: Option<(usize, usize)> = None;
@@ -3009,7 +3056,7 @@ impl<'a> Canvas<'a> {
                 };
                 let pixels = irect_pixels(&self.layer_bounds(&rec));
                 if open_pixels.saturating_add(pixels) > MAX_COLR_OPEN_GROUP_PIXELS
-                    || !budget.charge(pixels.saturating_mul(COLR_PIXEL_WORK))
+                    || !budget.charge(pixels.saturating_mul(colr_group_pixel_work(&group_paint)))
                 {
                     // Out of budget: stop the glyph (and the text) here.
                     let _ = budget.charge(u64::MAX);
@@ -3029,13 +3076,17 @@ impl<'a> Canvas<'a> {
                     break;
                 }
             }
-            if let Some(outline) = outline {
-                self.draw_colr_layer(layer, outline, &place, font, paint, budget);
+            if let Some(outline) = outline
+                && !self.draw_colr_layer(layer, outline, &place, font, &layer_paint, budget)
+            {
+                // Out of budget: stop the glyph (and the text) here.
+                let _ = budget.charge(u64::MAX);
+                break;
             }
         }
         let first = open.first().map(|g| g.1);
         let clip = clipped.map(|c| c.1);
-        if let Some(count) = first.into_iter().chain(clip).min() {
+        if let Some(count) = glyph_layer.into_iter().chain(first).chain(clip).min() {
             self.restore_to_count(count);
         }
     }
@@ -3068,7 +3119,7 @@ impl<'a> Canvas<'a> {
             }
             let device = self.total_matrix().map_rect(&rect);
             let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-            if !budget.charge(area.saturating_mul(COLR_PIXEL_WORK)) {
+            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
                 return false;
             }
             self.clip_rect(&rect, ClipOp::Intersect, anti_alias);
@@ -3080,7 +3131,7 @@ impl<'a> Canvas<'a> {
             let clip = builder.build().transformed(m);
             let device = self.total_matrix().map_rect(&clip.bounds());
             let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
-            if !budget.charge(area.saturating_mul(COLR_PIXEL_WORK)) {
+            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
                 return false;
             }
             self.clip_path(&clip, ClipOp::Intersect, anti_alias);
@@ -3089,7 +3140,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw one COLR layer whose `outline` is already in canvas space,
-    /// within the clip boxes [`Self::draw_colr_layers`] applied.
+    /// within the clip boxes [`Self::draw_colr_layers`] applied, with
+    /// `layer_paint` (its anti-aliasing) and the layer's own fill. The
+    /// clip glyph's mask and the filled pixels are charged to `budget`;
+    /// returns `false` (having drawn nothing) when it cannot cover them.
     #[cfg(feature = "text")]
     fn draw_colr_layer(
         &mut self,
@@ -3097,20 +3151,26 @@ impl<'a> Canvas<'a> {
         outline: &Path,
         place: &Matrix,
         font: &skia_rs_text::Font,
-        base_paint: &Paint,
+        layer_paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
-    ) {
+    ) -> bool {
         // The paint's geometry (gradient points) is in glyph space but has
         // its own transform: a PaintTransform inside the layer's PaintGlyph
         // moves the paint, not the outline (nor the clip glyph, which has
         // the transform of its own PaintGlyph).
-        let anti_alias = base_paint.is_anti_alias();
+        let anti_alias = layer_paint.is_anti_alias();
         let mut restore_to = None;
         // Clip the outline by clip_glyph's outline if set.
-        if let Some(clip_id) = layer.clip_glyph
-            && let Some(clip_path) = plain_glyph_path(font, clip_id, budget)
-        {
+        if let Some(clip_id) = layer.clip_glyph {
+            let Some(clip_path) = plain_glyph_path(font, clip_id, budget) else {
+                return !budget.is_exhausted();
+            };
             let clip = clip_path.transformed(&place.concat(&layer.clip_transform));
+            let device = self.total_matrix().map_rect(&clip.bounds());
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+                return false;
+            }
             restore_to = Some(self.save());
             self.clip_path(&clip, ClipOp::Intersect, anti_alias);
         }
@@ -3122,16 +3182,27 @@ impl<'a> Canvas<'a> {
         } else {
             skia_rs_text::CompositeMode::SourceOver
         };
-        self.fill_colr_layer(
-            outline,
-            &layer.paint,
-            composite,
-            base_paint,
-            &place.concat(&layer.paint_transform),
-        );
+        let work = if layer.paint.is_gradient() {
+            COLR_SHADER_FILL_PIXEL_WORK
+        } else {
+            COLR_SOLID_FILL_PIXEL_WORK
+        };
+        let device = self.total_matrix().map_rect(&outline.bounds());
+        let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+        let covered = budget.charge(area.saturating_mul(work));
+        if covered {
+            self.fill_colr_layer(
+                outline,
+                &layer.paint,
+                composite,
+                layer_paint,
+                &place.concat(&layer.paint_transform),
+            );
+        }
         if let Some(count) = restore_to {
             self.restore_to_count(count);
         }
+        covered
     }
     #[cfg(feature = "text")]
     fn fill_colr_layer(
@@ -4979,12 +5050,60 @@ pub enum PointMode {
 // keep the dispatching simple.
 // -----------------------------------------------------------------------------
 
-/// Work (in [`skia_rs_text::GlyphWorkBudget`] units, about a nanosecond
-/// each) charged per device pixel of every `PaintComposite` group layer a
-/// COLR glyph opens (allocated, cleared and composited) and of every
-/// `ClipList` clip mask it builds.
+// Work (in [`skia_rs_text::GlyphWorkBudget`] units, about a nanosecond
+// each) charged per device pixel a COLR glyph draws. Measured in release
+// builds on 2048 x 2048 rasters, rounded up to cover the worst case
+// measured (a layer may be any shape, so the fill is charged for its
+// whole bounds, and a rectangle fills all of them).
+
+/// Per pixel of every layer a COLR glyph opens (its `PaintComposite`
+/// groups, and the layer applying the paint's alpha or blend mode):
+/// allocated, cleared, drawn into and composited. Measured 25 to 45 ns
+/// with content (`SrcOver` 25, Porter-Duff modes 23 to 26, `Hue` 42).
 #[cfg(feature = "text")]
-const COLR_PIXEL_WORK: u64 = 4;
+const COLR_GROUP_PIXEL_WORK: u64 = 48;
+
+/// Per pixel of such a layer whose paint has a color filter, on top of
+/// [`COLR_GROUP_PIXEL_WORK`] (measured 30 to 50 ns more).
+#[cfg(feature = "text")]
+const COLR_FILTER_PIXEL_WORK: u64 = 64;
+
+/// Per pixel of every clip mask a COLR glyph builds (`ClipList` boxes and
+/// clip glyphs): measured 6 to 7 ns for an anti-aliased rect or path.
+#[cfg(feature = "text")]
+const COLR_CLIP_PIXEL_WORK: u64 = 8;
+
+/// Per pixel of the bounds of a layer filled with a solid colour:
+/// measured 13 ns opaque, 17 ns translucent or under a clip mask
+/// (anti-aliased).
+#[cfg(feature = "text")]
+const COLR_SOLID_FILL_PIXEL_WORK: u64 = 16;
+
+/// Per pixel of the bounds of a layer filled with a gradient: measured
+/// 36 to 51 ns (linear, radial, sweep; anti-aliased).
+#[cfg(feature = "text")]
+const COLR_SHADER_FILL_PIXEL_WORK: u64 = 48;
+
+/// The work charged per pixel of a COLR layer composited with `paint`.
+#[cfg(feature = "text")]
+fn colr_group_pixel_work(paint: &Paint) -> u64 {
+    if paint.color_filter().is_some() {
+        COLR_GROUP_PIXEL_WORK + COLR_FILTER_PIXEL_WORK
+    } else {
+        COLR_GROUP_PIXEL_WORK
+    }
+}
+
+/// Whether a COLR glyph drawn with `paint` needs a layer to apply the
+/// paint to the composed glyph: anything but opaque `SrcOver` without
+/// color or image filter.
+#[cfg(feature = "text")]
+fn colr_glyph_needs_layer(paint: &Paint) -> bool {
+    paint.alpha() < 1.0
+        || paint.blend_mode() != skia_rs_paint::BlendMode::SrcOver
+        || paint.color_filter().is_some()
+        || paint.image_filter().is_some()
+}
 
 /// Most device pixels the open `PaintComposite` group layers of one COLR
 /// glyph may hold at once (four bytes each): two layers of 4096 x 4096.
@@ -8934,7 +9053,7 @@ mod colr_layer_tests {
             u64::MAX,
         );
         assert!(
-            one - none >= 100 * 100 * COLR_PIXEL_WORK,
+            one - none >= 100 * 100 * COLR_GROUP_PIXEL_WORK,
             "charged {}",
             one - none
         );
@@ -8985,7 +9104,7 @@ mod colr_layer_tests {
         let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
         clipped.clip_boxes = boxes;
         let layers = vec![clipped; 1000];
-        let (commands, spent) = record(&layers, 1000, u64::MAX);
+        let (commands, _) = record(&layers, 1000, u64::MAX);
         let clips = count(&commands, |c| {
             matches!(
                 c,
@@ -8993,10 +9112,222 @@ mod colr_layer_tests {
             )
         });
         assert_eq!(clips, 1);
-        // The mask area is charged.
+        // The mask area is charged (layers of a glyph without outline
+        // fill nothing, so only the clip is charged).
+        let mut hollow = layers[0].clone();
+        hollow.glyph = u16::MAX;
+        let (_, spent) = record(&vec![hollow; 1000], 1000, u64::MAX);
         let plain = vec![layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY); 1000];
-        let (_, unclipped) = record(&plain, 1000, u64::MAX);
-        assert!(spent - unclipped >= 40 * 100 * COLR_PIXEL_WORK);
+        let mut plain_hollow = plain[0].clone();
+        plain_hollow.glyph = u16::MAX;
+        let (_, unclipped) = record(&vec![plain_hollow; 1000], 1000, u64::MAX);
+        assert!(spent - unclipped >= 40 * 100 * COLR_CLIP_PIXEL_WORK);
+    }
+
+    /// Draws `layers` at [`ORIGIN`] with `paint` on a 400 x 400 raster
+    /// cleared to `background`.
+    fn draw_with(layers: &[ColorGlyphLayer], paint: &Paint, background: Color) -> PixelBuffer {
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clear(background);
+            let font = demo_font();
+            let mut budget = font.work_budget();
+            canvas.draw_colr_layers(layers, ORIGIN, &font, paint, &mut budget);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        buffer
+    }
+
+    /// The device pixels glyph 1 covers drawn by `m` at [`ORIGIN`] on a
+    /// `size` x `size` canvas (its bounds, outset for anti-aliasing).
+    fn glyph_area(m: &Matrix, size: i32) -> u64 {
+        let glyph = demo_font().glyph_path(1).unwrap().bounds();
+        let device = Matrix::translate(ORIGIN.x, ORIGIN.y)
+            .concat(m)
+            .map_rect(&glyph)
+            .round_out();
+        let outset = IRect::new(
+            device.left - 1,
+            device.top - 1,
+            device.right + 1,
+            device.bottom + 1,
+        );
+        irect_pixels(&outset.intersect(&IRect::new(0, 0, size, size)).unwrap())
+    }
+
+    #[test]
+    fn colr_layer_fills_are_charged_to_the_budget() {
+        // 1000 layers, each filling most of a 1000 x 1000 canvas: their
+        // pixels cost far more than the default budget, so drawing stops
+        // part way with every save restored.
+        let big = Matrix::scale(10.0, 10.0);
+        let layers = vec![layer(GlyphPaint::Solid(0xFF00_00FF), big); 1000];
+        let (commands, spent) = record(&layers, 1000, 1 << 26);
+        let fills = count(&commands, |c| matches!(c, DrawCommand::DrawPath { .. }));
+        assert!(fills > 0 && fills < 100, "{fills} layers filled");
+        assert_eq!(spent, 1 << 26, "the budget is exhausted");
+        // A layer's fill is charged for the pixels it covers, at the
+        // solid or the shader rate.
+        let area = glyph_area(&big, 1000);
+        let (_, outline) = record(&[], 1000, u64::MAX);
+        let (_, solid) = record(&layers[..1], 1000, u64::MAX);
+        assert!(
+            solid - outline >= area * COLR_SOLID_FILL_PIXEL_WORK,
+            "charged {}",
+            solid - outline
+        );
+        let gradient = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let (_, shaded) = record(&[layer(gradient, big)], 1000, u64::MAX);
+        assert!(
+            shaded - solid >= area * (COLR_SHADER_FILL_PIXEL_WORK - COLR_SOLID_FILL_PIXEL_WORK)
+        );
+    }
+
+    #[test]
+    fn colr_clip_glyph_masks_are_charged_to_the_budget() {
+        let big = Matrix::scale(10.0, 10.0);
+        let plain = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        let mut clipped = plain.clone();
+        clipped.clip_glyph = Some(1);
+        clipped.clip_transform = big;
+        let (_, unclipped) = record(&[plain], 1000, u64::MAX);
+        let (_, spent) = record(&[clipped], 1000, u64::MAX);
+        let area = glyph_area(&big, 1000);
+        // The mask covers the clip glyph's pixels; the layer's own fill
+        // (inside it) and outline are far cheaper.
+        assert!(
+            spent >= area * COLR_CLIP_PIXEL_WORK && unclipped < area,
+            "{spent} (unclipped {unclipped}) for {area} pixels"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "pins the per-pixel costs to the measurements they document"
+    )]
+    fn colr_pixel_costs_cover_the_measured_costs() {
+        // Release-build measurements (ns per pixel, about a budget unit):
+        // composited layers 25 to 45, a color filter 30 to 50 more, clip
+        // masks 7, solid fills 17, gradient fills 51.
+        assert!(COLR_GROUP_PIXEL_WORK >= 45);
+        assert!(COLR_FILTER_PIXEL_WORK >= 50);
+        assert!(COLR_CLIP_PIXEL_WORK >= 7);
+        assert!(COLR_SOLID_FILL_PIXEL_WORK >= 17 - 1);
+        assert!(COLR_SHADER_FILL_PIXEL_WORK >= 48);
+    }
+
+    #[test]
+    fn colr_glyphs_apply_the_paint_to_the_whole_glyph() {
+        let typeface = Typeface::from_data(blue_square_colour_font()).unwrap();
+        let font = Font::new(Arc::new(typeface), 20.0);
+        let draw = |paint: &Paint| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clear(Color::WHITE);
+                canvas.draw_glyphs(&[2], &[Point::zero()], Point::new(10.0, 30.0), &font, paint);
+            }
+            rgba_at(&buffer, 20, 20)
+        };
+        let mut half = Paint::new();
+        half.set_color32(Color::from_argb(128, 255, 0, 0));
+        let (r, g, b, a) = draw(&half);
+        assert!(
+            (126..=128).contains(&r) && (126..=128).contains(&g) && b == 255 && a == 255,
+            "half the blue glyph over white: {:?}",
+            (r, g, b, a)
+        );
+        let mut dst = Paint::new();
+        dst.set_blend_mode(skia_rs_paint::BlendMode::Dst);
+        assert_eq!(draw(&dst), (255, 255, 255, 255), "Dst keeps the page");
+        let mut clear = Paint::new();
+        clear.set_blend_mode(skia_rs_paint::BlendMode::Clear);
+        assert_eq!(draw(&clear).3, 0, "Clear erases under the glyph");
+    }
+
+    #[test]
+    fn colr_paint_alpha_applies_once_to_composited_glyphs() {
+        // composites(1) on a transparent canvas: red where both squares
+        // overlap. With the paint at half alpha the overlap is half red,
+        // not a quarter (alpha applied to backdrop and source each).
+        let mut half = Paint::new();
+        half.set_alpha(0.5);
+        let opaque = draw_with(&composites(1), &Paint::new(), Color::TRANSPARENT);
+        let faded = draw_with(&composites(1), &half, Color::TRANSPARENT);
+        let mut overlap = 0;
+        for y in 0..400 {
+            for x in 0..400 {
+                if rgba_at(&opaque, x, y) == (255, 0, 0, 255) {
+                    overlap += 1;
+                    let a = rgba_at(&faded, x, y).3;
+                    assert!((126..=129).contains(&a), "alpha {a} at ({x}, {y})");
+                }
+            }
+        }
+        assert!(overlap > 0);
+    }
+
+    #[test]
+    fn colr_layers_are_filled_whatever_the_paint_style() {
+        // Colour glyphs are drawn filled: a stroke (or mask filter) on the
+        // text paint does not grow the layers, inside composite groups or
+        // not.
+        let mut stroke = Paint::new();
+        stroke.set_style(skia_rs_paint::Style::Stroke);
+        stroke.set_stroke_width(20.0);
+        let mut blurred = Paint::new();
+        blurred.set_mask_filter(Some(Arc::new(skia_rs_paint::BlurMaskFilter::new(
+            skia_rs_paint::BlurStyle::Normal,
+            8.0,
+        ))));
+        let plain = [layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)];
+        for layers in [&plain[..], &composites(1)[..]] {
+            let filled = draw_with(layers, &Paint::new(), Color::WHITE);
+            for paint in [&stroke, &blurred] {
+                let drawn = draw_with(layers, paint, Color::WHITE);
+                assert!(drawn.pixels == filled.pixels, "drawn filled");
+            }
+        }
+    }
+
+    #[test]
+    fn colr_empty_erasing_groups_erase_the_backdrop() {
+        // PaintComposite{backdrop: blue glyph, SourceIn, source: nothing}:
+        // the walker records the empty source group with a transparent
+        // layer; compositing it erases the backdrop.
+        const OUTER: ColorLayerGroup = ColorLayerGroup {
+            id: 0,
+            mode: CompositeMode::SourceOver,
+        };
+        const SOURCE: ColorLayerGroup = ColorLayerGroup {
+            id: 1,
+            mode: CompositeMode::SourceIn,
+        };
+        let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        backdrop.groups = vec![OUTER];
+        let mut empty = layer(GlyphPaint::Solid(0), Matrix::IDENTITY);
+        empty.glyph = 0;
+        empty.groups = vec![OUTER, SOURCE];
+        empty.composite_mode = CompositeMode::SourceIn;
+        let kept = draw_with(std::slice::from_ref(&backdrop), &Paint::new(), Color::WHITE);
+        assert!(!opaque(&kept).iter().all(|p| p.2 == Color::WHITE));
+        let erased = draw_with(&[backdrop, empty], &Paint::new(), Color::WHITE);
+        assert!(
+            opaque(&erased).len() == 400 * 400
+                && opaque(&erased).iter().all(|p| p.2 == Color::WHITE),
+            "the backdrop is erased"
+        );
     }
 }
 

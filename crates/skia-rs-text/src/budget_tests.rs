@@ -802,7 +802,8 @@ impl ColrModel<'_> {
             }
             PaintSpec::ColrGlyph(glyph) => self.glyph(*glyph, depth + 1),
             PaintSpec::Translate(child) => self.paint(*child, depth + 1),
-            PaintSpec::Composite(source, backdrop) => {
+            PaintSpec::Composite(source, backdrop)
+            | PaintSpec::CompositeWith(source, _, backdrop) => {
                 self.paint(*backdrop, depth + 1);
                 self.paint(*source, depth + 1);
             }
@@ -1697,4 +1698,35 @@ fn costly_metric_variation_store_disables_per_glyph_deltas() {
     assert!(!font.typeface_ref().has_costly_metric_variations());
     assert_eq!(font.glyph_advance(1), 500.0);
     assert!(shape(&font).is_some());
+}
+
+/// A `PaintComposite` whose source is an empty `PaintColrLayers` still
+/// composites: with `SourceIn` it erases the backdrop, so the glyph's
+/// layers record the empty source group with a transparent layer.
+#[test]
+fn colr_empty_composite_sources_are_recorded() {
+    for (mode, recorded) in [(5u8, true), (0, true), (11, false), (3, false)] {
+        // 0: PaintComposite(source 1, mode, backdrop 2);
+        // 1: empty PaintColrLayers; 2: PaintGlyph(TRIANGLE) → 3: solid.
+        let spec = ColrSpec {
+            paints: vec![
+                PaintSpec::CompositeWith(1, mode, 2),
+                PaintSpec::Layers(Vec::new()),
+                PaintSpec::Glyph(3),
+                PaintSpec::Solid,
+            ],
+            v1: vec![(2, 0)],
+            v0: Vec::new(),
+            clips: 0,
+        };
+        let font = font_of(spec_colr_font(&spec, 3));
+        let layers = font.glyph_color_layers(2, 0, 0xFF00_0000).expect("layers");
+        assert!(!layers[0].paint.is_transparent(), "mode {mode}");
+        assert_eq!(layers.len(), if recorded { 2 } else { 1 }, "mode {mode}");
+        if recorded {
+            assert!(layers[1].paint.is_transparent());
+            assert_eq!(layers[1].groups.len(), 2);
+            assert_eq!(layers[1].groups[0], layers[0].groups[0]);
+        }
+    }
 }

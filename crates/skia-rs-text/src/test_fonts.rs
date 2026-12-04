@@ -1395,6 +1395,8 @@ pub enum PaintSpec {
     Translate(usize),
     /// `PaintComposite(source, backdrop)`.
     Composite(usize, usize),
+    /// `PaintComposite(source, composite mode, backdrop)`.
+    CompositeWith(usize, u8, usize),
 }
 
 /// A `COLR` table description.
@@ -1422,7 +1424,7 @@ pub fn spec_colr_table(spec: &ColrSpec) -> Vec<u8> {
         PaintSpec::Solid => 5,
         PaintSpec::Linear(stops) => 16 + 3 + 6 * usize::from(*stops),
         PaintSpec::ColrGlyph(_) => 3,
-        PaintSpec::Translate(_) | PaintSpec::Composite(..) => 8,
+        PaintSpec::Translate(_) | PaintSpec::Composite(..) | PaintSpec::CompositeWith(..) => 8,
     };
     let v0_layers_total: usize = spec.v0.iter().map(|&(_, n)| usize::from(n)).sum();
     let v0_layer_count = v0_layers_total.min(usize::from(u16::MAX));
@@ -1547,6 +1549,12 @@ pub fn spec_colr_table(spec: &ColrSpec) -> Vec<u8> {
                 t.push(32);
                 push_u24(&mut t, child_offset(*source));
                 t.push(3); // SrcOver
+                push_u24(&mut t, child_offset(*backdrop));
+            }
+            PaintSpec::CompositeWith(source, mode, backdrop) => {
+                t.push(32);
+                push_u24(&mut t, child_offset(*source));
+                t.push(*mode);
                 push_u24(&mut t, child_offset(*backdrop));
             }
         }
