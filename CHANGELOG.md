@@ -182,6 +182,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leave for when they close (that plus twelve canvases), which is what can
   run after `SvgRenderOptions::deadline` (still about a second on a
   1000 x 1000 canvas).
+- **svg**: inside a filter layer that extends past the canvas (an offset
+  or blur over a huge filter region reads up to 3 x 3 canvases), mask and
+  group-opacity layers and the shapes drawn there are charged the area the
+  canvas really allocates and draws, not just their part on the canvas:
+  ten nested masks in such a filter held 18 M pixels each while charged
+  2 M, ran 6.6 s (20 s three times over) uncut and 3-5 s past the
+  deadline; they are now refused within a second.
 - **svg**: filling a path with many edges crossing one another (a zigzag of
   a million random legs) is charged for the sorting the rasterizer does
   on every scanline, up to about twice as much per crossing, instead of
