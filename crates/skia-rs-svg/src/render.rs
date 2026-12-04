@@ -46,9 +46,10 @@
 //!   further element is drawn, for the work neither measure accounts for
 //!   exactly;
 //! - masks and pattern tiles nest at most [`MAX_RESOURCE_DEPTH`] deep, and
-//!   the layers open at once (opacity, mask and filter layers) are bounded
-//!   together by the work they do as they close (their area, compositing a
-//!   mask, a filter's passes), which may run after the deadline;
+//!   the layers open at once (opacity, mask and filter layers), whatever
+//!   their kind, are bounded together both by the memory they hold and by
+//!   the work they do as they close (compositing them and a mask, a
+//!   filter's passes), which may run after the deadline;
 //! - the geometry of one `<clipPath>` is limited to
 //!   [`MAX_CLIP_PATH_POINTS`] points;
 //! - `<image>` data is decoded once per element and render, against a
@@ -115,15 +116,18 @@ pub const MAX_RESOURCE_DEPTH: u32 = 8;
 /// rendering in an optimized build.
 pub const DEFAULT_MAX_PIXEL_WORK: u64 = 1 << 28;
 
-/// The layers open at once may always cost this many times the canvas area
-/// (see `RenderContext::open_layer`).
+/// The layers open at once may always hold this many times the canvas
+/// area, and leave at least as much work for when they close (see
+/// `RenderContext::open_layer`).
 const MIN_OPEN_LAYER_CANVASES: u64 = 8;
 
-/// A filter layer may take the layers open at once this many times the
-/// canvas area past their cap, for its passes (see
-/// `RenderContext::open_layer`): a page-size drop shadow (seven passes over
-/// a layer a little larger than the page) fits on any canvas.
-const FILTER_PASS_CANVASES: u64 = 8;
+/// The work the layers open at once leave for when they close may exceed
+/// what they may hold by this many times the canvas area (see
+/// `RenderContext::open_layer`): enough for a filter's passes over a
+/// page-size layer — a drop shadow (seven passes over a layer a little
+/// larger than the page) with a wide blur (six passes) nested in it, and
+/// the translucent groups and masks inside them — on any canvas.
+const CLOSE_WORK_CANVASES: u64 = 12;
 
 /// The pixel work of a mask's layers per pixel: the element layer, the mask
 /// layer, and compositing the mask's luminance into the element.
@@ -788,6 +792,33 @@ struct Work {
     pixels: u64,
 }
 
+/// What open layers cost (see [`RenderContext::open_layer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LayerCharge {
+    /// Device pixels held while open.
+    area: u64,
+    /// Pixel work that runs as they close.
+    work: u64,
+}
+
+impl LayerCharge {
+    /// A layer of `area` device pixels whose closing costs `per_pixel`
+    /// times that much pixel work.
+    const fn new(area: u64, per_pixel: u64) -> Self {
+        Self {
+            area,
+            work: area.saturating_mul(per_pixel),
+        }
+    }
+}
+
+impl std::ops::AddAssign for LayerCharge {
+    fn add_assign(&mut self, other: Self) {
+        self.area = self.area.saturating_add(other.area);
+        self.work = self.work.saturating_add(other.work);
+    }
+}
+
 /// Resolved context passed through the render walk.
 ///
 /// Built once at the top of `render_svg` so that every paint build has O(1)
@@ -813,17 +844,21 @@ struct RenderContext<'a> {
     /// Whether a budget or the deadline left part of the document undrawn
     /// (see [`SvgRenderOutcome::budget_exceeded`]).
     cut_short: Cell<bool>,
-    /// The pixel work of the layers open now (see [`Self::open_layer`]).
-    open_layer_pixels: Cell<u64>,
-    /// The most pixel work the layers open at once may cost: a quarter of
-    /// the pixel work, but at least [`MIN_OPEN_LAYER_CANVASES`] times the
-    /// canvas, so that a large canvas still affords a mask or a few nested
-    /// translucent groups. Set for the canvas by [`walk_dom`].
-    max_open_layer_pixels: Cell<u64>,
-    /// How far past [`Self::max_open_layer_pixels`] a filter layer may take
-    /// them: [`FILTER_PASS_CANVASES`] times the canvas. Set for the canvas
-    /// by [`walk_dom`].
-    filter_pass_pixels: Cell<u64>,
+    /// The device pixels the layers open now hold (see
+    /// [`Self::open_layer`]).
+    open_layer_area: Cell<u64>,
+    /// The most device pixels the layers open at once may hold: a quarter
+    /// of the pixel work, but at least [`MIN_OPEN_LAYER_CANVASES`] times
+    /// the canvas, so that a large canvas still affords a mask or a few
+    /// nested translucent groups. Set for the canvas by [`walk_dom`].
+    max_open_layer_area: Cell<u64>,
+    /// The pixel work the layers open now leave for when they close (see
+    /// [`Self::open_layer`]).
+    close_work: Cell<u64>,
+    /// The most pixel work the layers open at once may leave for when they
+    /// close: [`Self::max_open_layer_area`] plus [`CLOSE_WORK_CANVASES`]
+    /// times the canvas. Set for the canvas by [`walk_dom`].
+    max_close_work: Cell<u64>,
     /// How many masks and pattern tiles are being rendered inside one
     /// another (see [`MAX_RESOURCE_DEPTH`]).
     resource_depth: Cell<u32>,
@@ -865,9 +900,10 @@ impl<'a> RenderContext<'a> {
             draw_cost: Cell::new(options.draw_cost_budget),
             pixel_work: Cell::new(pixel_work),
             cut_short: Cell::new(false),
-            open_layer_pixels: Cell::new(0),
-            max_open_layer_pixels: Cell::new(pixel_work / 4),
-            filter_pass_pixels: Cell::new(0),
+            open_layer_area: Cell::new(0),
+            max_open_layer_area: Cell::new(pixel_work / 4),
+            close_work: Cell::new(0),
+            max_close_work: Cell::new(pixel_work / 4),
             resource_depth: Cell::new(0),
             mask_pixels: Cell::new(0),
             active: RefCell::new(Vec::new()),
@@ -1017,78 +1053,84 @@ impl<'a> RenderContext<'a> {
         late
     }
 
-    /// Open a layer costing `pixels` of pixel work, or return `false` when it
-    /// cannot be afforded (the caller then does without it, and the render
-    /// reports it).
+    /// Open a layer, charging it `layer` (see [`LayerCharge`]), or return
+    /// `false` when it cannot be afforded (the caller then does without it,
+    /// and the render reports it). Pair with [`Self::close_layer`].
     ///
-    /// The layer is charged to the work budget like any other operation
-    /// ([`Self::charge`]): `pixels` of pixel work and as many units of draw
-    /// cost, for allocating, filling and compositing it (callers bound each
-    /// layer to what can show of it, so that this is proportional to the
-    /// element rather than the canvas; a mask layer counts compositing the
-    /// mask, a filter layer the filter's passes over it). In addition, the
-    /// layers open at once, nested inside one another, may together cost at
-    /// most `max_open_layer_pixels`: their work all runs as they close,
-    /// after the deadline may have passed. Pair with [`Self::close_layer`].
-    fn open_layer(&self, pixels: u64) -> bool {
-        self.open_layer_within(pixels, self.max_open_layer_pixels.get())
-    }
-
-    /// Open a filter layer costing `pixels` of pixel work: the layer and
-    /// the filter's passes over it, which run as it closes. As
-    /// [`Self::open_layer`], except that the layers open at once may then
-    /// cost up to `filter_pass_pixels` more, so that a page-size filter
-    /// fits on a large canvas. The work that runs after the deadline stays
-    /// bounded by that sum.
-    fn open_filter_layer(&self, pixels: u64) -> bool {
-        self.open_layer_within(
-            pixels,
-            self.max_open_layer_pixels
-                .get()
-                .saturating_add(self.filter_pass_pixels.get()),
-        )
-    }
-
-    /// [`Self::open_layer`] with the layers open at once capped at `max`.
-    fn open_layer_within(&self, pixels: u64, max: u64) -> bool {
-        let open = self.open_layer_pixels.get();
-        if open.saturating_add(pixels) > max {
+    /// # The accounting of layers
+    ///
+    /// An opacity, mask or filter layer is opened before its element's
+    /// content is drawn and closed after it, and layers nest. A layer costs
+    /// three things:
+    ///
+    /// - **memory**, its area in device pixels ([`LayerCharge::area`]),
+    ///   held from its opening until it closes;
+    /// - **work at close** ([`LayerCharge::work`]): compositing it, plus
+    ///   compositing a mask's luminance into it or running a filter's
+    ///   passes over it. It runs as the layer closes, which is after the
+    ///   deadline when the deadline passes while the layer is open: the
+    ///   walk then draws nothing more, but every open layer still closes;
+    /// - the same work, charged up front to the work budget like any other
+    ///   operation ([`Self::charge`]): as pixel work and as draw cost.
+    ///
+    /// Every layer, whatever its kind, is checked against all three, so
+    /// that the layers open at once — nested inside one another — keep
+    ///
+    /// - the memory they hold within [`Self::max_open_layer_area`], and
+    /// - the work they leave for after the deadline within
+    ///   [`Self::max_close_work`];
+    ///
+    /// while all layers together, open at once or one after the other,
+    /// stay within the work budget. The caps are sized so that a page-size
+    /// filter (a drop shadow, a wide blur) and what real documents nest in
+    /// it — translucent groups, masks, another page-size filter — fit on
+    /// any canvas, and a filter over a layer several canvases large with
+    /// many passes does not: on a 1000 x 1000 canvas the work at close is
+    /// capped at about 80 million pixels, about a second of filtering.
+    fn open_layer(&self, layer: LayerCharge) -> bool {
+        let area = self.open_layer_area.get().saturating_add(layer.area);
+        let work = self.close_work.get().saturating_add(layer.work);
+        if area > self.max_open_layer_area.get() || work > self.max_close_work.get() {
             self.cut_short.set(true);
             return false;
         }
         if !self.charge(Work {
-            cost: pixels,
-            pixels,
+            cost: layer.work,
+            pixels: layer.work,
         }) {
             return false;
         }
-        self.open_layer_pixels.set(open + pixels);
+        self.open_layer_area.set(area);
+        self.close_work.set(work);
         true
     }
 
-    /// Let the layers open at once cost at least
+    /// Let the layers open at once hold at least
     /// [`MIN_OPEN_LAYER_CANVASES`] times the area of `canvas` (see
-    /// [`Self::max_open_layer_pixels`]), and a filter layer take them
-    /// [`FILTER_PASS_CANVASES`] times it further.
+    /// [`Self::max_open_layer_area`]), and leave
+    /// [`CLOSE_WORK_CANVASES`] times it more work than that for when they
+    /// close (see [`Self::max_close_work`]).
     fn fit_open_layers_to(&self, canvas: &Canvas<'_>) {
         let area = layer_pixels(canvas);
-        self.max_open_layer_pixels.set(
-            self.max_open_layer_pixels
+        let max_area = self
+            .max_open_layer_area
+            .get()
+            .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(area));
+        self.max_open_layer_area.set(max_area);
+        self.max_close_work.set(
+            self.max_close_work
                 .get()
-                .max(MIN_OPEN_LAYER_CANVASES.saturating_mul(area)),
-        );
-        self.filter_pass_pixels.set(
-            self.filter_pass_pixels
-                .get()
-                .max(FILTER_PASS_CANVASES.saturating_mul(area)),
+                .max(max_area.saturating_add(CLOSE_WORK_CANVASES.saturating_mul(area))),
         );
     }
 
-    /// Close layers that [`Self::open_layer`] opened, costing `pixels`
+    /// Close layers that [`Self::open_layer`] opened, charged `layer`
     /// together.
-    fn close_layer(&self, pixels: u64) {
-        self.open_layer_pixels
-            .set(self.open_layer_pixels.get().saturating_sub(pixels));
+    fn close_layer(&self, layer: LayerCharge) {
+        self.open_layer_area
+            .set(self.open_layer_area.get().saturating_sub(layer.area));
+        self.close_work
+            .set(self.close_work.get().saturating_sub(layer.work));
     }
 
     /// Render `resource`'s content (a mask's or a pattern's) with `render`,
@@ -2203,8 +2245,8 @@ struct EffectLayers<'dom> {
     /// Whether a filter layer is open (inside a save holding the clip to
     /// the filter region).
     filter: bool,
-    /// The pixel work of these layers (see `RenderContext::open_layer`).
-    pixels: u64,
+    /// What these layers cost (see `RenderContext::open_layer`).
+    charge: LayerCharge,
 }
 
 /// A mask whose layer [`open_mask_layer`] opened.
@@ -2216,8 +2258,8 @@ struct MaskLayer<'dom> {
     region: Option<Rect>,
     /// The masked element's bounding box (empty when not needed).
     bbox: Rect,
-    /// The pixel work of the mask's layers.
-    pixels: u64,
+    /// What the mask's layers cost.
+    charge: LayerCharge,
 }
 
 /// Open the layers an element renders through: group `opacity` (when the
@@ -2240,13 +2282,13 @@ fn open_effect_layers<'dom>(
         opacity: false,
         mask: None,
         filter: false,
-        pixels: 0,
+        charge: LayerCharge::default(),
     };
     if let Some(opacity) = opacity {
         match open_opacity_layer(node, canvas, ctx, state, opacity) {
-            OpacityLayer::Opened(pixels) => {
+            OpacityLayer::Opened(charge) => {
                 layers.opacity = true;
-                layers.pixels += pixels;
+                layers.charge += charge;
             }
             // Drawing the group without its layer would show it at full
             // opacity, so it is not drawn.
@@ -2261,15 +2303,15 @@ fn open_effect_layers<'dom>(
         return None;
     };
     if let Some(mask) = mask {
-        layers.pixels += mask.pixels;
+        layers.charge += mask.charge;
         layers.mask = Some(mask);
     }
 
     // A filter applies to the element as a unit, before clipping and masking.
     match open_filter_layer(node, canvas, ctx, state) {
-        Ok(Some(pixels)) => {
+        Ok(Some(charge)) => {
             layers.filter = true;
-            layers.pixels += pixels;
+            layers.charge += charge;
         }
         Ok(None) => {}
         Err(()) => {
@@ -2295,7 +2337,7 @@ fn close_effect_layers_unwinding(
         canvas.restore();
         ctx.layers.set(ctx.layers.get() - 1);
     }
-    ctx.close_layer(layers.pixels);
+    ctx.close_layer(layers.charge);
 }
 
 /// Close the layers [`open_effect_layers`] opened for an element,
@@ -2328,8 +2370,8 @@ fn layer_area(canvas: &Canvas<'_>, bounds: Option<Rect>) -> u64 {
 
 /// What [`open_opacity_layer`] did.
 enum OpacityLayer {
-    /// The layer is open; it costs this much pixel work while open.
-    Opened(u64),
+    /// The layer is open, at this charge.
+    Opened(LayerCharge),
     /// No layer, and the element must not be drawn: without its layer it
     /// would show at full opacity.
     Refused,
@@ -2363,11 +2405,13 @@ fn open_opacity_layer(
         let r = r.round_out();
         u64::try_from(r.width().max(0)).unwrap_or(0) * u64::try_from(r.height().max(0)).unwrap_or(0)
     });
-    if !ctx.open_layer(area) {
+    // Held while open, composited as it closes.
+    let charge = LayerCharge::new(area, 1);
+    if !ctx.open_layer(charge) {
         return OpacityLayer::Refused;
     }
     if ctx.layers.get() >= MAX_LAYER_DEPTH || !RenderContext::take(&ctx.layer_pixels, area) {
-        ctx.close_layer(area);
+        ctx.close_layer(charge);
         ctx.cut_short.set(true);
         return OpacityLayer::Refused;
     }
@@ -2385,17 +2429,16 @@ fn open_opacity_layer(
         paint: Some(&layer_paint),
         flags: SaveLayerFlags::default(),
     });
-    OpacityLayer::Opened(area)
+    OpacityLayer::Opened(charge)
 }
 
 /// Open the layer `node`'s filter applies through, if it has a supported
 /// filter (see [`build_filter`]): a save clipped to the filter region, and
 /// in it a layer bounded by the region. The layer is opened
-/// ([`RenderContext::open_filter_layer`]) for the area the canvas allocates
-/// for it ([`Canvas::layer_bounds`]: the clipped region plus what the filter
-/// reads from around it) once, plus once per pass of the filter over it:
-/// the passes run as the layer closes. Returns the pixel work of the layer
-/// opened;
+/// ([`RenderContext::open_layer`]) for the area the canvas allocates for it
+/// ([`Canvas::layer_bounds`]: the clipped region plus what the filter reads
+/// from around it), its work at close being that area once, plus once per
+/// pass of the filter over it. Returns what the layer opened costs;
 /// `Ok(None)` when no filter applies (the element is then drawn
 /// unfiltered); `Err` when the element must not be drawn: its filter region
 /// is empty (`objectBoundingBox` units on an element without a bounding
@@ -2405,7 +2448,7 @@ fn open_filter_layer(
     canvas: &mut Canvas<'_>,
     ctx: &RenderContext<'_>,
     state: &PresentationState,
-) -> Result<Option<u64>, ()> {
+) -> Result<Option<LayerCharge>, ()> {
     let Some((filter, passes, region)) = resolve_filter(node, ctx, state.viewport)? else {
         return Ok(None);
     };
@@ -2426,13 +2469,14 @@ fn open_filter_layer(
     let layer = canvas.layer_bounds(&rec);
     let area =
         u64::try_from(layer.width()).unwrap_or(0) * u64::try_from(layer.height()).unwrap_or(0);
-    let pixels = (1 + passes).saturating_mul(area);
-    if !ctx.open_filter_layer(pixels) {
+    // Held while open; filtered, pass by pass, and composited as it closes.
+    let charge = LayerCharge::new(area, 1 + passes);
+    if !ctx.open_layer(charge) {
         canvas.restore();
         return Err(());
     }
     canvas.save_layer(&rec);
-    Ok(Some(pixels))
+    Ok(Some(charge))
 }
 
 /// The filter `node` is drawn through, if it has a supported one (see
@@ -2485,7 +2529,8 @@ fn resolve_filter(
 }
 
 /// Open the layer `node` is drawn into for its mask, if it has one: bounded
-/// by the mask region and the element's content, and charged
+/// by the mask region and the element's content, holding twice that area
+/// (the element layer, and the mask's beside it as it closes) and charged
 /// [`MASK_LAYER_COST`] times that area. Masks nested deeper than
 /// [`MAX_RESOURCE_DEPTH`] are ignored. `Err` when the element must not be
 /// drawn: its mask is used inside its own content (a reference cycle), or
@@ -2538,8 +2583,14 @@ fn open_mask_layer<'dom>(
         (None, LayerBounds::Rect(content)) => Some(content),
         (region, LayerBounds::Unknown) => region,
     };
-    let pixels = MASK_LAYER_COST.saturating_mul(layer_area(canvas, bounds));
-    if !ctx.open_layer(pixels) {
+    // The element layer, held while open; as it closes, the mask layer
+    // beside it and compositing the mask.
+    let area = layer_area(canvas, bounds);
+    let charge = LayerCharge {
+        area: area.saturating_mul(2),
+        work: area.saturating_mul(MASK_LAYER_COST),
+    };
+    if !ctx.open_layer(charge) {
         return Err(());
     }
     canvas.save_layer(&SaveLayerRec {
@@ -2551,7 +2602,7 @@ fn open_mask_layer<'dom>(
         mask,
         region,
         bbox,
-        pixels,
+        charge,
     }))
 }
 
@@ -7417,9 +7468,12 @@ mod tests {
             &svg,
             100,
             100,
-            // The layer and its six passes, which run as it closes, fit
-            // the layers open at once.
-            |ctx| ctx.max_open_layer_pixels.set(7 * expected_layer),
+            // The layer, and its six passes, which run as it closes, fit
+            // the layers open at once, just.
+            |ctx| {
+                ctx.max_open_layer_area.set(expected_layer);
+                ctx.max_close_work.set(7 * expected_layer);
+            },
             |ctx, _| {
                 spent = (
                     DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get(),
@@ -7920,7 +7974,11 @@ mod tests {
     /// `width` x `height` canvas sized for as [`walk_dom`] does, and leave
     /// it open (closing it would run the filter): what it returned, and
     /// whether the render was cut short.
-    fn open_page_filter(svg: &str, width: i32, height: i32) -> (Result<Option<u64>, ()>, bool) {
+    fn open_page_filter(
+        svg: &str,
+        width: i32,
+        height: i32,
+    ) -> (Result<Option<LayerCharge>, ()>, bool) {
         let (mut opened, cut_short) = open_page_filters(svg, width, height, &["e"]);
         (opened.remove(0), cut_short)
     }
@@ -7933,7 +7991,7 @@ mod tests {
         width: i32,
         height: i32,
         ids: &[&str],
-    ) -> (Vec<Result<Option<u64>, ()>>, bool) {
+    ) -> (Vec<Result<Option<LayerCharge>, ()>>, bool) {
         let dom = crate::parse_svg(svg).unwrap();
         let working = styled_working_copy(&dom);
         let options = SvgRenderOptions::default();
@@ -7985,27 +8043,33 @@ mod tests {
         assert!(cut_short);
     }
 
-    /// A drop shadow on a whole A4 page at 300 dpi, or a wide blur over a
-    /// whole 4K frame, fits the default budget. The filter layer counts
-    /// all of its passes against the layers open at once, which a canvas
-    /// over 8.4 megapixels caps at eight times its area: without the
-    /// filter's own allowance ([`FILTER_PASS_CANVASES`]) any page-size drop
-    /// shadow (seven passes over a layer a little larger than the page)
-    /// was refused, and the element not drawn at all.
+    /// A drop shadow on a whole A4 page at 300 dpi, a 4K frame or a
+    /// 4096 x 4096 canvas, or a wide blur over a whole 4K frame, fits the
+    /// default budget. The filter layer counts all of its passes toward the
+    /// work the layers open at once leave for when they close, which used
+    /// to be capped, on a canvas over 8.4 megapixels, at eight times its
+    /// area: any page-size drop shadow (seven passes over a layer a little
+    /// larger than the page) was refused, and the element not drawn at all.
     #[test]
     fn test_page_size_filters_fit_the_open_layer_cap() {
+        let shadow = |width: i32, height: i32| {
+            format!(
+                "<g id='e' filter='url(#f)'><rect x='50' y='50' width='{}' height='{}' \
+                 fill='#fff'/></g>",
+                width - 100,
+                height - 100
+            )
+        };
+        let drop_shadow = "<feDropShadow dx='1' dy='1' stdDeviation='2'/>";
         for (width, height, filter, element) in [
-            (
-                2480,
-                3508,
-                "<feDropShadow dx='1' dy='1' stdDeviation='2'/>",
-                "<g id='e' filter='url(#f)'><rect x='50' y='50' width='2380' height='3408' fill='#fff'/></g>",
-            ),
+            (2480, 3508, drop_shadow, shadow(2480, 3508)),
+            (3840, 2160, drop_shadow, shadow(3840, 2160)),
+            (4096, 4096, drop_shadow, shadow(4096, 4096)),
             (
                 3840,
                 2160,
                 "<feGaussianBlur stdDeviation='50'/>",
-                "<rect id='e' width='100%' height='100%' fill='teal' filter='url(#f)'/>",
+                "<rect id='e' width='100%' height='100%' fill='teal' filter='url(#f)'/>".to_owned(),
             ),
         ] {
             let svg = format!(
@@ -8013,8 +8077,8 @@ mod tests {
                  <filter id='f'>{filter}</filter>{element}</svg>"
             );
             let (opened, cut_short) = open_page_filter(&svg, width, height);
-            let area = opened.expect("drawn").expect("filtered");
-            assert!(area > 8 * 1_000_000, "{width}x{height}: {area}");
+            let charge = opened.expect("drawn").expect("filtered");
+            assert!(charge.work > 8 * 1_000_000, "{width}x{height}: {charge:?}");
             assert!(!cut_short, "{width}x{height}");
         }
     }
@@ -8046,6 +8110,238 @@ mod tests {
                 center.blue() > 200 && center.red() < 50,
                 "{filter}: {center:?}"
             );
+        }
+    }
+
+    /// Open the layers of the elements with the given `ids` in `svg` —
+    /// group opacity, mask and filter, as `render_node` does — each inside
+    /// the previous one, on a `width` x `height` canvas sized for as
+    /// [`walk_dom`] does, and leave them open (closing them would run the
+    /// filters and composite the masks), stopping at the first refused:
+    /// whether each was opened, whether the render was cut short, and what
+    /// the open layers then hold and leave for when they close, with the
+    /// caps on both.
+    fn open_nested_layers(
+        svg: &str,
+        width: i32,
+        height: i32,
+        ids: &[&str],
+        options: &SvgRenderOptions<'_>,
+    ) -> (Vec<bool>, bool, [u64; 4]) {
+        let dom = crate::parse_svg(svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let ctx = RenderContext::new(&working, options);
+        let mut surface = Surface::new_raster_n32_premul(width, height).unwrap();
+        let mut canvas = surface.canvas();
+        ctx.fit_open_layers_to(&canvas);
+        let mut state = PresentationState::initial((scalar_from(width), scalar_from(height)));
+        let mut opened = Vec::new();
+        for id in ids {
+            let node = ctx.lookup(id).unwrap();
+            state = state.resolve(node);
+            let opacity = node.opacity.clamp(0.0, 1.0);
+            let has_fill = !matches!(state.fill, SvgPaint::None);
+            let has_stroke = !matches!(state.stroke, SvgPaint::None);
+            let can_defer = is_leaf_shape(node) && (has_fill ^ has_stroke);
+            let layer_opacity = (opacity < 1.0 && !can_defer).then_some(opacity);
+            let layers = open_effect_layers(node, &mut canvas, &ctx, &state, layer_opacity);
+            opened.push(layers.is_some());
+            if layers.is_none() {
+                break;
+            }
+        }
+        let held = [
+            ctx.open_layer_area.get(),
+            ctx.max_open_layer_area.get(),
+            ctx.close_work.get(),
+            ctx.max_close_work.get(),
+        ];
+        (opened, ctx.cut_short.get(), held)
+    }
+
+    /// A page with a drop shadow on its content, `children` inside it, on a
+    /// `width` x `height` canvas in device pixels.
+    fn shadowed_page(width: i32, height: i32, children: &str) -> String {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>\
+             <filter id='s'><feDropShadow dx='6' dy='6' stdDeviation='12'/></filter>\
+             <filter id='b'><feGaussianBlur stdDeviation='50'/></filter>\
+             <mask id='m'><rect width='100%' height='100%' fill='#fff'/></mask>\
+             <g id='page' filter='url(#s)'>\
+             <rect x='60' y='60' width='{}' height='{}' fill='#eee'/>{children}</g></svg>",
+            width - 120,
+            height - 120,
+        )
+    }
+
+    /// What can go inside a page-size drop shadow and must still be drawn
+    /// (the element with id `c`): a small translucent group, a translucent
+    /// shape with both a fill and a stroke, a centred card covering most of
+    /// the page with a translucent group, a masked group and a full-page
+    /// wide blur.
+    fn page_children(width: i32, height: i32) -> Vec<(&'static str, String)> {
+        let (w, h) = (width * 85 / 100, height * 85 / 100);
+        let (x, y) = ((width - w) / 2, (height - h) / 2);
+        vec![
+            (
+                "translucent group",
+                "<g id='c' opacity='0.5'><rect x='240' y='240' width='240' height='240' \
+                 fill='red'/></g>"
+                    .to_owned(),
+            ),
+            (
+                "translucent fill and stroke",
+                "<rect id='c' x='240' y='240' width='240' height='240' fill='red' stroke='#000' \
+                 opacity='0.5'/>"
+                    .to_owned(),
+            ),
+            (
+                "translucent card",
+                format!(
+                    "<g id='c' opacity='0.7'><rect x='{x}' y='{y}' width='{w}' height='{h}' \
+                     fill='red'/></g>"
+                ),
+            ),
+            (
+                "masked group",
+                "<g id='c' mask='url(#m)'><rect x='240' y='240' width='240' height='240' \
+                 fill='red'/></g>"
+                    .to_owned(),
+            ),
+            (
+                "full-page blur",
+                "<rect id='c' width='100%' height='100%' fill='red' filter='url(#b)'/>".to_owned(),
+            ),
+        ]
+    }
+
+    /// Children of a page-size drop shadow are drawn: on an A4 page at
+    /// 300 dpi or a 4096 x 4096 canvas, the shadow's seven passes over a
+    /// layer a little larger than the page left nothing of the open-layer
+    /// cap for a translucent group, a mask or a nested filter inside it,
+    /// which was then not drawn at all. The memory the layers hold and the
+    /// work they leave for when they close are now capped separately, and
+    /// every kind of layer is checked against both.
+    #[test]
+    fn test_page_shadow_children_are_drawn() {
+        let mut refused = Vec::new();
+        for (width, height) in [(2480, 3508), (4096, 4096)] {
+            for (what, child) in page_children(width, height) {
+                // Over a 4096 x 4096 canvas, the shadow's passes and the
+                // blur's are 16.3 canvases of pixel work: more than the
+                // default pixel work (16 such canvases) on their own.
+                let options = if width == 4096 && what == "full-page blur" {
+                    SvgRenderOptions::new().with_max_pixel_work(1 << 29)
+                } else {
+                    SvgRenderOptions::new()
+                };
+                let svg = shadowed_page(width, height, &child);
+                let (opened, cut_short, held) =
+                    open_nested_layers(&svg, width, height, &["page", "c"], &options);
+                if opened != [true, true] || cut_short {
+                    refused.push(format!("{width}x{height} {what}: {opened:?} {held:?}"));
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    /// The same, end to end, on a small canvas with a pixel-work budget
+    /// small enough that the caps are those of a page: the shadowed page
+    /// and what it holds are drawn, and nothing is reported missing.
+    #[test]
+    fn test_page_shadow_children_are_drawn_end_to_end() {
+        for (what, child) in page_children(100, 100) {
+            let svg = shadowed_page(100, 100, &child.replace("'240'", "'20'"))
+                .replace(
+                    "x='60' y='60' width='-20' height='-20'",
+                    "x='5' y='5' width='90' height='90'",
+                )
+                .replace("stdDeviation='12'", "stdDeviation='2'")
+                .replace("stdDeviation='50'", "stdDeviation='2'")
+                .replace("dx='6' dy='6'", "dx='1' dy='1'")
+                .replace("fill='red'", "fill='#00f'");
+            let dom = crate::parse_svg(&svg).unwrap();
+            let options = SvgRenderOptions::new().with_max_pixel_work(400_000);
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let outcome = render_svg_to_surface_with_options(&dom, &mut surface, &options);
+            assert!(!outcome.budget_exceeded, "{what}");
+            let inside = pixel_at(&surface, 30, 30).unwrap();
+            assert!(
+                inside.blue() > 100 && inside.blue() > inside.green(),
+                "{what}: {inside:?}"
+            );
+        }
+    }
+
+    /// The work the open layers leave for when they close — which runs
+    /// after the deadline when it passes while they are open — stays
+    /// bounded whatever the layers nest: under a second of filtering on a
+    /// 1000 x 1000 canvas, and a fixed number of canvases on a large one.
+    /// Filters with many passes over layers several canvases large are
+    /// refused, both on their own and nested (they used to be charged only
+    /// the clipped region, or only to the pixel work, and ran for seconds
+    /// after the deadline), and so is everything nested in a stack that
+    /// has used up the work at close, opacity and mask layers included.
+    #[test]
+    fn test_work_at_close_is_bounded() {
+        let wide = |id: &str, sigma: u32, count: usize| {
+            format!(
+                "<filter id='{id}' filterUnits='userSpaceOnUse' x='-200%' y='-200%' \
+                 width='500%' height='500%'>{}</filter>",
+                format!("<feGaussianBlur stdDeviation='{sigma}'/>").repeat(count)
+            )
+        };
+        for size in [1000_u64, 4096] {
+            let side = i32::try_from(size).unwrap();
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}'>{}{}\
+                 <filter id='s'><feDropShadow dx='4' dy='4' stdDeviation='50'/></filter>\
+                 <mask id='m'><rect width='100%' height='100%' fill='#fff'/></mask>\
+                 <rect id='hostile' width='100%' height='100%' filter='url(#h)'/>\
+                 <g id='a' filter='url(#w)'><g id='b' filter='url(#w)'>\
+                 <g id='c' filter='url(#w)'><g id='d' filter='url(#w)'>\
+                 <rect width='100%' height='100%'/></g></g></g></g>\
+                 <g id='s1' filter='url(#s)'><g id='s2' filter='url(#s)'>\
+                 <g id='s3' filter='url(#s)'><g id='s4' filter='url(#s)'>\
+                 <g id='o' opacity='0.5'><g id='k' mask='url(#m)'>\
+                 <rect width='100%' height='100%'/></g></g></g></g></g></g></svg>",
+                wide("h", 3000, 4),
+                wide("w", 1000, 1),
+            );
+            let canvas = size * size;
+            let options = SvgRenderOptions::new();
+            let check = |ids: &[&str]| {
+                let (opened, cut_short, [area, max_area, work, max_work]) =
+                    open_nested_layers(&svg, side, side, ids, &options);
+                assert!(area <= max_area && work <= max_work, "{size} {ids:?}");
+                assert!(max_area <= (DEFAULT_MAX_PIXEL_WORK / 4).max(8 * canvas));
+                assert!(max_work <= max_area + 12 * canvas, "{size}: {max_work}");
+                if size == 1000 {
+                    assert!(max_work <= 80_000_000, "{max_work}");
+                }
+                (opened, cut_short)
+            };
+            // Four blurs, 24 passes over a layer nine canvases large.
+            assert_eq!(check(&["hostile"]), (vec![false], true), "{size}");
+            // Seven passes over a layer nine canvases large, nested: one
+            // fits on the small canvas and none on the large one.
+            let expected = if size == 1000 {
+                vec![true, false]
+            } else {
+                vec![false]
+            };
+            assert_eq!(check(&["a", "b", "c", "d"]), (expected, true), "{size}");
+            // Page-size drop shadows nested four deep, with a translucent
+            // group and a mask inside: the large canvas runs out of work
+            // at close before the end of the stack.
+            let ids = ["s1", "s2", "s3", "s4", "o", "k"];
+            let (opened, cut_short) = check(&ids);
+            if size == 1000 {
+                assert_eq!((opened, cut_short), (vec![true; 6], false));
+            } else {
+                assert!(cut_short && opened.len() < ids.len(), "{opened:?}");
+            }
         }
     }
 
