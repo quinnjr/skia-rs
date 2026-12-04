@@ -407,10 +407,10 @@ fn compound_cost(selector: &CssSelector, node: &SvgNode) -> u64 {
         match selector {
             // Combinators nested in an `And` are only constructible by
             // hand; `matches` evaluates them unmetered.
-            CssSelector::Universal
-            | CssSelector::Element(_)
-            | CssSelector::Descendant(..)
-            | CssSelector::Child(..) => 0,
+            CssSelector::Universal | CssSelector::Descendant(..) | CssSelector::Child(..) => 0,
+            // Tag names are the document's own (unknown elements keep
+            // theirs), so a long one costs a long comparison too.
+            CssSelector::Element(tag) => name(tag),
             CssSelector::Class(class) => u64::try_from(node.classes.len())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(name(class).saturating_add(1)),
@@ -2097,6 +2097,39 @@ mod tests {
         apply_stylesheet_to_node(&mut dom.root, &index, &[]);
         assert_eq!(index.budget.get(), 0, "budget exhausted, work stopped");
         assert!(dom.root.children.last().unwrap().fill.is_none());
+    }
+
+    #[test]
+    fn test_tag_tests_are_charged_by_tag_length() {
+        // Element names are user-controlled: a tag test that compares
+        // 10 KB of name must cost more than one step.
+        let long = format!("{}a", "x".repeat(10_000 - 1));
+        let probe = format!("{}b", "x".repeat(10_000 - 1));
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><style>{probe} rect{{fill:red}}</style><{long}><rect/></{long}></svg>"
+        );
+        let dom = tree(&svg);
+        let sheet = dom.stylesheet.clone();
+        assert_eq!(sheet.rules.len(), 1);
+        let parent = dom
+            .root
+            .children
+            .iter()
+            .find(|c| node_tag_name(c) == long)
+            .expect("the long-named element");
+        let rect = parent
+            .children
+            .iter()
+            .find(|c| node_tag_name(c) == "rect")
+            .expect("its rect");
+        let index = RuleIndex::new(&sheet);
+        let before = index.budget.get();
+        assert_eq!(index.matching(rect, &[&dom.root, parent]).len(), 0);
+        let charged = before - index.budget.get();
+        assert!(
+            charged >= 10_000 / NAME_BYTES_PER_STEP as u64,
+            "charged {charged} for a 10 KB tag comparison"
+        );
     }
 
     /// A rejected subject costs a single step however long the selector.
