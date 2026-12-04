@@ -2210,7 +2210,9 @@ impl<'a> Canvas<'a> {
     /// `RSXform` in `xforms`. Optional per-sprite tint colors can be provided.
     ///
     /// Each sprite is drawn using `save`/`concat`/`draw_image_rect`/`restore` to
-    /// handle rotation, scale, and translation. Tint colors are accepted but
+    /// handle rotation, scale, and translation. As in Skia, the atlas
+    /// replaces the paint's shader (an alpha-only atlas takes the paint
+    /// color). Tint colors are accepted but
     /// not applied in this baseline implementation (requires color-filter-on-draw
     /// hookup tracked separately).
     #[cfg(feature = "codec")]
@@ -2249,7 +2251,13 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let paint = paint.map(without_mask_filter);
+        // SkCanvas::onDrawAtlas2 replaces the paint's shader with the atlas
+        // image shader, so an alpha-only atlas takes the paint color.
+        let paint = paint.map(|paint| {
+            let mut paint = without_mask_filter(paint);
+            paint.set_shader(None);
+            paint
+        });
         let paint = paint.as_ref();
         // Truncate-toward-zero-then-saturate, matching the previous `as i32`
         // cast exactly for all finite inputs (only differs from `as i32` on
@@ -3515,13 +3523,30 @@ impl<'a> Canvas<'a> {
 
 /// The paint's opaque color for drawing an alpha-only image, as Skia's
 /// `SkImageShader` colors alpha-only images with the paint color (opaque
-/// black without a paint); `None` for an image with color channels.
+/// black without a paint); `None` for an image with color channels. A paint
+/// shader takes precedence (see [`alpha_only_image_shader`]).
 #[cfg(feature = "codec")]
 fn alpha_only_image_rgb(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> Option<[f32; 3]> {
     image.color_type().is_alpha_only().then(|| {
         let color = paint.map_or(skia_rs_core::Color4f::new(0.0, 0.0, 0.0, 1.0), Paint::color);
         [color.r, color.g, color.b].map(|c| c.clamp(0.0, 1.0))
     })
+}
+
+/// The paint's shader when it colors an alpha-only `image`: Skia's
+/// `SkMakeBitmapShaderForPaint` draws such an image as
+/// `SkShaders::Blend(kDstIn, paint shader, image shader)`, i.e. the paint
+/// shader's color (sampled in the draw's local space) scaled by the image
+/// alpha. `None` for an image with color channels or a paint without a
+/// shader.
+#[cfg(feature = "codec")]
+fn alpha_only_image_shader<'p>(
+    image: &skia_rs_codec::Image,
+    paint: Option<&'p Paint>,
+) -> Option<&'p std::sync::Arc<dyn skia_rs_paint::Shader>> {
+    paint
+        .and_then(Paint::shader)
+        .filter(|_| image.color_type().is_alpha_only())
 }
 
 /// An image pixel as read by `Image::read_pixel`, premultiplied, with an
@@ -3568,7 +3593,10 @@ impl Canvas<'_> {
     /// Draw an image with source and destination rectangles.
     ///
     /// The paint's alpha, blend mode, color filter, mask filter and image
-    /// filter apply. With a mask filter, as in Skia's
+    /// filter apply. An alpha-only image is colored by the paint's shader,
+    /// or without one by the paint's color (Skia's
+    /// `SkMakeBitmapShaderForPaint`); the shader of any other image's paint
+    /// is ignored. With a mask filter, as in Skia's
     /// `SkBitmapDevice::drawImageRect`, the destination rectangle is drawn
     /// (through the mask filter) with a clamped image shader mapping `src`
     /// onto `dst`.
@@ -3645,6 +3673,7 @@ impl Canvas<'_> {
         let color_filter = paint.and_then(Paint::color_filter).map(AsRef::as_ref);
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
         let alpha_only_rgb = alpha_only_image_rgb(image, paint);
+        let alpha_only_shader = alpha_only_image_shader(image, paint).map(AsRef::as_ref);
 
         let dst_x_start = floor_to_i32(visible_dst.left);
         let dst_x_end = ceil_to_i32(visible_dst.right);
@@ -3739,7 +3768,18 @@ impl Canvas<'_> {
 
                 if let Some(src_color) = image.read_pixel(src_x, src_y) {
                     // Convert to premultiplied bytes for the premul pipeline.
-                    let premul4 = image_color_premul(src_color, image_is_premul, alpha_only_rgb);
+                    let premul4 = alpha_only_shader.map_or_else(
+                        || image_color_premul(src_color, image_is_premul, alpha_only_rgb),
+                        |shader| {
+                            // DstIn: the paint shader's color times the
+                            // image alpha.
+                            let c = skia_rs_paint::shader::sample_with_local_matrix(
+                                shader, local.x, local.y,
+                            );
+                            let a = src_color.a;
+                            skia_rs_core::Color4f::new(c.r * a, c.g * a, c.b * a, c.a * a)
+                        },
+                    );
                     // Apply paint alpha once on the premultiplied color. A
                     // premul-tagged image may still carry channels above
                     // its alpha; clamp so the pipeline invariant holds.
@@ -3840,9 +3880,20 @@ impl Canvas<'_> {
         .with_local_matrix(
             Matrix::translate(dst.left, dst.top).concat(&Matrix::scale(scale_x, scale_y)),
         );
+        let shader: std::sync::Arc<dyn skia_rs_paint::Shader> = std::sync::Arc::new(shader);
+        // SkMakeBitmapShaderForPaint: the paint's shader colors an
+        // alpha-only image.
+        let shader = match alpha_only_image_shader(image, Some(paint)) {
+            Some(paint_shader) => std::sync::Arc::new(skia_rs_paint::shader::BlendShader::new(
+                skia_rs_paint::BlendMode::DstIn,
+                paint_shader.clone(),
+                shader,
+            )),
+            None => shader,
+        };
         // SkCanvas's clean_paint_for_drawImage: images are always filled.
         let mut image_paint = paint.clone();
-        image_paint.set_shader(Some(std::sync::Arc::new(shader)));
+        image_paint.set_shader(Some(shader));
         image_paint.set_style(skia_rs_paint::Style::Fill);
         image_paint.set_path_effect(None);
         self.draw_rect(&dst, &image_paint);
@@ -11074,5 +11125,183 @@ mod image_color_type_tests {
         assert!(rect.iter().any(|&v| v > 0), "the rect draws");
         let first_diff = image.iter().zip(&rect).position(|(a, b)| a != b);
         assert_eq!(first_diff, None, "image and rect differ");
+    }
+
+    fn green_shader() -> std::sync::Arc<dyn skia_rs_paint::Shader> {
+        std::sync::Arc::new(skia_rs_paint::shader::ColorShader::new(
+            skia_rs_core::Color4f::new(0.0, 1.0, 0.0, 1.0),
+        ))
+    }
+
+    /// A horizontal red-to-blue gradient across x in [0, 8].
+    fn gradient_paint() -> Paint {
+        use skia_rs_paint::shader::{TileMode, shaders};
+        let mut paint = Paint::new();
+        paint.set_shader(Some(shaders::linear_gradient(
+            skia_rs_core::Point::new(0.0, 0.0),
+            skia_rs_core::Point::new(8.0, 0.0),
+            vec![
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+                skia_rs_core::Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        )));
+        paint
+    }
+
+    fn a8(width: i32, height: i32, alpha: u8) -> skia_rs_codec::Image {
+        let info =
+            skia_rs_codec::ImageInfo::new(width, height, ColorType::Alpha8, AlphaType::Premul);
+        let len = usize::try_from(width * height).unwrap();
+        skia_rs_codec::Image::from_raster_data(
+            &info,
+            &vec![alpha; len],
+            len / usize::try_from(height).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The RGBA bytes of every pixel after `f` draws over white.
+    fn render(f: &dyn Fn(&mut Canvas<'_>)) -> Vec<[u8; 4]> {
+        let mut buffer = PixelBuffer::new(16, 16);
+        buffer.clear(Color::WHITE);
+        f(&mut Canvas::new_raster(&mut buffer));
+        buffer.pixels.as_chunks::<4>().0.to_vec()
+    }
+
+    fn assert_same(actual: &[[u8; 4]], expected: &[[u8; 4]], what: &str) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.iter().zip(e).all(|(&a, &e)| a.abs_diff(e) <= 1),
+                "{what}: pixel {i}: got {a:?}, want {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alpha8_image_takes_the_paint_shader_color() {
+        // SkMakeBitmapShaderForPaint: Blend(kDstIn, paint shader, image).
+        let mut paint = Paint::new();
+        paint.set_color32(Color::BLACK);
+        paint.set_shader(Some(green_shader()));
+        assert_eq!(
+            draw_over_white(&a8(1, 1, 255), Some(&paint)),
+            [0, 255, 0, 255]
+        );
+        assert_near(
+            draw_over_white(&a8(1, 1, 128), Some(&paint)),
+            [127, 255, 127, 255],
+            "a=128",
+        );
+        // The paint alpha still applies.
+        paint.set_alpha(0.5);
+        assert_near(
+            draw_over_white(&a8(1, 1, 255), Some(&paint)),
+            [127, 255, 127, 255],
+            "paint alpha 0.5",
+        );
+    }
+
+    #[test]
+    fn alpha8_image_samples_a_gradient_shader_in_local_space() {
+        let image = a8(4, 2, 255);
+        let half = a8(4, 2, 128);
+        let paint = gradient_paint();
+        let mut half_paint = gradient_paint();
+        half_paint.set_alpha(128.0 / 255.0);
+        let dst = Rect::from_xywh(0.0, 0.0, 8.0, 2.0);
+        for (name, m) in [
+            ("identity", skia_rs_core::Matrix::IDENTITY),
+            (
+                "scaled and translated",
+                skia_rs_core::Matrix::translate(3.0, 1.0)
+                    .concat(&skia_rs_core::Matrix::scale(1.5, 2.0)),
+            ),
+        ] {
+            let got = render(&|c| {
+                c.concat(&m);
+                c.draw_image_rect(&image, None, &dst, Some(&paint));
+            });
+            let want = render(&|c| {
+                c.concat(&m);
+                c.draw_rect(&dst, &paint);
+            });
+            assert_same(&got, &want, name);
+            let got = render(&|c| {
+                c.concat(&m);
+                c.draw_image_rect(&half, None, &dst, Some(&paint));
+            });
+            let want = render(&|c| {
+                c.concat(&m);
+                c.draw_rect(&dst, &half_paint);
+            });
+            assert_same(&got, &want, &format!("{name}, a=128"));
+        }
+    }
+
+    #[test]
+    fn alpha8_image_lattice_takes_the_paint_shader_color() {
+        let image = a8(4, 4, 255);
+        let paint = gradient_paint();
+        let dst = Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+        let lattice = super::ImageLattice::new(vec![1, 3], vec![1, 3]);
+        let got = render(&|c| {
+            c.draw_image_lattice(
+                &image,
+                &lattice,
+                &dst,
+                super::FilterMode::Nearest,
+                Some(&paint),
+            );
+        });
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "lattice");
+        let got = render(&|c| {
+            c.draw_image_nine(
+                &image,
+                &skia_rs_core::IRect::new(1, 1, 3, 3),
+                &dst,
+                Some(&paint),
+            );
+        });
+        assert_same(&got, &want, "nine");
+    }
+
+    #[test]
+    fn alpha8_image_through_a_mask_filter_takes_the_paint_shader_color() {
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle};
+        let image = a8(4, 4, 255);
+        let mut paint = gradient_paint();
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            1.0,
+        ))));
+        let dst = Rect::from_xywh(4.0, 4.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "mask filter");
+    }
+
+    #[test]
+    fn alpha8_atlas_ignores_the_paint_shader() {
+        // SkCanvas::onDrawAtlas2 replaces the paint's shader with the atlas
+        // image shader, so an alpha-only atlas takes the paint color.
+        let image = a8(2, 2, 255);
+        let mut paint = red();
+        paint.set_shader(Some(green_shader()));
+        let got = render(&|c| {
+            c.draw_atlas(
+                &image,
+                &[super::RSXform::from_scale_translate(1.0, 0.0, 0.0)],
+                &[Rect::from_xywh(0.0, 0.0, 2.0, 2.0)],
+                None,
+                skia_rs_paint::BlendMode::SrcOver,
+                super::FilterMode::Nearest,
+                Some(&paint),
+            );
+        });
+        assert_eq!(got[0], [255, 0, 0, 255]);
     }
 }
