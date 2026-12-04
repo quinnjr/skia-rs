@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **core**: `ColorType::is_alpha_only` (Skia's `SkColorTypeIsAlphaOnly`).
 - `skia-rs-svg`: `<mask>` (luminance and `mask-type="alpha"`), `<pattern>`
   fills and strokes, `<filter>` with `feGaussianBlur`, `feOffset` and
   `feDropShadow`, nested `<svg>` viewports, and `<symbol>` instantiated by
@@ -153,6 +154,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **canvas**: `draw_image`/`draw_image_rect` (and the nine-patch, lattice
+  and atlas draws built on them) color an alpha-only image (`Alpha8`,
+  `A16Unorm`, `A16Float`) with the paint's color, as Skia does, instead
+  of drawing it black, and draw images of every color type: `RgbaF16`,
+  `Rgb565`, `Srgba8888` (so `Srgba8888` surface snapshots), `Rgb888x`
+  and the rest used to draw nothing.
+- **codec**: `Image::read_pixel` decodes every color type instead of
+  returning `None` for all but `Rgba8888`, `Bgra8888`, `Alpha8` and
+  `Gray8`.
+- **paint**: image shaders sample every color type instead of reading
+  transparent for all but the 8-bit RGB(A), `Alpha8` and `Gray8` ones.
+- **core**: `convert_pixels` loads every source color type (to `Rgba8888`,
+  `Bgra8888` and the float formats) instead of failing with
+  `UnsupportedColorType`; `Srgba8888` bytes convert unchanged.
 - **core**: converting `RgbaF16Norm` to `RgbaF16Norm` with an alpha
   change clamps to [0, 1] too, as the conversions from other formats do.
 

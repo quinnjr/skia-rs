@@ -3513,6 +3513,36 @@ impl<'a> Canvas<'a> {
 // Null backings; adding recording variants is tracked by P5-9 / P5-6.
 // =============================================================================
 
+/// The paint's opaque color for drawing an alpha-only image, as Skia's
+/// `SkImageShader` colors alpha-only images with the paint color (opaque
+/// black without a paint); `None` for an image with color channels.
+#[cfg(feature = "codec")]
+fn alpha_only_image_rgb(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> Option<[f32; 3]> {
+    image.color_type().is_alpha_only().then(|| {
+        let color = paint.map_or(skia_rs_core::Color4f::new(0.0, 0.0, 0.0, 1.0), Paint::color);
+        [color.r, color.g, color.b].map(|c| c.clamp(0.0, 1.0))
+    })
+}
+
+/// An image pixel as read by `Image::read_pixel`, premultiplied, with an
+/// alpha-only image's color taken from `alpha_only_rgb`. The paint's alpha
+/// is not applied here.
+#[cfg(feature = "codec")]
+fn image_color_premul(
+    color: skia_rs_core::Color4f,
+    image_is_premul: bool,
+    alpha_only_rgb: Option<[f32; 3]>,
+) -> skia_rs_core::Color4f {
+    if let Some([r, g, b]) = alpha_only_rgb {
+        let a = color.a;
+        skia_rs_core::Color4f::new(r * a, g * a, b * a, a)
+    } else if image_is_premul {
+        color
+    } else {
+        color.premul()
+    }
+}
+
 impl Canvas<'_> {
     /// Draw an image at the specified position.
     #[cfg(feature = "codec")]
@@ -3614,6 +3644,7 @@ impl Canvas<'_> {
         // as on any shaded draw.
         let color_filter = paint.and_then(Paint::color_filter).map(AsRef::as_ref);
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+        let alpha_only_rgb = alpha_only_image_rgb(image, paint);
 
         let dst_x_start = floor_to_i32(visible_dst.left);
         let dst_x_end = ceil_to_i32(visible_dst.right);
@@ -3708,11 +3739,7 @@ impl Canvas<'_> {
 
                 if let Some(src_color) = image.read_pixel(src_x, src_y) {
                     // Convert to premultiplied bytes for the premul pipeline.
-                    let premul4 = if image_is_premul {
-                        src_color
-                    } else {
-                        src_color.premul()
-                    };
+                    let premul4 = image_color_premul(src_color, image_is_premul, alpha_only_rgb);
                     // Apply paint alpha once on the premultiplied color. A
                     // premul-tagged image may still carry channels above
                     // its alpha; clamp so the pipeline invariant holds.
@@ -3789,14 +3816,11 @@ impl Canvas<'_> {
             return;
         }
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+        let alpha_only_rgb = alpha_only_image_rgb(image, Some(paint));
         for y in subset.top..subset.bottom {
             for x in subset.left..subset.right {
                 let color = image.read_pixel(x, y).unwrap_or_default();
-                let color = if image_is_premul {
-                    color
-                } else {
-                    color.premul()
-                };
+                let color = image_color_premul(color, image_is_premul, alpha_only_rgb);
                 let a = f32_to_u8_sat(color.a * 255.0);
                 pixels.extend_from_slice(&[
                     f32_to_u8_sat(color.r * 255.0).min(a),
@@ -10912,5 +10936,143 @@ mod pass4_tests {
                 }
             }
         }
+    }
+}
+
+/// Images of every color type draw their own colors; alpha-only images take
+/// the paint's color (Skia's `SkImageShader` for alpha-only images).
+#[cfg(all(test, feature = "codec"))]
+mod image_color_type_tests {
+    use super::{Canvas, Paint, Rect};
+    use crate::PixelBuffer;
+    use skia_rs_core::{AlphaType, Color, ColorType};
+
+    fn red() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    fn image(color_type: ColorType, alpha_type: AlphaType, px: &[u8]) -> skia_rs_codec::Image {
+        let info = skia_rs_codec::ImageInfo::new(1, 1, color_type, alpha_type);
+        skia_rs_codec::Image::from_raster_data(&info, px, px.len()).unwrap()
+    }
+
+    /// Pixel (0, 0) after drawing `image` at the origin over white.
+    fn draw_over_white(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> [u8; 4] {
+        let mut buffer = PixelBuffer::new(2, 2);
+        buffer.clear(Color::WHITE);
+        Canvas::new_raster(&mut buffer).draw_image(image, 0.0, 0.0, paint);
+        let p = buffer.get_pixel(0, 0).unwrap();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    }
+
+    fn assert_near(actual: [u8; 4], expected: [u8; 4], what: &str) {
+        let close = actual
+            .iter()
+            .zip(expected)
+            .all(|(&a, e)| a.abs_diff(e) <= 1);
+        assert!(close, "{what}: got {actual:?}, want {expected:?}");
+    }
+
+    #[test]
+    fn alpha8_image_takes_the_paint_color() {
+        let opaque = image(ColorType::Alpha8, AlphaType::Premul, &[255]);
+        assert_eq!(draw_over_white(&opaque, Some(&red())), [255, 0, 0, 255]);
+        let half = image(ColorType::Alpha8, AlphaType::Premul, &[128]);
+        assert_near(
+            draw_over_white(&half, Some(&red())),
+            [255, 127, 127, 255],
+            "a=128",
+        );
+        // Without a paint the default (opaque black) paint colors it.
+        assert_eq!(draw_over_white(&opaque, None), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn alpha8_image_scales_by_the_paint_alpha() {
+        let opaque = image(ColorType::Alpha8, AlphaType::Premul, &[255]);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 0, 0));
+        assert_near(
+            draw_over_white(&opaque, Some(&paint)),
+            [255, 127, 127, 255],
+            "paint alpha 128",
+        );
+    }
+
+    #[test]
+    fn every_color_type_draws_its_own_color() {
+        let cases: [(&str, ColorType, AlphaType, &[u8]); 4] = [
+            (
+                "RgbaF16",
+                ColorType::RgbaF16,
+                AlphaType::Premul,
+                &[0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+            ),
+            (
+                "Rgb565",
+                ColorType::Rgb565,
+                AlphaType::Opaque,
+                &[0x00, 0xF8],
+            ),
+            (
+                "Srgba8888",
+                ColorType::Srgba8888,
+                AlphaType::Premul,
+                &[255, 0, 0, 255],
+            ),
+            (
+                "Rgb888x",
+                ColorType::Rgb888x,
+                AlphaType::Opaque,
+                &[255, 0, 0, 0],
+            ),
+        ];
+        for (name, color_type, alpha_type, px) in cases {
+            let img = image(color_type, alpha_type, px);
+            // The paint color must not tint a color image.
+            let mut blue = Paint::new();
+            blue.set_color32(Color::from_argb(255, 0, 0, 255));
+            assert_eq!(draw_over_white(&img, None), [255, 0, 0, 255], "{name}");
+            assert_eq!(
+                draw_over_white(&img, Some(&blue)),
+                [255, 0, 0, 255],
+                "{name} with a blue paint"
+            );
+        }
+    }
+
+    #[test]
+    fn srgba_surface_snapshot_draws_onto_another_canvas() {
+        let info =
+            skia_rs_core::ImageInfo::new(2, 2, ColorType::Srgba8888, AlphaType::Premul).unwrap();
+        let mut surface = crate::Surface::new_raster(&info, None).unwrap();
+        surface.canvas().clear(Color::from_argb(255, 255, 0, 0));
+        let snapshot = surface.make_image_snapshot().unwrap();
+        assert_eq!(draw_over_white(&snapshot, None), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn alpha8_image_through_a_mask_filter_takes_the_paint_color() {
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle};
+        let info = skia_rs_codec::ImageInfo::new(4, 4, ColorType::Alpha8, AlphaType::Premul);
+        let a8 = skia_rs_codec::Image::from_raster_data(&info, &[255; 16], 4).unwrap();
+        let mut paint = red();
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            2.0,
+        ))));
+        let draw = |f: &dyn Fn(&mut Canvas<'_>)| {
+            let mut buffer = PixelBuffer::new(30, 30);
+            f(&mut Canvas::new_raster(&mut buffer));
+            buffer.pixels.clone()
+        };
+        let dst = Rect::from_xywh(10.0, 10.0, 8.0, 8.0);
+        let image = draw(&|c| c.draw_image_rect(&a8, None, &dst, Some(&paint)));
+        let rect = draw(&|c| c.draw_rect(&dst, &paint));
+        assert!(rect.iter().any(|&v| v > 0), "the rect draws");
+        let first_diff = image.iter().zip(&rect).position(|(a, b)| a != b);
+        assert_eq!(first_diff, None, "image and rect differ");
     }
 }

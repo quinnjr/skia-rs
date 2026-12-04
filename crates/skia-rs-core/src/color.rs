@@ -1215,6 +1215,15 @@ impl ColorType {
         }
     }
 
+    /// Returns true if the format stores only alpha, matching Skia's
+    /// `SkColorTypeIsAlphaOnly`. Drawing such an image takes its color from
+    /// the paint.
+    #[inline]
+    #[must_use]
+    pub const fn is_alpha_only(self) -> bool {
+        matches!(self, Self::Alpha8 | Self::A16Float | Self::A16Unorm)
+    }
+
     /// Returns true if the format has an alpha channel.
     #[inline]
     #[must_use]
