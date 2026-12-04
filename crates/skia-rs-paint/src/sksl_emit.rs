@@ -713,7 +713,46 @@ const GLSL_RESERVED: &[&str] = &[
     "fvec2",
     "fvec3",
     "fvec4",
+    "invariant",
+    "noperspective",
+    "coherent",
+    "restrict",
+    "readonly",
+    "writeonly",
+    "resource",
+    "atomic_uint",
+    "patch",
+    "sample",
+    "subroutine",
+    "buffer",
+    "shared",
+    "precise",
+    "uvec2",
+    "uvec3",
+    "uvec4",
+    "row_major",
+    "packed",
 ];
+
+/// Whether `name` is a GLSL type name an `SkSL` identifier could be:
+/// `dvec3`, `mat2x3`, `dmat4`, `isampler2D`, `uimageCube`, ...
+fn is_glsl_type_name(name: &str) -> bool {
+    let dims = |s: &str| matches!(s, "2" | "3" | "4");
+    let matrix = |s: &str| dims(s) || s.split_once('x').is_some_and(|(c, r)| dims(c) && dims(r));
+    if let Some(rest) = name
+        .strip_prefix("dmat")
+        .or_else(|| name.strip_prefix("mat"))
+    {
+        return matrix(rest);
+    }
+    let opaque = |rest: Option<&str>| {
+        rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()))
+    };
+    let base = name.strip_prefix(['i', 'u']).unwrap_or(name);
+    ["sampler", "image", "texture", "subpassInput"]
+        .iter()
+        .any(|kind| opaque(name.strip_prefix(kind)) || opaque(base.strip_prefix(kind)))
+}
 
 /// Words an MSL (C++14) identifier may not be, and names the generated
 /// code uses itself.
@@ -784,7 +823,90 @@ const MSL_RESERVED: &[&str] = &[
     "alignof",
     "asm",
     "metal",
+    // Metal address spaces and function qualifiers.
+    "device",
+    "thread",
+    "threadgroup",
+    "threadgroup_imageblock",
+    "ray_data",
+    "object_data",
+    "stitchable",
+    // The rest of C++17/20's keywords and its alternative tokens.
+    "and",
+    "and_eq",
+    "bitand",
+    "bitor",
+    "compl",
+    "not",
+    "not_eq",
+    "or",
+    "or_eq",
+    "xor",
+    "xor_eq",
+    "static_cast",
+    "dynamic_cast",
+    "reinterpret_cast",
+    "const_cast",
+    "static_assert",
+    "typeid",
+    "export",
+    "requires",
+    "concept",
+    "consteval",
+    "constinit",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "wchar_t",
+    // Names of the standard library and `metal` namespace a declaration
+    // would collide with.
+    "size_t",
+    "ptrdiff_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "vec",
+    "matrix",
+    "array",
+    "texture1d",
+    "texture2d_array",
+    "texture3d",
+    "texturecube",
+    "depth2d",
 ];
+
+/// Whether `name` is a Metal scalar, vector or matrix type name: `bool2`,
+/// `ushort`, `half3x2`, `packed_float3`, ...
+fn is_msl_type_name(name: &str) -> bool {
+    let name = name.strip_prefix("packed_").unwrap_or(name);
+    let dims = |s: &str| matches!(s, "2" | "3" | "4");
+    for scalar in [
+        "bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half",
+        "float", "bfloat",
+    ] {
+        if let Some(rest) = name.strip_prefix(scalar) {
+            if rest.is_empty() || dims(rest) {
+                return true;
+            }
+            if matches!(scalar, "half" | "float" | "bfloat")
+                && rest
+                    .split_once('x')
+                    .is_some_and(|(c, r)| dims(c) && dims(r))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// The name the effect's `main` is emitted under in GLSL and MSL.
 ///
@@ -1002,7 +1124,11 @@ impl<'a> CLike<'a> {
             }
             Dialect::Msl => name.starts_with("sk_") || name.contains("__"),
         };
-        if prefix_taken || reserved.contains(&name) {
+        let type_name = match self.dialect {
+            Dialect::Glsl => is_glsl_type_name(name),
+            Dialect::Msl => is_msl_type_name(name),
+        };
+        if prefix_taken || type_name || reserved.contains(&name) {
             return Err(format!(
                 "the identifier '{name}' is reserved in {target}; rename it"
             ));
@@ -3548,5 +3674,86 @@ mod tests {
         // Negative literals keep their grouping.
         let [_, wgsl, _] = all_targets("vec4 main(vec2 c) { return vec4(-1.5, 0, 0, 1); }");
         assert!(wgsl.contains("(-1.5f)"), "{wgsl}");
+    }
+
+    #[test]
+    fn test_msl_rejects_cpp_and_metal_reserved_words() {
+        // Metal address spaces, C++ keywords and alternative tokens, and
+        // Metal's scalar, vector and matrix type names: none can name a
+        // variable in MSL (clang: "expected unqualified-id").
+        for name in [
+            "device",
+            "thread",
+            "threadgroup",
+            "threadgroup_imageblock",
+            "ray_data",
+            "object_data",
+            "and",
+            "or",
+            "not",
+            "xor",
+            "bitand",
+            "bitor",
+            "compl",
+            "and_eq",
+            "or_eq",
+            "xor_eq",
+            "not_eq",
+            "static_cast",
+            "reinterpret_cast",
+            "requires",
+            "concept",
+            "co_await",
+            "char8_t",
+            "typeid",
+            "static_assert",
+            "export",
+            "bool2",
+            "int3",
+            "uint4",
+            "half2x2",
+            "float2x3",
+            "float4x2",
+            "uchar",
+            "ushort",
+            "size_t",
+            "ptrdiff_t",
+        ] {
+            let src = format!("vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}");
+            let e = effect(&src);
+            let msl = e.compile_to(ShaderTarget::Msl);
+            assert!(msl.is_err(), "{name}: {msl:?}");
+            // The other targets are unaffected.
+            e.compile_to(ShaderTarget::Wgsl).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_glsl_rejects_its_type_names_and_qualifiers() {
+        for name in [
+            "uvec2",
+            "mat2x3",
+            "mat4x2",
+            "dmat3",
+            "isampler2D",
+            "usampler3D",
+            "samplerCube",
+            "image2D",
+            "uimageCube",
+            "invariant",
+            "precise",
+            "sample",
+        ] {
+            let src = format!("vec4 main(vec2 c) {{ float {name} = c.x; return vec4({name}); }}");
+            let e = effect(&src);
+            for target in [ShaderTarget::GlslEs300, ShaderTarget::Glsl450] {
+                let glsl = e.compile_to(target);
+                assert!(glsl.is_err(), "{name}: {glsl:?}");
+            }
+        }
+        // Words that only look like them are fine.
+        all_targets(
+            "vec4 main(vec2 c) { float images = c.x; float matter = 1; return vec4(images, matter, 0, 1); }",
+        );
     }
 }

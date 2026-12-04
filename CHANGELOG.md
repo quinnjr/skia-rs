@@ -143,6 +143,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
   not compile). They are now rejected, as in Skia ("break statement must be
   inside a loop").
+- `skia-rs-paint`: `RuntimeEffect::compile_to(Msl)` accepted identifiers
+  that MSL reserves (Metal address spaces such as `device` and
+  `threadgroup`, C++ keywords and alternative tokens such as `and` and
+  `requires`, Metal type names such as `bool2` and `float2x3`) and emitted
+  code that did not compile; GLSL likewise accepted `uvec2`, `mat2x3`,
+  `isampler2D`, `invariant`, `sample` and similar. They are now refused
+  with a "reserved" error.
 - `skia-rs-svg`: CSS tag-name tests were charged one step whatever the
   name's length, and element names come from the document, so selectors
   against very long tag names compared megabytes per step (a 36 MB document
