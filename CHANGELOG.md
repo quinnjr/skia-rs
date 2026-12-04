@@ -150,6 +150,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boxes (as Skia's `AutoLayerForImageFilter` around `drawTextBlob`),
   recorded or not; the layer's pixels are charged to the call's glyph
   work budget.
+- `skia-rs-svg`: an inherited `stroke-dasharray` or `url()` fill or stroke
+  was copied into the presentation state of every element rendered below
+  it, so a megabyte-long value on the root over thousands of (`<use>`-
+  instantiated) elements took a minute to render. Inherited values are now
+  shared; an element's own dash pattern and keyword attributes are charged
+  to the node budget when it is instantiated through `<use>` or as a mask
+  or pattern, a dashed stroke is charged the entries of its pattern, and a
+  `url()` longer than every id is not looked up.
+- `skia-rs-svg`: `MAX_COPIED_STYLE_BYTES` charged a copied declaration only
+  its property and value bytes, about a thirtieth of the memory it takes
+  for short declarations (`*{x:1;y:1;...}` over a million elements grew
+  the heap by about 1.7 GB). Each copied declaration (and inherited font
+  family) is now also charged its allocations and map slot.
 - `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
   accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
   not compile). They are now rejected, as in Skia ("break statement must be

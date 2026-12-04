@@ -231,7 +231,8 @@ const MASK_PIXELS_PER_UNIT: u64 = 2048;
 /// reports it ([`SvgRenderOutcome::budget_exceeded`]).
 pub const MAX_LAYER_PIXELS: u64 = 1 << 27;
 
-/// Maximum number of dashes all dashed strokes of one render may produce.
+/// Maximum number of dashes all dashed strokes of one render may produce
+/// (each stroke is also charged the entries of its pattern).
 ///
 /// A stroke whose pattern does not fit the remaining budget is drawn solid.
 pub const MAX_RENDER_DASHES: u64 = 50_000;
@@ -292,12 +293,16 @@ const NON_RENDERED_ELEMENTS: &[&str] = &[
 /// here is a CSS-inherited property, initialised to the values from
 /// `SkSVGPresentationAttributes::MakeInitial`. `opacity` is deliberately
 /// absent: it composites the element as a unit and is handled per node.
+///
+/// Inherited values are shared, not copied: the paints borrow the element
+/// that specified them and the dash array is reference-counted, so deriving
+/// a child's state costs the same however long the inherited values are.
 #[derive(Clone)]
-struct PresentationState {
+struct PresentationState<'a> {
     /// Fill paint selector (initial: black).
-    fill: SvgPaint,
+    fill: &'a SvgPaint,
     /// Stroke paint selector (initial: none).
-    stroke: SvgPaint,
+    stroke: &'a SvgPaint,
     /// Stroke width in user units (initial: 1).
     stroke_width: Scalar,
     /// Fill opacity (initial: 1).
@@ -313,7 +318,7 @@ struct PresentationState {
     /// Stroke line join (initial: miter).
     stroke_join: StrokeJoin,
     /// Dash intervals in user units (initial: none).
-    dash_array: Option<Vec<Scalar>>,
+    dash_array: Option<Rc<[Scalar]>>,
     /// Dash phase in user units (initial: 0).
     dash_offset: Scalar,
     /// `visibility` (initial: visible). Unlike `display`, a hidden element
@@ -326,13 +331,39 @@ struct PresentationState {
     viewport: (Scalar, Scalar),
 }
 
-impl PresentationState {
+/// The initial fill: black.
+const INITIAL_FILL: &SvgPaint = &SvgPaint::Color(Color::BLACK);
+
+/// The presentation attributes [`PresentationState::resolve`] reads from an
+/// element (besides the parsed paint, color and opacity fields).
+const RESOLVED_ATTRIBUTES: [&str; 6] = [
+    "fill-rule",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "visibility",
+];
+
+/// Bytes of an element's own presentation attributes that
+/// [`PresentationState::resolve`] trims or parses each time the element is
+/// rendered. Elements that can be rendered any number of times (through
+/// `<use>`, or as a mask or pattern) are charged for them.
+fn resolved_attribute_bytes(node: &SvgNode) -> usize {
+    RESOLVED_ATTRIBUTES
+        .iter()
+        .filter_map(|key| node.attributes.get(*key))
+        .map(String::len)
+        .sum()
+}
+
+impl<'a> PresentationState<'a> {
     /// The document-root initial presentation state
     /// (`SkSVGPresentationAttributes::MakeInitial`).
     const fn initial(viewport: (Scalar, Scalar)) -> Self {
         Self {
-            fill: SvgPaint::Color(Color::BLACK),
-            stroke: SvgPaint::None,
+            fill: INITIAL_FILL,
+            stroke: &SvgPaint::None,
             stroke_width: 1.0,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
@@ -349,7 +380,7 @@ impl PresentationState {
 
     /// Derive the child state for `node`: start from the parent (inheritance)
     /// and override with any properties the element specifies.
-    fn resolve(&self, node: &SvgNode) -> Self {
+    fn resolve(&self, node: &'a SvgNode) -> Self {
         let mut s = self.clone();
         // `color` is resolved first so that a `fill="currentColor"` on the
         // same element sees this element's `color`.
@@ -357,10 +388,10 @@ impl PresentationState {
             s.color = c;
         }
         if let Some(f) = &node.fill {
-            s.fill = f.clone();
+            s.fill = f;
         }
         if let Some(st) = &node.stroke {
-            s.stroke = st.clone();
+            s.stroke = st;
         }
         if let Some(w) = node.stroke_width {
             s.stroke_width = w;
@@ -417,12 +448,12 @@ impl PresentationState {
 /// (no dashing) for `none`, empty, or all-zero patterns, and for invalid
 /// lists: any unparseable, non-finite or negative entry disables dashing
 /// (SVG 1.1 §11.4).
-fn parse_dash_array(s: &str) -> Option<Vec<Scalar>> {
+fn parse_dash_array(s: &str) -> Option<Rc<[Scalar]>> {
     let s = s.trim();
     if s.is_empty() || s == "none" {
         return None;
     }
-    let intervals: Vec<Scalar> = s
+    let intervals: Rc<[Scalar]> = s
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
         .map(|t| crate::parser::try_parse_length(t).filter(|v| *v >= 0.0))
@@ -694,6 +725,8 @@ struct Work {
 struct RenderContext<'a> {
     /// id -> `SvgNode` for all nodes in the DOM that carry an id.
     defs: HashMap<String, &'a SvgNode>,
+    /// Length of the longest id in `defs`.
+    max_id_len: usize,
     /// Fonts and settings of this render.
     options: &'a SvgRenderOptions<'a>,
     /// Remaining node budget (see [`MAX_RENDER_NODES`]).
@@ -746,6 +779,7 @@ impl<'a> RenderContext<'a> {
         collect_defs(&dom.root, &mut defs, 0);
         let pixel_work = options.max_pixel_work.unwrap_or(DEFAULT_MAX_PIXEL_WORK);
         Self {
+            max_id_len: defs.keys().map(String::len).max().unwrap_or(0),
             defs,
             options,
             budget: Cell::new(MAX_RENDER_NODES),
@@ -769,6 +803,11 @@ impl<'a> RenderContext<'a> {
 
     fn lookup(&self, href: &str) -> Option<&'a SvgNode> {
         let id = href.trim().trim_start_matches('#');
+        // A reference longer than every id resolves to nothing; checking
+        // that first saves hashing a long (inherited) `url()` per draw.
+        if id.len() > self.max_id_len {
+            return None;
+        }
         self.defs.get(id).copied()
     }
 
@@ -1796,7 +1835,12 @@ fn render_node_inner(
     depth: usize,
     via: Option<&SvgNode>,
 ) {
-    // Resolve this element's presentation state against the inherited one.
+    // Resolve this element's presentation state against the inherited one
+    // (an instantiated element pays for the attributes it parses).
+    let parsed = resolved_attribute_bytes(node);
+    if !ctx.spend_instanced(u32::try_from(parsed).unwrap_or(u32::MAX)) {
+        return;
+    }
     let mut state = parent.resolve(node);
 
     canvas.concat(&node.transform);
@@ -2309,6 +2353,11 @@ fn composite_mask(
         if !is_user_space(mask, "maskContentUnits", true) {
             canvas.concat(&obb_matrix(layer.bbox));
         }
+        if !ctx.spend_units(resolved_attribute_bytes(mask)) {
+            ctx.mask_pixels.set(clip_mask);
+            canvas.restore();
+            return;
+        }
         let content = PresentationState::initial(state.viewport).resolve(mask);
         ctx.with_resource(mask, || {
             for child in &mask.children {
@@ -2563,7 +2612,7 @@ fn shape_pixels(canvas: &Canvas<'_>, state: &PresentationState, bounds: Rect) ->
         SvgPaint::Url(..) => 4,
         SvgPaint::Color(_) | SvgPaint::CurrentColor => 1,
     };
-    let weight = (weight(&state.fill) + weight(&state.stroke)).max(1);
+    let weight = (weight(state.fill) + weight(state.stroke)).max(1);
     weight * device_pixels(canvas, bounds)
 }
 
@@ -3012,14 +3061,14 @@ fn draw_leaf(
         depth,
     };
     let fill_paint = if has_fill {
-        build_paint(&state.fill, Style::Fill, state.fill_opacity, deferred, &env)
+        build_paint(state.fill, Style::Fill, state.fill_opacity, deferred, &env)
     } else {
         None
     };
 
     let stroke_paint = if has_stroke {
         build_paint(
-            &state.stroke,
+            state.stroke,
             Style::Stroke,
             state.stroke_opacity,
             deferred,
@@ -3246,13 +3295,15 @@ fn build_dash_effect(
         reason = "finite and non-negative; a float-to-int cast saturates, which is what a budget charge wants"
     )]
     let dashes = dashes.max(0.0) as u64;
-    if !RenderContext::take(&ctx.dashes, dashes.saturating_add(1)) {
+    // The pattern itself is copied into the effect: its entries count too.
+    let entries = u64::try_from(intervals.len()).unwrap_or(u64::MAX);
+    if !RenderContext::take(&ctx.dashes, dashes.saturating_add(entries)) {
         return None;
     }
 
     // SVG repeats an odd stroke-dasharray to make it even (as SkSVG does
     // before SkDashPathEffect::Make, which rejects odd counts).
-    let mut intervals = intervals.clone();
+    let mut intervals = intervals.to_vec();
     if intervals.len() % 2 == 1 {
         intervals.extend_from_within(..);
     }
@@ -3723,7 +3774,7 @@ fn build_paint(
 /// What [`build_paint`] needs to know about the element being painted.
 struct PaintEnv<'a, 'dom> {
     /// The element's resolved presentation state.
-    state: &'a PresentationState,
+    state: &'a PresentationState<'dom>,
     /// The render context (definitions, fonts, budgets).
     ctx: &'a RenderContext<'dom>,
     /// The element's bounding box, for object-bounding-box units.
@@ -3814,6 +3865,9 @@ fn build_pattern_shader<'dom>(
             canvas.concat(&compute_viewbox_matrix(&view_box, &viewport, par));
         } else if !is_user_space_value(attr("patternContentUnits"), true) {
             canvas.concat(&Matrix::scale(bbox.width(), bbox.height()));
+        }
+        if !ctx.spend_units(resolved_attribute_bytes(pattern)) {
+            return None;
         }
         let state = PresentationState::initial(env.state.viewport).resolve(pattern);
         // The tile canvas has no clip mask of its own.
@@ -5034,8 +5088,11 @@ mod tests {
 
     #[test]
     fn test_dash_array_validation() {
-        assert_eq!(parse_dash_array("4 2"), Some(vec![4.0, 2.0]));
-        assert_eq!(parse_dash_array("4,2 , 1"), Some(vec![4.0, 2.0, 1.0]));
+        assert_eq!(parse_dash_array("4 2").as_deref(), Some(&[4.0, 2.0][..]));
+        assert_eq!(
+            parse_dash_array("4,2 , 1").as_deref(),
+            Some(&[4.0, 2.0, 1.0][..])
+        );
         assert_eq!(parse_dash_array("none"), None);
         assert_eq!(parse_dash_array("0 0"), None);
         // Invalid entries disable dashing instead of reaching DashEffect.
@@ -7185,5 +7242,70 @@ mod tests {
             &SvgRenderOptions::new(),
         );
         assert!(!outcome.budget_exceeded);
+    }
+
+    /// A descendant shares the dash array and `url()` paints it inherits
+    /// instead of copying them: resolving an element's presentation state
+    /// costs the same however long the inherited values are.
+    #[test]
+    fn test_inherited_dash_array_and_paints_are_shared() {
+        let dom = crate::parse_svg(
+            "<svg xmlns='http://www.w3.org/2000/svg' fill='url(#a)' stroke='url(#b) red' \
+             stroke-dasharray='1 2 3'><g><g/></g></svg>",
+        )
+        .unwrap();
+        let root = &dom.root;
+        let inner = &root.children[0].children[0];
+        let top = PresentationState::initial((10.0, 10.0)).resolve(root);
+        let leaf = top.resolve(&root.children[0]).resolve(inner);
+        let dash = |s: &PresentationState| s.dash_array.as_deref().map(<[Scalar]>::as_ptr);
+        assert!(dash(&top).is_some());
+        assert_eq!(dash(&leaf), dash(&top), "dash array copied");
+        let url = |p: &SvgPaint| match p {
+            SvgPaint::Url(u, _) => Some(u.as_ptr()),
+            _ => None,
+        };
+        assert!(url(root.fill.as_ref().unwrap()).is_some());
+        assert_eq!(
+            url(leaf.fill),
+            url(root.fill.as_ref().unwrap()),
+            "fill copied"
+        );
+        assert_eq!(
+            url(leaf.stroke),
+            url(root.stroke.as_ref().unwrap()),
+            "stroke copied"
+        );
+    }
+
+    /// An element's own dash array is parsed each time it is rendered; an
+    /// element instantiated through `<use>` (any number of times) is
+    /// charged for it by size.
+    #[test]
+    fn test_instanced_dash_array_is_charged() {
+        let dashes = "1 ".repeat(5_000);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><defs>\
+             <g id='a' stroke-dasharray='{dashes}'/></defs><use href='#a'/></svg>"
+        );
+        let dom = crate::parse_svg(&svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let options = SvgRenderOptions::default();
+        let ctx = RenderContext::new(&working, &options);
+        let mut surface = Surface::new_raster_n32_premul(10, 10).unwrap();
+        render_node(
+            &working.root,
+            &mut surface.canvas(),
+            &ctx,
+            &PresentationState::initial((10.0, 10.0)),
+            0,
+            None,
+        );
+        let spent = MAX_RENDER_NODES - ctx.budget.get();
+        assert!(
+            spent as usize >= dashes.trim().len() / 2,
+            "{spent} node units for {} dash bytes",
+            dashes.len()
+        );
     }
 }
