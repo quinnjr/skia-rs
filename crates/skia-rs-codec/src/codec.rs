@@ -1647,14 +1647,20 @@ fn decode_bmp(data: &[u8]) -> CodecResult<Image> {
         8 => {
             // 8-bit indexed (need to read color table)
             let colors_used = u32::from_le_bytes([data[46], data[47], data[48], data[49]]) as usize;
-            let palette_size = if colors_used == 0 { 256 } else { colors_used };
+            // SkBmpCodec: min(biClrUsed, 1 << bpp) colors, 0 meaning all.
+            let palette_size = if colors_used == 0 || colors_used > 256 {
+                256
+            } else {
+                colors_used
+            };
             let palette_offset = 14 + header_size as usize;
+            let palette_end = palette_offset + palette_size * 4;
 
-            if palette_offset + palette_size * 4 > pixel_offset {
+            if palette_end > pixel_offset {
                 return Err(CodecError::InvalidData("Invalid palette".into()));
             }
 
-            let palette = &data[palette_offset..palette_offset + palette_size * 4];
+            let palette = &data[palette_offset..palette_end];
             let row_size = (width + 3) & !3;
 
             for y in 0..height {
@@ -4108,6 +4114,32 @@ mod tests {
         let decoded = decode_bmp(&bmp).unwrap();
         assert_eq!(decoded.alpha_type(), skia_rs_core::AlphaType::Unpremul);
         assert_eq!(decoded.peek_pixels().unwrap(), &[9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn test_bmp_colors_used_above_256_reads_256_colors() {
+        // A full 256-entry palette with a bogus biClrUsed, as Skia decodes.
+        for colors_used in [300u32, 0x4000_0001, u32::MAX] {
+            let mut bmp = build_bmp_header(2, 1, 8, 0);
+            bmp[46..50].copy_from_slice(&colors_used.to_le_bytes());
+            bmp[10..14].copy_from_slice(&(54u32 + 1024).to_le_bytes());
+            let mut palette = vec![0u8; 1024];
+            palette[4..8].copy_from_slice(&[30, 20, 10, 0]); // palette[1]
+            bmp.extend_from_slice(&palette);
+            bmp.extend_from_slice(&[1, 1, 0, 0]);
+            let decoded = decode_bmp(&bmp).unwrap();
+            assert_eq!(
+                decoded.peek_pixels().unwrap(),
+                &[10, 20, 30, 255, 10, 20, 30, 255],
+                "biClrUsed {colors_used:#x}"
+            );
+        }
+        // A palette that would run into the pixels is still refused.
+        let mut bmp = build_bmp_header(2, 1, 8, 0);
+        bmp[46..50].copy_from_slice(&0x4000_0001u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&(54u32 + 4).to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 0, 0, 1, 1, 0, 0]);
+        assert!(decode_bmp(&bmp).is_err());
     }
 
     /// Regression: an 8-bit pixel indexing past the declared palette was
