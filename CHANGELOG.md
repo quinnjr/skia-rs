@@ -153,6 +153,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **paint**: WGSL output never uses a name naga (wgpu's WGSL compiler)
+  reserves: such locals are renamed and such uniforms, functions and
+  constants are refused, so `compile_to_spirv` and wgpu accept every WGSL
+  `compile_to` returns (`f32`, `array`, `bitcast`, `texture_2d`, ...).
+
 - **paint**: WGSL output refuses a user function or constant named like a
   child's `<child>_eval` and renames such locals and parameters, so they
   cannot collide with the function the host defines; and WGSL accepts

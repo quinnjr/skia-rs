@@ -1915,6 +1915,59 @@ const WGSL_KEYWORDS: &[&str] = &[
     "with",
     "writeonly",
     "yield",
+    // Reserved by naga (wgpu's WGSL compiler, 23 and 30) beyond the
+    // spec's list: type names and words naga refuses as identifiers, even
+    // as a field accessed with `uniforms.<name>`.
+    "CompileShader",
+    "ComputeShader",
+    "DomainShader",
+    "GeometryShader",
+    "Hullshader",
+    "array",
+    "atomic",
+    "bitcast",
+    "bool",
+    "f16",
+    "f32",
+    "handle",
+    "i32",
+    "i64",
+    "inout",
+    "mat2x2",
+    "mat2x3",
+    "mat2x4",
+    "mat3x2",
+    "mat3x3",
+    "mat3x4",
+    "mat4x2",
+    "mat4x3",
+    "mat4x4",
+    "noncoherent",
+    "ptr",
+    "sampler",
+    "sampler_comparison",
+    "signed",
+    "texture_1d",
+    "texture_2d",
+    "texture_2d_array",
+    "texture_3d",
+    "texture_cube",
+    "texture_cube_array",
+    "texture_depth_2d",
+    "texture_depth_2d_array",
+    "texture_depth_cube",
+    "texture_depth_cube_array",
+    "texture_depth_multisampled_2d",
+    "texture_multisampled_2d",
+    "texture_storage_1d",
+    "texture_storage_2d",
+    "texture_storage_2d_array",
+    "texture_storage_3d",
+    "u32",
+    "u64",
+    "vec2",
+    "vec3",
+    "vec4",
 ];
 
 /// Predeclared WGSL names the generated code relies on: a declaration of
@@ -4199,6 +4252,30 @@ mod tests {
                 .compile_to(ShaderTarget::Wgsl)
                 .is_err()
         );
+    }
+
+    /// Every word naga reserves is refused as a uniform (read as
+    /// `uniforms.<name>`) and renamed as a local, so the WGSL always parses.
+    #[cfg(feature = "spirv")]
+    #[test]
+    fn test_wgsl_never_uses_a_name_naga_reserves() {
+        for &word in naga::keywords::wgsl::RESERVED {
+            let local = format!("vec4 main(vec2 c) {{ float {word} = c.x; return vec4({word}); }}");
+            // Words SkSL itself does not take as identifiers are not reachable.
+            let Ok(local) = RuntimeEffect::make_for_shader(&local) else {
+                continue;
+            };
+            if let Err(e) = local.compile_to_spirv() {
+                panic!("local '{word}': {e}");
+            }
+            let uniform = effect(&format!(
+                "uniform float {word}; vec4 main(vec2 c) {{ return vec4({word}); }}"
+            ));
+            assert!(
+                uniform.compile_to(ShaderTarget::Wgsl).is_err(),
+                "uniform '{word}'"
+            );
+        }
     }
 
     #[test]
