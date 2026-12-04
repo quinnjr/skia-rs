@@ -2551,7 +2551,14 @@ impl<'a> Canvas<'a> {
         if self
             .draw_text_with_image_filter(
                 paint,
-                |budget| text_bounds(font, glyph_ids.iter().copied().zip((0..).map(at)), budget),
+                |budget| {
+                    text_bounds(
+                        font,
+                        paint,
+                        glyph_ids.iter().copied().zip((0..).map(at)),
+                        budget,
+                    )
+                },
                 &mut budget,
                 |c, p, budget| {
                     c.draw_glyphs_budgeted(glyph_ids, positions, origin, font, p, budget);
@@ -2890,7 +2897,7 @@ impl<'a> Canvas<'a> {
                 ));
                 pen = Point::new(pen.x + g.x_advance, pen.y + g.y_advance);
             }
-            text_bounds(font, at.into_iter(), budget)
+            text_bounds(font, paint, at.into_iter(), budget)
         };
         if let Some(finished) =
             self.draw_text_with_image_filter(paint, bounds, budget, |c, p, budget| {
@@ -3005,7 +3012,7 @@ impl<'a> Canvas<'a> {
         };
         let drawn = self.draw_text_with_image_filter(
             paint,
-            |budget| text_bounds(font, std::iter::once((glyph, origin)), budget),
+            |budget| text_bounds(font, paint, std::iter::once((glyph, origin)), budget),
             &mut budget,
             |c, p, budget| {
                 c.draw_colr_layers(&layers, origin, font, p, budget);
@@ -4386,7 +4393,7 @@ impl Canvas<'_> {
                 .iter()
                 .map(|run| {
                     let at = (0..run.glyphs.len()).map(|i| blob_glyph_at(run, i, x, y));
-                    text_bounds(&run.font, run.glyphs.iter().copied().zip(at), budget)
+                    text_bounds(&run.font, paint, run.glyphs.iter().copied().zip(at), budget)
                 })
                 .try_fold(None, |acc: Option<Rect>, b| {
                     let b = b?;
@@ -4737,6 +4744,25 @@ fn paint_with_fake_bold(paint: &Paint, font: &skia_rs_text::Font) -> Paint {
         }
     }
     folded
+}
+
+/// How much further than `paint`'s own stroke ([`stroke_inflation`]) the
+/// glyphs of `font` drawn with `paint` reach because of fake bold: the
+/// folded stroke's reach ([`paint_with_fake_bold`]) less the paint's, so
+/// that bounds grown by both cover the stroke Skia's
+/// `SkStrokeRec::GetInflationRadius` gives the folded record. For a fill
+/// that is the fake-bold stroke's miter limit (4) times half its width: a
+/// sharp corner's miter reaches that far. The stroke runs in local space,
+/// on the outline `scale_x` and `skew_x` already shaped, so the reach is
+/// the same along both axes.
+#[cfg(feature = "text")]
+fn fake_bold_inflation(font: &skia_rs_text::Font, paint: &Paint) -> Scalar {
+    if !font.is_embolden() {
+        return 0.0;
+    }
+    let folded = stroke_inflation(&paint_with_fake_bold(paint, font), false);
+    let grow = (folded - stroke_inflation(paint, false)).max(0.0);
+    if grow.is_finite() { grow } else { 0.0 }
 }
 
 /// Skia emboldens glyph outlines in the scaler context with a fresh
@@ -5335,8 +5361,9 @@ fn colr_glyph_needs_layer(paint: &Paint) -> bool {
 const MAX_COLR_OPEN_GROUP_PIXELS: u64 = 1 << 25;
 
 /// The local bounds `glyphs` of `font` drawn at their origins may cover:
-/// the font's bounding box (`head`), as `scale_x`, `skew_x` and fake bold
-/// shape the outlines, at each finite origin, as Skia bounds a run of
+/// the font's bounding box (`head`), as `scale_x` and `skew_x` shape the
+/// outlines and grown by fake bold's reach with `paint`
+/// ([`fake_bold_inflation`]), at each finite origin, as Skia bounds a run of
 /// positioned glyphs (`SkTextBlobBuilder::ConservativeRunBounds`). When
 /// the font has no bounding box, the glyphs' own bounds
 /// ([`glyph_outline_bounds`], charging `budget`), as Skia's
@@ -5345,6 +5372,7 @@ const MAX_COLR_OPEN_GROUP_PIXELS: u64 = 1 << 25;
 #[cfg(feature = "text")]
 fn text_bounds(
     font: &skia_rs_text::Font,
+    paint: &Paint,
     glyphs: impl Iterator<Item = (u16, Point)>,
     budget: &mut skia_rs_text::GlyphWorkBudget,
 ) -> Option<Rect> {
@@ -5354,7 +5382,7 @@ fn text_bounds(
     }
     let (x_min, y_min, x_max, y_max) = raw.bbox;
     if x_min >= x_max || y_min >= y_max {
-        return glyph_outline_bounds(font, glyphs, budget);
+        return glyph_outline_bounds(font, paint, glyphs, budget);
     }
     let scale = font.size() / Scalar::from(raw.units_per_em);
     let map = |x: i16, y: i16| {
@@ -5367,10 +5395,8 @@ fn text_bounds(
         map(x_max, y_min),
         map(x_max, y_max),
     ];
-    let glyph = points_bounds(&corners)?;
-    let grow_y = font.embolden_extra() / 2.0;
-    let grow_x = (font.scale_x().abs() + font.skew_x().abs()) * grow_y;
-    let glyph = glyph.inset(-grow_x, -grow_y);
+    let grow = fake_bold_inflation(font, paint);
+    let glyph = points_bounds(&corners)?.inset(-grow, -grow);
     let mut bounds: Option<Rect> = None;
     for (_, o) in glyphs.filter(|(_, o)| o.x.is_finite() && o.y.is_finite()) {
         let r = glyph.offset(o.x, o.y);
@@ -5383,18 +5409,19 @@ fn text_bounds(
 /// drawn at their origins, from the glyphs themselves: the union of each
 /// glyph's outline bounds, a colour glyph's being the union of its COLR
 /// layers' outline bounds under their transforms (as Skia computes a
-/// colour glyph's bounds from its layers), grown for fake bold. Each
+/// colour glyph's bounds from its layers), grown by fake bold's reach with
+/// `paint` ([`fake_bold_inflation`]). Each
 /// distinct glyph is looked at once, charging `budget`; `None` when it
 /// does not cover them, when nothing has an outline, and when no origin
 /// is finite.
 #[cfg(feature = "text")]
 fn glyph_outline_bounds(
     font: &skia_rs_text::Font,
+    paint: &Paint,
     glyphs: impl Iterator<Item = (u16, Point)>,
     budget: &mut skia_rs_text::GlyphWorkBudget,
 ) -> Option<Rect> {
-    let grow_y = font.embolden_extra() / 2.0;
-    let grow_x = (font.scale_x().abs() + font.skew_x().abs()) * grow_y;
+    let grow = fake_bold_inflation(font, paint);
     let mut plain = font.clone();
     plain.set_embolden(false);
     let mut own: std::collections::BTreeMap<u16, Option<Rect>> = std::collections::BTreeMap::new();
@@ -5412,7 +5439,7 @@ fn glyph_outline_bounds(
                 }),
                 None => plain.glyph_bounds_with_budget(glyph, budget),
             };
-            (!r.is_empty()).then(|| r.inset(-grow_x, -grow_y))
+            (!r.is_empty()).then(|| r.inset(-grow, -grow))
         });
         if budget.is_exhausted() {
             return None;
@@ -10068,6 +10095,178 @@ mod colr_layer_tests {
                                         );
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A font whose "A" (glyph 1, advance one em) is a narrow triangle,
+    /// (186, 0), (500, 1000), (814, 0): its apex is sharp enough for a
+    /// miter join limited at 4 to reach about 3.3 half stroke widths past
+    /// it. With `real`, the `head` has the outline's bounding box; without,
+    /// it is empty.
+    fn spike_font(real: bool) -> Vec<u8> {
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut glyph = Vec::new();
+        for v in [1i16, 186, 0, 814, 1000, 2, 0] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        glyph.extend_from_slice(&[1, 1, 1]);
+        for v in [186i16, 314, 314, 0, 1000, -1000] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        if real {
+            // xMin, yMin, xMax, yMax.
+            head[36..38].copy_from_slice(&186u16.to_be_bytes());
+            head[40..42].copy_from_slice(&814u16.to_be_bytes());
+            head[42..44].copy_from_slice(&1000u16.to_be_bytes());
+        }
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let hmtx = vec![0x03, 0xE8, 0, 0];
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for v in [28u32, 0, 1, 0x41, 0x41, 1] {
+            be32(&mut cmap, v);
+        }
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    #[test]
+    fn fake_bold_spikes_are_inside_the_image_filter_layer() {
+        // Fake bold strokes the outline with a miter join limited at 4
+        // (and a user stroke widens with the paint's own join), so a sharp
+        // apex reaches several half stroke widths past the outline. An
+        // identity image filter's layer, bounded by the text, must hold
+        // all of it: the text draws as it does without the filter, raster
+        // and recorded, with and without a `head` bounding box.
+        use skia_rs_paint::{StrokeJoin, Style};
+        let identity: skia_rs_paint::ImageFilterRef =
+            Arc::new(skia_rs_paint::OffsetImageFilter::new(0.0, 0.0, None));
+        let (w, h) = (260, 230);
+        let draw = |how: TextDraw, font: &Font, paint: &Paint, record: bool| {
+            let mut grey = Paint::new();
+            grey.set_color32(Color::from_argb(255, 128, 128, 128));
+            let (x, y) = (50.0, 190.0);
+            let go = |canvas: &mut Canvas<'_>| {
+                canvas.draw_paint(&grey);
+                match how {
+                    TextDraw::String => canvas.draw_string("A", x, y, font, paint),
+                    TextDraw::Glyphs => canvas.draw_glyphs(
+                        &font.text_to_glyphs("A"),
+                        &[Point::zero()],
+                        Point::new(x, y),
+                        font,
+                        paint,
+                    ),
+                    TextDraw::Blob => {
+                        let blob = skia_rs_text::TextBlob::from_text("A", font, Point::zero());
+                        canvas.draw_text_blob(&blob, x, y, paint);
+                    }
+                }
+            };
+            let mut out = PixelBuffer::new(w, h);
+            if record {
+                let mut commands = Vec::new();
+                go(&mut Canvas::new_recording(&mut commands, w, h));
+                #[allow(clippy::cast_precision_loss, reason = "small canvas")]
+                let cull = Rect::from_xywh(0.0, 0.0, w as Scalar, h as Scalar);
+                crate::Picture::from_parts(commands, cull)
+                    .playback(&mut Canvas::new_raster(&mut out));
+            } else {
+                go(&mut Canvas::new_raster(&mut out));
+            }
+            out
+        };
+        for real in [true, false] {
+            let typeface = Typeface::from_data(spike_font(real)).unwrap();
+            let mut font = Font::new(Arc::new(typeface), 150.0);
+            font.set_embolden(true);
+            for style in [Style::Fill, Style::Stroke, Style::StrokeAndFill] {
+                let mut plain = Paint::new();
+                plain.set_anti_alias(true);
+                plain.set_color32(Color::from_argb(255, 255, 0, 0));
+                plain
+                    .set_style(style)
+                    .set_stroke_width(4.0)
+                    .set_stroke_join(StrokeJoin::Miter)
+                    .set_stroke_miter(4.0);
+                let mut filtered = plain.clone();
+                filtered.set_image_filter(Some(identity.clone()));
+                for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+                    for record in [false, true] {
+                        let want = draw(how, &font, &plain, record);
+                        let got = draw(how, &font, &filtered, record);
+                        let case = format!("bbox {real} {style:?} {how:?} recorded {record}");
+                        // The outline's apex is at (125, 40); the miter
+                        // reaches over 7 px above it.
+                        assert!(
+                            rgba_at(&want, 125, 36).0 > 140,
+                            "{case}: the miter reaches past the apex"
+                        );
+                        // Compositing through the layer may round an
+                        // edge pixel differently by one; a clipped spike
+                        // loses whole pixels.
+                        let off = |a: u8, b: u8| a.abs_diff(b) > 1;
+                        for py in 0..h {
+                            for px in 0..w {
+                                let (a, b) = (rgba_at(&want, px, py), rgba_at(&got, px, py));
+                                assert!(
+                                    !(off(a.0, b.0) || off(a.1, b.1) || off(a.2, b.2)),
+                                    "{case}: ({px}, {py}) is {b:?} with the filter, {a:?} without"
+                                );
                             }
                         }
                     }

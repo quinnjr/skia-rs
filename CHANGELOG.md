@@ -153,6 +153,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **canvas**: Emboldened text drawn with an image filter no longer loses
+  the tips of sharp glyph corners: the filter layer now grows by the fake
+  bold stroke's miter reach (`SkStrokeRec::GetInflationRadius`, miter limit
+  4), and by the paint's own join and caps when fake bold widens a stroke.
+
 - **paint**: GLSL output refuses a uniform named `<child>_eval` for a child
   of the effect, which would clash with the function the host supplies to
   evaluate that child.
