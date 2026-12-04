@@ -158,6 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `SkConvertPixels` does, so low-alpha colours survive the conversion to
   8888 (a premul F16 pixel with straight colour 0.5 and alpha 1.4/255 gave
   255, now 128). Conversions to F16 with an alpha change also round once.
+- **pdf**: The PDF/A validator no longer reports `FontMissingCmap` for
+  level B (A-1b, A-2b, A-3b); a `ToUnicode` CMap is required only for
+  levels A and U.
 - **paint**: WGSL output refuses a user function or constant named like a
   child's `<child>_eval` and renames such locals and parameters, so they
   cannot collide with the function the host defines; and WGSL accepts

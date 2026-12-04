@@ -742,7 +742,11 @@ impl PdfAValidator {
                 });
             }
 
-            if !font.has_cmap {
+            // ToUnicode is required only for Unicode-preserving levels:
+            // level A (ISO 19005-1 6.3.8) and levels A and U (ISO 19005-2
+            // and 19005-3 6.2.11.7.2). Level B does not require it.
+            let needs_to_unicode = self.level.requires_structure() || self.level.requires_unicode();
+            if needs_to_unicode && !font.has_cmap {
                 self.errors.push(PdfAError {
                     code: PdfAErrorCode::FontMissingCmap,
                     message: format!("Font '{name}' missing ToUnicode CMap"),
@@ -1319,23 +1323,49 @@ mod tests {
         assert!(errs.iter().any(|e| e.code == PdfAErrorCode::MissingPdfaId));
     }
 
+    fn no_tounicode_font() -> PdfAFontInfo {
+        PdfAFontInfo {
+            is_embedded: true,
+            has_cmap: false,
+            has_widths: true,
+        }
+    }
+
     #[test]
     fn test_validator_font_missing_cmap() {
-        let mut doc = base_pdfa_doc(PdfALevel::A1b);
-        doc.register_font(
-            "NoCMap",
-            PdfAFontInfo {
-                is_embedded: true,
-                has_cmap: false,
-                has_widths: true,
-            },
-        );
-        let mut v = PdfAValidator::new(PdfALevel::A1b);
-        let errs = v.validate(&doc).unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.code == PdfAErrorCode::FontMissingCmap)
-        );
+        // ToUnicode is mandatory only for level A (ISO 19005-1 6.3.8) and
+        // levels A and U (ISO 19005-2/3 6.2.11.7.2).
+        for level in [
+            PdfALevel::A1a,
+            PdfALevel::A2a,
+            PdfALevel::A2u,
+            PdfALevel::A3a,
+            PdfALevel::A3u,
+        ] {
+            let mut doc = base_pdfa_doc(level);
+            doc.register_font("NoCMap", no_tounicode_font());
+            let mut v = PdfAValidator::new(level);
+            let errs = v.validate(&doc).unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.code == PdfAErrorCode::FontMissingCmap),
+                "{level:?} must require ToUnicode"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validator_font_missing_cmap_allowed_for_level_b() {
+        for level in [PdfALevel::A1b, PdfALevel::A2b, PdfALevel::A3b] {
+            let mut doc = base_pdfa_doc(level);
+            doc.register_font("NoCMap", no_tounicode_font());
+            let mut v = PdfAValidator::new(level);
+            assert!(
+                v.validate(&doc).is_ok(),
+                "{level:?} must not require ToUnicode: {:?}",
+                v.validate(&doc)
+            );
+        }
     }
 
     #[test]
