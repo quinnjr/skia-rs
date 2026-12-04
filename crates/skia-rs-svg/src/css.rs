@@ -83,18 +83,22 @@ impl Stylesheet {
         let mut rest = css.trim();
 
         while !rest.is_empty() && self.rules.len() < MAX_STYLESHEET_RULES {
-            let brace = rest.find('{');
-
             // Statement at-rules (`@import url(x);`) end at the first `;`
-            // that precedes any block. Only the text before that block is
-            // searched, so a run of block at-rules stays linear.
-            if rest.starts_with('@') {
-                let prelude = &rest[..brace.unwrap_or(rest.len())];
-                if let Some(semi) = prelude.find(';') {
-                    rest = rest[semi + 1..].trim_start();
-                    continue;
+            // that precedes any block. The `{` and `;` are found in one scan
+            // that stops at whichever comes first, so the scan never goes
+            // past the text this iteration consumes and a run of at-rules,
+            // statement or block, stays linear.
+            let brace = if rest.starts_with('@') {
+                match rest.find(['{', ';']) {
+                    Some(semi) if rest.as_bytes()[semi] == b';' => {
+                        rest = rest[semi + 1..].trim_start();
+                        continue;
+                    }
+                    found => found,
                 }
-            }
+            } else {
+                rest.find('{')
+            };
 
             let Some(open) = brace else {
                 break;
@@ -1530,6 +1534,44 @@ mod tests {
         );
         assert_eq!(sheet.rules.len(), 1);
         assert!(matches!(&sheet.rules[0].selector, CssSelector::Element(t) if t == "circle"));
+    }
+
+    #[test]
+    fn test_statement_at_rules_before_and_inside_blocks() {
+        // A `;` inside a block at-rule's body doesn't end its prelude.
+        let sheet =
+            Stylesheet::parse("@font-face { src: url(a); font-family: x } rect { fill: red }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert!(matches!(&sheet.rules[0].selector, CssSelector::Element(t) if t == "rect"));
+
+        // Statement at-rules with no block anywhere after them.
+        assert!(
+            Stylesheet::parse("@charset \"utf-8\"; @import x;")
+                .rules
+                .is_empty()
+        );
+
+        // Inside an applicable `@media` body.
+        let sheet = Stylesheet::parse("@media screen { @import x; circle { fill: blue } }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert!(matches!(&sheet.rules[0].selector, CssSelector::Element(t) if t == "circle"));
+    }
+
+    #[test]
+    fn test_runs_of_statement_at_rules_parse_in_linear_time() {
+        // Each `@x;` used to rescan the rest of the sheet for a `{`: 200k of
+        // them took 1.6 s and a million about 40 s. Linear, a million take
+        // milliseconds, so the bound below has a wide margin.
+        let mut css = "@x;".repeat(1_000_000);
+        css.push_str("a { fill: red }");
+        let start = std::time::Instant::now();
+        let sheet = Stylesheet::parse(&css);
+        assert_eq!(sheet.rules.len(), 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

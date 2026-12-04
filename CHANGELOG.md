@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-svg`: every statement at-rule in a `<style>` sheet (`@import x;`)
+  scanned the rest of the sheet for a `{`, so a run of them took quadratic
+  time: under 600 KB of `@x;` took 1.5 s to parse and a few MB took
+  minutes. The prelude scan now stops at the first `{` or `;`.
 - `skia-rs-core`: `Matrix::invert` computed the bottom row of an affine
   matrix's inverse from rounded products, so it could come out as
   `0.99999994` and the inverse of a rotation read as perspective
