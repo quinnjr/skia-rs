@@ -38,7 +38,8 @@
 //!   render. Its pixel work ([`SvgRenderOptions::max_pixel_work`]) counts
 //!   the device pixels it touches — shapes, decoded images, pattern tiles,
 //!   the layers of translucent, masked and filtered elements (bounded by
-//!   their content, mask region or filter region) and filter passes; an
+//!   their content, mask region or filter region and what the filter reads
+//!   around it) and filter passes; an
 //!   operation that no longer fits is skipped and the render goes on with
 //!   what does;
 //! - an optional deadline ([`SvgRenderOptions::deadline`]) after which no
@@ -2316,12 +2317,14 @@ fn open_opacity_layer(
 
 /// Open the layer `node`'s filter applies through, if it has a supported
 /// filter (see [`build_filter`]): a save clipped to the filter region, and
-/// in it a layer bounded by the region. The layer is charged its area once
-/// plus once per pass of the filter over it. Returns the pixel work of the
-/// layer opened; `Ok(None)` when no filter applies (the element is then
-/// drawn unfiltered); `Err` when the element must not be drawn: its filter
-/// region is empty (`objectBoundingBox` units on an element without a
-/// bounding box) or the layer cannot be afforded.
+/// in it a layer bounded by the region. The layer is charged the area the
+/// canvas allocates for it ([`Canvas::layer_bounds`]: the clipped region
+/// plus what the filter reads from around it) once, plus once per pass of
+/// the filter over it. Returns the pixel work of the layer opened;
+/// `Ok(None)` when no filter applies (the element is then drawn
+/// unfiltered); `Err` when the element must not be drawn: its filter region
+/// is empty (`objectBoundingBox` units on an element without a bounding
+/// box) or the layer cannot be afforded.
 fn open_filter_layer(
     node: &SvgNode,
     canvas: &mut Canvas<'_>,
@@ -2331,23 +2334,29 @@ fn open_filter_layer(
     let Some((filter, passes, region)) = resolve_filter(node, ctx, state.viewport)? else {
         return Ok(None);
     };
-    let pixels = (1 + passes).saturating_mul(layer_area(canvas, Some(region)));
-    if !ctx.open_layer(pixels) {
-        return Err(());
-    }
     canvas.save();
     if !clip_to_rect(&region, canvas, ctx) {
         canvas.restore();
-        ctx.close_layer(pixels);
         return Err(());
     }
     let mut filter_paint = Paint::new();
     filter_paint.set_image_filter(Some(filter));
-    canvas.save_layer(&SaveLayerRec {
+    let rec = SaveLayerRec {
         bounds: Some(&region),
         paint: Some(&filter_paint),
         flags: SaveLayerFlags::default(),
-    });
+    };
+    // What the canvas will allocate and filter: the filter reads past the
+    // clip (a blur's margin, an offset's source), up to 3W x 3H.
+    let layer = canvas.layer_bounds(&rec);
+    let area =
+        u64::try_from(layer.width()).unwrap_or(0) * u64::try_from(layer.height()).unwrap_or(0);
+    let pixels = (1 + passes).saturating_mul(area);
+    if !ctx.open_layer(pixels) {
+        canvas.restore();
+        return Err(());
+    }
+    canvas.save_layer(&rec);
     Ok(Some(pixels))
 }
 
@@ -7293,12 +7302,68 @@ mod tests {
         assert!(filtered_cost >= plain_cost + 7 * 144);
     }
 
+    /// A filter layer is charged the area the canvas allocates and filters
+    /// for it — the clip plus what the filter reads from around it (up to
+    /// 3W x 3H) — not just the filter region inside the clip. A huge blur
+    /// over a huge region used to be charged the 100x100 clip while the
+    /// canvas blurred a 300x300 layer, nine times the work.
+    #[test]
+    fn test_filter_layer_is_charged_the_area_the_canvas_allocates() {
+        let svg = doc(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e6" y="-1e6" width="2e6" height="2e6">
+                 <feGaussianBlur stdDeviation="1000"/></filter>
+               <rect width="10" height="10" fill="red" filter="url(#f)"/>"#,
+        );
+        // The layer save_layer allocates: the 100x100 clip outset by the
+        // blur's reach, capped at the device outset by its own size.
+        let expected_layer = {
+            let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+            let canvas = surface.canvas();
+            let mut paint = Paint::new();
+            paint.set_image_filter(Some(Arc::new(BlurImageFilter::new(
+                1000.0,
+                1000.0,
+                TileMode::Decal,
+            ))));
+            let region = Rect::from_xywh(-1e6, -1e6, 2e6, 2e6);
+            let layer = canvas.layer_bounds(&SaveLayerRec {
+                bounds: Some(&region),
+                paint: Some(&paint),
+                flags: SaveLayerFlags::default(),
+            });
+            u64::try_from(layer.width()).unwrap() * u64::try_from(layer.height()).unwrap()
+        };
+        assert_eq!(expected_layer, 300 * 300);
+        let mut spent = (0, 0);
+        walk_with_context(
+            &svg,
+            100,
+            100,
+            |_| {},
+            |ctx, _| {
+                spent = (
+                    DEFAULT_MAX_PIXEL_WORK - ctx.pixel_work.get(),
+                    MAX_RENDER_DRAW_COST - ctx.draw_cost.get(),
+                );
+                assert!(!ctx.cut_short.get());
+            },
+        );
+        // The rect's 100 pixels, plus the layer and its six blur passes.
+        assert_eq!(spent.0, 100 + 7 * expected_layer);
+        assert!(spent.1 >= 7 * expected_layer);
+    }
+
     /// Masked and filtered elements fanned out through `<use>` on a large
     /// canvas run out of work budget (and say so) instead of compositing a
     /// canvas-sized layer each for free.
     #[test]
     fn test_layer_fan_out_runs_out_of_budget() {
-        for effect in [r#"mask="url(#m)""#, r#"filter="url(#f)""#] {
+        // The pixel work of one element's layers per pixel of the region:
+        // the mask layers; the filter layer and its six blur passes.
+        for (effect, per_pixel) in [
+            (r#"mask="url(#m)""#, MASK_LAYER_COST),
+            (r#"filter="url(#f)""#, 7),
+        ] {
             // The masked/filtered element is text, whose content is not
             // bounded cheaply: its layers span the region, here the canvas.
             let svg = format!(
@@ -7322,7 +7387,7 @@ mod tests {
             );
             // Spent down to less than one element's layers: each is charged
             // at least the canvas area (the region covers it).
-            assert!(left < 40_000 * 6, "{effect}: {left} left");
+            assert!(left < 40_000 * per_pixel, "{effect}: {left} left");
         }
     }
 

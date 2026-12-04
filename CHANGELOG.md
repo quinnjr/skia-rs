@@ -153,6 +153,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **svg**: a filtered element's layer is charged the area the canvas
+  actually allocates and blurs for it (the clipped filter region plus what
+  the filter reads around it, up to nine times the canvas) instead of the
+  clipped region alone, so a huge blur over a huge filter region can no
+  longer run nine times past the draw-cost budget.
+
 - **svg**: a gradient's shader is built once per gradient (and object
   bounding box) instead of on every draw, and building it is charged to the
   draw-cost budget per stop, so a gradient with hundreds of thousands of
