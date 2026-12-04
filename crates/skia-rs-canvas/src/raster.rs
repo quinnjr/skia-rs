@@ -355,33 +355,11 @@ enum PixelSource<'p> {
         alpha: u8,
         /// The paint's color filter, run on each shaded color.
         color_filter: Option<&'p dyn skia_rs_paint::ColorFilter>,
-        /// The paint's opaque color when the shader is an alpha-only image
-        /// (see [`is_alpha_only_image_shader`]): the color of each sample,
-        /// scaled by its alpha.
-        alpha_only_rgb: Option<[Scalar; 3]>,
+        /// Keeps the paint's color in context while the source lives, for
+        /// the alpha-only image shaders anywhere in the shader tree
+        /// (`SkStageRec::fPaintColor`).
+        _paint_color: skia_rs_paint::shader::PaintColorGuard,
     },
-}
-
-/// Whether `shader` is an image shader over an alpha-only image (looking
-/// through local-matrix wrappers), whose RGB Skia's `SkImageShader` takes
-/// from the paint color. An alpha-only image nested in a composite shader
-/// (blend, compose, runtime) still samples as black with alpha.
-pub(crate) fn is_alpha_only_image_shader(mut shader: &dyn skia_rs_paint::Shader) -> bool {
-    use skia_rs_paint::shader::{ImageShader, LocalMatrixShader};
-    loop {
-        let Some(any) = shader.as_any() else {
-            return false;
-        };
-        if let Some(image) = any.downcast_ref::<ImageShader>() {
-            return image
-                .image_info()
-                .is_some_and(|info| info.color_type.is_alpha_only());
-        }
-        let Some(wrapper) = any.downcast_ref::<LocalMatrixShader>() else {
-            return false;
-        };
-        shader = wrapper.inner().as_ref();
-    }
 }
 
 /// Runs premultiplied `color` through color filter `filter` the way Skia's
@@ -422,18 +400,13 @@ fn source_color_at(source: &PixelSource<'_>, x: i32, y: i32) -> Color {
             inv,
             alpha,
             color_filter,
-            alpha_only_rgb,
+            ..
         } => {
             let local = inv.map_point(Point::new(
                 skia_rs_core::cast::scalar_from_i32(x) + 0.5,
                 skia_rs_core::cast::scalar_from_i32(y) + 0.5,
             ));
-            let c = shader.sample(local.x, local.y);
-            let c = alpha_only_rgb.map_or(c, |rgb| {
-                let [red, green, blue] = rgb.map(|v| v * c.a);
-                Color4f::new(red, green, blue, c.a)
-            });
-            let c = c.to_color();
+            let c = shader.sample(local.x, local.y).to_color();
             // Defend the premultiplied invariant (r, g, b <= a) against
             // shaders that hand back unpremultiplied colors.
             let a = c.alpha();
@@ -938,18 +911,14 @@ impl<'a> Rasterizer<'a> {
                 let inv = total.invert().unwrap_or(Matrix::IDENTITY);
                 let alpha =
                     skia_rs_core::cast::f32_to_u8_sat(paint.alpha().clamp(0.0, 1.0) * 255.0);
-                // SkImageShader: an alpha-only image takes its RGB from the
-                // paint color.
-                let alpha_only_rgb = is_alpha_only_image_shader(shader.as_ref()).then(|| {
-                    let color = paint.color();
-                    [color.r, color.g, color.b].map(|c| c.clamp(0.0, 1.0))
-                });
                 PixelSource::Shader {
                     shader: shader.as_ref(),
                     inv,
                     alpha,
                     color_filter,
-                    alpha_only_rgb,
+                    // SkImageShader: alpha-only images in the shader tree
+                    // take their RGB from the paint color.
+                    _paint_color: skia_rs_paint::shader::enter_paint_color(Some(paint.color())),
                 }
             },
         )
@@ -5800,6 +5769,93 @@ mod tests {
         let mut paint = Paint::new();
         paint.set_color32(Color::from_argb(255, 0, 255, 0));
         paint.set_shader(Some(shader));
+        assert_eq!(fill_over_white(&paint), [0, 255, 0, 255]);
+    }
+
+    /// `ColorShader` over an opaque color.
+    fn color_shader(r: f32, g: f32, b: f32) -> std::sync::Arc<dyn skia_rs_paint::Shader> {
+        std::sync::Arc::new(skia_rs_paint::shader::ColorShader::new(Color4f::new(
+            r, g, b, 1.0,
+        )))
+    }
+
+    #[test]
+    fn alpha_only_image_shader_nested_in_a_blend_takes_the_paint_color() {
+        // SkBlendShader hands its children the same SkStageRec, whose paint
+        // color SkImageShader uses for an alpha-only image.
+        use skia_rs_paint::shader::{BlendShader, ComposeShader, LocalMatrixShader};
+        let a8 = || -> std::sync::Arc<dyn skia_rs_paint::Shader> {
+            alpha_only_image_shader(skia_rs_core::ColorType::Alpha8, vec![255])
+        };
+        let blend = || -> std::sync::Arc<dyn skia_rs_paint::Shader> {
+            // SrcIn: the image (src) inside the white (dst): the image's
+            // color, which is the paint's.
+            std::sync::Arc::new(BlendShader::new(
+                BlendMode::SrcIn,
+                color_shader(1.0, 1.0, 1.0),
+                a8(),
+            ))
+        };
+        let shaders: [(&str, std::sync::Arc<dyn skia_rs_paint::Shader>); 3] = [
+            ("blend", blend()),
+            (
+                "local matrix over blend",
+                std::sync::Arc::new(LocalMatrixShader::new(blend(), Matrix::scale(2.0, 2.0))),
+            ),
+            (
+                "compose",
+                std::sync::Arc::new(ComposeShader::new(a8(), a8(), BlendMode::SrcOver)),
+            ),
+        ];
+        for (name, shader) in shaders {
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            paint.set_shader(Some(shader));
+            assert_eq!(fill_over_white(&paint), [255, 0, 0, 255], "{name}");
+            // The paint alpha applies once.
+            paint.set_alpha(128.0 / 255.0);
+            assert_near(
+                fill_over_white(&paint),
+                [255, 127, 127, 255],
+                &format!("{name}, paint alpha 128"),
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_only_image_shader_as_a_runtime_effect_child_takes_the_paint_color() {
+        use skia_rs_paint::{RuntimeEffect, UniformData};
+        let effect = std::sync::Arc::new(
+            RuntimeEffect::make_for_shader(
+                "uniform shader child; half4 main(float2 p) { return child.eval(p); }",
+            )
+            .unwrap(),
+        );
+        let child: std::sync::Arc<dyn skia_rs_paint::Shader> =
+            alpha_only_image_shader(skia_rs_core::ColorType::Alpha8, vec![255]);
+        let shader = effect
+            .make_shader(&UniformData::from_effect(&effect), &[child])
+            .unwrap();
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 0, 255));
+        paint.set_shader(Some(std::sync::Arc::new(shader)));
+        assert_eq!(fill_over_white(&paint), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn paint_color_does_not_outlive_the_draw() {
+        // The paint color is only in context while the draw samples: an
+        // alpha-only image shader sampled afterwards is black with alpha.
+        use skia_rs_paint::Shader as _;
+        let shader = alpha_only_image_shader(skia_rs_core::ColorType::Alpha8, vec![255]);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_shader(Some(shader.clone()));
+        assert_eq!(fill_over_white(&paint), [255, 0, 0, 255]);
+        let c = shader.sample(0.5, 0.5);
+        assert_eq!([c.r, c.g, c.b, c.a], [0.0, 0.0, 0.0, 1.0]);
+        // A later draw with another paint color uses its own.
+        paint.set_color32(Color::from_argb(255, 0, 255, 0));
         assert_eq!(fill_over_white(&paint), [0, 255, 0, 255]);
     }
 }
