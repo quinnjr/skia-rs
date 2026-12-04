@@ -153,6 +153,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **svg**: a gradient's shader is built once per gradient (and object
+  bounding box) instead of on every draw, and building it is charged to the
+  draw-cost budget per stop, so a gradient with hundreds of thousands of
+  stops filled many times no longer renders for seconds uncharged.
+
+- **svg**: a dashed text stroke is dashed and charged glyph by glyph from
+  the glyph outlines, like Skia: its dashes count against the draw-cost
+  budget, a glyph that would produce more than `MAX_DASH_COUNT` dashes is
+  stroked solid, and ordinary dashed prose is no longer drawn solid and
+  reported as cut short.
+
+- **svg**: shaping text is charged to the draw-cost budget per character
+  and glyph each time it is rendered (in masks and patterns, once per
+  application), glyphs without an outline included.
+
 - **paint**: a uniform hides a function of its name in constant initializers
   too, so calling it there is rejected as Skia does; GLSL refuses a uniform
   named like the function another call is emitted as even when a local of

@@ -170,8 +170,10 @@ pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// as the stroke), and a number of units per path point (more for strokes).
 /// Geometry outside the clip costs next to nothing; each draw also has a
 /// small fixed cost that grows with the height of the canvas. Each dash of
-/// a dashed stroke is charged too, and every element visited (and every
-/// resource applied) is charged by the size of its attributes.
+/// a dashed stroke is charged too, as are the stops of every gradient
+/// shader built and the characters of every text shaped, and every element
+/// visited (and every resource applied) is charged by the size of its
+/// attributes.
 ///
 /// Clipping is charged too: an anti-aliased clip (a `clip-path`, or the
 /// viewport of a nested `<svg>`) is a coverage mask, charged by its area
@@ -251,7 +253,8 @@ pub const MAX_RENDER_DASHES: u64 = 50_000;
 ///
 /// Skia's `SkDashPath` `kMaxDashCount`. A stroke whose pattern would
 /// produce more is drawn solid, and the render reports it
-/// ([`SvgRenderOutcome::budget_exceeded`]).
+/// ([`SvgRenderOutcome::budget_exceeded`]). Text is dashed glyph by glyph,
+/// as in Skia, so the limit applies to each glyph's outline.
 pub const MAX_DASH_COUNT: u64 = 1_000_000;
 
 /// Draw-cost units charged per dash of a dashed stroke, besides the pixels
@@ -259,6 +262,22 @@ pub const MAX_DASH_COUNT: u64 = 1_000_000;
 /// the stroker outlines and caps (measured at about 20 units a dash, 60
 /// with round caps).
 const DASH_COST: u64 = 128;
+
+/// Draw-cost units charged per stop each time a gradient's shader is built
+/// (collecting, premultiplying and pinning its stops: measured at 16 to 28
+/// ns a stop). A shader is built once per gradient element and object
+/// bounding box (see [`RenderContext::gradient_for`]).
+const GRADIENT_STOP_COST: u64 = 2;
+
+/// Draw-cost units charged per character each time a text element is
+/// shaped, which is every time it is rendered (measured at 190 to 270 ns a
+/// character).
+const SHAPE_CHAR_COST: u64 = 16;
+
+/// Draw-cost units charged per glyph of a rendered text element, with or
+/// without an outline, for looking its outline up (measured at 20 to 90 ns
+/// a glyph); drawing an outline is charged besides.
+const GLYPH_COST: u64 = 5;
 
 /// Draw-cost units charged per byte of an element's attributes and other
 /// text each time it is visited or applied (see
@@ -804,6 +823,10 @@ struct RenderContext<'a> {
     /// Decoded `<image>` data, keyed by the element; `None` for data that
     /// did not decode or did not fit the pixel budget.
     images: RefCell<HashMap<*const SvgNode, Option<Image>>>,
+    /// The shader last built for each gradient element, with the object
+    /// bounding box it was built for (`None` for a user-space gradient,
+    /// which does not depend on it). See [`Self::gradient_for`].
+    gradients: RefCell<HashMap<*const SvgNode, BuiltGradient>>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -830,6 +853,7 @@ impl<'a> RenderContext<'a> {
             use_nesting: Cell::new(0),
             clip_paths: RefCell::new(HashMap::new()),
             images: RefCell::new(HashMap::new()),
+            gradients: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1050,6 +1074,52 @@ impl<'a> RenderContext<'a> {
         let path = Rc::new(build_clip_path(clip_node, self));
         self.clip_paths.borrow_mut().insert(key, Rc::clone(&path));
         path
+    }
+
+    /// The shader `gradient` paints an element whose object bounding box
+    /// is `object_bounds` with (see [`build_gradient_shader`]); `Err` if
+    /// the draw budget does not cover building it (the render then ends).
+    ///
+    /// A shader is built from all the gradient's stops, so building one is
+    /// charged [`GRADIENT_STOP_COST`] per stop. It is then kept for the
+    /// gradient element and reused for as long as it fits: always for a
+    /// user-space gradient, and while the bounding box stays the same for
+    /// an object-bounding-box one (only the last box's shader is kept, so
+    /// what is kept stays proportional to the document).
+    fn gradient_for(
+        &self,
+        gradient: &SvgNode,
+        object_bounds: Rect,
+    ) -> Result<Option<GradientPaint>, ()> {
+        let key = std::ptr::from_ref(gradient);
+        let units = match &gradient.kind {
+            SvgNodeKind::LinearGradient(grad) => grad.units,
+            SvgNodeKind::RadialGradient(grad) => grad.units,
+            _ => return Ok(None),
+        };
+        let bounds = (units == GradientUnits::ObjectBoundingBox).then(|| {
+            [
+                object_bounds.left,
+                object_bounds.top,
+                object_bounds.right,
+                object_bounds.bottom,
+            ]
+            .map(Scalar::to_bits)
+        });
+        if let Some((built_for, paint)) = self.gradients.borrow().get(&key)
+            && *built_for == bounds
+        {
+            return Ok(paint.clone());
+        }
+        let stops = u64::try_from(gradient_stops(gradient, self).len()).unwrap_or(u64::MAX);
+        if !self.spend_draw(stops.saturating_mul(GRADIENT_STOP_COST)) {
+            return Err(());
+        }
+        let paint = build_gradient_shader(gradient, object_bounds, self);
+        self.gradients
+            .borrow_mut()
+            .insert(key, (bounds, paint.clone()));
+        Ok(paint)
     }
 
     /// The decoded picture of an `<image>` element, decoded on first use
@@ -3139,8 +3209,10 @@ fn draw_leaf(
         None
     };
 
-    // The draw cost of the dashes the stroke produces, if dashed.
+    // The draw cost of the dashes the stroke produces, if dashed (text is
+    // dashed glyph by glyph, and charged per glyph).
     let mut dash_cost = 0;
+    let mut text_dash = None;
     let stroke_paint = if has_stroke {
         build_paint(
             state.stroke,
@@ -3153,9 +3225,20 @@ fn draw_leaf(
             paint.set_stroke_width(state.stroke_width);
             paint.set_stroke_cap(state.stroke_cap);
             paint.set_stroke_join(state.stroke_join);
-            if let Some((effect, cost)) = build_dash_effect(node, state, ctx) {
-                paint.set_path_effect(Some(effect));
-                dash_cost = cost;
+            if let Some(dash) = build_dash_effect(state, ctx) {
+                if matches!(node.kind, SvgNodeKind::Text(_)) {
+                    paint.set_path_effect(Some(Arc::clone(&dash.effect)));
+                    text_dash = Some(dash);
+                } else {
+                    let length = shape_path(node).map_or(0.0, |path| outline_length(&path));
+                    if let Some(dashes) = dash.count(length) {
+                        paint.set_path_effect(Some(dash.effect));
+                        dash_cost = dashes.saturating_mul(DASH_COST);
+                    } else {
+                        // Too many (or not a number): Skia gives up dashing.
+                        ctx.cut_short.set(true);
+                    }
+                }
             }
             paint
         })
@@ -3319,24 +3402,53 @@ fn draw_leaf(
                 ctx,
                 fill_paint.as_ref(),
                 stroke_paint.as_ref(),
+                text_dash.as_ref(),
             );
         }
         _ => {}
     }
 }
 
-/// Build a dash [`PathEffectRef`] from the resolved presentation state,
-/// with the draw cost of the dashes it produces ([`DASH_COST`] each), or
-/// `None` — the stroke is then drawn solid — when dashing is disabled or
-/// invalid, or the stroke would produce more than [`MAX_DASH_COUNT`] dashes
-/// (`SkDashPath`'s `kMaxDashCount`; the render then reports it). The
-/// pattern's entries are charged too: the pattern may be inherited and is
+/// A stroke's dash pattern (see [`build_dash_effect`]).
+struct StrokeDash {
+    /// The dash path effect.
+    effect: PathEffectRef,
+    /// Dashes the pattern produces per unit of outline length.
+    per_length: Scalar,
+}
+
+impl StrokeDash {
+    /// How many dashes the pattern produces along an outline `length` long,
+    /// or `None` — the outline is then stroked solid, and the render reports
+    /// it — when that is more than [`MAX_DASH_COUNT`] (`SkDashPath`'s
+    /// `kMaxDashCount`) or not a number.
+    fn count(&self, length: Scalar) -> Option<u64> {
+        let dashes = (length * self.per_length).ceil();
+        #[allow(clippy::cast_precision_loss, reason = "MAX_DASH_COUNT is exact in f32")]
+        let max_dashes = MAX_DASH_COUNT as Scalar;
+        if dashes.is_nan() || dashes > max_dashes {
+            return None;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "at most MAX_DASH_COUNT; a negative or zero count saturates to 0"
+        )]
+        let dashes = dashes.max(0.0) as u64;
+        Some(dashes)
+    }
+}
+
+/// Build the dash pattern of the resolved presentation state, or `None` —
+/// the stroke is then drawn solid — when dashing is disabled or invalid.
+/// The pattern's entries are charged: the pattern may be inherited and is
 /// read for every stroke.
-fn build_dash_effect(
-    node: &SvgNode,
-    state: &PresentationState,
-    ctx: &RenderContext<'_>,
-) -> Option<(PathEffectRef, u64)> {
+///
+/// Each outline the pattern dashes is charged [`DASH_COST`] per dash, and
+/// one that would produce more than [`MAX_DASH_COUNT`] dashes is stroked
+/// solid (see [`StrokeDash::count`]): a shape's outline by [`draw_leaf`], a
+/// glyph's by [`render_text`] (like Skia, which dashes text glyph by glyph).
+fn build_dash_effect(state: &PresentationState, ctx: &RenderContext<'_>) -> Option<StrokeDash> {
     let intervals = state.dash_array.as_ref()?;
     if !ctx.spend_draw(u64::try_from(intervals.len()).unwrap_or(u64::MAX)) {
         return None;
@@ -3346,34 +3458,9 @@ fn build_dash_effect(
         return None;
     }
 
-    // Count the dashes this stroke will produce: its outline length over
-    // the pattern period, times the dashes per period (half the entries
-    // are gaps; an odd-length list repeats itself, which doubles both the
-    // period and the dashes in it).
-    let length = match &node.kind {
-        // Glyph outlines are not known here; a few box perimeters each.
-        SvgNodeKind::Text(text) => {
-            let bounds = node.bounds();
-            (bounds.width().abs() + bounds.height().abs())
-                * 8.0
-                * count_to_scalar(text.content.len())
-        }
-        _ => shape_path(node).map_or(0.0, |path| outline_length(&path)),
-    };
-    let dashes = (length / period * count_to_scalar(intervals.len()) / 2.0).ceil();
-    #[allow(clippy::cast_precision_loss, reason = "MAX_DASH_COUNT is exact in f32")]
-    let max_dashes = MAX_DASH_COUNT as Scalar;
-    if dashes.is_nan() || dashes > max_dashes {
-        // Too many (or not a number): Skia gives up dashing.
-        ctx.cut_short.set(true);
-        return None;
-    }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "at most MAX_DASH_COUNT; a negative or zero count saturates to 0"
-    )]
-    let dashes = dashes.max(0.0) as u64;
+    // Half the entries are gaps; an odd-length list repeats itself, which
+    // doubles both the period and the dashes in it.
+    let per_length = count_to_scalar(intervals.len()) / 2.0 / period;
 
     // SVG repeats an odd stroke-dasharray to make it even (as SkSVG does
     // before SkDashPathEffect::Make, which rejects odd counts).
@@ -3382,10 +3469,10 @@ fn build_dash_effect(
         intervals.extend_from_within(..);
     }
     let dash = DashEffect::new(intervals, state.dash_offset)?;
-    Some((
-        Arc::new(dash) as PathEffectRef,
-        dashes.saturating_mul(DASH_COST),
-    ))
+    Some(StrokeDash {
+        effect: Arc::new(dash) as PathEffectRef,
+        per_length,
+    })
 }
 
 /// A small count as a [`Scalar`] (saturating far beyond anything exact).
@@ -3560,6 +3647,13 @@ fn add_node_geometry(
 /// The content is shaped as a single run (kerning, ligatures and the
 /// script's shaping rules apply); if the shaper declines it, each character
 /// is placed by its own advance.
+///
+/// Shaping is charged [`SHAPE_CHAR_COST`] per character every time, and
+/// each glyph [`GLYPH_COST`] plus the cost of drawing its outline — with
+/// the dashes `dash` cuts it into, if the stroke is dashed (`stroke_paint`
+/// then carries the dash effect). A glyph whose outline would produce more
+/// than [`MAX_DASH_COUNT`] dashes is stroked solid, and the render reports
+/// it.
 fn render_text(
     text: &SvgText,
     italic: bool,
@@ -3567,6 +3661,7 @@ fn render_text(
     ctx: &RenderContext<'_>,
     fill_paint: Option<&Paint>,
     stroke_paint: Option<&Paint>,
+    dash: Option<&StrokeDash>,
 ) {
     if text.content.is_empty() {
         return;
@@ -3579,6 +3674,10 @@ fn render_text(
         return;
     }
     let font = Font::new(typeface, text.font_size);
+    let chars = u64::try_from(text.content.chars().count()).unwrap_or(u64::MAX);
+    if !ctx.spend_draw(chars.saturating_mul(SHAPE_CHAR_COST)) {
+        return;
+    }
 
     // (font, glyph, x, y) relative to the start of the line, y down.
     let mut glyphs: Vec<(Font, u16, Scalar, Scalar)> = Vec::new();
@@ -3615,23 +3714,43 @@ fn render_text(
     };
     let origin_x = text.x + anchor_offset;
 
+    // The stroke of a glyph with too many dashes: solid, made on first use.
+    let mut solid_stroke: Option<Paint> = None;
     for (glyph_font, glyph, x, y) in glyphs {
-        if let Some(glyph_path) = glyph_font.glyph_path(glyph) {
-            let placed = glyph_path.transformed(&Matrix::translate(origin_x + x, text.y + y));
-            let cost = fill_paint
-                .map_or(0, |paint| fill_cost(&placed, paint, canvas))
-                .saturating_add(
-                    stroke_paint.map_or(0, |paint| stroke_cost(&placed, paint, canvas)),
-                );
-            if !ctx.spend_draw(cost) {
-                return;
+        if !ctx.spend_draw(GLYPH_COST) {
+            return;
+        }
+        let Some(glyph_path) = glyph_font.glyph_path(glyph) else {
+            continue;
+        };
+        let placed = glyph_path.transformed(&Matrix::translate(origin_x + x, text.y + y));
+        let mut stroke = stroke_paint;
+        let mut dash_cost = 0;
+        if let (Some(paint), Some(dash)) = (stroke_paint, dash) {
+            if let Some(dashes) = dash.count(outline_length(&placed)) {
+                dash_cost = dashes.saturating_mul(DASH_COST);
+            } else {
+                // Too many (or not a number): Skia gives up dashing.
+                ctx.cut_short.set(true);
+                stroke = Some(solid_stroke.get_or_insert_with(|| {
+                    let mut solid = paint.clone();
+                    solid.set_path_effect(None);
+                    solid
+                }));
             }
-            if let Some(paint) = fill_paint {
-                canvas.draw_path(&placed, paint);
-            }
-            if let Some(paint) = stroke_paint {
-                canvas.draw_path(&placed, paint);
-            }
+        }
+        let cost = fill_paint
+            .map_or(0, |paint| fill_cost(&placed, paint, canvas))
+            .saturating_add(stroke.map_or(0, |paint| stroke_cost(&placed, paint, canvas)))
+            .saturating_add(dash_cost);
+        if !ctx.spend_draw(cost) {
+            return;
+        }
+        if let Some(paint) = fill_paint {
+            canvas.draw_path(&placed, paint);
+        }
+        if let Some(paint) = stroke {
+            canvas.draw_path(&placed, paint);
         }
     }
 }
@@ -3836,7 +3955,11 @@ fn build_paint(
             {
                 return None;
             }
-            match server.and_then(|r| build_gradient_shader(r, node_bounds, ctx)) {
+            let gradient = match server {
+                Some(r) => ctx.gradient_for(r, node_bounds).ok()?,
+                None => None,
+            };
+            match gradient {
                 Some(GradientPaint::Shader(shader)) => {
                     paint.set_shader(Some(shader));
                 }
@@ -4022,7 +4145,12 @@ fn pattern_content<'a>(pattern: &'a SvgNode, ctx: &RenderContext<'a>) -> &'a Svg
     pattern
 }
 
+/// A gradient's shader and the object bounding box it was built for (see
+/// [`RenderContext::gradient_for`]).
+type BuiltGradient = (Option<[u32; 4]>, Option<GradientPaint>);
+
 /// What a gradient paint server resolves to for one element.
+#[derive(Clone)]
 enum GradientPaint {
     /// A gradient shader.
     Shader(ShaderRef),
@@ -7639,5 +7767,147 @@ mod tests {
         assert!(!cut);
         // 100 units at a period of 2 (dash 1, gap 1): 50 dashes.
         assert!(dashed >= solid + 50 * DASH_COST, "{solid} {dashed}");
+    }
+
+    /// What rendering `svg` on a white 100 x 100 surface with `options`
+    /// spent of the draw cost, whether it was cut short, the ink it left
+    /// and how many gradient shaders it keeps built.
+    fn spent_with(svg: &str, options: &SvgRenderOptions<'_>) -> (u64, bool, usize, usize) {
+        let dom = crate::parse_svg(svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let ctx = RenderContext::new(&working, options);
+        let mut surface = Surface::new_raster_n32_premul(100, 100).unwrap();
+        {
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::WHITE);
+            let viewport = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+            walk_dom(&working, &mut canvas, viewport, viewport, None, &ctx);
+        }
+        (
+            options.draw_cost_budget - ctx.draw_cost.get(),
+            ctx.cut_short.get(),
+            ink(&surface).0,
+            ctx.gradients.borrow().len(),
+        )
+    }
+
+    fn gradient_doc(stops: usize, rects: &str) -> String {
+        format!(
+            "<defs><linearGradient id='g'>{}</linearGradient></defs>{rects}",
+            "<stop offset='0.5' stop-color='blue'/>".repeat(stops)
+        )
+    }
+
+    /// A gradient's stops are prepared once per gradient (and bounding box)
+    /// and charged when they are, not on every draw (pass 12: 900 000 stops
+    /// filled 200 times took 5 s uncharged).
+    #[test]
+    fn test_gradient_shaders_are_cached_and_charged_per_stop() {
+        let options = SvgRenderOptions::default();
+        let same = "<rect width='10' height='10' fill='url(#g)'/>".repeat(50);
+        let (few, _, _, _) = spent_with(&doc(&gradient_doc(2, &same)), &options);
+        let (many, cut, painted, built) = spent_with(&doc(&gradient_doc(10_002, &same)), &options);
+        assert!(!cut && painted > 0);
+        assert_eq!(built, 1, "one shader for 50 draws of the same box");
+        let stops = 10_000 * GRADIENT_STOP_COST;
+        assert!(many >= few + stops, "stops charged: {few} {many}");
+        assert!(many < few + 2 * stops, "and charged once: {few} {many}");
+
+        // Each object bounding box needs its own shader: three boxes, three
+        // builds, each charged.
+        let boxes = "<rect width='1' height='10' fill='url(#g)'/>\
+                     <rect width='2' height='10' fill='url(#g)'/>\
+                     <rect width='3' height='10' fill='url(#g)'/>";
+        let (few, _, _, _) = spent_with(&doc(&gradient_doc(2, boxes)), &options);
+        let (many, _, _, _) = spent_with(&doc(&gradient_doc(10_002, boxes)), &options);
+        assert!(many >= few + 3 * stops, "{few} {many}");
+
+        // A user-space gradient does not depend on the box.
+        let user = doc(&format!(
+            "<defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='100'>{}\
+             </linearGradient></defs>{boxes}",
+            "<stop offset='0.5' stop-color='blue'/>".repeat(10_002)
+        ));
+        let (spent, _, _, built) = spent_with(&user, &options);
+        assert_eq!(built, 1);
+        assert!(spent < few + 2 * stops, "{few} {spent}");
+    }
+
+    /// The dashes of a dashed text stroke are charged per glyph by the
+    /// glyph's outline (pass 12: they were never charged at all).
+    #[test]
+    fn test_text_dashes_are_charged() {
+        let options = text_options();
+        let text = |dash: &str| {
+            doc(&format!(
+                "<text x='5' y='80' font-size='80' fill='none' stroke='black' {dash}>AB</text>"
+            ))
+        };
+        let (solid, _, _, _) = spent_with(&text(""), &options);
+        let (dashed, cut, _, _) = spent_with(&text("stroke-dasharray='0.5'"), &options);
+        assert!(!cut);
+        // Each 80-unit glyph outline is well over 80 units long: at one
+        // dash a unit, over 80 dashes a glyph.
+        assert!(dashed >= solid + 2 * 80 * DASH_COST, "{solid} {dashed}");
+    }
+
+    /// Ordinary dashed prose is dashed and fits the budget: the dash count
+    /// follows the glyph outlines, not the length of the line times the
+    /// number of characters (pass 12: 400 characters were estimated at over
+    /// a million dashes, drawn solid and reported).
+    #[test]
+    fn test_dashed_prose_is_dashed() {
+        let options = text_options();
+        let line = "AB BA ".repeat(67);
+        let text = |dash: &str| {
+            doc(&format!(
+                "<text x='0' y='50' font-size='16' fill='none' stroke='black' {dash}>{line}</text>"
+            ))
+        };
+        let (_, _, solid, _) = spent_with(&text(""), &options);
+        let (_, cut, dashed, _) = spent_with(&text("stroke-dasharray='4 2'"), &options);
+        assert!(!cut, "400 dashed characters fit the budget");
+        assert!(dashed > 0 && dashed < solid, "dashed: {dashed} of {solid}");
+    }
+
+    /// A glyph whose outline would produce more than [`MAX_DASH_COUNT`]
+    /// dashes is stroked solid, like any other stroke, and reported.
+    #[test]
+    fn test_glyph_over_dash_count_is_solid_and_reported() {
+        let options = text_options();
+        let text = |dash: &str| {
+            doc(&format!(
+                "<text x='5' y='80' font-size='80' fill='none' stroke='black' {dash}>A</text>"
+            ))
+        };
+        let (_, _, solid, _) = spent_with(&text(""), &options);
+        let (_, cut, ink, _) = spent_with(&text("stroke-dasharray='0.00001'"), &options);
+        assert!(cut, "falling back to solid is reported");
+        assert_eq!(ink, solid);
+    }
+
+    /// Text is shaped every time it is rendered, and each time charged per
+    /// character and glyph, whether or not the glyphs have an outline to
+    /// draw (pass 12: pattern content of 100 000 no-break spaces, which have
+    /// none, shaped 1 400 times took 35 s). The test font gives every glyph
+    /// an outline, so unpainted text stands in for outline-less glyphs here.
+    #[test]
+    fn test_text_shaping_is_charged_per_character() {
+        let options = text_options();
+        let spaces = "\u{a0}".repeat(1000);
+        let pattern = |uses: usize| {
+            doc(&format!(
+                "<defs><pattern id='q' width='4' height='4' patternUnits='userSpaceOnUse'>\
+                 <text x='0' y='3' font-size='0.01' fill='none'>{spaces}</text></pattern></defs>{}",
+                "<rect width='1' height='1' fill='url(#q)'/>".repeat(uses)
+            ))
+        };
+        let (one, _, _, _) = spent_with(&pattern(1), &options);
+        let (eleven, cut, _, _) = spent_with(&pattern(11), &options);
+        assert!(!cut);
+        assert!(
+            eleven - one >= 10 * 1000 * (SHAPE_CHAR_COST + GLYPH_COST),
+            "{one} {eleven}"
+        );
     }
 }
