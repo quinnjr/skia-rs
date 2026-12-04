@@ -132,6 +132,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-codec`: `Image::make_scaled_with` with `Mitchell`, `CatmullRom` or
+  `Lanczos3` left premultiplied pixels whose color exceeded their alpha
+  where color changes across an edge of constant alpha (the kernels'
+  negative lobes overshoot). Color is now clamped to alpha after filtering,
+  as Skia's raster pipeline does.
 - `skia-rs-canvas`: a COLR v1 glyph's `PaintComposite` group layers are
   the glyph's size rather than the device's, their pixels are charged to
   the text call's `GlyphWorkBudget`, and the group layers one glyph keeps

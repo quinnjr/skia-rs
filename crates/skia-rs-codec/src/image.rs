@@ -739,6 +739,24 @@ impl Image {
             }
         }
 
+        // Cubic and Lanczos kernels have negative lobes, so on an edge where
+        // color changes but alpha doesn't they overshoot color past alpha,
+        // which is not a valid premultiplied pixel. Clamp color to alpha, as
+        // Skia's raster pipeline does after cubic sampling (`clamp_gamut`).
+        let premultiplied = needs_premul || self.alpha_type() == AlphaType::Premul;
+        if premultiplied
+            && matches!(
+                sampling,
+                SamplingOptions::Mitchell | SamplingOptions::CatmullRom | SamplingOptions::Lanczos3
+            )
+            && matches!(
+                self.color_type(),
+                ColorType::Rgba8888 | ColorType::Bgra8888 | ColorType::Srgba8888
+            )
+        {
+            clamp_premul_color_to_alpha(&mut new_pixels);
+        }
+
         // Undo the premultiplication applied above so the result keeps the
         // source's unpremultiplied alpha type.
         if needs_premul {
@@ -787,6 +805,17 @@ impl Image {
         filter.apply(&mut rgba, width_usize, height_usize);
 
         Self::from_raster_data_owned(dst_info, rgba, rgba_row_bytes)
+    }
+}
+
+/// Clamp each color channel of tightly packed 4-byte pixels (alpha last) to
+/// the pixel's alpha, so filtered output stays validly premultiplied.
+fn clamp_premul_color_to_alpha(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        for c in &mut px[..3] {
+            *c = (*c).min(a);
+        }
     }
 }
 
@@ -1363,6 +1392,32 @@ mod tests {
         let p3 = up.read_pixel(3, 0).unwrap();
         assert!(p0.r < 0.01 && p1.r < 0.01);
         assert!(p2.r > 0.99 && p3.r > 0.99);
+    }
+
+    #[test]
+    fn test_image_scaled_cubic_keeps_premul_valid() {
+        // An edge where color changes and alpha doesn't: the negative lobes
+        // overshoot color, which must still not exceed alpha.
+        let info = ImageInfo::new(8, 1, ColorType::Rgba8888, AlphaType::Premul);
+        let mut src = Vec::with_capacity(32);
+        for x in 0..8 {
+            let c = if x < 4 { 0 } else { 128 };
+            src.extend_from_slice(&[c, c, c, 128]);
+        }
+        let image = Image::from_raster_data(&info, &src, 32).unwrap();
+        for sampling in [
+            SamplingOptions::Mitchell,
+            SamplingOptions::CatmullRom,
+            SamplingOptions::Lanczos3,
+        ] {
+            let up = image.make_scaled_with(32, 1, sampling).unwrap();
+            for px in up.peek_pixels().unwrap().as_chunks::<4>().0 {
+                assert!(
+                    px[..3].iter().all(|&c| c <= px[3]),
+                    "{sampling:?}: {px:?} is not premultiplied"
+                );
+            }
+        }
     }
 
     #[test]
