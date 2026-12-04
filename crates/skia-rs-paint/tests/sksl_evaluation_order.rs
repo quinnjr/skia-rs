@@ -497,7 +497,7 @@ fn test_msl_uniforms_bind_from_a_constant_buffer() {
     let effect = RuntimeEffect::make_for_shader(src).unwrap();
     let source = effect.compile_to(ShaderTarget::Msl).unwrap();
     msl::check_syntax(&[format!(
-        "{source}\nfloat4 sk_entry(constant Uniforms& u) {{ return main(u, float2(0.0)); }}\n"
+        "{source}\nfloat4 sk_entry(constant Uniforms& u) {{ return sk_main(u, float2(0.0)); }}\n"
     )]);
 }
 
@@ -508,9 +508,8 @@ fn test_msl_uniforms_bind_from_a_constant_buffer() {
 /// is a separate address space, so the uniform struct must be passed by a
 /// `constant` reference.
 mod msl {
-    use std::fmt::Write as _;
-    use std::io::Write as _;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const STDLIB: &str = r"
 #define thread
@@ -559,8 +558,12 @@ void discard_fragment();
 using namespace metal;
 ";
 
-    /// Check each source (in a namespace of its own), or say why not.
+    /// Check each source as a translation unit of its own, at global
+    /// scope as a Metal compiler sees it (a namespace would hide the rules
+    /// C++ has for `main`), or say why not. A few `clang++` runs check
+    /// them all.
     pub fn check_syntax(sources: &[String]) {
+        static RUN: AtomicUsize = AtomicUsize::new(0);
         if sources.is_empty() {
             return;
         }
@@ -568,43 +571,53 @@ using namespace metal;
             eprintln!("clang++ not found: the generated MSL is not compiled");
             return;
         }
-        let mut text = String::from(STDLIB);
+        let dir = std::env::temp_dir().join(format!(
+            "skia-rs-msl-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
         for (n, source) in sources.iter().enumerate() {
-            let _ = writeln!(text, "namespace program{n} {{");
+            let mut text = String::from(STDLIB);
             for line in source.lines() {
                 if !line.starts_with("#include") && !line.starts_with("using namespace") {
                     text.push_str(line);
                     text.push('\n');
                 }
             }
-            text.push_str("}\n");
+            let file = dir.join(format!("program{n}.cpp"));
+            std::fs::write(&file, text).unwrap();
+            files.push(file);
         }
-        let mut child = Command::new("clang++")
-            .args([
-                "-x",
-                "c++",
-                "-std=c++17",
-                "-fsyntax-only",
-                "-ferror-limit=5",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run clang++");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "the generated MSL does not compile:\n{}\n\n{}",
-            String::from_utf8_lossy(&output.stderr),
-            sources.first().map_or("", String::as_str)
-        );
+        // A few `clang++` runs side by side, each over a share of the files.
+        // Every run is started before any is waited for.
+        let mut children = Vec::new();
+        for chunk in files.chunks(files.len().div_ceil(6)) {
+            children.push(
+                Command::new("clang++")
+                    .args(["-std=c++17", "-fsyntax-only", "-ferror-limit=5"])
+                    .args(chunk)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("run clang++"),
+            );
+        }
+        let mut outputs = Vec::new();
+        for child in children {
+            outputs.push(child.wait_with_output().expect("run clang++"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for output in outputs {
+            assert!(
+                output.status.success(),
+                "the generated MSL does not compile:\n{}\n\n{}",
+                String::from_utf8_lossy(&output.stderr),
+                sources.first().map_or("", String::as_str)
+            );
+        }
     }
 }
 

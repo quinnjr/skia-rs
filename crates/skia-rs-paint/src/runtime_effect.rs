@@ -482,6 +482,11 @@ impl RuntimeEffect {
     /// express (see the crate's `GAPS.md`) is an error naming it, never
     /// text that means something else.
     ///
+    /// - GLSL and MSL: the effect's `main` is emitted as `sk_main`, with the
+    ///   same parameters (in MSL after `uniforms`, as for every function):
+    ///   both targets reserve `main`. The host supplies the stage entry
+    ///   point (GLSL `void main()`, a Metal `fragment` function) that calls
+    ///   `sk_main`. WGSL keeps `fn main`.
     /// - GLSL: uniforms and constants are globals.
     /// - WGSL: uniforms are fields of `uniforms: Uniforms` (group 0,
     ///   binding 0) and are read as `uniforms.<name>`; `half` is `f32`.
@@ -2457,9 +2462,11 @@ mod tests {
         let effect = RuntimeEffect::make_for_shader(src).unwrap();
         let glsl = effect.compile_to(ShaderTarget::GlslEs300).unwrap();
         // Basic syntax checks
+        // The effect's `main` under the generated name; the stage's own
+        // `void main()` is the host's.
         assert!(
-            glsl.contains("void main") || glsl.contains("vec4 main"),
-            "GLSL should contain a main function"
+            glsl.contains("vec4 sk_main(vec2 p)") && !glsl.contains(" main("),
+            "GLSL should contain the effect's main as sk_main:\n{glsl}"
         );
         assert_eq!(
             glsl.matches('{').count(),
