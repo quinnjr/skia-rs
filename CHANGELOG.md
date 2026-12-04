@@ -132,6 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `skia-rs-paint`: generated MSL compiles where an `out` / `inout` argument is
+  a vector component or element (`f(v.zw, v.x)`, `d.x = map(p, d.y)`,
+  `g(m[0][1])`, `g(v[i])`): Metal references cannot bind to those, so the call
+  goes through a generated helper that copies the argument in and back, in
+  argument order. `out` / `inout` parameters are now `thread` references and
+  the uniforms parameter is `constant Uniforms& uniforms` (was
+  `const Uniforms&`, which a `constant` buffer cannot bind to), as Metal
+  requires an address space on every reference.
 - `skia-rs-canvas`: a COLR v1 glyph's `PaintComposite` group layers are
   the glyph's size rather than the device's, their pixels are charged to
   the text call's `GlyphWorkBudget`, and the group layers one glyph keeps

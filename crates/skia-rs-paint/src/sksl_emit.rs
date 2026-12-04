@@ -799,6 +799,11 @@ pub struct CLike<'a> {
     /// How deeply [`Self::expr`] calls nest: a full expression (the
     /// outermost call) is checked for an order-dependent side effect.
     expr_depth: usize,
+    /// MSL: the `out`-argument helpers (see [`Self::msl_out_call`]) the
+    /// function being generated calls, emitted before it.
+    out_helpers: Vec<String>,
+    /// MSL: how many `out`-argument helpers have been made, for their names.
+    out_helper_count: usize,
 }
 
 /// GLSL helpers for integer division and remainder with the interpreter's
@@ -832,6 +837,8 @@ impl<'a> CLike<'a> {
             uses_int_helpers: false,
             in_constant: false,
             expr_depth: 0,
+            out_helpers: Vec::new(),
+            out_helper_count: 0,
         }
     }
 
@@ -1007,8 +1014,11 @@ impl<'a> CLike<'a> {
         output.push('(');
         let mut first = !self.pass_uniforms;
         if self.pass_uniforms {
-            output.push_str("const Uniforms& uniforms");
+            // The entry point receives the uniforms in a buffer, in the
+            // `constant` address space.
+            output.push_str("constant Uniforms& uniforms");
         }
+        self.out_helpers.clear();
         self.env.scopes.clear();
         self.env.push();
         for param in &func.params {
@@ -1026,8 +1036,9 @@ impl<'a> CLike<'a> {
                 (Dialect::Glsl, ParamQualifier::InOut) => {
                     let _ = write!(output, "inout {ty} {}", param.name);
                 }
+                // Metal wants the address space of every reference.
                 (Dialect::Msl, _) if by_ref => {
-                    let _ = write!(output, "{ty}& {}", param.name);
+                    let _ = write!(output, "thread {ty}& {}", param.name);
                 }
                 _ => {
                     let _ = write!(output, "{ty} {}", param.name);
@@ -1048,7 +1059,113 @@ impl<'a> CLike<'a> {
         }
         output.push_str("}\n");
         self.env.pop();
-        Ok(output)
+        // The helpers call functions defined before this one.
+        let mut helpers = std::mem::take(&mut self.out_helpers).concat();
+        helpers.push_str(&output);
+        Ok(helpers)
+    }
+
+    /// MSL: a call of `func` with an `out`/`inout` argument that is not a
+    /// plain variable. A Metal reference cannot bind to a vector component
+    /// (`v.x`, `v.zw`, `v[i]`, `m[0][1]`), so the call goes through a
+    /// helper (like Skia's `_skOutParamHelper`s) that takes each such
+    /// argument's variable by reference and its indices by value, copies
+    /// the argument into a temporary (`inout`), calls `func` with the
+    /// temporaries and copies them back in argument order: the places are
+    /// located before the call and written after it, as in the
+    /// interpreter.
+    fn msl_out_call(&mut self, func: &FnDecl, args: &[Expr]) -> EmitResult<String> {
+        let helper = format!("sk_out{}_{}", self.out_helper_count, func.name);
+        self.out_helper_count += 1;
+        let mut params = Vec::new();
+        let mut outer = Vec::new();
+        let mut inner = Vec::new();
+        let mut copy_in = String::new();
+        let mut copy_back = String::new();
+        if self.pass_uniforms {
+            params.push("constant Uniforms& uniforms".to_string());
+            outer.push("uniforms".to_string());
+            inner.push("uniforms".to_string());
+        }
+        for (i, (param, arg)) in func.params.iter().zip(args).enumerate() {
+            let ty = self.type_name(&param.ty);
+            let by_ref = matches!(param.qualifier, ParamQualifier::Out | ParamQualifier::InOut);
+            if by_ref && !matches!(arg, Expr::Var(_)) {
+                let mut indices = 0;
+                let place = self.msl_place(arg, i, &mut indices, &mut params, &mut outer)?;
+                let temp = format!("sk_t{i}");
+                if param.qualifier == ParamQualifier::InOut {
+                    let _ = writeln!(copy_in, "    {ty} {temp} = {place};");
+                } else {
+                    let _ = writeln!(copy_in, "    {ty} {temp};");
+                }
+                let _ = writeln!(copy_back, "    {place} = {temp};");
+                inner.push(temp);
+            } else {
+                let name = format!("sk_a{i}");
+                params.push(if by_ref {
+                    format!("thread {ty}& {name}")
+                } else {
+                    format!("{ty} {name}")
+                });
+                outer.push(self.expr(arg)?);
+                inner.push(name);
+            }
+        }
+        let ret = self.type_name(&func.return_type);
+        let call = format!("{}({})", func.name, inner.join(", "));
+        let void = matches!(func.return_type, SkslType::Void);
+        let mut text = format!("{ret} {helper}({}) {{\n{copy_in}", params.join(", "));
+        if void {
+            let _ = writeln!(text, "    {call};");
+        } else {
+            let _ = writeln!(text, "    {ret} sk_r = {call};");
+        }
+        text.push_str(&copy_back);
+        if !void {
+            text.push_str("    return sk_r;\n");
+        }
+        text.push_str("}\n\n");
+        self.out_helpers.push(text);
+        Ok(format!("{helper}({})", outer.join(", ")))
+    }
+
+    /// The place of `out` argument `i` inside its helper: the variable
+    /// becomes a reference parameter `sk_a<i>` and each index a value
+    /// parameter `sk_a<i>_<k>`, whose call-site texts go to `outer`.
+    fn msl_place(
+        &mut self,
+        arg: &Expr,
+        i: usize,
+        indices: &mut usize,
+        params: &mut Vec<String>,
+        outer: &mut Vec<String>,
+    ) -> EmitResult<String> {
+        match arg {
+            Expr::Var(name) => {
+                let Some((ty, Binding::Local)) = self.env.lookup(name) else {
+                    return Err(format!("'{name}' cannot be written"));
+                };
+                let param = format!("sk_a{i}");
+                params.push(format!("thread {}& {param}", self.type_name(&ty)));
+                outer.push(name.clone());
+                Ok(param)
+            }
+            Expr::Field { expr, field } => {
+                let base = self.msl_place(expr, i, indices, params, outer)?;
+                Ok(format!("{base}.{}", xyzw(field)))
+            }
+            Expr::Index { expr, index } => {
+                let base = self.msl_place(expr, i, indices, params, outer)?;
+                let param = format!("sk_a{i}_{indices}");
+                *indices += 1;
+                let ty = self.env.type_of(index);
+                params.push(format!("{} {param}", self.type_name(&ty)));
+                outer.push(self.expr(index)?);
+                Ok(format!("{base}[{param}]"))
+            }
+            _ => Err("an `out` argument must be a variable or a part of one".to_string()),
+        }
     }
 
     /// A braced body with a scope of its own.
@@ -1294,6 +1411,15 @@ impl<'a> CLike<'a> {
             Expr::Unary { op, expr } => format!("({}{})", op.glsl_str(), self.expr(expr)?),
             Expr::Call { name, args } => {
                 if self.env.is_user_fn(name) {
+                    if self.dialect == Dialect::Msl
+                        && let Some(&func) = self.env.functions.get(name.as_str())
+                        && func.params.iter().zip(args).any(|(p, a)| {
+                            matches!(p.qualifier, ParamQualifier::Out | ParamQualifier::InOut)
+                                && !matches!(a, Expr::Var(_))
+                        })
+                    {
+                        return self.msl_out_call(func, args);
+                    }
                     let mut texts = self.args(args)?;
                     if self.pass_uniforms {
                         texts.insert(0, "uniforms".to_string());
@@ -2777,7 +2903,16 @@ mod tests {
             glsl.contains("void setit(out vec2 o, inout float k)"),
             "{glsl}"
         );
-        assert!(msl.contains("void setit(float2& o, float& k)"), "{msl}");
+        assert!(
+            msl.contains("void setit(thread float2& o, thread float& k)"),
+            "{msl}"
+        );
+        // A reference cannot bind to a vector component: copy in and out.
+        assert!(msl.contains("sk_out0_setit(v, v);"), "{msl}");
+        assert!(
+            msl.contains("    sk_a0.zw = sk_t0;\n    sk_a1.x = sk_t1;\n"),
+            "{msl}"
+        );
         assert!(
             wgsl.contains("fn setit(o: ptr<function, vec2<f32>>, k: ptr<function, f32>)"),
             "{wgsl}"
@@ -2900,7 +3035,7 @@ mod tests {
         .compile_to(ShaderTarget::Msl)
         .unwrap();
         assert!(
-            msl.contains("float f(const Uniforms& uniforms, float x)"),
+            msl.contains("float f(constant Uniforms& uniforms, float x)"),
             "{msl}"
         );
         assert!(msl.contains("(x * uniforms.u)"), "{msl}");

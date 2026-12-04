@@ -184,6 +184,8 @@ struct Tally {
     programs: usize,
     c_like_refused: usize,
     failures: Vec<String>,
+    /// The MSL of the programs MSL accepted, for [`msl::check_syntax`].
+    msl: Vec<String>,
 }
 
 /// Check one program: the interpreter agrees with the WGSL (run through
@@ -218,7 +220,7 @@ fn check(src: &str, tally: &mut Tally) {
     let glsl = effect.compile_to(ShaderTarget::GlslEs300);
     let msl = effect.compile_to(ShaderTarget::Msl);
     match (&glsl, &msl) {
-        (Ok(_), Ok(_)) => {}
+        (Ok(_), Ok(msl)) => tally.msl.push(msl.clone()),
         (Err(g), Err(m))
             if g.to_string().contains("split the expression")
                 && m.to_string().contains("split the expression") =>
@@ -232,6 +234,7 @@ fn check(src: &str, tally: &mut Tally) {
 }
 
 fn finish(tally: &Tally) {
+    msl::check_syntax(&tally.msl);
     assert!(
         tally.failures.is_empty(),
         "{} of {} programs disagree; the first ones:\n\n{}",
@@ -403,6 +406,7 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         "x += g(x);",
         "v.x += g(v.x);",
     ];
+    let mut msl_sources = Vec::new();
     for (statement, ok) in accepted
         .iter()
         .map(|s| (s, true))
@@ -420,7 +424,11 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         for target in [ShaderTarget::GlslEs300, ShaderTarget::Msl] {
             let result = effect.compile_to(target);
             match (ok, &result) {
-                (true, Ok(_)) => {}
+                (true, Ok(source)) => {
+                    if target == ShaderTarget::Msl {
+                        msl_sources.push(source.clone());
+                    }
+                }
                 (false, Err(e)) if e.to_string().contains("split the expression") => {}
                 _ => panic!("{statement} on {target:?}: {result:?}"),
             }
@@ -428,6 +436,7 @@ fn test_c_like_targets_refuse_only_order_dependent_expressions() {
         // WGSL takes every one of them.
         effect.compile_to(ShaderTarget::Wgsl).unwrap();
     }
+    msl::check_syntax(&msl_sources);
 }
 
 /// Ordinary shaders whose `out`/`inout` argument writes (part of) the
@@ -460,8 +469,143 @@ fn test_out_argument_into_assignment_target_compiles_everywhere() {
     }
     let mut tally = Tally::default();
     check(src, &mut tally);
+    // Vector components, a matrix element and a dynamic index as `out` and
+    // `inout` arguments (a C++ reference cannot bind to any of them).
+    check(
+        "void setit(out vec2 o, inout float k) { o = vec2(1, 2); k += 1.0; }
+         float add(inout float a, float b) { a += b; return a; }
+         vec4 main(vec2 c) {
+             vec4 v = vec4(0); setit(v.zw, v.x);
+             mat2 m = mat2(1.0); int i = int(c.x) & 1;
+             float y = add(m[0][1], 2.0) + add(v[i], 1.0);
+             setit(m[1], m[0].x);
+             return v + vec4(y, m[0][1], m[1]);
+         }",
+        &mut tally,
+    );
     finish(&tally);
     assert_eq!(tally.c_like_refused, 0);
+}
+
+/// Every function of an effect with uniforms takes them by a `constant`
+/// reference, which is how a Metal entry point receives a buffer.
+#[test]
+fn test_msl_uniforms_bind_from_a_constant_buffer() {
+    let src = "uniform float scale;
+        float twice(float a) { return a * scale * 2.0; }
+        vec4 main(vec2 c) { return vec4(twice(c.x)); }";
+    let effect = RuntimeEffect::make_for_shader(src).unwrap();
+    let source = effect.compile_to(ShaderTarget::Msl).unwrap();
+    msl::check_syntax(&[format!(
+        "{source}\nfloat4 sk_entry(constant Uniforms& u) {{ return main(u, float2(0.0)); }}\n"
+    )]);
+}
+
+/// A syntax check of generated MSL with the host's `clang++`, against a
+/// small stand-in for `<metal_stdlib>`: Metal vectors are clang's
+/// `ext_vector_type`s, as in Apple's compiler, so a reference that cannot
+/// bind to a vector component fails here as it does there, and `constant`
+/// is a separate address space, so the uniform struct must be passed by a
+/// `constant` reference.
+mod msl {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    const STDLIB: &str = r"
+#define thread
+#define constant __attribute__((address_space(2)))
+typedef unsigned int uint;
+typedef float float2 __attribute__((ext_vector_type(2)));
+typedef float float3 __attribute__((ext_vector_type(3)));
+typedef float float4 __attribute__((ext_vector_type(4)));
+typedef int int2 __attribute__((ext_vector_type(2)));
+typedef int int3 __attribute__((ext_vector_type(3)));
+typedef int int4 __attribute__((ext_vector_type(4)));
+template <int C, int R> struct sk_matrix {
+    typedef float column __attribute__((ext_vector_type(R)));
+    column& operator[](int);
+};
+typedef sk_matrix<2, 2> float2x2;
+typedef sk_matrix<3, 3> float3x3;
+typedef sk_matrix<4, 4> float4x4;
+template <typename T, typename... A> T sk_construct(A...);
+#define float2(...) sk_construct<float2>(__VA_ARGS__)
+#define float3(...) sk_construct<float3>(__VA_ARGS__)
+#define float4(...) sk_construct<float4>(__VA_ARGS__)
+#define int2(...) sk_construct<int2>(__VA_ARGS__)
+#define int3(...) sk_construct<int3>(__VA_ARGS__)
+#define int4(...) sk_construct<int4>(__VA_ARGS__)
+#define float2x2(...) sk_construct<float2x2>(__VA_ARGS__)
+#define float3x3(...) sk_construct<float3x3>(__VA_ARGS__)
+#define float4x4(...) sk_construct<float4x4>(__VA_ARGS__)
+template <int C, int R> sk_matrix<C, R> operator+(sk_matrix<C, R>, sk_matrix<C, R>);
+template <int C, int R, typename T> T operator*(sk_matrix<C, R>, T);
+namespace metal {
+#define SK_SAME(name) template <typename T, typename... A> T name(T, A...);
+SK_SAME(abs) SK_SAME(fabs) SK_SAME(sign) SK_SAME(floor) SK_SAME(ceil) SK_SAME(fract)
+SK_SAME(sqrt) SK_SAME(rsqrt) SK_SAME(exp) SK_SAME(exp2) SK_SAME(log) SK_SAME(log2)
+SK_SAME(sin) SK_SAME(cos) SK_SAME(tan) SK_SAME(asin) SK_SAME(acos) SK_SAME(atan)
+SK_SAME(atan2) SK_SAME(pow) SK_SAME(min) SK_SAME(max) SK_SAME(clamp) SK_SAME(mix)
+SK_SAME(step) SK_SAME(smoothstep) SK_SAME(normalize) SK_SAME(saturate)
+SK_SAME(reflect) SK_SAME(refract)
+template <typename T> float length(T);
+template <typename T> float distance(T, T);
+template <typename T> float dot(T, T);
+template <typename T> bool all(T);
+template <typename T> bool any(T);
+void discard_fragment();
+}
+using namespace metal;
+";
+
+    /// Check each source (in a namespace of its own), or say why not.
+    pub fn check_syntax(sources: &[String]) {
+        if sources.is_empty() {
+            return;
+        }
+        if Command::new("clang++").arg("--version").output().is_err() {
+            eprintln!("clang++ not found: the generated MSL is not compiled");
+            return;
+        }
+        let mut text = String::from(STDLIB);
+        for (n, source) in sources.iter().enumerate() {
+            let _ = writeln!(text, "namespace program{n} {{");
+            for line in source.lines() {
+                if !line.starts_with("#include") && !line.starts_with("using namespace") {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+            text.push_str("}\n");
+        }
+        let mut child = Command::new("clang++")
+            .args([
+                "-x",
+                "c++",
+                "-std=c++17",
+                "-fsyntax-only",
+                "-ferror-limit=5",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run clang++");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "the generated MSL does not compile:\n{}\n\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            sources.first().map_or("", String::as_str)
+        );
+    }
 }
 
 /// A small evaluator of naga's IR: enough of it to run the WGSL that the
