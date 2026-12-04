@@ -222,6 +222,15 @@ const STROKE_POINT_COST: u64 = 160;
 const ROUND_STROKE_POINT_COST: u64 = 96;
 /// Draw-cost units per scanline crossed by one edge.
 const CROSSING_COST: f64 = 12.0;
+/// A path whose legs crossing the clip's scanlines number more than two to
+/// this power has each crossing charged [`CROSSING_COST`] times the base-2
+/// logarithm of that number over this. The rasterizer sorts the edges
+/// crossing each scanline: in close to linear time while their order
+/// barely changes from one scanline to the next, but in `a log a` for `a`
+/// edges whose order does change (a zigzag of a million random legs across
+/// a few rows measured at 24 to 31 ns a unit when charged
+/// [`CROSSING_COST`] alone).
+const SORTED_CROSSINGS_LOG2: f64 = 11.0;
 /// Draw-cost units per covered device pixel for a gradient paint.
 const GRADIENT_PIXEL_COST: f64 = 4.0;
 /// Draw-cost units per covered device pixel for an image.
@@ -1678,6 +1687,9 @@ struct PathExtent {
     /// path's control polygon (each widened by the outset it was measured
     /// with).
     crossings: f64,
+    /// Number of legs crossing at least part of a scanline inside the clip:
+    /// a bound on how many edges cross one scanline.
+    legs: u64,
     /// Length of the control polygon.
     length: f64,
     /// Bounding box of the points; `None` for an empty path.
@@ -1691,6 +1703,7 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
     let mut extent = PathExtent {
         points: u64::try_from(path.point_count()).unwrap_or(u64::MAX),
         crossings: 0.0,
+        legs: 0,
         length: 0.0,
         bounds: None,
     };
@@ -1700,7 +1713,10 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
         // `f32::min`/`max` return the other operand for a NaN.
         let top = (from.y.min(to.y) - outset).max(clip.top);
         let bottom = (from.y.max(to.y) + outset).min(clip.bottom);
-        extent.crossings += f64::from((bottom - top).max(0.0));
+        if bottom > top {
+            extent.crossings += f64::from(bottom - top);
+            extent.legs += 1;
+        }
         let length = f64::from((to.x - from.x).hypot(to.y - from.y));
         if length.is_finite() {
             extent.length += length;
@@ -1752,6 +1768,21 @@ fn path_extent(path: &Path, matrix: &Matrix, clip: &Rect, outset: Scalar) -> Pat
         }
     }
     extent
+}
+
+impl PathExtent {
+    /// Draw-cost units for the scanline crossings of the edges the
+    /// rasterizer makes of the path, `edges` per leg (see
+    /// [`SORTED_CROSSINGS_LOG2`]).
+    fn crossing_cost(&self, edges: f64) -> f64 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "an estimate; leg counts are far below 2^53"
+        )]
+        let legs = self.legs as f64 * edges;
+        let sorting = (legs.log2() / SORTED_CROSSINGS_LOG2).max(1.0);
+        self.crossings * edges * CROSSING_COST * sorting
+    }
 }
 
 /// Area, in device pixels, of `bounds` grown by `outset` inside `clip`.
@@ -1861,9 +1892,7 @@ fn clip_to_path(path: &Path, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
     let cost = DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
-            extent
-                .crossings
-                .mul_add(CROSSING_COST, area / CLIP_PIXELS_PER_UNIT),
+            extent.crossing_cost(1.0) + area / CLIP_PIXELS_PER_UNIT,
         ));
     if !ctx.spend_draw(cost) {
         return false;
@@ -1879,12 +1908,14 @@ fn fill_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let clip = canvas.clip_bounds();
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 0.0);
-    let crossings = if area > 0.0 { extent.crossings } else { 0.0 };
+    let crossings = if area > 0.0 {
+        extent.crossing_cost(1.0)
+    } else {
+        0.0
+    };
     DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
-        .saturating_add(cost_units(
-            crossings.mul_add(CROSSING_COST, area * pixel_cost(paint)),
-        ))
+        .saturating_add(cost_units(area.mul_add(pixel_cost(paint), crossings)))
 }
 
 /// Draw cost (see [`MAX_RENDER_DRAW_COST`]) of stroking `path` with `paint`
@@ -1927,7 +1958,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(point_cost))
         .saturating_add(cost_units(
-            (extent.crossings * edges).mul_add(CROSSING_COST, area * pixel_cost(paint)),
+            area.mul_add(pixel_cost(paint), extent.crossing_cost(edges)),
         ))
 }
 
@@ -7936,6 +7967,56 @@ mod tests {
                 "{filter}: {center:?}"
             );
         }
+    }
+
+    /// A zigzag `legs` long between random points of the top and bottom
+    /// rows of a 16 000 x 4 canvas: its fill cost, scanline crossings and
+    /// area.
+    fn zigzag_fill_cost(legs: u64) -> (u64, f64, f64) {
+        let mut surface = Surface::new_raster_n32_premul(16_000, 4).unwrap();
+        let canvas = surface.canvas();
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        let mut seed = 1_u64;
+        for i in 0..legs {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let x = scalar_from(i32::try_from((seed >> 33) % 16_000).unwrap());
+            builder.line_to(x, if i % 2 == 0 { 4.0 } else { 0.0 });
+        }
+        let mut path = builder.build();
+        path.set_fill_type(FillType::EvenOdd);
+        let cost = fill_cost(&path, &Paint::new(), &canvas);
+        #[allow(clippy::cast_precision_loss, reason = "small test counts")]
+        let crossings = (legs * 4) as f64;
+        let area = covered_area(Some(path.bounds()), &canvas.clip_bounds(), 0.0);
+        (cost, crossings, area)
+    }
+
+    /// Edges crossing one another between scanlines make the rasterizer
+    /// sort them anew on every scanline, in `a log a` for `a` of them: a
+    /// path with many such legs is charged more per crossing. A million
+    /// random legs across four rows ran at 26 ns a unit (the unit is about
+    /// 19 ns) when every crossing was charged [`CROSSING_COST`]; a path
+    /// with few legs still is.
+    #[test]
+    fn test_crossing_heavy_fills_are_charged_their_sorting() {
+        let base = |legs: u64| DRAW_BASE_COST + (legs + 1) * FILL_POINT_COST;
+
+        let (cost, crossings, area) = zigzag_fill_cost(1000);
+        assert_eq!(
+            cost,
+            base(1000) + cost_units(crossings.mul_add(CROSSING_COST, area))
+        );
+
+        let legs = 1 << 16;
+        let (cost, crossings, area) = zigzag_fill_cost(legs);
+        let sorting = 16.0 / SORTED_CROSSINGS_LOG2;
+        assert!(
+            cost >= base(legs) + cost_units((crossings * CROSSING_COST).mul_add(sorting, area)),
+            "{cost}"
+        );
     }
 
     /// Graph paper: 400 lines 1000 units long, all dashed `2 3` (80 000
