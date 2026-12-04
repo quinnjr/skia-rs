@@ -154,6 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **codec**: an 8-bit BMP whose `biClrUsed` exceeds 256 reads a 256-color
+  palette, as Skia does, instead of rejecting a valid file (or, on 32-bit
+  targets such as wasm32, overflowing the palette size and panicking).
+
 - **canvas**: an alpha-only image drawn with a paint whose shader is itself
   an alpha-only image shader takes the paint color again (it drew black
   since the paint shader started coloring alpha-only images).
