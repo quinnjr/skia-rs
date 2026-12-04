@@ -2923,6 +2923,16 @@ impl<'a> Canvas<'a> {
     /// `PaintComposite` groups become nested layers, as in Skia's COLR v1
     /// painter: each group a layer opens is a `save_layer` composited onto
     /// its parent with the group's mode when the next layer leaves it.
+    /// Every group is bounded by the glyph's bounds (Skia draws a colour
+    /// glyph into a glyph-sized image, or clipped to its bounds), and its
+    /// pixels are charged to `budget`: when the budget cannot cover a
+    /// group, or the open groups would hold more than
+    /// [`MAX_COLR_OPEN_GROUP_PIXELS`], drawing stops there.
+    ///
+    /// The `ClipList` boxes of a run of consecutive layers that share them
+    /// (and their groups) are applied once for the whole run, as one rect
+    /// when they map to axis-aligned rects; their mask area is charged to
+    /// `budget` too.
     #[cfg(feature = "text")]
     fn draw_colr_layers(
         &mut self,
@@ -2932,85 +2942,176 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
     ) {
-        // Open groups: (group id, save count to restore it to).
-        let mut open: Vec<(u32, usize)> = Vec::new();
+        let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
+        let units_to_glyph = colr_units_to_glyph(font);
+        // Every layer's outline in canvas space (layers the budget does not
+        // cover are not drawn), and the glyph's bounds: the union of what
+        // the layers can cover. A group's content never reaches past it,
+        // and as every group's backdrop is an isolated group, compositing
+        // its transparent remainder changes nothing outside it either.
+        let mut outlines = Vec::with_capacity(layers.len());
+        let mut bounds = Rect::EMPTY;
         for layer in layers {
+            if budget.is_exhausted() {
+                break;
+            }
+            let outline = plain_glyph_path(font, layer.glyph, budget)
+                .map(|o| o.transformed(&place.concat(&layer.transform)));
+            if let Some(o) = &outline {
+                let mut reach = Some(o.bounds());
+                if let Some(units) = &units_to_glyph {
+                    for clip_box in &layer.clip_boxes {
+                        let m = place.concat(&clip_box.transform).concat(units);
+                        reach = reach.and_then(|r| r.intersect(&m.map_rect(&clip_box.rect)));
+                    }
+                }
+                if let Some(r) = reach {
+                    bounds = bounds.union(&r);
+                }
+            }
+            outlines.push(outline);
+        }
+
+        // Open groups: (group id, save count to restore it to, pixels).
+        let mut open: Vec<(u32, usize, u64)> = Vec::new();
+        let mut open_pixels = 0u64;
+        // The clip boxes applied for the current run: (index of the layer
+        // they came from, save count to restore them to).
+        let mut clipped: Option<(usize, usize)> = None;
+        'layers: for (i, (layer, outline)) in layers.iter().zip(&outlines).enumerate() {
             if budget.is_exhausted() {
                 break;
             }
             let shared = open
                 .iter()
                 .zip(&layer.groups)
-                .take_while(|((id, _), g)| *id == g.id)
+                .take_while(|((id, ..), g)| *id == g.id)
                 .count();
-            if let Some(&(_, count)) = open.get(shared) {
+            let regroup = shared < open.len() || shared < layer.groups.len();
+            if let Some((from, count)) = clipped
+                && (regroup || layers[from].clip_boxes != layer.clip_boxes)
+            {
                 self.restore_to_count(count);
+                clipped = None;
+            }
+            if let Some(&(_, count, _)) = open.get(shared) {
+                self.restore_to_count(count);
+                open_pixels -= open[shared..].iter().map(|g| g.2).sum::<u64>();
                 open.truncate(shared);
             }
             for group in &layer.groups[shared..] {
                 let mut group_paint = Paint::new();
                 group_paint.set_blend_mode(colr_composite_to_blend(group.mode));
-                let count = self.save_layer(&SaveLayerRec {
+                let rec = SaveLayerRec {
+                    bounds: Some(&bounds),
                     paint: Some(&group_paint),
                     ..SaveLayerRec::default()
-                });
-                open.push((group.id, count));
+                };
+                let pixels = irect_pixels(&self.layer_bounds(&rec));
+                if open_pixels.saturating_add(pixels) > MAX_COLR_OPEN_GROUP_PIXELS
+                    || !budget.charge(pixels.saturating_mul(COLR_PIXEL_WORK))
+                {
+                    // Out of budget: stop the glyph (and the text) here.
+                    let _ = budget.charge(u64::MAX);
+                    break 'layers;
+                }
+                let count = self.save_layer(&rec);
+                open_pixels += pixels;
+                open.push((group.id, count, pixels));
             }
-            self.draw_colr_layer(layer, origin, font, paint, budget);
+            if clipped.is_none()
+                && !layer.clip_boxes.is_empty()
+                && let Some(units) = &units_to_glyph
+            {
+                let count = self.save();
+                clipped = Some((i, count));
+                if !self.clip_colr_boxes(&layer.clip_boxes, &place, units, paint, budget) {
+                    break;
+                }
+            }
+            if let Some(outline) = outline {
+                self.draw_colr_layer(layer, outline, &place, font, paint, budget);
+            }
         }
-        if let Some(&(_, count)) = open.first() {
+        let first = open.first().map(|g| g.1);
+        let clip = clipped.map(|c| c.1);
+        if let Some(count) = first.into_iter().chain(clip).min() {
             self.restore_to_count(count);
         }
     }
 
+    /// Intersect the clip with every COLR `ClipList` box of `boxes`, in
+    /// font units: scaled into glyph space by `units_to_glyph`, mapped by
+    /// the transform active where each applied and placed by `place`.
+    /// Boxes that all map to axis-aligned rects are intersected into one
+    /// rect clip (as `SkClipStack` merges intersecting AA rects). The mask
+    /// area is charged to `budget`; returns `false` (having clipped
+    /// nothing) when the budget cannot cover it.
+    #[cfg(feature = "text")]
+    fn clip_colr_boxes(
+        &mut self,
+        boxes: &[skia_rs_text::ColorClipBox],
+        place: &Matrix,
+        units_to_glyph: &Matrix,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        let anti_alias = paint.is_anti_alias();
+        let maps: Vec<Matrix> = boxes
+            .iter()
+            .map(|b| place.concat(&b.transform).concat(units_to_glyph))
+            .collect();
+        if maps.iter().all(Matrix::is_scale_translate) {
+            let mut rect = maps[0].map_rect(&boxes[0].rect);
+            for (b, m) in boxes.iter().zip(&maps).skip(1) {
+                rect = rect.intersect(&m.map_rect(&b.rect)).unwrap_or(Rect::EMPTY);
+            }
+            let device = self.total_matrix().map_rect(&rect);
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge(area.saturating_mul(COLR_PIXEL_WORK)) {
+                return false;
+            }
+            self.clip_rect(&rect, ClipOp::Intersect, anti_alias);
+            return true;
+        }
+        for (b, m) in boxes.iter().zip(&maps) {
+            let mut builder = skia_rs_path::PathBuilder::new();
+            builder.add_rect(&b.rect);
+            let clip = builder.build().transformed(m);
+            let device = self.total_matrix().map_rect(&clip.bounds());
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge(area.saturating_mul(COLR_PIXEL_WORK)) {
+                return false;
+            }
+            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
+        }
+        true
+    }
+
+    /// Draw one COLR layer whose `outline` is already in canvas space,
+    /// within the clip boxes [`Self::draw_colr_layers`] applied.
     #[cfg(feature = "text")]
     fn draw_colr_layer(
         &mut self,
         layer: &skia_rs_text::ColorGlyphLayer,
-        origin: Point,
+        outline: &Path,
+        place: &Matrix,
         font: &skia_rs_text::Font,
         base_paint: &Paint,
         budget: &mut skia_rs_text::GlyphWorkBudget,
     ) {
-        // Layer outline in glyph space.
-        let Some(mut outline) = plain_glyph_path(font, layer.glyph, budget) else {
-            return;
-        };
-        // Apply the layer's in-glyph transform, then translate to origin.
-        // The paint's geometry (gradient points) is in the same glyph space
-        // but has its own transform: a PaintTransform inside the layer's
-        // PaintGlyph moves the paint, not the outline (nor the clip glyph,
-        // which has the transform of its own PaintGlyph).
-        let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
-        let to_canvas = place.concat(&layer.transform);
-        outline = outline.transformed(&to_canvas);
-
+        // The paint's geometry (gradient points) is in glyph space but has
+        // its own transform: a PaintTransform inside the layer's PaintGlyph
+        // moves the paint, not the outline (nor the clip glyph, which has
+        // the transform of its own PaintGlyph).
         let anti_alias = base_paint.is_anti_alias();
         let mut restore_to = None;
-        // The ClipList boxes of the base glyph and of every PaintColrGlyph
-        // leading here, in font units (y down): scaled into glyph space as
-        // the outlines are, then mapped by the transform active where each
-        // box applied. The layer is clipped by all of them.
-        if !layer.clip_boxes.is_empty()
-            && let Some(units_to_glyph) = colr_units_to_glyph(font)
-        {
-            restore_to = Some(self.save());
-            for clip_box in &layer.clip_boxes {
-                let mut b = skia_rs_path::PathBuilder::new();
-                b.add_rect(&clip_box.rect);
-                let to_canvas = place.concat(&clip_box.transform).concat(&units_to_glyph);
-                let clip = b.build().transformed(&to_canvas);
-                self.clip_path(&clip, ClipOp::Intersect, anti_alias);
-            }
-        }
         // Clip the outline by clip_glyph's outline if set.
         if let Some(clip_id) = layer.clip_glyph
             && let Some(clip_path) = plain_glyph_path(font, clip_id, budget)
         {
             let clip = clip_path.transformed(&place.concat(&layer.clip_transform));
-            if restore_to.is_none() {
-                restore_to = Some(self.save());
-            }
+            restore_to = Some(self.save());
             self.clip_path(&clip, ClipOp::Intersect, anti_alias);
         }
 
@@ -3022,7 +3123,7 @@ impl<'a> Canvas<'a> {
             skia_rs_text::CompositeMode::SourceOver
         };
         self.fill_colr_layer(
-            &outline,
+            outline,
             &layer.paint,
             composite,
             base_paint,
@@ -3032,7 +3133,6 @@ impl<'a> Canvas<'a> {
             self.restore_to_count(count);
         }
     }
-
     #[cfg(feature = "text")]
     fn fill_colr_layer(
         &mut self,
@@ -4878,6 +4978,27 @@ pub enum PointMode {
 // shader / blend inputs. These are free functions so the Canvas impl can
 // keep the dispatching simple.
 // -----------------------------------------------------------------------------
+
+/// Work (in [`skia_rs_text::GlyphWorkBudget`] units, about a nanosecond
+/// each) charged per device pixel of every `PaintComposite` group layer a
+/// COLR glyph opens (allocated, cleared and composited) and of every
+/// `ClipList` clip mask it builds.
+#[cfg(feature = "text")]
+const COLR_PIXEL_WORK: u64 = 4;
+
+/// Most device pixels the open `PaintComposite` group layers of one COLR
+/// glyph may hold at once (four bytes each): two layers of 4096 x 4096.
+/// A glyph nesting more stops drawing there.
+#[cfg(feature = "text")]
+const MAX_COLR_OPEN_GROUP_PIXELS: u64 = 1 << 25;
+
+/// The number of pixels in `r` (0 when empty).
+#[cfg(feature = "text")]
+fn irect_pixels(r: &IRect) -> u64 {
+    let w = i64::from(r.right) - i64::from(r.left);
+    let h = i64::from(r.bottom) - i64::from(r.top);
+    u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0)
+}
 
 /// The matrix from COLR font units (y down) into the glyph space outlines
 /// are drawn in: scaled by `size / units_per_em`, then condensed and
@@ -8355,7 +8476,13 @@ mod colr_layer_tests {
             let mut canvas = Canvas::new_raster(&mut buffer);
             let font = demo_font();
             let mut budget = font.work_budget();
-            canvas.draw_colr_layer(layer, ORIGIN, &font, &Paint::new(), &mut budget);
+            canvas.draw_colr_layers(
+                std::slice::from_ref(layer),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
         }
         buffer
     }
@@ -8717,6 +8844,159 @@ mod colr_layer_tests {
     fn rgba_at(buffer: &PixelBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
         let c = buffer.get_pixel(x, y).unwrap();
         (c.red(), c.green(), c.blue(), c.alpha())
+    }
+
+    /// `n` `PaintComposite{backdrop: glyph 1, SourceIn, source: glyph 1
+    /// moved 40 px right}` in a row.
+    fn composites(n: u32) -> Vec<ColorGlyphLayer> {
+        let shift = Matrix::translate(40.0, 0.0);
+        let mut layers = Vec::new();
+        for k in 0..n {
+            let outer = ColorLayerGroup {
+                id: 2 * k,
+                mode: CompositeMode::SourceOver,
+            };
+            let source_group = ColorLayerGroup {
+                id: 2 * k + 1,
+                mode: CompositeMode::SourceIn,
+            };
+            let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+            backdrop.groups = vec![outer];
+            let mut source = layer(GlyphPaint::Solid(0xFFFF_0000), shift);
+            source.groups = vec![outer, source_group];
+            source.composite_mode = CompositeMode::SourceIn;
+            layers.push(backdrop);
+            layers.push(source);
+        }
+        layers
+    }
+
+    /// Records `layers` on a `size` x `size` canvas; returns the commands
+    /// and the budget spent.
+    fn record(layers: &[ColorGlyphLayer], size: i32, limit: u64) -> (Vec<DrawCommand>, u64) {
+        let font = demo_font();
+        let mut commands = Vec::new();
+        let mut budget = skia_rs_text::GlyphWorkBudget::with_limit(limit);
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, size, size);
+            canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        (commands, limit - budget.remaining())
+    }
+
+    fn count(commands: &[DrawCommand], f: impl Fn(&DrawCommand) -> bool) -> usize {
+        commands.iter().filter(|c| f(c)).count()
+    }
+
+    #[test]
+    fn colr_composite_groups_are_bounded_by_the_glyph() {
+        // On a huge canvas, every group layer is the glyph's size, not the
+        // device's.
+        let (commands, _) = record(&composites(1), 20_000, u64::MAX);
+        let glyph = demo_font().glyph_path(1).unwrap().bounds();
+        let reach = Rect::new(
+            ORIGIN.x + glyph.left,
+            ORIGIN.y + glyph.top,
+            ORIGIN.x + glyph.right + 40.0,
+            ORIGIN.y + glyph.bottom,
+        );
+        let mut layers = 0;
+        for c in &commands {
+            if let DrawCommand::SaveLayer { bounds, .. } = c {
+                layers += 1;
+                let b = bounds.expect("a group layer has bounds");
+                assert!(
+                    b.left >= reach.left - 1.0
+                        && b.top >= reach.top - 1.0
+                        && b.right <= reach.right + 1.0
+                        && b.bottom <= reach.bottom + 1.0,
+                    "group {b:?} within the glyph {reach:?}"
+                );
+            }
+        }
+        assert_eq!(layers, 2);
+    }
+
+    #[test]
+    fn colr_composite_groups_are_charged_to_the_budget() {
+        // 2000 glyph-sized groups cost far more than the default budget:
+        // drawing stops part way, with every group closed.
+        let (commands, spent) = record(&composites(1000), 4000, 1 << 26);
+        let layers = count(&commands, |c| matches!(c, DrawCommand::SaveLayer { .. }));
+        assert!(layers > 0 && layers < 2000, "{layers} group layers");
+        assert_eq!(spent, 1 << 26, "the budget is exhausted");
+        // One group's pixels are charged.
+        let (_, one) = record(&composites(1)[..1], 4000, u64::MAX);
+        let (_, none) = record(
+            &[layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)],
+            4000,
+            u64::MAX,
+        );
+        assert!(
+            one - none >= 100 * 100 * COLR_PIXEL_WORK,
+            "charged {}",
+            one - none
+        );
+    }
+
+    #[test]
+    fn colr_open_groups_are_capped() {
+        // One layer nested in 120 groups, its glyph scaled to cover most
+        // of a 4096 x 4096 canvas: only as many groups open as the cap on
+        // their pixels allows.
+        let mut deep = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::scale(100.0, 100.0));
+        deep.groups = (0..120)
+            .map(|id| ColorLayerGroup {
+                id,
+                mode: CompositeMode::SourceOver,
+            })
+            .collect();
+        let (commands, _) = record(&[deep], 4096, u64::MAX);
+        let device = Rect::from_xywh(0.0, 0.0, 4096.0, 4096.0);
+        let mut layers = 0;
+        let mut pixels = 0;
+        for c in &commands {
+            if let DrawCommand::SaveLayer { bounds, .. } = c {
+                layers += 1;
+                let b = bounds.unwrap().intersect(&device).unwrap();
+                pixels += irect_pixels(&b.round_out());
+            }
+        }
+        assert!(layers > 0 && layers < 120, "{layers} open groups");
+        assert!(pixels <= MAX_COLR_OPEN_GROUP_PIXELS, "{pixels} pixels open");
+    }
+
+    #[test]
+    fn colr_clip_boxes_are_applied_once_per_run() {
+        // 1000 layers sharing two axis-aligned boxes: one rect clip.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let boxes = vec![
+            ColorClipBox {
+                rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+            ColorClipBox {
+                rect: Rect::new(-upem * 4.0, -upem * 4.0, upem * 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+        ];
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        clipped.clip_boxes = boxes;
+        let layers = vec![clipped; 1000];
+        let (commands, spent) = record(&layers, 1000, u64::MAX);
+        let clips = count(&commands, |c| {
+            matches!(
+                c,
+                DrawCommand::ClipRect { .. } | DrawCommand::ClipPath { .. }
+            )
+        });
+        assert_eq!(clips, 1);
+        // The mask area is charged.
+        let plain = vec![layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY); 1000];
+        let (_, unclipped) = record(&plain, 1000, u64::MAX);
+        assert!(spent - unclipped >= 40 * 100 * COLR_PIXEL_WORK);
     }
 }
 
