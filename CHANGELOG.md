@@ -154,6 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **canvas**: a paint whose shader is an image shader over an alpha-only
+  image (`Alpha8`, `A16Unorm`, `A16Float`) fills with the paint's color
+  scaled by the image alpha, as Skia's `SkImageShader` does, instead of
+  black.
 - **canvas**: `draw_image`/`draw_image_rect` (and the nine-patch, lattice
   and atlas draws built on them) color an alpha-only image (`Alpha8`,
   `A16Unorm`, `A16Float`) with the paint's color, as Skia does, instead
