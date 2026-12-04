@@ -153,6 +153,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **paint**: WGSL output renames a user function or constant named like a
+  word WGSL or naga reserves (`handle`, `sampler`, `filter`, ...) or like
+  a child's `<child>_eval` to `_skm_<name>` instead of refusing the
+  effect; uniforms, which the host binds by name, are still refused.
+- **core**: float conversions into `RgbaF16Norm` clamp to [0, 1] (NaN to
+  0), as Skia's SkConvertPixels does for normalized destinations.
+
 - **svg**: a filter over a whole page (a drop shadow on an A4 page at
   300 dpi, a wide blur over a 4K frame) is drawn again: its layer counted
   every pass of the filter against the layers open at once, which on a
