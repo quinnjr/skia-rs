@@ -1258,7 +1258,12 @@ impl Validator {
         // A variable (local, parameter, uniform, child or constant) hides
         // every function of its name in its scope, as in SkSL ("not a
         // function"), GLSL and C++.
-        if let Some(ty) = self.lookup(name) {
+        // Uniforms are globals of the target even where SkSL's own lookup
+        // does not see them (constant initializers).
+        if let Some(ty) = self
+            .lookup(name)
+            .or_else(|| self.uniforms.get(name).cloned())
+        {
             return Err(ValidationError::TypeMismatch {
                 expected: "a function".to_string(),
                 actual: ty.to_string(),
@@ -2081,6 +2086,8 @@ mod tests {
              vec4 main(vec2 c) { float g = 1; return vec4(g(c.x)); }",
             "vec4 main(vec2 c) { float atan = 1; { return vec4(atan(c.y, c.x)); } }",
             "const float abs = 1; const float y = abs(-2.0); vec4 main(vec2 c) { return vec4(y); }",
+            // Uniforms hide functions in constant initializers too.
+            "uniform float abs; const float y = abs(-2.0); vec4 main(vec2 c) { return vec4(y); }",
         ] {
             let err = validate_program(&parse(src)).unwrap_err();
             assert!(

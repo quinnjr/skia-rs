@@ -153,6 +153,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **paint**: a uniform hides a function of its name in constant initializers
+  too, so calling it there is rejected as Skia does; GLSL refuses a uniform
+  named like the function another call is emitted as even when a local of
+  that name shadows the uniform; and GLSL/MSL check each child's
+  `<child>_eval` name like a name the host binds (`gl_`/`sk_` prefixes,
+  `__`, reserved words), so it cannot be illegal or collide with a
+  generated name.
+
 - **paint**: GLSL output refuses a uniform named `<child>_eval` for a child
   of the effect, which would clash with the function the host supplies to
   evaluate that child.
