@@ -153,6 +153,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **svg**: each draw's fixed draw cost no longer grows with the canvas
+  height (the rasterizer's set-up does not), and a filled path point costs
+  8 units instead of 24, as measured: a dense A4 page at 300 dpi (400 000
+  small glyphs, or 300 000 small shapes), which renders in under a second,
+  is no longer cut short by the default budget.
+
 - **svg**: a filtered element's layer is charged the area the canvas
   actually allocates and blurs for it (the clipped filter region plus what
   the filter reads around it, up to nine times the canvas) instead of the

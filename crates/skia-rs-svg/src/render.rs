@@ -170,7 +170,7 @@ pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// the clip (a stroke has two edges per segment, plus joins and caps as wide
 /// as the stroke), and a number of units per path point (more for strokes).
 /// Geometry outside the clip costs next to nothing; each draw also has a
-/// small fixed cost that grows with the height of the canvas. Each dash of
+/// small fixed cost. Each dash of
 /// a dashed stroke is charged too, as are the stops of every gradient
 /// shader built and the characters of every text shaped, and every element
 /// visited (and every resource applied) is charged by the size of its
@@ -204,17 +204,17 @@ pub const MAX_RENDER_DRAW_COST: u64 = 1 << 29;
 pub const MAX_CLIP_PATH_POINTS: usize = 1 << 18;
 
 // The draw-cost unit is the time the rasterizer takes to blend one pixel
-// of a solid fill (measured at 16 to 28 ns, growing with the canvas); the
+// of a solid fill (measured at 16 to 28 ns; about 19 ns); the
 // other costs are measured rasterization times in that unit, rounded up.
 
-/// Draw-cost units charged for any draw call, in addition to one unit for
-/// every [`ROWS_PER_UNIT`] rows of the canvas (a draw call has a set-up
-/// cost that grows with the height of the canvas).
-const DRAW_BASE_COST: u64 = 32;
-/// See [`DRAW_BASE_COST`].
-const ROWS_PER_UNIT: u64 = 2;
-/// Draw-cost units per point of a filled path.
-const FILL_POINT_COST: u64 = 24;
+/// Draw-cost units charged for any draw call: its set-up, whatever it
+/// covers (a 2x2 rectangle takes 0.6 to 0.8 µs to draw, on canvases from
+/// 100 to 30 000 rows: the set-up does not grow with the canvas).
+const DRAW_BASE_COST: u64 = 48;
+/// Draw-cost units per point of a filled path (measured at 80 ns a point
+/// for short lines, 120 ns for flat quadratic curves, which the rasterizer
+/// subdivides; glyph outlines are mostly such curves).
+const FILL_POINT_COST: u64 = 8;
 /// Draw-cost units per point of a stroked path (the stroker's own work).
 const STROKE_POINT_COST: u64 = 160;
 /// Additional draw-cost units per point of a stroke with round joins or
@@ -1787,11 +1787,6 @@ fn max_scale(matrix: &Matrix) -> Scalar {
     if scale.is_finite() { scale } else { 0.0 }
 }
 
-/// The fixed part of the cost of one draw call on `canvas`.
-fn base_cost(canvas: &Canvas<'_>) -> u64 {
-    DRAW_BASE_COST + u64::try_from(canvas.height()).unwrap_or(0) / ROWS_PER_UNIT
-}
-
 /// Intersect the clip of `canvas` with `rect` (in user space), anti-aliased
 /// where that makes a difference. `false` if the draw budget does not cover
 /// it (nothing is clipped then, and the render has ended).
@@ -1830,7 +1825,7 @@ fn clip_to_rect(rect: &Rect, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
         }
     }
     let area = covered_area(Some(device), &clip, 1.0);
-    if !ctx.spend_draw(base_cost(canvas).saturating_add(cost_units(area / CLIP_PIXELS_PER_UNIT))) {
+    if !ctx.spend_draw(DRAW_BASE_COST.saturating_add(cost_units(area / CLIP_PIXELS_PER_UNIT))) {
         return false;
     }
     ctx.mask_pixels.set(cost_units(area));
@@ -1853,7 +1848,7 @@ fn clip_to_path(path: &Path, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) -
     let clip = canvas.clip_bounds();
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 1.0);
-    let cost = base_cost(canvas)
+    let cost = DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
             extent
@@ -1875,7 +1870,7 @@ fn fill_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let extent = path_extent(path, canvas.total_matrix(), &clip, 0.0);
     let area = covered_area(extent.bounds, &clip, 0.0);
     let crossings = if area > 0.0 { extent.crossings } else { 0.0 };
-    base_cost(canvas)
+    DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(FILL_POINT_COST))
         .saturating_add(cost_units(
             crossings.mul_add(CROSSING_COST, area * pixel_cost(paint)),
@@ -1894,7 +1889,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
     let extent = path_extent(path, matrix, &clip, width / 2.0);
     let box_area = covered_area(extent.bounds, &clip, outset);
     if box_area <= 0.0 {
-        return base_cost(canvas).saturating_add(extent.points.saturating_mul(FILL_POINT_COST));
+        return DRAW_BASE_COST.saturating_add(extent.points.saturating_mul(FILL_POINT_COST));
     }
     // Two outline edges per leg; round joins and caps add arcs of about
     // the same height again, and dashing adds caps along the way.
@@ -1919,7 +1914,7 @@ fn stroke_cost(path: &Path, paint: &Paint, canvas: &Canvas<'_>) -> u64 {
         .length
         .mul_add(width, points * width * width)
         .min(box_area);
-    base_cost(canvas)
+    DRAW_BASE_COST
         .saturating_add(extent.points.saturating_mul(point_cost))
         .saturating_add(cost_units(
             (extent.crossings * edges).mul_add(CROSSING_COST, area * pixel_cost(paint)),
@@ -3829,7 +3824,7 @@ fn render_image(
         0.0,
     );
     if !ctx.charge(Work {
-        cost: base_cost(canvas).saturating_add(cost_units(covered * IMAGE_PIXEL_COST)),
+        cost: DRAW_BASE_COST.saturating_add(cost_units(covered * IMAGE_PIXEL_COST)),
         pixels: shape_pixels(canvas, state, node.bounds())
             .saturating_add(device_pixels(canvas, viewport)),
     }) {
@@ -7077,13 +7072,16 @@ mod tests {
     /// Raised, the budget lets a document complete that the default cuts.
     #[test]
     fn test_raised_draw_budget_completes_what_the_default_cuts() {
-        // On a canvas 8000 rows tall every draw costs some 4000 units, so
-        // 150 000 rects are about 6e8 > 2^29. They lie outside the canvas,
-        // which keeps the test quick; a visible rect follows them.
+        // An element with 100 kB of attributes (one the renderer does not
+        // read), visited 8^4 = 4096 times through `<use>`: each visit is
+        // charged 2 units a byte, about 8e8 > 2^29 in all. It draws
+        // nothing, which keeps the test quick; a visible rect follows.
         let dom = crate::parse_svg(&format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"8000\">{}\
-             <rect width=\"1\" height=\"8000\" fill=\"#00f\"/></svg>",
-            "<rect x=\"-9\" width=\"2\" height=\"2\"/>".repeat(150_000),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"8000\">\
+             <defs><switch id=\"l0\" data-pad=\"{}\"/>{}</defs>\
+             <use href=\"#l4\"/><rect width=\"1\" height=\"8000\" fill=\"#00f\"/></svg>",
+            "x".repeat(100_000),
+            use_tree(4, 8),
         ))
         .unwrap();
         let render = |options: &SvgRenderOptions| {
@@ -7756,6 +7754,84 @@ mod tests {
         body.push_str("</g>");
         let (_, cut) = draw_cost_spent(&doc(&body));
         assert!(!cut, "100k ordinary elements render fully");
+    }
+
+    /// Draw cost spent rendering `body` on an A4 page at 300 dpi (2480 x
+    /// 3508 pixels) with `options`, and whether the render was cut short.
+    fn a4_spent(body: &str, options: &SvgRenderOptions<'_>) -> (u64, bool) {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='2480' height='3508'>{body}</svg>"
+        );
+        let dom = crate::parse_svg(&svg).unwrap();
+        let working = styled_working_copy(&dom);
+        let ctx = RenderContext::new(&working, options);
+        let mut surface = Surface::new_raster_n32_premul(2480, 3508).unwrap();
+        let viewport = Rect::from_xywh(0.0, 0.0, 2480.0, 3508.0);
+        walk_dom(
+            &working,
+            &mut surface.canvas(),
+            viewport,
+            viewport,
+            None,
+            &ctx,
+        );
+        (
+            options.draw_cost_budget - ctx.draw_cost.get(),
+            ctx.cut_short.get(),
+        )
+    }
+
+    /// A dense A4 page at 300 dpi — 400 000 small glyphs, or 300 000 small
+    /// rectangles — fits the default draw-cost budget (it renders in well
+    /// under a second). Each draw used to be charged a fixed cost growing
+    /// with the canvas height (1 786 units per draw on this page), which
+    /// the rasterizer does not spend: both pages were cut short. Charged on
+    /// a sample of each page, scaled up.
+    #[test]
+    fn test_dense_a4_pages_fit_the_default_budget() {
+        use std::fmt::Write;
+        let options = text_options();
+        assert_eq!(options.draw_cost_budget, MAX_RENDER_DRAW_COST);
+
+        // 2 000 glyphs: 25 lines of 80 characters at 8 px.
+        let line = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor";
+        assert_eq!(line.chars().count() + 2, 80);
+        let mut text = String::new();
+        for i in 0..25 {
+            write!(
+                text,
+                "<text x='{}' y='{}' font-size='8'>{line}..</text>",
+                (i % 8) * 310,
+                i * 137 % 3400 + 10
+            )
+            .unwrap();
+        }
+        let (glyphs, cut) = a4_spent(&text, &options);
+        assert!(!cut);
+        assert!(
+            glyphs * 200 <= MAX_RENDER_DRAW_COST,
+            "400k glyphs: {} units",
+            glyphs * 200
+        );
+
+        // 3 000 4x4 rectangles scattered over the page.
+        let mut rects = String::new();
+        for i in 0..3000_u64 {
+            write!(
+                rects,
+                "<rect x='{}' y='{}' width='4' height='4' fill='#c00'/>",
+                i * 7919 % 2476,
+                i * 104_729 % 3504
+            )
+            .unwrap();
+        }
+        let (shapes, cut) = a4_spent(&rects, &options);
+        assert!(!cut);
+        assert!(
+            shapes * 100 <= MAX_RENDER_DRAW_COST,
+            "300k rects: {} units",
+            shapes * 100
+        );
     }
 
     /// Graph paper: 400 lines 1000 units long, all dashed `2 3` (80 000
