@@ -411,9 +411,9 @@ fn apply_image_tile(coord: Scalar, size: Scalar, mode: TileMode) -> Scalar {
 ///
 /// Returns the texel as stored (premultiplied or not, per `info`'s alpha
 /// type) as a Color4f; see `premultiply_sampled`. Every color type is
-/// decoded; alpha-only texels read as black with alpha, as this shader has
-/// no paint. Skia's `SkImageShader` takes their RGB from the paint color;
-/// the raster canvas does so when it draws with such a shader.
+/// decoded; alpha-only texels read as black with alpha here, and
+/// `ImageShader::sample` gives them the RGB of the paint color in context
+/// ([`enter_paint_color`]), as Skia's `SkImageShader` does.
 #[allow(
     clippy::many_single_char_names,
     reason = "r/g/b/a are the conventional names for color channel components"
@@ -465,8 +465,8 @@ fn read_pixel_rgba8(
             Color4f::new(r, g, b, 1.0)
         }
         ColorType::Alpha8 => {
-            // Alpha-only sources decode as black with alpha (0,0,0,a); the
-            // drawing canvas sets their RGB from the paint color.
+            // Alpha-only sources decode as black with alpha (0,0,0,a);
+            // `ImageShader::sample` applies the paint color in context.
             let a = f32::from(pixels[offset]) / 255.0;
             Color4f::new(0.0, 0.0, 0.0, a)
         }
