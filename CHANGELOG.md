@@ -150,6 +150,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boxes (as Skia's `AutoLayerForImageFilter` around `drawTextBlob`),
   recorded or not; the layer's pixels are charged to the call's glyph
   work budget.
+- `skia-rs-canvas`: that one filter layer is no longer charged to the
+  call's glyph work budget (like the filter layer of any other draw call),
+  so colour glyphs drawn one per call with a large blur under a shared
+  budget are all drawn, as without the filter. A font without a bounding
+  box bounds the layer by the glyphs' own outlines (as Skia's
+  `GlyphRun::sourceBounds`) instead of the clip, and `draw_color_glyph`
+  with an image filter returns `false` (drawing nothing) for a colour
+  glyph without COLR layers it can draw, so callers fall back.
 - `skia-rs-svg`: an inherited `stroke-dasharray` or `url()` fill or stroke
   was copied into the presentation state of every element rendered below
   it, so a megabyte-long value on the root over thousands of (`<use>`-
