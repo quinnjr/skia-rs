@@ -7,9 +7,9 @@ consistent across platforms and, eventually, across backends.
 > raster backend (`conformance_gen`), not by upstream Skia. They are regression
 > baselines: the `conformance` test catches unintended changes to raster output
 > and platform drift, but it does not by itself prove agreement with Skia.
-> Generating the references from the `skia/` submodule (the placeholder
-> `generate-reference` job in `.github/workflows/conformance.yml`) is the
-> planned step toward the Skia comparison that `AGENTS.md` calls for.
+> Generating the references from the `skia/` submodule is the planned step
+> toward the Skia comparison that `AGENTS.md` calls for; nothing does that
+> yet (see `tests/conformance/README.md`).
 
 ## Structure
 
@@ -74,6 +74,31 @@ The `Conformance` jobs in `.github/workflows/ci.yml`:
    report the ImageMagick RMSE against `reference/`
 4. Upload the generated images as artifacts for manual inspection
 
+## Comparing Two Builds
+
+To see what a change does to every case (rather than whether it stays within
+the tolerance), generate the images once per build into different directories
+and compare them, for example with ImageMagick:
+
+```bash
+# On the baseline commit
+cargo run -p skia-rs-safe --example conformance_gen -- --output-dir target/conformance_before
+
+# On the commit under test
+cargo run -p skia-rs-safe --example conformance_gen -- --output-dir target/conformance_after
+
+# RMSE per test case (0 means identical)
+for img in target/conformance_before/*.png; do
+  name=$(basename "$img")
+  printf '%s: ' "$name"
+  compare -metric RMSE "$img" "target/conformance_after/$name" null: 2>&1 || true
+  echo
+done
+```
+
+The same build renders the same pixels every time, so any non-zero difference
+comes from the code change.
+
 ## Test Cases
 
 All images are 200×200 on a white background.
@@ -135,3 +160,12 @@ If the `conformance` test fails:
 3. Fix the bug, or regenerate and commit the references if the change is intended
 
 If the test reports a Git LFS pointer, run `git lfs pull`.
+
+## Related
+
+- `crates/skia-rs-bench/src/dm.rs` has a DM-style runner with a `PngSink`
+  (writes PNGs) and a `ComparisonSink` (fails a test whose output is missing
+  from, or differs from, a directory of reference PNGs). Its own tests run as
+  part of `cargo test -p skia-rs-bench`.
+- `tests/conformance/` holds test-case definitions for a planned comparison
+  against the original Skia library; see its README for the current status.

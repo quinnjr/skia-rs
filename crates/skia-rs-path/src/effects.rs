@@ -271,7 +271,7 @@ impl DashEffect {
 
         // Validate intervals are positive
         for &interval in &intervals {
-            if interval < 0.0 {
+            if !interval.is_finite() || interval < 0.0 {
                 return None;
             }
         }
@@ -756,6 +756,10 @@ impl DashEffect {
         if path.is_empty() {
             return None;
         }
+        // A non-finite path has no measurable length to dash.
+        if !path.points().iter().all(Point::is_finite) {
+            return None;
+        }
 
         // Check the dash-count bound on a coarse flattening first, so a path
         // that fails it is not first flattened at a fine (zoomed) tolerance.
@@ -868,7 +872,9 @@ impl CornerEffect {
     /// Create a new corner effect.
     #[must_use]
     pub fn new(radius: Scalar) -> Option<Self> {
-        if radius <= 0.0 {
+        // NaN fails `radius <= 0.0`, so finiteness is checked explicitly
+        // (upstream requires a finite, positive radius).
+        if !radius.is_finite() || radius <= 0.0 {
             return None;
         }
         Some(Self { radius })
@@ -914,6 +920,40 @@ fn corner_compute_step(a: Point, b: Point, radius: Scalar, step: &mut Point) -> 
 
 /// Whether the contour starting at `move_idx` is closed (contains a `Close`
 /// before the next `Move`).
+/// Collect the path's elements, inserting the implicit closing line before
+/// each `Close` whose contour does not already end at its start point.
+///
+/// Upstream's `SkPath::Iter` synthesizes that line; [`crate::PathIter`] does
+/// not, and without it the corner between the last edge and the closing edge
+/// (and the closing edge itself) would be skipped.
+fn corner_elements_with_closing_lines(path: &Path) -> Vec<PathElement> {
+    let mut elements = Vec::with_capacity(path.verb_count() + 1);
+    let mut current = Point::zero();
+    let mut contour_start = Point::zero();
+    for elem in path {
+        match elem {
+            PathElement::Move(p) => {
+                current = p;
+                contour_start = p;
+            }
+            PathElement::Line(p)
+            | PathElement::Quad(_, p)
+            | PathElement::Conic(_, p, _)
+            | PathElement::Cubic(_, _, p) => {
+                current = p;
+            }
+            PathElement::Close => {
+                if current != contour_start {
+                    elements.push(PathElement::Line(contour_start));
+                }
+                current = contour_start;
+            }
+        }
+        elements.push(elem);
+    }
+    elements
+}
+
 fn corner_contour_is_closed(elements: &[PathElement], move_idx: usize) -> bool {
     for e in &elements[move_idx + 1..] {
         match e {
@@ -941,7 +981,7 @@ impl PathEffect for CornerEffect {
         // segment's rounded start (moveTo + step).
         let radius = self.radius;
         let mut dst = PathBuilder::new();
-        let elements: Vec<PathElement> = path.iter().collect();
+        let elements = corner_elements_with_closing_lines(path);
 
         let mut prev_verb = CornerVerb::None;
         let mut move_to = Point::zero();
@@ -1105,7 +1145,7 @@ impl DiscreteEffect {
     /// `SkDiscretePathEffect::filterPath`. With `do_fill` (a fill stroke
     /// record) every contour is measured as closed, so a filled shape's
     /// implicit closing edge is jittered too.
-    fn discrete(&self, path: &Path, do_fill: bool) -> Path {
+    fn discrete(&self, path: &Path, do_fill: bool, res_scale: Scalar) -> Option<Path> {
         use crate::PathMeasure;
         use skia_rs_core::cast::floor_to_i32;
 
@@ -1136,7 +1176,7 @@ impl DiscreteEffect {
                 if closed {
                     b.close();
                 }
-                let measure = PathMeasure::new(&b.build());
+                let measure = PathMeasure::with_res_scale(&b.build(), res_scale);
                 let length = measure.contour_length(0)?;
                 Some((elements, closed, measure, length))
             })
@@ -1149,6 +1189,9 @@ impl DiscreteEffect {
 
         let mut builder = PathBuilder::new();
         let fill_factor = if do_fill { 3.0 } else { 2.0 };
+        // Segments still allowed over all contours (see
+        // `MAX_DISCRETE_APPLY_SEGMENTS`).
+        let mut apply_budget = MAX_DISCRETE_APPLY_SEGMENTS;
         for (elements, closed, measure, length) in &measured {
             if self.seg_length * fill_factor > *length {
                 // Too short to mangle: the contour as getSegment(0, length)
@@ -1181,6 +1224,10 @@ impl DiscreteEffect {
                 continue;
             }
             let mut n = floor_to_i32(length / self.seg_length + 0.5).min(MAX_DISCRETE_SEGMENTS);
+            apply_budget -= n.max(0);
+            if apply_budget < 0 {
+                return None;
+            }
             let delta = length / scalar_from_i32(n);
             let mut distance = 0.0;
             if *closed {
@@ -1201,7 +1248,7 @@ impl DiscreteEffect {
                 builder.close();
             }
         }
-        builder.build()
+        Some(builder.build())
     }
 
     /// The contour point at `distance`, moved along its normal by up to
@@ -1281,17 +1328,36 @@ fn append_elements(builder: &mut PathBuilder, elements: &[PathElement]) {
 /// one contour is split into.
 const MAX_DISCRETE_SEGMENTS: i32 = 100_000;
 
+/// The most segments one [`DiscreteEffect`] call emits over all contours.
+/// Skia has no such limit; without one a path of many long contours costs
+/// [`MAX_DISCRETE_SEGMENTS`] each, so past this budget the effect fails
+/// (the source is drawn unchanged) rather than allocating without bound.
+const MAX_DISCRETE_APPLY_SEGMENTS: i32 = 1_000_000;
+
 impl PathEffect for DiscreteEffect {
     /// As for a non-fill stroke record (contours are not forced closed);
     /// see [`filter_path`](PathEffect::filter_path).
     fn apply(&self, path: &Path) -> Option<Path> {
-        Some(self.discrete(path, false))
+        self.discrete(path, false, 1.0)
     }
 
     /// `SkDiscretePathEffect::filterPath`: a fill record measures every
     /// contour as closed.
     fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
-        Some(self.discrete(path, rec.is_fill_style()))
+        self.discrete(path, rec.is_fill_style(), 1.0)
+    }
+
+    /// As [`filter_path`](PathEffect::filter_path), following curves
+    /// finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = cull;
+        self.discrete(path, rec.is_fill_style(), res_scale)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -1362,8 +1428,14 @@ impl TrimEffect {
     }
 }
 
-impl PathEffect for TrimEffect {
-    fn apply(&self, path: &Path) -> Option<Path> {
+impl TrimEffect {
+    /// Trim `path`, measured for drawing at `res_scale` (see
+    /// [`crate::PathMeasure::with_res_scale`]).
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "returned as is by PathEffect::apply and filter_path_culled, whose Option says whether the effect applied (SkTrimPathEffect always does)"
+    )]
+    fn trim(&self, path: &Path, res_scale: Scalar) -> Option<Path> {
         // SkTrimPathEffect::Make returns no effect for a full normal trim
         // and an empty inverted one: the source is drawn as is (a
         // zero-length one still gets its capped dot).
@@ -1374,7 +1446,7 @@ impl PathEffect for TrimEffect {
         if no_effect {
             return Some(path.clone());
         }
-        let measure = crate::measure::PathMeasure::new(path);
+        let measure = crate::measure::PathMeasure::with_res_scale(path, res_scale);
         let total = measure.length();
         if total <= 0.0 {
             // SkTrimPE adds no segments for a zero-length source and still
@@ -1422,6 +1494,25 @@ impl PathEffect for TrimEffect {
                 Some(builder.build())
             }
         }
+    }
+}
+
+impl PathEffect for TrimEffect {
+    fn apply(&self, path: &Path) -> Option<Path> {
+        self.trim(path, 1.0)
+    }
+
+    /// As [`apply`](PathEffect::apply) (the record is left alone), with the
+    /// kept part following curves finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = (rec, cull);
+        self.trim(path, res_scale)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -1806,20 +1897,16 @@ fn morph_stamp(
     }
 }
 
-impl PathEffect for Path1DEffect {
-    fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
-        // SkPath1DPathEffect::onFilterPath: rec->setFillStyle(), then filter.
-        rec.set_fill_style();
-        self.apply(path)
-    }
-
-    fn apply(&self, src_path: &Path) -> Option<Path> {
+impl Path1DEffect {
+    /// Stamp along `src_path`, measured for drawing at `res_scale` (see
+    /// [`crate::PathMeasure::with_res_scale`]).
+    fn stamp_along(&self, src_path: &Path, res_scale: Scalar) -> Option<Path> {
         use crate::PathMeasure;
 
         // Sk1DPathEffect::onFilterPath succeeds with nothing for a source
         // without contours (an inverse-filled empty path must not flood
         // the clip), so there is no early failure here.
-        let measure = PathMeasure::new(src_path);
+        let measure = PathMeasure::with_res_scale(src_path, res_scale);
         // Output guard: at most MAX_PATH1D_POINTS points (stamps times the
         // stamp's point count); past it the stamps are truncated, like the
         // 2D effects, rather than failing (which would fill the source).
@@ -1912,6 +1999,31 @@ impl PathEffect for Path1DEffect {
             }
         }
         Some(builder.build())
+    }
+}
+
+impl PathEffect for Path1DEffect {
+    fn filter_path(&self, path: &Path, rec: &mut StrokeRec) -> Option<Path> {
+        self.filter_path_culled(path, rec, None, 1.0)
+    }
+
+    /// As [`filter_path`](PathEffect::filter_path), with the stamps placed
+    /// along curves finely enough for `res_scale`.
+    fn filter_path_culled(
+        &self,
+        path: &Path,
+        rec: &mut StrokeRec,
+        cull: Option<&skia_rs_core::Rect>,
+        res_scale: Scalar,
+    ) -> Option<Path> {
+        let _ = cull;
+        // SkPath1DPathEffect::onFilterPath: rec->setFillStyle(), then filter.
+        rec.set_fill_style();
+        self.stamp_along(path, res_scale)
+    }
+
+    fn apply(&self, src_path: &Path) -> Option<Path> {
+        self.stamp_along(src_path, 1.0)
     }
 
     fn effect_kind(&self) -> PathEffectKind {
@@ -2370,7 +2482,8 @@ impl Line2DEffect {
     /// Like `SkLine2DPathEffect::Make`, a width of 0 is a hairline hatch and
     /// a negative or NaN width gives `None`.
     pub fn new(width: Scalar, matrix: skia_rs_core::Matrix) -> Option<Self> {
-        if width.is_nan() || width < 0.0 {
+        // (An infinite width is refused too: it has no usable outline.)
+        if !width.is_finite() || width < 0.0 {
             return None;
         }
         Some(Self { width, matrix })
@@ -3810,6 +3923,653 @@ mod tests {
         assert!(rounded.is_closed(), "rounded closed contour stays closed");
     }
 
+    /// Build an open horizontal line from the origin to `(length, 0)`.
+    fn hline(length: Scalar) -> Path {
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(length, 0.0);
+        b.build()
+    }
+
+    /// Build a small closed unit square used as a stamp.
+    fn unit_stamp() -> Path {
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 1.0, 1.0));
+        b.build()
+    }
+
+    #[test]
+    fn test_dash_rejects_non_finite_parameters() {
+        // These used to be accepted and then hang `apply` in the phase search.
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::NAN).is_none());
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::INFINITY).is_none());
+        assert!(DashEffect::new(vec![5.0, 5.0], Scalar::NEG_INFINITY).is_none());
+        assert!(DashEffect::new(vec![Scalar::NAN, 5.0], 0.0).is_none());
+        assert!(DashEffect::new(vec![5.0, Scalar::INFINITY], 0.0).is_none());
+        assert!(DashEffect::new(vec![Scalar::MAX, Scalar::MAX], 0.0).is_none());
+        assert!(DashEffect::new(vec![-1.0, 5.0], 0.0).is_none());
+        assert!(make_dash(vec![5.0, 5.0], Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_dash_too_many_dashes_fails_instead_of_stalling() {
+        // 1e8 dashes: the old normalized-parameter walk stopped advancing
+        // (dt below f32 resolution) and looped forever while allocating.
+        let effect = DashEffect::new(vec![0.01, 0.01], 0.0).unwrap();
+        assert!(effect.apply(&hline(1.0e6)).is_none());
+    }
+
+    #[test]
+    fn test_dash_long_segment_places_every_dash() {
+        use crate::PathMeasure;
+        // 150 000 one-unit dashes along one long segment.
+        let effect = DashEffect::new(vec![1.0, 1.0], 0.0).unwrap();
+        let dashed = effect.apply(&hline(300_000.0)).unwrap();
+        assert_eq!(dashed.contour_count(), 150_000);
+        let drawn = PathMeasure::new(&dashed).length();
+        assert!(
+            (drawn - 150_000.0).abs() < 150.0,
+            "expected ~150000 drawn units, got {drawn}"
+        );
+    }
+
+    #[test]
+    fn test_dash_non_finite_path_is_rejected() {
+        let effect = DashEffect::new(vec![5.0, 5.0], 0.0).unwrap();
+        for bad in [Scalar::INFINITY, Scalar::NAN] {
+            assert!(effect.apply(&hline(bad)).is_none());
+        }
+    }
+
+    #[test]
+    fn test_dash_phase_offsets_pattern() {
+        // Phase 5 into [10 on, 10 off] leaves 5 units of the first dash.
+        let effect = DashEffect::new(vec![10.0, 10.0], 5.0).unwrap();
+        let dashed = effect.apply(&hline(40.0)).unwrap();
+        let pts = dashed.points();
+        assert_eq!(pts[0], Point::new(0.0, 0.0));
+        assert_eq!(pts[1], Point::new(5.0, 0.0));
+        assert_eq!(pts[2], Point::new(15.0, 0.0));
+        assert_eq!(pts[3], Point::new(25.0, 0.0));
+        // A negative phase wraps: -5 is equivalent to +15 (5 units into "off").
+        let effect = DashEffect::new(vec![10.0, 10.0], -5.0).unwrap();
+        let dashed = effect.apply(&hline(40.0)).unwrap();
+        assert_eq!(dashed.points()[0], Point::new(5.0, 0.0));
+        assert_eq!(dashed.points()[1], Point::new(15.0, 0.0));
+    }
+
+    #[test]
+    fn test_corner_rejects_non_finite_radius() {
+        assert!(CornerEffect::new(Scalar::NAN).is_none());
+        assert!(CornerEffect::new(Scalar::INFINITY).is_none());
+        assert!(CornerEffect::new(0.0).is_none());
+        assert!(make_corner(Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_corner_effect_rounds_implicitly_closed_rect() {
+        // `add_rect` closes with `close()` and no explicit final line. The
+        // implicit closing edge (bottom-left -> top-left) must still be drawn
+        // at x = 0 and both of its corners rounded.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let rect = b.build();
+
+        let rounded = CornerEffect::new(10.0).unwrap().apply(&rect).unwrap();
+        let elements: Vec<PathElement> = rounded.iter().collect();
+        let quads: Vec<(Point, Point)> = elements
+            .iter()
+            .filter_map(|e| match e {
+                PathElement::Quad(c, end) => Some((*c, *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            quads,
+            vec![
+                (Point::new(100.0, 0.0), Point::new(100.0, 10.0)),
+                (Point::new(100.0, 100.0), Point::new(90.0, 100.0)),
+                (Point::new(0.0, 100.0), Point::new(0.0, 90.0)),
+                (Point::new(0.0, 0.0), Point::new(10.0, 0.0)),
+            ],
+            "each corner is rounded exactly once"
+        );
+        assert!(
+            elements.contains(&PathElement::Line(Point::new(0.0, 10.0))),
+            "the closing edge runs up the left side at x = 0"
+        );
+        assert_eq!(elements[0], PathElement::Move(Point::new(10.0, 0.0)));
+        assert!(rounded.is_closed());
+    }
+
+    #[test]
+    fn test_discrete_rejects_invalid_parameters() {
+        assert!(DiscreteEffect::new(Scalar::NAN, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(Scalar::INFINITY, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(10.0, Scalar::NAN, 0).is_none());
+        assert!(DiscreteEffect::new(10.0, Scalar::INFINITY, 0).is_none());
+        assert!(DiscreteEffect::new(1.0e-9, 1.0, 0).is_none());
+        assert!(DiscreteEffect::new(0.0, 1.0, 0).is_none());
+        assert!(make_discrete(Scalar::NAN, 1.0, 0).is_none());
+    }
+
+    #[test]
+    fn test_discrete_caps_segment_count() {
+        // 1e9 requested pieces are capped at 100 000 per segment.
+        let effect = DiscreteEffect::new(0.001, 0.0, 1).unwrap();
+        let out = effect.apply(&hline(1.0e6)).unwrap();
+        assert_eq!(out.verb_count(), 1 + 100_000);
+        assert_eq!(out.last_point(), Some(Point::new(1.0e6, 0.0)));
+
+        // A non-finite segment length must not saturate to i32::MAX pieces.
+        // (The contour has no measurable length, so nothing is emitted.)
+        for bad in [Scalar::NAN, Scalar::INFINITY] {
+            let out = effect.apply(&hline(bad)).unwrap();
+            assert!(
+                out.verb_count() <= 1 + 100_000,
+                "{} verbs",
+                out.verb_count()
+            );
+        }
+    }
+
+    #[test]
+    fn test_discrete_subdivides_by_segment_length() {
+        let effect = DiscreteEffect::new(10.0, 0.0, 7).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        // Move + 10 line pieces, undisplaced because deviation is 0.
+        assert_eq!(out.verb_count(), 11);
+        assert_eq!(out.points()[1], Point::new(10.0, 0.0));
+        assert_eq!(out.points()[10], Point::new(100.0, 0.0));
+    }
+
+    #[test]
+    fn test_path_1d_rejects_non_finite_parameters() {
+        let style = Path1DStyle::Translate;
+        assert!(Path1DEffect::new(unit_stamp(), Scalar::NAN, 0.0, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), Scalar::INFINITY, 0.0, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 10.0, Scalar::NAN, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 10.0, Scalar::NEG_INFINITY, style).is_none());
+        assert!(Path1DEffect::new(unit_stamp(), 0.0, 0.0, style).is_none());
+        assert!(make_path_1d(unit_stamp(), Scalar::NAN, 0.0, style).is_none());
+    }
+
+    #[test]
+    fn test_path_1d_stamps_once_per_advance() {
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, 0.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        // Stamps at 0, 10, ..., 90.
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(0.0, 0.0));
+        assert_eq!(out.points()[4], Point::new(10.0, 0.0));
+    }
+
+    #[test]
+    fn test_path_1d_phase_is_normalized() {
+        // Skia inverts a positive phase into an offset: phase 3 of advance 10
+        // puts the first stamp 7 units along the path.
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, 3.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(7.0, 0.0));
+
+        // A negative phase is a forward offset; it never stacks stamps at 0.
+        let effect = Path1DEffect::new(unit_stamp(), 10.0, -50.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.points()[0], Point::new(0.0, 0.0));
+        assert_eq!(out.points()[4], Point::new(10.0, 0.0));
+
+        // A phase so large that `phase + advance == phase` in f32 used to
+        // loop forever; it now reduces modulo the advance.
+        let effect = Path1DEffect::new(unit_stamp(), 1.0, -1.0e9, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(100.0)).unwrap();
+        assert_eq!(out.contour_count(), 100);
+    }
+
+    #[test]
+    fn test_path_1d_caps_stamp_count() {
+        // 1e7 requested stamps exceed `MAX_REASONABLE_ITERATIONS`: like
+        // `Sk1DPathEffect`, the effect fails instead of stamping them.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(1.0, 0.0);
+        let stamp = b.build();
+        let effect = Path1DEffect::new(stamp, 0.001, 0.0, Path1DStyle::Translate).unwrap();
+        assert!(effect.apply(&hline(10_000.0)).is_none());
+        // Up to the limit every stamp is placed.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(0.25, 0.0);
+        let effect = Path1DEffect::new(b.build(), 0.5, 0.0, Path1DStyle::Translate).unwrap();
+        let out = effect.apply(&hline(25_000.0)).unwrap();
+        assert_eq!(out.contour_count(), 50_000);
+    }
+
+    #[test]
+    fn test_path_2d_tiles_whole_bounds() {
+        // A 500x500 region on a 10-unit lattice has 50x50 cell centres inside
+        // it; the old 1000-tile cap dropped most rows.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 500.0, 500.0));
+        let region = b.build();
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(10.0, 10.0), unit_stamp()).unwrap();
+        let out = effect.apply(&region).unwrap();
+        assert_eq!(out.contour_count(), 50 * 50);
+        // Stamps sit at the mapped cell centres: (5, 5) ... (495, 495).
+        assert_eq!(out.points()[0], Point::new(5.0, 5.0));
+        assert_eq!(
+            out.bounds(),
+            skia_rs_core::Rect::new(5.0, 5.0, 496.0, 496.0)
+        );
+    }
+
+    #[test]
+    fn test_path_2d_refuses_excessive_tile_count() {
+        // A near-degenerate lattice would need ~2.5e17 tiles: the stamps are
+        // truncated to the point budget, quickly (no spinning through the
+        // row range), rather than failing (a failed effect draws the source).
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 500.0, 500.0));
+        let region = b.build();
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(1.0e-6, 1.0e-6), unit_stamp()).unwrap();
+        let start = std::time::Instant::now();
+        let out = effect.apply(&region).expect("truncated, not refused");
+        assert!(out.point_count() <= MAX_LATTICE_POINTS + 8);
+        assert!(start.elapsed() < crate::time_bound(4));
+    }
+
+    #[test]
+    fn test_line_2d_covers_whole_bounds() {
+        // One line per unit row over a 1000-unit-tall region. The old
+        // 500-line cap left the bottom half empty.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 1000.0));
+        let region = b.build();
+        let effect = Line2DEffect::new(0.5, skia_rs_core::Matrix::IDENTITY).unwrap();
+        let out = effect.apply(&region).unwrap();
+        assert_eq!(out.contour_count(), 1000);
+        // Row centres 0.5 ... 999.5, each line 0.5 wide, running from the
+        // first cell centre to the centre of the cell after the last.
+        assert_eq!(
+            out.bounds(),
+            skia_rs_core::Rect::new(0.5, 0.25, 10.5, 999.75)
+        );
+    }
+
+    #[test]
+    fn test_line_2d_rejects_bad_width_and_excessive_density() {
+        let identity = skia_rs_core::Matrix::IDENTITY;
+        assert!(Line2DEffect::new(Scalar::NAN, identity).is_none());
+        assert!(Line2DEffect::new(Scalar::INFINITY, identity).is_none());
+        assert!(make_line_2d(Scalar::NAN, identity).is_none());
+
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 1000.0));
+        let region = b.build();
+        // 1e7 rows: sampled down to the lattice row limit, not refused.
+        let dense = Line2DEffect::new(0.5, skia_rs_core::Matrix::scale(1.0, 1.0e-4)).unwrap();
+        let out = dense.apply(&region).expect("truncated, not refused");
+        assert!(out.contour_count() <= usize::try_from(MAX_LATTICE_EXTENT).unwrap());
+    }
+
+    /// A lattice span as `(x, y, count)`, for readable expectations.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LatticeSpan {
+        x: i32,
+        y: i32,
+        count: i32,
+    }
+
+    /// The lattice cells `path` covers on the unit lattice, unculled.
+    fn spans_of(path: &Path) -> Vec<LatticeSpan> {
+        lattice_spans(path, &skia_rs_core::Matrix::IDENTITY, None)
+            .into_iter()
+            .map(|(y, x, count)| LatticeSpan { x, y, count })
+            .collect()
+    }
+    /// A circle of radius 50 centred on (50, 50).
+    fn circle_r50() -> Path {
+        let mut b = PathBuilder::new();
+        b.add_circle(50.0, 50.0, 50.0);
+        b.build()
+    }
+
+    /// Cells per row of a 10x10 lattice whose centres lie inside a circle of
+    /// radius 5 centred on (5, 5).
+    const CIRCLE_ROW_SPANS: [(i32, i32); 10] = [
+        (3, 4),
+        (1, 8),
+        (1, 8),
+        (0, 10),
+        (0, 10),
+        (0, 10),
+        (0, 10),
+        (1, 8),
+        (1, 8),
+        (3, 4),
+    ];
+
+    #[test]
+    fn test_lattice_spans_follow_the_path_not_its_bounds() {
+        let lattice = circle_r50().transformed(&skia_rs_core::Matrix::scale(0.1, 0.1));
+        let spans = spans_of(&lattice);
+        let expected: Vec<LatticeSpan> = CIRCLE_ROW_SPANS
+            .iter()
+            .zip(0..)
+            .map(|(&(x, count), y)| LatticeSpan { x, y, count })
+            .collect();
+        assert_eq!(spans, expected);
+
+        // Even-odd ring: outer 10x10 square with a 6x6 hole.
+        let mut b = PathBuilder::with_fill_type(FillType::EvenOdd);
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 10.0));
+        b.add_rect(&skia_rs_core::Rect::new(2.0, 2.0, 8.0, 8.0));
+        let ring = b.build();
+        let spans = spans_of(&ring);
+        assert_eq!(spans.len(), 2 + 6 * 2 + 2);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: 0,
+                y: 0,
+                count: 10
+            }
+        );
+        assert_eq!(
+            spans[2],
+            LatticeSpan {
+                x: 0,
+                y: 2,
+                count: 2
+            }
+        );
+        assert_eq!(
+            spans[3],
+            LatticeSpan {
+                x: 8,
+                y: 2,
+                count: 2
+            }
+        );
+
+        // The same contours under winding fill have no hole.
+        let mut solid = ring.clone();
+        solid.set_fill_type(FillType::Winding);
+        assert_eq!(spans_of(&solid).len(), 10);
+
+        // An inverse fill is complemented within the path's bounds.
+        let mut inverse = ring;
+        inverse.set_fill_type(FillType::InverseEvenOdd);
+        let spans = spans_of(&inverse);
+        assert_eq!(spans.len(), 6);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: 2,
+                y: 2,
+                count: 6
+            }
+        );
+
+        // Non-finite geometry covers nothing, and absurd row counts are
+        // sampled down to the row limit instead of being scanned in full.
+        assert_eq!(spans_of(&hline(Scalar::NAN)), Vec::new());
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 1.0, 1.0e7));
+        let tall = spans_of(&b.build());
+        assert_ne!(tall, Vec::new());
+        assert!(i64::try_from(tall.len()).unwrap() <= MAX_LATTICE_EXTENT);
+    }
+
+    #[test]
+    fn test_lattice_wider_than_the_cell_grid_is_refused() {
+        // 5000 units wide on a 1e-6 lattice is 5e9 cells: the rounded bounds
+        // saturate at the i32 limits. The span width used to overflow
+        // (a debug-build panic; one bogus sliver per row otherwise).
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(-2500.0, 0.0, 2500.0, 10.0));
+        let centred = b.build();
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 5000.0, 10.0));
+        let from_origin = b.build();
+        let matrix = skia_rs_core::Matrix::scale(1.0e-6, 1.0);
+        let lines = Line2DEffect::new(0.5, matrix).unwrap();
+        let tiles = Path2DEffect::new(matrix, unit_stamp()).unwrap();
+        for path in [&centred, &from_origin] {
+            // (Only one edge saturates for `from_origin`: its lines used to
+            // be silently cut short at x = 2147.48.)
+            // The pattern is truncated to the lattice budgets rather than
+            // overflowing or failing (a failed effect draws the source).
+            let hatch = lines.apply(path).expect("truncated, not refused");
+            assert!(hatch.points().iter().all(Point::is_finite));
+            assert!(hatch.point_count() <= 4 * 10);
+            let stamped = tiles.apply(path).expect("truncated, not refused");
+            assert!(stamped.point_count() <= MAX_LATTICE_POINTS);
+        }
+
+        // Saturated bounds and over-wide spans are refused directly.
+        let rect = |l: Scalar, r: Scalar| {
+            let mut b = PathBuilder::new();
+            b.add_rect(&skia_rs_core::Rect::new(l, 0.0, r, 10.0));
+            b.build()
+        };
+        // Over-wide rows stay one span per row with a positive, in-range
+        // count (columns are clamped, never overflowed).
+        for wide in [rect(-3.0e9, 3.0e9), rect(0.0, 3.0e9), rect(0.0, 2.0e7)] {
+            let spans = spans_of(&wide);
+            assert_eq!(spans.len(), 10);
+            assert!(
+                spans
+                    .iter()
+                    .all(|s| s.count > 0 && i64::from(s.count) <= MAX_LATTICE_COLUMNS)
+            );
+        }
+        // Up to the column cap a wide row is one span, counted exactly.
+        let spans = spans_of(&rect(-8_000_000.0, 8_000_000.0));
+        assert_eq!(spans.len(), 10);
+        assert_eq!(
+            spans[0],
+            LatticeSpan {
+                x: -8_000_000,
+                y: 0,
+                count: 16_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn test_lattice_crossing_budget_is_checked_before_scanning() {
+        // A 2000-edge zigzag, each edge spanning all 50 000 lattice rows:
+        // 1e8 crossings if every row were scanned against every edge. The
+        // scan walks an active edge list and the output is truncated to the
+        // lattice budgets, so this stays fast and bounded.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..2000 {
+            let y = if i % 2 == 0 { 1000.0 } else { 0.0 };
+            b.line_to(scalar_from_i32(i) * 0.5, y);
+        }
+        b.close();
+        let zigzag = b.build();
+
+        let start = std::time::Instant::now();
+        let matrix = skia_rs_core::Matrix::scale(0.02, 0.02);
+        let hatch = Line2DEffect::new(0.5, matrix)
+            .unwrap()
+            .apply(&zigzag)
+            .expect("truncated, not refused");
+        assert!(hatch.point_count() <= 4 * (MAX_LATTICE_POINTS / 2));
+        let stamped = Path2DEffect::new(matrix, unit_stamp())
+            .unwrap()
+            .apply(&zigzag)
+            .expect("truncated, not refused");
+        // (A rect stamp is five points with its closing point.)
+        assert!(stamped.point_count() <= MAX_LATTICE_POINTS + 8);
+        assert!(
+            start.elapsed() < crate::time_bound(4),
+            "bounded lattice scan took {:?}",
+            start.elapsed()
+        );
+
+        // A shape within the budget scans every row.
+        let mut b = PathBuilder::new();
+        b.add_rect(&skia_rs_core::Rect::new(0.0, 0.0, 10.0, 100.0));
+        let rect = b.build();
+        assert_eq!(spans_of(&rect).len(), 100);
+    }
+
+    #[test]
+    fn test_lattice_bounds_keep_cells_centred_on_the_path_edge() {
+        // Spans use the half-open rule (a cell centre on the leading edge is
+        // inside, one on the trailing edge outside), but the scanned rect is
+        // the path's bounds rounded like `SkRect::round` in
+        // `Sk2DPathEffect::onFilterPath` (floor(x + 0.5)), so a cell or row
+        // whose centre lies exactly on the leading edge of the bounds is
+        // rounded out of the scan, as in Skia.
+        let rect = |l: Scalar, t: Scalar, r: Scalar, b: Scalar| {
+            let mut builder = PathBuilder::new();
+            builder.add_rect(&skia_rs_core::Rect::new(l, t, r, b));
+            spans_of(&builder.build())
+        };
+        let span = |x, y, count| LatticeSpan { x, y, count };
+
+        // Left edge on the centre of cell 0, right edge on the centre of 10.
+        assert_eq!(
+            rect(0.5, 0.0, 10.5, 2.0),
+            vec![span(1, 0, 9), span(1, 1, 9)]
+        );
+        assert_eq!(rect(-0.5, 0.0, 9.5, 1.0), vec![span(0, 0, 9)]);
+        // A unit rect centred on a lattice corner rounds to an empty scan.
+        assert_eq!(rect(0.5, 0.5, 1.5, 1.5), vec![]);
+        // The same rule vertically: rows 1..=3 for y in [0.5, 4.5).
+        assert_eq!(
+            rect(0.0, 0.5, 2.0, 4.5),
+            vec![span(0, 1, 2), span(0, 2, 2), span(0, 3, 2)]
+        );
+        // Off the half-cell positions every covered centre is kept.
+        assert_eq!(rect(0.25, 0.0, 10.25, 1.0), vec![span(0, 0, 10)]);
+    }
+
+    #[test]
+    fn test_lattice_span_includes_a_cell_centred_on_its_entering_edge() {
+        // Cells whose centre lies in `[start, end)`: an edge exactly on a
+        // cell centre includes that cell where the span starts and excludes
+        // it where the span ends. (Rounding both ends to nearest dropped
+        // the first and added the second.)
+        let polygon = |pts: &[(Scalar, Scalar)]| {
+            let mut b = PathBuilder::new();
+            b.move_to(pts[0].0, pts[0].1);
+            for &(x, y) in &pts[1..] {
+                b.line_to(x, y);
+            }
+            b.close();
+            spans_of(&b.build())
+        };
+        let span = |x, y, count| LatticeSpan { x, y, count };
+
+        // Rows 2..4 start at x = 6.5, the centre of cell 6.
+        let starts = polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 4.0),
+            (6.5, 4.0),
+            (6.5, 2.0),
+            (0.0, 2.0),
+        ]);
+        assert_eq!(
+            starts,
+            vec![span(0, 0, 10), span(0, 1, 10), span(6, 2, 4), span(6, 3, 4)]
+        );
+
+        // Rows 2..4 end at x = 2.5, the centre of cell 2.
+        let ends = polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 2.0),
+            (2.5, 2.0),
+            (2.5, 4.0),
+            (0.0, 4.0),
+        ]);
+        assert_eq!(
+            ends,
+            vec![span(0, 0, 10), span(0, 1, 10), span(0, 2, 2), span(0, 3, 2)]
+        );
+    }
+
+    #[test]
+    fn test_path_2d_stamps_only_inside_the_path() {
+        let effect =
+            Path2DEffect::new(skia_rs_core::Matrix::scale(10.0, 10.0), unit_stamp()).unwrap();
+        let out = effect.apply(&circle_r50()).unwrap();
+
+        // 80 lattice centres lie inside the circle (100 inside its bounds).
+        let cells: i32 = CIRCLE_ROW_SPANS.iter().map(|&(_, count)| count).sum();
+        assert_eq!(cells, 80);
+        assert_eq!(out.contour_count(), 80);
+        // First stamp: row 0 starts at cell 3, centre (3.5, 0.5) -> (35, 5).
+        assert_eq!(out.points()[0], Point::new(35.0, 5.0));
+        assert_eq!(out.points()[2], Point::new(36.0, 6.0));
+        // The bounding box's corner cell is outside the circle: no stamp.
+        assert!(!out.contains(Point::new(5.5, 5.5)));
+        assert!(!out.contains(Point::new(95.5, 95.5)));
+        // A cell well inside is stamped at its centre.
+        assert!(out.contains(Point::new(45.5, 45.5)));
+        assert_eq!(out.bounds(), skia_rs_core::Rect::new(5.0, 5.0, 96.0, 96.0));
+    }
+
+    #[test]
+    fn test_line_2d_lines_only_inside_the_path() {
+        let effect = Line2DEffect::new(1.0, skia_rs_core::Matrix::scale(10.0, 10.0)).unwrap();
+        let out = effect.apply(&circle_r50()).unwrap();
+
+        // One line per lattice row, each as a 4-point rectangle.
+        assert_eq!(out.contour_count(), 10);
+        assert_eq!(out.point_count(), 40);
+        // Row 0 covers cells 3..7: from centre (3.5, 0.5) to (7.5, 0.5),
+        // i.e. (35, 5) -> (75, 5), 1 unit wide.
+        assert_eq!(
+            &out.points()[..4],
+            &[
+                Point::new(35.0, 5.5),
+                Point::new(75.0, 5.5),
+                Point::new(75.0, 4.5),
+                Point::new(35.0, 4.5),
+            ]
+        );
+        assert!(out.contains(Point::new(50.0, 5.0)));
+        // The old bounding-box hatching ran every line across the whole
+        // width (and 100 units beyond): nothing may reach the box corners.
+        assert!(!out.contains(Point::new(8.0, 5.0)));
+        assert!(!out.contains(Point::new(92.0, 95.0)));
+        assert_eq!(out.bounds(), skia_rs_core::Rect::new(5.0, 4.5, 105.0, 95.5));
+    }
+
+    #[test]
+    fn test_discrete_conic_follows_the_rational_curve() {
+        // A unit quarter circle as a conic of weight sqrt(2)/2. With no
+        // deviation every emitted point must lie on the circle; treating the
+        // conic as a plain quadratic bulged it out to radius 1.06.
+        let mut b = PathBuilder::new();
+        b.move_to(100.0, 0.0);
+        b.conic_to(100.0, 100.0, 0.0, 100.0, std::f32::consts::FRAC_1_SQRT_2);
+        let arc = b.build();
+
+        let effect = DiscreteEffect::new(10.0, 0.0, 3).unwrap();
+        let out = effect.apply(&arc).unwrap();
+        assert!(out.verb_count() > 10);
+        for p in out.points() {
+            let radius = p.x.hypot(p.y);
+            // (Points are sampled by arc length off the measured polyline,
+            // so they sit within the measure's flattening tolerance.)
+            assert!((radius - 100.0).abs() < 0.1, "{p:?} has radius {radius}");
+        }
+        let last = out.last_point().unwrap();
+        assert!(last.distance(&Point::new(0.0, 100.0)) < 0.1, "{last:?}");
+    }
+
     #[test]
     fn test_discrete_effect() {
         let discrete = DiscreteEffect::new(10.0, 5.0, 42).unwrap();
@@ -3881,5 +4641,158 @@ mod tests {
             2,
             "Inverted trim should produce two contours"
         );
+    }
+
+    #[test]
+    fn test_discrete_budget_is_per_contour_and_per_apply() {
+        let effect = DiscreteEffect::new(1.0, 0.5, 1).unwrap();
+
+        // One contour of 300 lines, each asking for 10^6 pieces: the contour
+        // shares one budget instead of every line taking 100 000 pieces.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..300u16 {
+            b.line_to(if i % 2 == 0 { 1.0e6 } else { 0.0 }, Scalar::from(i));
+        }
+        let out = effect.apply(&b.build()).unwrap();
+        assert!(
+            out.point_count() <= 100_000 + 301,
+            "{} points",
+            out.point_count()
+        );
+
+        // The same lines as 300 contours exceed the budget of the call.
+        let mut b = PathBuilder::new();
+        for i in 0..300u16 {
+            b.move_to(0.0, Scalar::from(i));
+            b.line_to(1.0e6, Scalar::from(i));
+        }
+        assert!(effect.apply(&b.build()).is_none());
+
+        // A path of many short segments is not charged for its own size.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..20_000u16 {
+            b.line_to(Scalar::from(i % 2), Scalar::from(i) * 0.5);
+        }
+        let short = b.build();
+        // (The contour is resampled by arc length, so it only gets shorter.)
+        let out = DiscreteEffect::new(10.0, 0.0, 1)
+            .unwrap()
+            .apply(&short)
+            .unwrap();
+        assert!(out.verb_count() > 100 && out.verb_count() <= short.verb_count());
+    }
+
+    #[test]
+    fn test_path_1d_caps_total_output_size() {
+        // 50 000 stamps of a 1 000-point path would be 5 * 10^7 points.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        for i in 0..1000u16 {
+            b.line_to(Scalar::from(i % 7), Scalar::from(i % 5));
+        }
+        let effect = Path1DEffect::new(b.build(), 1.0, 0.0, Path1DStyle::Translate).unwrap();
+        // The stamps are truncated to the point budget, not refused.
+        let out = effect
+            .apply(&hline(50_000.0))
+            .expect("truncated, not refused");
+        assert!(out.point_count() <= MAX_PATH1D_POINTS);
+        // The same stamp a few times is fine.
+        assert_eq!(effect.apply(&hline(9.5)).unwrap().contour_count(), 10);
+    }
+
+    /// Largest distance (in units) between radius `r` and the midpoints of
+    /// the line segments of `path`, which is drawn around the origin.
+    fn worst_chord_error(path: &Path, r: Scalar) -> Scalar {
+        let mut worst: Scalar = 0.0;
+        let mut last = Point::zero();
+        for element in path {
+            match element {
+                PathElement::Move(p) => last = p,
+                PathElement::Line(p) => {
+                    let mid = Point::new(last.x.midpoint(p.x), last.y.midpoint(p.y));
+                    worst = worst.max((mid.length() - r).abs());
+                    last = p;
+                }
+                _ => {}
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn test_trim_and_path_measure_follow_curves_at_the_res_scale() {
+        // A radius-1.5 circle drawn at 50x: at scale 1 the measure's
+        // polyline is whole device pixels off the circle, at scale 50 a
+        // fraction of one.
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.5);
+        let circle = b.build();
+        let trim = TrimEffect::new(0.0, 0.5, TrimMode::Normal).unwrap();
+        let mut rec = StrokeRec::Stroke(0.04);
+        let coarse = trim.filter_path(&circle, &mut rec).unwrap();
+        let fine = trim
+            .filter_path_culled(&circle, &mut rec, None, 50.0)
+            .unwrap();
+        assert!(matches!(rec, StrokeRec::Stroke(_)));
+        assert!(worst_chord_error(&coarse, 1.5) * 50.0 > 2.0);
+        assert!(worst_chord_error(&fine, 1.5) * 50.0 < 0.5);
+        assert_eq!(trim.apply(&circle).unwrap().points(), coarse.points());
+
+        // The measure itself: its length converges on the circumference.
+        let exact = std::f32::consts::TAU * 1.5;
+        let at_1 = crate::PathMeasure::new(&circle).length();
+        let at_50 = crate::PathMeasure::with_res_scale(&circle, 50.0).length();
+        assert!((exact - at_50).abs() < (exact - at_1).abs());
+        assert!((exact - at_50).abs() < 0.02);
+        // Bad scales count as 1.
+        for bad in [0.0, -1.0, Scalar::NAN, Scalar::INFINITY] {
+            let m = crate::PathMeasure::with_res_scale(&circle, bad);
+            assert!((m.length() - at_1).abs() < 1e-6, "scale {bad}");
+        }
+    }
+
+    #[test]
+    fn test_path_1d_and_discrete_stamp_along_curves_at_the_res_scale() {
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 1.5);
+        let circle = b.build();
+        // Path1D: a tiny dot stamped every 0.05 along the circle; every
+        // stamp origin must sit on the circle to a fraction of a device
+        // pixel at scale 50.
+        let mut dot = PathBuilder::new();
+        dot.move_to(0.0, 0.0).line_to(0.001, 0.0);
+        let effect = Path1DEffect::new(dot.build(), 0.05, 0.0, Path1DStyle::Translate).unwrap();
+        let worst_origin = |res_scale: Scalar| {
+            let mut rec = StrokeRec::Hairline;
+            let out = effect
+                .filter_path_culled(&circle, &mut rec, None, res_scale)
+                .unwrap();
+            assert!(rec.is_fill_style());
+            out.iter()
+                .filter_map(|e| match e {
+                    PathElement::Move(p) => Some((p.length() - 1.5).abs()),
+                    _ => None,
+                })
+                .fold(0.0, Scalar::max)
+        };
+        assert!(worst_origin(1.0) * 50.0 > 2.0);
+        assert!(worst_origin(50.0) * 50.0 < 0.5);
+
+        // Discrete with no deviation re-samples the contour: same check.
+        let discrete = DiscreteEffect::new(0.05, 0.0, 0).unwrap();
+        let worst_point = |res_scale: Scalar| {
+            let mut rec = StrokeRec::Hairline;
+            discrete
+                .filter_path_culled(&circle, &mut rec, None, res_scale)
+                .unwrap()
+                .points()
+                .iter()
+                .map(|p| (p.length() - 1.5).abs())
+                .fold(0.0, Scalar::max)
+        };
+        assert!(worst_point(1.0) * 50.0 > 2.0);
+        assert!(worst_point(50.0) * 50.0 < 0.5);
     }
 }

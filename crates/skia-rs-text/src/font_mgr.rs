@@ -211,15 +211,16 @@ impl FontMgr for DefaultFontMgr {
     }
 
     fn make_from_data(&self, data: &[u8], index: i32) -> Option<TypefaceRef> {
-        // `index` selects a face in a font collection; a negative index is
-        // not a face.
+        // `index` selects the Nth face of a TTC/OTC collection. A negative
+        // or out-of-range index is "font not found" — never a silent
+        // substitution of face 0.
         let index = u32::try_from(index).ok()?;
         Typeface::from_data_with_index(data.to_vec(), index).map(Arc::new)
     }
 
     fn make_from_file(&self, path: &str, index: i32) -> Option<TypefaceRef> {
-        // Propagate I/O errors as `None`: the FontMgr trait has no error
-        // channel.
+        // Same index semantics as `make_from_data`. Propagate I/O errors
+        // as `None` — the FontMgr trait has no error channel.
         let index = u32::try_from(index).ok()?;
         let data = std::fs::read(path).ok()?;
         Typeface::from_data_with_index(data, index).map(Arc::new)
@@ -302,6 +303,7 @@ impl FontFallback {
     }
 
     /// Find a font that contains the given character.
+    #[must_use]
     pub fn find_font_for_char(&self, c: char, primary: &TypefaceRef) -> TypefaceRef {
         // Check primary font first
         if primary.char_to_glyph(c) != 0 {
@@ -390,34 +392,64 @@ mod tests {
     }
 
     #[test]
+    fn make_from_data_rejects_negative_and_out_of_range_index() {
+        // Regression: the index was ignored, so any index silently
+        // returned face 0.
+        let mgr = DefaultFontMgr::new();
+        assert!(mgr.make_from_data(DEMO_TTF, 0).is_some());
+        assert!(mgr.make_from_data(DEMO_TTF, 1).is_none());
+        assert!(mgr.make_from_data(DEMO_TTF, -1).is_none());
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/demo.ttf");
+        assert!(mgr.make_from_file(path, 1).is_none());
+        assert!(mgr.make_from_file(path, -1).is_none());
+    }
+
+    #[test]
     fn match_family_style_character_prefers_covering_typeface() {
         // Gap N-2: when the requested family has a typeface that covers
         // the character, return *that* typeface. When it doesn't, scan
-        // other families for coverage before falling back to the default.
+        // other families for coverage before falling back by style only.
         let mut mgr = DefaultFontMgr::new();
+        let default_tf = mgr
+            .match_family_style("Default", FontStyle::default())
+            .expect("default family");
 
-        // Register demo.ttf (covers 'A' only) under family "Emoji" to
-        // simulate a fallback path.
-        let covering = Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).expect("parse demo.ttf"));
-        mgr.register_typeface("Emoji", covering, "Regular", FontStyle::default());
+        // demo.ttf covers 'A' only. Register a regular and a bold entry.
+        let regular = Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).expect("parse demo.ttf"));
+        let bold = Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).expect("parse demo.ttf"));
+        mgr.register_typeface("Demo", regular.clone(), "Regular", FontStyle::NORMAL);
+        mgr.register_typeface("Demo", bold.clone(), "Bold", FontStyle::BOLD);
 
-        // Asking for family "Default" + character 'A': the default family
-        // has no cmap for 'A' (dataless typeface char_to_glyph returns the
-        // ASCII codepoint as a fallback, so it *does* return non-zero for
-        // 'A'). That means the default family wins for 'A'. Verify that
-        // much: the returned typeface is non-None.
-        let tf = mgr.match_family_style_character("Default", FontStyle::default(), &[], 'A');
-        assert!(tf.is_some());
+        // Requested family covers the character: the style-nearest entry
+        // of *that* family wins.
+        let tf = mgr
+            .match_family_style_character("Demo", FontStyle::NORMAL, &[], 'A')
+            .unwrap();
+        assert!(Arc::ptr_eq(&tf, &regular), "regular demo face expected");
+        let tf = mgr
+            .match_family_style_character("Demo", FontStyle::BOLD, &[], 'A')
+            .unwrap();
+        assert!(Arc::ptr_eq(&tf, &bold), "bold demo face expected");
 
-        // For a character no typeface in any family covers, we must still
-        // fall back to *some* typeface rather than None — matching the
-        // prior behaviour of the method.
-        let tf = mgr.match_family_style_character(
-            "Default",
-            FontStyle::default(),
-            &[],
-            '\u{1F4A9}', // pile of poo — no coverage anywhere
-        );
-        assert!(tf.is_some(), "must not return None when fallback exists");
+        // Requested family does NOT cover 'z' (demo.ttf has no such cmap
+        // entry); the dataless default typeface reports ASCII coverage, so
+        // the scan must pick it over either demo face.
+        let tf = mgr
+            .match_family_style_character("Demo", FontStyle::NORMAL, &[], 'z')
+            .unwrap();
+        assert!(Arc::ptr_eq(&tf, &default_tf), "fallback to covering family");
+
+        // Nobody covers the character: style-only match in the requested
+        // family (not None, and not some other family).
+        let tf = mgr
+            .match_family_style_character("Demo", FontStyle::BOLD, &[], '\u{1F4A9}')
+            .unwrap();
+        assert!(Arc::ptr_eq(&tf, &bold), "style-only fallback in family");
+
+        // Unknown family and no coverage: last-resort default family.
+        let tf = mgr
+            .match_family_style_character("Nope", FontStyle::NORMAL, &[], '\u{1F4A9}')
+            .unwrap();
+        assert!(Arc::ptr_eq(&tf, &default_tf));
     }
 }

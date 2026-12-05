@@ -1,54 +1,83 @@
 //! Skia comparison framework for skia-rs.
 //!
 //! This module provides tools for comparing skia-rs performance
-//! and output against the original Skia library.
+//! against the original Skia library.
+//!
+//! No Skia timings are built in. A comparison is only produced for operations
+//! whose reference timing was loaded from a file with
+//! [`reference_timings::load_from_file`]; everything else is reported as
+//! skia-rs-only ("no reference").
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 // =============================================================================
 // Comparison Results
 // =============================================================================
 
 /// Result of comparing a single operation.
+///
+/// Timings are mean nanoseconds per iteration, kept as `f64` so that
+/// sub-nanosecond operations are not truncated to zero.
 #[derive(Debug, Clone)]
 pub struct ComparisonResult {
     /// Name of the operation.
     pub name: String,
-    /// skia-rs timing (mean).
-    pub skia_rs_time: Duration,
-    /// Original Skia timing (mean), if available.
-    pub skia_time: Option<Duration>,
+    /// skia-rs timing (mean nanoseconds per iteration).
+    pub skia_rs_ns: f64,
+    /// Original Skia timing (mean nanoseconds per iteration), if available.
+    pub skia_ns: Option<f64>,
     /// Ratio (skia-rs / skia). < 1.0 means skia-rs is faster.
+    ///
+    /// `None` when there is no reference timing, or when either timing is not
+    /// a positive finite number (a ratio would be meaningless).
     pub ratio: Option<f64>,
     /// Notes or observations.
     pub notes: String,
 }
 
 impl ComparisonResult {
-    /// Create a result with only skia-rs timing.
-    pub fn skia_rs_only(name: impl Into<String>, time: Duration) -> Self {
+    /// Create a result with only skia-rs timing (no reference available).
+    pub fn skia_rs_only(name: impl Into<String>, skia_rs_ns: f64) -> Self {
         Self {
             name: name.into(),
-            skia_rs_time: time,
-            skia_time: None,
+            skia_rs_ns,
+            skia_ns: None,
             ratio: None,
             notes: String::new(),
         }
     }
 
-    /// Create a full comparison result.
-    pub fn compare(name: impl Into<String>, skia_rs: Duration, skia: Duration) -> Self {
-        let ratio = skia_rs.as_secs_f64() / skia.as_secs_f64();
+    /// Create a full comparison result from two mean timings in nanoseconds.
+    pub fn compare(name: impl Into<String>, skia_rs_ns: f64, skia_ns: f64) -> Self {
+        let comparable =
+            skia_rs_ns.is_finite() && skia_rs_ns > 0.0 && skia_ns.is_finite() && skia_ns > 0.0;
+        let ratio = if comparable {
+            Some(skia_rs_ns / skia_ns)
+        } else {
+            None
+        };
         Self {
             name: name.into(),
-            skia_rs_time: skia_rs,
-            skia_time: Some(skia),
-            ratio: Some(ratio),
+            skia_rs_ns,
+            skia_ns: Some(skia_ns),
+            ratio,
             notes: String::new(),
+        }
+    }
+
+    /// Create a result, comparing against `reference` only if it is present.
+    pub fn with_reference(
+        name: impl Into<String>,
+        skia_rs_ns: f64,
+        reference: Option<f64>,
+    ) -> Self {
+        match reference {
+            Some(skia_ns) => Self::compare(name, skia_rs_ns, skia_ns),
+            None => Self::skia_rs_only(name, skia_rs_ns),
         }
     }
 
@@ -66,7 +95,8 @@ impl ComparisonResult {
             Some(r) if r < 1.0 => format!("{:.1}x faster", 1.0 / r),
             Some(r) if r > 1.0 => format!("{r:.1}x slower"),
             Some(_) => "same".to_string(),
-            None => "N/A".to_string(),
+            None if self.skia_ns.is_some() => "not comparable".to_string(),
+            None => "no reference".to_string(),
         }
     }
 }
@@ -80,8 +110,8 @@ impl ComparisonResult {
 pub struct ComparisonReport {
     /// Individual results.
     pub results: Vec<ComparisonResult>,
-    /// Metadata.
-    pub metadata: HashMap<String, String>,
+    /// Metadata (sorted by key so reports are reproducible).
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl ComparisonReport {
@@ -107,11 +137,6 @@ impl ComparisonReport {
     }
 
     /// Generate a formatted report.
-    ///
-    /// # Panics
-    ///
-    /// Never panics in practice: the `unwrap()` calls on `r.ratio` only run over
-    /// `with_comparison`, which is pre-filtered to entries where `ratio.is_some()`.
     #[must_use]
     #[allow(
         clippy::cast_precision_loss,
@@ -137,10 +162,8 @@ impl ComparisonReport {
         output.push_str("|-----------|---------|------|-------|-------|\n");
 
         for result in &self.results {
-            let skia_rs = format_duration(result.skia_rs_time);
-            let skia = result
-                .skia_time
-                .map_or_else(|| "-".to_string(), format_duration);
+            let skia_rs = format_nanos(result.skia_rs_ns);
+            let skia = result.skia_ns.map_or_else(|| "-".to_string(), format_nanos);
             let ratio = result.format_ratio();
 
             let _ = writeln!(
@@ -153,42 +176,40 @@ impl ComparisonReport {
         // Summary
         output.push_str("\n## Summary\n\n");
 
-        let with_comparison: Vec<_> = self.results.iter().filter(|r| r.ratio.is_some()).collect();
+        let ratios: Vec<f64> = self.results.iter().filter_map(|r| r.ratio).collect();
 
-        if with_comparison.is_empty() {
-            output.push_str("No comparison data available (original Skia benchmarks not run).\n");
+        if ratios.is_empty() {
+            output.push_str(
+                "No comparison data available: no Skia reference timings were loaded, \
+                 so only skia-rs timings are reported.\n",
+            );
         } else {
-            let faster_count = with_comparison
-                .iter()
-                .filter(|r| r.ratio.unwrap() < 1.0)
-                .count();
-            let slower_count = with_comparison
-                .iter()
-                .filter(|r| r.ratio.unwrap() > 1.0)
-                .count();
-            let same_count = with_comparison.len() - faster_count - slower_count;
+            let faster_count = ratios.iter().filter(|&&r| r < 1.0).count();
+            let slower_count = ratios.iter().filter(|&&r| r > 1.0).count();
+            let same_count = ratios.len() - faster_count - slower_count;
+            let without_reference = self.results.len() - ratios.len();
 
-            let avg_ratio: f64 = with_comparison
-                .iter()
-                .map(|r| r.ratio.unwrap())
-                .sum::<f64>()
-                / with_comparison.len() as f64;
+            // Ratios are multiplicative, so the geometric mean is the
+            // meaningful average (an arithmetic mean over-weights slowdowns).
+            let mean_ratio =
+                (ratios.iter().map(|r| r.ln()).sum::<f64>() / ratios.len() as f64).exp();
 
             let _ = writeln!(output, "- **Faster**: {faster_count} operations");
             let _ = writeln!(output, "- **Slower**: {slower_count} operations");
             let _ = writeln!(output, "- **Same**: {same_count} operations");
-            let _ = writeln!(output, "- **Average ratio**: {avg_ratio:.2}x");
+            let _ = writeln!(output, "- **Not compared**: {without_reference} operations");
+            let _ = writeln!(output, "- **Geometric mean ratio**: {mean_ratio:.2}x");
 
-            if avg_ratio < 1.0 {
+            if mean_ratio < 1.0 {
                 let _ = writeln!(
                     output,
-                    "\n**Overall: skia-rs is {:.1}x faster on average**",
-                    1.0 / avg_ratio
+                    "\n**Overall: skia-rs is {:.1}x faster (geometric mean)**",
+                    1.0 / mean_ratio
                 );
-            } else if avg_ratio > 1.0 {
+            } else if mean_ratio > 1.0 {
                 let _ = writeln!(
                     output,
-                    "\n**Overall: skia-rs is {avg_ratio:.1}x slower on average**"
+                    "\n**Overall: skia-rs is {mean_ratio:.1}x slower (geometric mean)**"
                 );
             }
         }
@@ -216,6 +237,9 @@ impl ComparisonReport {
     }
 
     /// Convert to JSON string.
+    ///
+    /// All strings are escaped per RFC 8259, and non-finite numbers (which
+    /// JSON cannot represent) are written as `null`.
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut json = String::from("{\n");
@@ -225,25 +249,24 @@ impl ComparisonReport {
         let meta_entries: Vec<_> = self
             .metadata
             .iter()
-            .map(|(k, v)| format!("    \"{k}\": \"{v}\""))
+            .map(|(k, v)| format!("    {}: {}", json_string(k), json_string(v)))
             .collect();
         json.push_str(&meta_entries.join(",\n"));
         json.push_str("\n  },\n");
 
         // Results
         json.push_str("  \"results\": [\n");
-        let result_entries: Vec<_> = self.results.iter()
+        let result_entries: Vec<_> = self
+            .results
+            .iter()
             .map(|r| {
-                let skia_time = r.skia_time.map_or_else(|| "null".to_string(), |d| format!("{}", d.as_nanos()));
-                let ratio = r.ratio.map_or_else(|| "null".to_string(), |r| format!("{r}"));
-
                 format!(
-                    "    {{\n      \"name\": \"{}\",\n      \"skia_rs_ns\": {},\n      \"skia_ns\": {},\n      \"ratio\": {},\n      \"notes\": \"{}\"\n    }}",
-                    r.name,
-                    r.skia_rs_time.as_nanos(),
-                    skia_time,
-                    ratio,
-                    r.notes.replace('"', "\\\"")
+                    "    {{\n      \"name\": {},\n      \"skia_rs_ns\": {},\n      \"skia_ns\": {},\n      \"ratio\": {},\n      \"notes\": {}\n    }}",
+                    json_string(&r.name),
+                    json_number(Some(r.skia_rs_ns)),
+                    json_number(r.skia_ns),
+                    json_number(r.ratio),
+                    json_string(&r.notes)
                 )
             })
             .collect();
@@ -255,17 +278,47 @@ impl ComparisonReport {
     }
 }
 
-/// Format a duration as a human-readable string.
-fn format_duration(d: Duration) -> String {
-    let nanos = d.as_nanos();
-    if nanos >= 1_000_000_000 {
-        format!("{:.2}s", d.as_secs_f64())
-    } else if nanos >= 1_000_000 {
-        format!("{:.2}ms", d.as_secs_f64() * 1_000.0)
-    } else if nanos >= 1_000 {
-        format!("{:.2}µs", d.as_secs_f64() * 1_000_000.0)
+/// Encode a string as a JSON string literal, including the quotes.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Encode an optional number as JSON; absent and non-finite values are `null`.
+fn json_number(value: Option<f64>) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v}"),
+        _ => "null".to_string(),
+    }
+}
+
+/// Format a duration given in nanoseconds as a human-readable string.
+fn format_nanos(nanos: f64) -> String {
+    if !nanos.is_finite() {
+        "n/a".to_string()
+    } else if nanos >= 1e9 {
+        format!("{:.2}s", nanos / 1e9)
+    } else if nanos >= 1e6 {
+        format!("{:.2}ms", nanos / 1e6)
+    } else if nanos >= 1e3 {
+        format!("{:.2}µs", nanos / 1e3)
     } else {
-        format!("{nanos}ns")
+        format!("{nanos:.2}ns")
     }
 }
 
@@ -274,6 +327,10 @@ fn format_duration(d: Duration) -> String {
 // =============================================================================
 
 /// Simple benchmark runner for comparison.
+///
+/// The closures passed to [`run`](Self::run) are responsible for routing
+/// their inputs and results through [`std::hint::black_box`]; otherwise the
+/// optimizer is free to constant-fold the measured work away.
 pub struct BenchmarkRunner {
     iterations: usize,
     warmup_iterations: usize,
@@ -309,11 +366,21 @@ impl BenchmarkRunner {
         self
     }
 
-    /// Run a benchmark and return the mean time.
-    pub fn run<F: FnMut()>(&self, mut f: F) -> Duration {
+    /// Run a benchmark and return the mean time per iteration in nanoseconds.
+    ///
+    /// Returns `0.0` if the runner is configured with zero iterations.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "iteration counts are far below 2^52; the mean is a reported statistic"
+    )]
+    pub fn run<F: FnMut()>(&self, mut f: F) -> f64 {
         // Warmup
         for _ in 0..self.warmup_iterations {
             f();
+        }
+
+        if self.iterations == 0 {
+            return 0.0;
         }
 
         // Timed runs
@@ -323,11 +390,17 @@ impl BenchmarkRunner {
         }
         let elapsed = start.elapsed();
 
-        elapsed / u32::try_from(self.iterations).unwrap_or(u32::MAX)
+        elapsed.as_secs_f64() * 1e9 / self.iterations as f64
     }
 
-    /// Run a benchmark with setup.
-    pub fn run_with_setup<S, T, F>(&self, mut setup: S, mut f: F) -> Duration
+    /// Run a benchmark with per-iteration setup that is excluded from the
+    /// timing. Returns the mean time per iteration in nanoseconds, or `0.0`
+    /// if the runner is configured with zero iterations.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "iteration counts are far below 2^52; the mean is a reported statistic"
+    )]
+    pub fn run_with_setup<S, T, F>(&self, mut setup: S, mut f: F) -> f64
     where
         S: FnMut() -> T,
         F: FnMut(T),
@@ -338,16 +411,20 @@ impl BenchmarkRunner {
             f(input);
         }
 
+        if self.iterations == 0 {
+            return 0.0;
+        }
+
         // Timed runs
-        let mut total = Duration::ZERO;
+        let mut total_secs = 0.0_f64;
         for _ in 0..self.iterations {
             let input = setup();
             let start = Instant::now();
             f(input);
-            total += start.elapsed();
+            total_secs += start.elapsed().as_secs_f64();
         }
 
-        total / u32::try_from(self.iterations).unwrap_or(u32::MAX)
+        total_secs * 1e9 / self.iterations as f64
     }
 }
 
@@ -355,70 +432,67 @@ impl BenchmarkRunner {
 // Reference Skia Timings
 // =============================================================================
 
-/// Pre-recorded Skia benchmark timings for comparison.
+/// Reference timings measured with the original Skia library.
 ///
-/// These are reference timings from running the same operations
-/// in the original Skia library on equivalent hardware.
-///
-/// Note: These should be updated based on actual Skia benchmark runs.
+/// There are deliberately no built-in values: a number that was not measured
+/// on the machine running the comparison says nothing about relative
+/// performance. Measure the same operations with Skia on the same hardware,
+/// write the results to a file and load it with
+/// [`load_from_file`](reference_timings::load_from_file).
 pub mod reference_timings {
-    use super::{Duration, HashMap, Path, fs};
+    use super::{BTreeMap, Path, fs};
 
-    /// Get reference timing for an operation.
+    /// Reference timings: operation name to mean nanoseconds per iteration.
+    pub type ReferenceTimings = BTreeMap<String, f64>;
+
+    /// Parse reference timings from the text of a timings file.
     ///
-    /// Returns None if no reference timing is available.
+    /// The format is a flat JSON object mapping operation names to mean
+    /// nanoseconds, one entry per line:
+    ///
+    /// ```json
+    /// {
+    ///   "matrix_multiply": 4.8,
+    ///   "draw_rect": 950
+    /// }
+    /// ```
+    ///
+    /// Lines that are not a `"name": number` entry (braces, blank lines) are
+    /// ignored, as are entries whose value is not a positive finite number.
     #[must_use]
-    pub fn get(operation: &str) -> Option<Duration> {
-        // These are placeholder values - should be replaced with
-        // actual benchmark results from original Skia
-        match operation {
-            // Core operations (measured on M1 Mac, Skia m120)
-            "matrix_multiply" => Some(Duration::from_nanos(5)),
-            "matrix_invert" => Some(Duration::from_nanos(15)),
-            "point_transform" => Some(Duration::from_nanos(3)),
+    pub fn parse(content: &str) -> ReferenceTimings {
+        let mut timings = ReferenceTimings::new();
 
-            // Path operations
-            "path_bounds" => Some(Duration::from_nanos(50)),
-            "path_contains" => Some(Duration::from_nanos(200)),
-
-            // Drawing operations (1000x1000 surface)
-            "draw_rect" => Some(Duration::from_nanos(100)),
-            "path_100_lines" | "draw_circle" => Some(Duration::from_nanos(500)),
-            "draw_path_star" => Some(Duration::from_micros(5)),
-
-            // Surface operations
-            "surface_create_256" => Some(Duration::from_micros(50)),
-            "surface_create_1080p" => Some(Duration::from_micros(500)),
-            "surface_clear" => Some(Duration::from_micros(100)),
-
-            _ => None,
+        for line in content.lines() {
+            let Some((key, value)) = line.rsplit_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let Some(name) = key
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+            else {
+                continue;
+            };
+            let Ok(ns) = value.trim().trim_end_matches(',').trim().parse::<f64>() else {
+                continue;
+            };
+            if name.is_empty() || !ns.is_finite() || ns <= 0.0 {
+                continue;
+            }
+            timings.insert(name.to_string(), ns);
         }
+
+        timings
     }
 
-    /// Load reference timings from a JSON file.
+    /// Load reference timings from a file (see [`parse`] for the format).
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read (see [`fs::read_to_string`]).
-    pub fn load_from_file(path: impl AsRef<Path>) -> std::io::Result<HashMap<String, Duration>> {
-        let content = fs::read_to_string(path)?;
-        let mut timings = HashMap::new();
-
-        // Simple JSON parsing (in real code, use serde_json)
-        for line in content.lines() {
-            if let Some(name_start) = line.find('"')
-                && let Some(name_end) = line[name_start + 1..].find('"')
-            {
-                let name = &line[name_start + 1..name_start + 1 + name_end];
-                if let Some(ns_str) = line.split(':').next_back()
-                    && let Ok(ns) = ns_str.trim().trim_matches(',').parse::<u64>()
-                {
-                    timings.insert(name.to_string(), Duration::from_nanos(ns));
-                }
-            }
-        }
-
-        Ok(timings)
+    pub fn load_from_file(path: impl AsRef<Path>) -> std::io::Result<ReferenceTimings> {
+        Ok(parse(&fs::read_to_string(path)?))
     }
 }
 
@@ -428,47 +502,66 @@ mod tests {
 
     #[test]
     fn test_comparison_result() {
-        let result = ComparisonResult::compare(
-            "test_op",
-            Duration::from_micros(100),
-            Duration::from_micros(200),
-        );
+        let result = ComparisonResult::compare("test_op", 100_000.0, 200_000.0);
 
         assert!(result.ratio.unwrap() < 1.0);
         assert!(result.format_ratio().contains("faster"));
     }
 
     #[test]
-    fn test_format_duration() {
-        assert_eq!(format_duration(Duration::from_nanos(500)), "500ns");
-        assert_eq!(format_duration(Duration::from_micros(500)), "500.00µs");
-        assert_eq!(format_duration(Duration::from_millis(500)), "500.00ms");
-        assert_eq!(format_duration(Duration::from_secs(2)), "2.00s");
+    fn test_no_reference_is_reported_as_such() {
+        let result = ComparisonResult::with_reference("op", 12.5, None);
+        assert!(result.skia_ns.is_none());
+        assert!(result.ratio.is_none());
+        assert_eq!(result.format_ratio(), "no reference");
+
+        let mut report = ComparisonReport::new();
+        report.add(result);
+        let formatted = report.format();
+        assert!(formatted.contains("No comparison data available"));
+        assert!(!formatted.contains("faster"));
+        assert!(!formatted.contains("slower"));
+    }
+
+    #[test]
+    fn test_zero_timing_does_not_produce_infinite_ratio() {
+        let result = ComparisonResult::compare("op", 0.0, 5.0);
+        assert!(result.ratio.is_none());
+        assert_eq!(result.format_ratio(), "not comparable");
+
+        let result = ComparisonResult::compare("op", 5.0, 0.0);
+        assert!(result.ratio.is_none());
+    }
+
+    #[test]
+    fn test_format_nanos() {
+        assert_eq!(format_nanos(0.25), "0.25ns");
+        assert_eq!(format_nanos(500.0), "500.00ns");
+        assert_eq!(format_nanos(500_000.0), "500.00µs");
+        assert_eq!(format_nanos(500_000_000.0), "500.00ms");
+        assert_eq!(format_nanos(2_000_000_000.0), "2.00s");
+        assert_eq!(format_nanos(f64::NAN), "n/a");
     }
 
     #[test]
     fn test_benchmark_runner() {
         let runner = BenchmarkRunner::new().iterations(10).warmup(2);
         let mut counter = 0;
-        let _time = runner.run(|| {
+        let mean_ns = runner.run(|| {
             counter += 1;
         });
         assert_eq!(counter, 12); // 2 warmup + 10 iterations
+        assert!(mean_ns.is_finite() && mean_ns >= 0.0);
+
+        let none = BenchmarkRunner::new().iterations(0).warmup(0);
+        assert!(none.run(|| {}).abs() < f64::EPSILON);
     }
 
     #[test]
     fn test_report_generation() {
         let mut report = ComparisonReport::new();
-        report.add(ComparisonResult::compare(
-            "fast_op",
-            Duration::from_micros(50),
-            Duration::from_micros(100),
-        ));
-        report.add(ComparisonResult::compare(
-            "slow_op",
-            Duration::from_micros(200),
-            Duration::from_micros(100),
-        ));
+        report.add(ComparisonResult::compare("fast_op", 50_000.0, 100_000.0));
+        report.add(ComparisonResult::compare("slow_op", 200_000.0, 100_000.0));
 
         let formatted = report.format();
         assert!(formatted.contains("fast_op"));
@@ -482,5 +575,50 @@ mod tests {
             formatted.contains("**Slower**: 1"),
             "Expected report to contain '**Slower**: 1', got: {formatted}"
         );
+        // 0.5x and 2.0x cancel out under a geometric mean.
+        assert!(
+            formatted.contains("**Geometric mean ratio**: 1.00x"),
+            "got: {formatted}"
+        );
+    }
+
+    #[test]
+    fn test_json_is_escaped() {
+        let mut report = ComparisonReport::new();
+        report.set_metadata("host \"name\"", "C:\\bench\nbox");
+        report.add(
+            ComparisonResult::skia_rs_only("op \"quoted\"\\", f64::INFINITY)
+                .with_notes("line1\nline2\ttab\u{1}"),
+        );
+
+        let json = report.to_json();
+        assert!(
+            json.contains(r#""host \"name\"": "C:\\bench\nbox""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""name": "op \"quoted\"\\""#), "{json}");
+        assert!(
+            json.contains(r#""notes": "line1\nline2\ttab\u0001""#),
+            "{json}"
+        );
+        // Non-finite numbers are not valid JSON.
+        assert!(json.contains("\"skia_rs_ns\": null"), "{json}");
+        assert!(json.contains("\"skia_ns\": null"), "{json}");
+        // No raw control characters may survive inside the document body.
+        assert!(!json.contains('\t') && !json.contains('\u{1}'));
+    }
+
+    #[test]
+    fn test_reference_timings_parse() {
+        let timings = reference_timings::parse(
+            "{\n  \"matrix_multiply\": 4.8,\n  \"draw_rect\": 950\n,\n  \"bad\": fast,\n  \"zero\": 0,\n  \"a:b\": 3\n}\n",
+        );
+
+        assert_eq!(timings.len(), 3);
+        assert!((timings["matrix_multiply"] - 4.8).abs() < 1e-12);
+        assert!((timings["draw_rect"] - 950.0).abs() < 1e-12);
+        assert!((timings["a:b"] - 3.0).abs() < 1e-12);
+        assert!(!timings.contains_key("bad"));
+        assert!(!timings.contains_key("zero"));
     }
 }

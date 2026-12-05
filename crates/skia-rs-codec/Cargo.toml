@@ -20,7 +20,7 @@ jpeg-decode = ["dep:jpeg-decoder"]
 jpeg-encode = ["dep:jpeg-encoder"]
 gif = ["dep:gif"]
 webp = ["dep:webp"]
-avif = ["dep:ravif", "dep:avif-decode"]
+avif = ["dep:ravif", "dep:avif-decode", "dep:avif-parse"]
 raw = ["dep:rawloader"]
 
 [dependencies]
@@ -33,6 +33,9 @@ gif = { workspace = true, optional = true }
 webp = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 avif-decode = { workspace = true, optional = true }
+# Same major version avif-decode itself parses the container with; used to
+# read the AV1 sequence header (coded frame size) before decoding.
+avif-parse = { version = "1", optional = true }
 rawloader = { workspace = true, optional = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }

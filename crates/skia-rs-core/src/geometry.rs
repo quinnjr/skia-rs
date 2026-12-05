@@ -82,18 +82,18 @@ impl IPoint {
     #[must_use]
     pub const fn negate(&self) -> Self {
         Self {
-            x: -self.x,
-            y: -self.y,
+            x: self.x.wrapping_neg(),
+            y: self.y.wrapping_neg(),
         }
     }
 
-    /// Offsets the point by (dx, dy).
+    /// Offsets the point by (dx, dy), saturating at the `i32` limits.
     #[inline]
     #[must_use]
     pub const fn offset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            x: self.x + dx,
-            y: self.y + dy,
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
         }
     }
 }
@@ -133,7 +133,8 @@ impl Point {
         self.x == 0.0 && self.y == 0.0
     }
 
-    /// Returns true if either coordinate is NaN or infinite.
+    /// Returns true if both coordinates are finite (neither NaN nor
+    /// infinite).
     #[inline]
     #[must_use]
     pub const fn is_finite(&self) -> bool {
@@ -592,14 +593,16 @@ impl IRect {
     #[inline]
     #[must_use]
     pub const fn width(&self) -> i32 {
-        self.right - self.left
+        // Wrapping, like Skia's `Sk32_can_overflow_sub`: a rect whose span
+        // exceeds `i32` reports as empty via `is_empty`.
+        self.right.wrapping_sub(self.left)
     }
 
     /// Returns the height.
     #[inline]
     #[must_use]
     pub const fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.wrapping_sub(self.top)
     }
 
     /// Returns the size.
@@ -616,7 +619,12 @@ impl IRect {
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.left >= self.right || self.top >= self.bottom
+        // Matches `SkIRect::isEmpty`: also empty when the width or height
+        // does not fit in an `i32`, so `width()`/`height()` are always
+        // positive for a non-empty rect.
+        let w = self.right as i64 - self.left as i64;
+        let h = self.bottom as i64 - self.top as i64;
+        w <= 0 || h <= 0 || w > i32::MAX as i64 || h > i32::MAX as i64
     }
 
     /// Returns true if the point is inside the rectangle.
@@ -635,15 +643,19 @@ impl IRect {
         let right = self.right.min(other.right);
         let bottom = self.bottom.min(other.bottom);
 
-        if left < right && top < bottom {
-            Some(Self {
-                left,
-                top,
-                right,
-                bottom,
-            })
-        } else {
+        // Matches `SkIRect::intersect`: the result must itself be non-empty,
+        // which also rejects a span that does not fit in an `i32` (only
+        // possible when an operand already had such a span).
+        let result = Self {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if result.is_empty() {
             None
+        } else {
+            Some(result)
         }
     }
 
@@ -665,15 +677,15 @@ impl IRect {
         }
     }
 
-    /// Offsets the rectangle by (dx, dy).
+    /// Offsets the rectangle by (dx, dy), saturating at the `i32` limits.
     #[inline]
     #[must_use]
     pub const fn offset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            left: self.left + dx,
-            top: self.top + dy,
-            right: self.right + dx,
-            bottom: self.bottom + dy,
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            right: self.right.saturating_add(dx),
+            bottom: self.bottom.saturating_add(dy),
         }
     }
 
@@ -689,15 +701,16 @@ impl IRect {
         )
     }
 
-    /// Insets the rectangle by (dx, dy) on each side.
+    /// Insets the rectangle by (dx, dy) on each side, saturating at the
+    /// `i32` limits.
     #[inline]
     #[must_use]
     pub const fn inset(&self, dx: i32, dy: i32) -> Self {
         Self {
-            left: self.left + dx,
-            top: self.top + dy,
-            right: self.right - dx,
-            bottom: self.bottom - dy,
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            right: self.right.saturating_sub(dx),
+            bottom: self.bottom.saturating_sub(dy),
         }
     }
 }
@@ -891,10 +904,14 @@ impl Rect {
     #[inline]
     #[must_use]
     pub fn intersects(&self, other: &Self) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
+        // Matches `SkRect::Intersects`: the intersection itself must have
+        // positive area, so an empty rect never intersects anything (the
+        // pairwise edge test reports an empty rect lying inside another).
+        let left = self.left.max(other.left);
+        let right = self.right.min(other.right);
+        let top = self.top.max(other.top);
+        let bottom = self.bottom.min(other.bottom);
+        left < right && top < bottom
     }
 
     /// Returns the union (bounding box) of two rectangles.
@@ -1938,6 +1955,35 @@ impl Matrix {
         const THRESHOLD: f64 = NEARLY_ZERO * NEARLY_ZERO * NEARLY_ZERO;
         let m = &self.values;
 
+        // Skia's `invertNonIdentity` inverts scale+translate matrices directly
+        // and only fails when a scale is zero (or the result is non-finite);
+        // the determinant tolerance below does not apply to them.
+        if self.is_scale_translate() {
+            let (sx, sy) = (m[Self::SCALE_X], m[Self::SCALE_Y]);
+            if sx == 0.0 || sy == 0.0 {
+                return None;
+            }
+            let (inv_x, inv_y) = (1.0 / sx, 1.0 / sy);
+            let inv = Self {
+                values: [
+                    inv_x,
+                    0.0,
+                    -m[Self::TRANS_X] * inv_x,
+                    0.0,
+                    inv_y,
+                    -m[Self::TRANS_Y] * inv_y,
+                    0.0,
+                    0.0,
+                    1.0,
+                ],
+            };
+            return if inv.values.iter().all(|v| v.is_finite()) {
+                Some(inv)
+            } else {
+                None
+            };
+        }
+
         // Compute the determinant in f64 to match Skia's precision.
         let det = f64::from(m[0])
             * (f64::from(m[4]) * f64::from(m[8]) - f64::from(m[5]) * f64::from(m[7]))
@@ -1953,7 +1999,7 @@ impl Matrix {
 
         let inv_det = (1.0 / det) as Scalar;
 
-        let inv = Self {
+        let mut inv = Self {
             values: [
                 (m[4] * m[8] - m[5] * m[7]) * inv_det,
                 (m[2] * m[7] - m[1] * m[8]) * inv_det,
@@ -1966,6 +2012,15 @@ impl Matrix {
                 (m[0] * m[4] - m[1] * m[3]) * inv_det,
             ],
         };
+        // The inverse of an affine matrix is affine. Like SkMatrix's
+        // ComputeInv, write its bottom row exactly instead of from rounded
+        // products, which can leave 0.99999994 there and make the inverse
+        // read as perspective.
+        if !self.has_perspective() {
+            inv.values[Self::PERSP_0] = 0.0;
+            inv.values[Self::PERSP_1] = 0.0;
+            inv.values[Self::PERSP_2] = 1.0;
+        }
 
         // Reject a non-finite inverse, matching SkMatrix::invert's isFinite check.
         if inv.values.iter().all(|v| v.is_finite()) {
@@ -2205,10 +2260,11 @@ mod tests {
         let inv = small.invert().expect("det 1e-6 is above Skia's threshold");
         assert!((inv.values[0] - 1000.0).abs() < 1.0);
 
-        // A determinant below the cubed nearly-zero constant is singular.
+        // A determinant below the cubed nearly-zero constant is singular for
+        // a general (skewed) matrix.
         let singular = Matrix {
             values: [
-                1e-5, 0.0, 0.0, 0.0, 1e-7, 0.0, // det = 1e-12 < 1.45e-11
+                1e-5, 1e-9, 0.0, 1e-9, 1e-7, 0.0, // det ≈ 1e-12 < 1.45e-11
                 0.0, 0.0, 1.0,
             ],
         };
@@ -2216,6 +2272,65 @@ mod tests {
             singular.invert().is_none(),
             "det 1e-12 is below Skia's (1/4096)^3 threshold"
         );
+
+        // Skia inverts scale+translate matrices directly, bypassing the
+        // determinant tolerance: only a zero scale is singular.
+        let tiny_scale = Matrix {
+            values: [1e-6, 0.0, 3.0, 0.0, 1e-6, -2.0, 0.0, 0.0, 1.0],
+        };
+        let inv = tiny_scale
+            .invert()
+            .expect("scale+translate inverts unless a scale is zero");
+        assert!((inv.values[0] - 1e6).abs() < 1.0);
+        assert!((inv.values[2] + 3e6).abs() < 10.0);
+        assert!((inv.values[5] - 2e6).abs() < 10.0);
+        let zero_scale = Matrix {
+            values: [0.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        };
+        assert!(zero_scale.invert().is_none());
+    }
+
+    #[test]
+    fn test_irect_intersect_rejects_span_wider_than_i32() {
+        // Both operands span more than i32::MAX, and so does their overlap:
+        // `intersect` must not hand back a rect `is_empty()` rejects.
+        let a = IRect::new(i32::MIN, 0, i32::MAX, 10);
+        let b = IRect::new(i32::MIN + 1, 0, i32::MAX - 1, 10);
+        assert_eq!(a.intersect(&b), None);
+        // A wide operand clipped by a normal rect still intersects.
+        let c = IRect::new(0, 0, 10, 10);
+        assert_eq!(a.intersect(&c), Some(c));
+        assert_eq!(
+            c.intersect(&IRect::new(5, 5, 20, 20)),
+            Some(IRect::new(5, 5, 10, 10))
+        );
+        assert_eq!(c.intersect(&IRect::new(10, 0, 20, 10)), None);
+    }
+
+    #[test]
+    fn test_rect_intersects_is_false_for_empty_rects() {
+        let big = Rect::new(0.0, 0.0, 10.0, 10.0);
+        // An empty rect inside another does not intersect it (SkRect::intersects).
+        assert!(!big.intersects(&Rect::new(5.0, 5.0, 5.0, 5.0)));
+        assert!(!Rect::new(5.0, 5.0, 5.0, 5.0).intersects(&big));
+        assert!(!big.intersects(&Rect::new(5.0, 2.0, 5.0, 8.0)));
+        assert!(big.intersects(&Rect::new(5.0, 5.0, 15.0, 15.0)));
+        assert!(!big.intersects(&Rect::new(10.0, 0.0, 20.0, 10.0)));
+    }
+
+    #[test]
+    fn test_irect_huge_span_is_empty_and_does_not_overflow() {
+        // Span exceeds i32: width wraps, and the rect reports empty (SkIRect::isEmpty).
+        let r = IRect::new(-2_147_483_520, 0, 2_147_483_520, 10);
+        assert!(r.is_empty());
+        let _ = r.width();
+        // Offsets and insets saturate instead of overflowing.
+        let o = IRect::new(0, 0, 10, 10).offset(i32::MAX, i32::MAX);
+        assert_eq!(o.right, i32::MAX);
+        let i = IRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX).inset(-1, -1);
+        assert_eq!(i.left, i32::MIN);
+        assert_eq!(IPoint::new(i32::MIN, 1).negate(), IPoint::new(i32::MIN, -1));
+        assert_eq!(IPoint::new(i32::MAX, 0).offset(1, 0).x, i32::MAX);
 
         // Well above threshold - should invert successfully.
         let invertible = Matrix {
@@ -2257,6 +2372,24 @@ mod tests {
         assert!(!empty_outer.contains_rect(&Rect::new(5.0, 5.0, 6.0, 6.0)));
         // Genuine containment still works.
         assert!(outer.contains_rect(&Rect::new(1.0, 1.0, 9.0, 9.0)));
+    }
+
+    #[test]
+    fn test_matrix_invert_of_affine_stays_affine() {
+        for i in 1..1000_u16 {
+            let a = 0.013 * Scalar::from(i);
+            let m = Matrix::rotate(a)
+                .concat(&Matrix::scale(1.0 + a, 0.7))
+                .concat(&Matrix::translate(3.0, 4.0));
+            let inv = m.invert().expect("invertible");
+            assert!(!inv.has_perspective(), "i = {i}: {:?}", inv.values);
+        }
+        let inv = Matrix::rotate(0.013)
+            .concat(&Matrix::scale(2.0, 2.0))
+            .invert()
+            .unwrap();
+        assert!(inv.is_similarity());
+        assert!(inv.max_scale().is_some());
     }
 
     #[test]

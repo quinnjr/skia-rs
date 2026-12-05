@@ -48,8 +48,13 @@ naga = { version = "23", features = ["wgsl-in"] }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 metal = { workspace = true, optional = true }
 
+# `fragile-send-sync-non-atomic-wasm`: on wasm32 wgpu's handle types are only
+# `Send + Sync` with this feature (sound as long as the `atomics` target
+# feature is off, i.e. single-threaded wasm). `GpuContext` / `GpuSurface`
+# require `Send + Sync`, so without it the wgpu backend does not compile for
+# the web at all.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, features = ["webgpu", "webgl"], optional = true }
+wgpu = { workspace = true, features = ["webgpu", "webgl", "fragile-send-sync-non-atomic-wasm"], optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

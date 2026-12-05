@@ -16,9 +16,9 @@ readme = "README.md"
 skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
+skia-rs-text = { workspace = true }
 flate2 = { workspace = true }
 thiserror = { workspace = true }
-ttf-parser = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

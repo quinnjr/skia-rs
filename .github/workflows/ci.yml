@@ -1,18 +1,37 @@
 name: CI
 
+# Git flow: feature/* and bugfix/* branches are merged into develop through
+# pull requests; release/* and hotfix/* reach main (and are merged back into
+# develop). The pull_request filter is on the *target* branch, so every one
+# of those PRs is covered; release/* and hotfix/* are additionally built on
+# push because they are long-lived enough to need CI before their PR exists.
 on:
   push:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
   pull_request:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
 
 permissions:
   contents: read
-  checks: write
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The toolchain the workspace is kept rustfmt- and clippy-clean against.
+  # Clippy runs with pedantic + nursery as errors, and those groups gain
+  # lints with every release, so this is bumped deliberately (together with
+  # any fixes the new lints require) rather than floating on `stable`.
+  LINT_TOOLCHAIN: 1.100.1
 
 jobs:
   # ==========================================================================
@@ -20,13 +39,15 @@ jobs:
   # ==========================================================================
   fmt:
     name: Format
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -35,6 +56,7 @@ jobs:
   # ==========================================================================
   clippy:
     name: Clippy
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,21 +68,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # Enforce clippy pedantic + nursery (configured as warnings in the
       # workspace `[lints]` table) as hard errors. Justified false positives
       # for the Skia port carry narrow `#[allow(..., reason = "...")]`.
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Feature-gated GPU backend code is invisible to the default build, so
-      # lint it explicitly. Metal only compiles on macOS; see `clippy-macos`.
-      - name: Clippy (GPU backends)
-        run: cargo clippy --workspace --all-targets --features "wgpu-backend,vulkan,opengl" -- -D warnings
+      # The feature-gated GPU backends (wgpu, Vulkan, OpenGL) are linted by
+      # the `all-features` job below. Metal only compiles on macOS; see
+      # `clippy-macos`.
 
+  # Lints the Metal backend and the aarch64 (NEON) code paths, neither of
+  # which the Linux clippy jobs compile.
   clippy-macos:
     name: Clippy (macOS, Metal)
+    timeout-minutes: 45
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,12 +97,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      # The pinned lint toolchain, for the same reason as the Clippy job.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # Lints the Metal backend and the aarch64 (NEON) code paths, neither of
-      # which the Linux clippy job compiles.
       - run: cargo clippy --workspace --all-targets --features metal -- -D warnings
 
   # ==========================================================================
@@ -85,7 +110,13 @@ jobs:
   # ==========================================================================
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
+    # Only the stable legs gate a pull request. beta and nightly are early
+    # warnings about upcoming compiler changes: a regression or a new lint in
+    # a pre-release toolchain is reported (the leg shows as failed) but does
+    # not fail the workflow. MSRV has its own, blocking job below.
+    continue-on-error: ${{ matrix.rust != 'stable' }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,10 +126,11 @@ jobs:
           - os: ubuntu-latest
             rust: nightly
     steps:
+      # The `skia/` submodule is reference material only; nothing in the
+      # build reads it, so it is not checked out.
       - uses: actions/checkout@v4
         with:
           lfs: true
-          submodules: recursive
 
       - uses: actions/setup-node@v4
         with:
@@ -114,25 +146,191 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Includes the Node and Python binding crates, i.e. this links their
+      # cdylibs on every platform (on macOS that needs the
+      # `-undefined dynamic_lookup` arguments their build scripts emit).
       - name: Build
         run: cargo build --workspace
 
+      # Runs unit, integration and doc tests.
       - name: Run tests
+        if: runner.os != 'macOS'
         run: cargo test --workspace
 
-      - name: Run doc tests
-        run: cargo test --workspace --doc
+      # The binding crates are extension modules: their `Py*` / `napi_*`
+      # symbols are provided by the host interpreter at load time. The
+      # dynamic-lookup link arguments apply to the cdylib only, so on macOS
+      # (whose linker rejects undefined symbols) their unit-test executables
+      # cannot be relied on to link. They are therefore tested on Linux and
+      # Windows above; here their tests are type-checked and everything else
+      # is tested.
+      - name: Run tests (macOS, bindings excluded)
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --exclude skia-rs-python --exclude skia-rs-node
+
+      - name: Check binding tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo check --tests --package skia-rs-python --package skia-rs-node
+
+      # `cargo test --workspace` unifies features across every member, which
+      # hides a leaf crate that forgets to enable a dependency feature it
+      # needs (the workspace pins most skia-rs deps with
+      # `default-features = false`). Test each leaf crate on its own too.
+      - name: Run leaf crate tests standalone
+        if: runner.os != 'macOS'
+        run: |
+          for crate in skia-rs-ffi skia-rs-safe skia-rs skia-rs-python skia-rs-node; do
+            cargo test -p "$crate" || exit 1
+          done
+        shell: bash
+
+      - name: Run leaf crate tests standalone (macOS, bindings checked)
+        if: runner.os == 'macOS'
+        run: |
+          for crate in skia-rs-ffi skia-rs-safe skia-rs; do
+            cargo test -p "$crate" || exit 1
+          done
+          for crate in skia-rs-python skia-rs-node; do
+            cargo check --tests -p "$crate" || exit 1
+          done
+        shell: bash
+
+      # The Node binding's JavaScript tests (crates/skia-rs-node/test.js),
+      # against the addon built above. Linux only: the addon file name and
+      # loading differ per platform, and the code under test does not.
+      - name: Run Node binding tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p skia-rs-node
+          cp target/debug/libskia_rs_node.so target/debug/skia_rs_node.node
+          SKIA_RS_NODE_BINDING=target/debug/skia_rs_node.node node crates/skia-rs-node/test.js
 
       # The serde feature (derives and deserialization validation) is off
-      # by default, so test it explicitly.
+      # by default, so test it explicitly on every platform (the
+      # `all-features` job covers it on Linux only).
       - name: Run serde feature tests
         run: cargo test -p skia-rs-core -p skia-rs-path -p skia-rs-paint --features serde
+
+      # A downstream crate's default `dev` profile builds skia-rs at
+      # opt-level 0, where recursive frames are several times larger than
+      # at the workspace's opt-level 1: the SVG nesting-depth tests must
+      # pass there too.
+      - name: Run SVG tests unoptimized
+        run: cargo test -p skia-rs-svg --profile dev-o0
+
+  # ==========================================================================
+  # All features (lint + test)
+  # ==========================================================================
+  # The jobs above use the default feature set, which leaves every optional
+  # feature uncompiled: the wgpu / Vulkan / OpenGL backends, the WebP, AVIF
+  # and RAW codecs, the `serde` implementations and skia-rs-safe's `text`,
+  # `pdf`, `skottie` and `gpu` modules. Without this job that code would
+  # first be built by the release workflow, after the tag has been pushed.
+  #
+  # `--all-features` is usable as is on Linux: skia-rs-gpu's `metal` feature
+  # only pulls the `metal` crate in on macOS / iOS (its dependency is
+  # target-gated in the manifest), so no feature has to be left out here.
+  all-features:
+    name: All features (clippy + test)
+    timeout-minutes: 90
+    # Pinned like release.yml's validation job: on the newer ubuntu-latest
+    # image, libaom 3.11 (built for the AVIF codec) rejects the installed
+    # NASM 3 ("Unsupported nasm: multipass optimization not supported").
+    runs-on: ubuntu-24.04
+    env:
+      # libaom-sys (the AVIF codec) builds libaom with CMake, and libaom's
+      # CMakeLists declares a minimum version that CMake 4 refuses to
+      # configure without this override. Same setting as release.yml.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      # The wgpu device tests render through a real adapter and skip when the
+      # host has none. Here a software adapter is installed (Mesa, below), so
+      # a missing adapter is a broken job, not a reason to skip: with this
+      # variable set those tests must fail instead of passing vacuously.
+      SKIA_RS_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The pinned lint toolchain, for the same reason as the Clippy job:
+      # pedantic + nursery are errors here too.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # libaom's native build needs an assembler and cmake (see
+      # CONTRIBUTING.md). The step has its own short timeout so that a
+      # stalled apt mirror cannot hold the job for its whole timeout.
+      - name: Install native build dependencies (avif/libaom)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm cmake
+      # A software Vulkan (lavapipe) / GL (llvmpipe) adapter for the wgpu
+      # device tests; hosted runners have no GPU. Same packages as the
+      # Conformance job (Ubuntu 24.04 names).
+      - name: Install a software GPU adapter (Mesa)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 libegl-mesa0 libgbm1
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+      # The same rustdoc invocation as release.yml's validation job, so that
+      # a rustdoc warning in feature-gated code (a broken intra-doc link in a
+      # GPU backend, say) fails the pull request instead of first failing
+      # after the release tag has been pushed. The Documentation job only
+      # builds the default features.
+      - name: Docs (all features, warnings are errors)
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # ==========================================================================
+  # WebAssembly (check + lint)
+  # ==========================================================================
+  # skia-rs-safe is the crate wasm-pack packages (scripts/build-wasm.sh). Its
+  # `wasm` module and the wasm32 branches of the other crates are compiled by
+  # no other job, so without this one the web build can break - or collect
+  # lint errors - unnoticed. Default features only: the optional C-backed
+  # codecs (WebP, AVIF) do not build for wasm32-unknown-unknown.
+  wasm:
+    name: WebAssembly (check + clippy)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo check -p skia-rs-safe --target wasm32-unknown-unknown
+      - name: Clippy
+        run: cargo clippy -p skia-rs-safe --target wasm32-unknown-unknown -- -D warnings
 
   # ==========================================================================
   # MSRV Check (Minimum Supported Rust Version)
   # ==========================================================================
+  # Blocking: `rust-version` in Cargo.toml is a promise to users, and a
+  # check that cannot fail does not keep it.
   msrv:
-    name: MSRV (1.94)
+    name: MSRV (1.100)
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,15 +342,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@1.94
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets
+      - run: cargo check --workspace --all-targets --locked
 
   # ==========================================================================
   # Documentation
   # ==========================================================================
   docs:
     name: Documentation
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -166,52 +367,48 @@ jobs:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # `--cfg docsrs` (doc(cfg) badges) needs nightly and is exercised by
-      # docs.rs itself; here we just require warning-free docs on stable.
+      # No `--cfg docsrs` here: that cfg turns on `#![feature(doc_cfg)]`,
+      # which only compiles on nightly (docs.rs sets it itself). Warnings
+      # are errors: the docs must be warning-free on stable.
       - name: Build docs
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
   # ==========================================================================
-  # Benchmarks (validation only)
+  # Benchmark crate (tests + one validation pass over every benchmark)
   # ==========================================================================
   bench:
     name: Benchmarks
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
+      # LFS: the text benchmarks embed the demo.ttf font fixture.
       - uses: actions/checkout@v4
         with:
           lfs: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build benchmarks
-        run: cargo build --package skia-rs-bench --release
-      - name: Run benchmark validation
-        run: cargo test --package skia-rs-bench --release
-        continue-on-error: true
+      - name: Test benchmark crate
+        run: cargo test --package skia-rs-bench
+      # `--test` makes Criterion run every benchmark exactly once, so a
+      # benchmark that panics or no longer compiles fails CI without paying
+      # for a full measurement run.
+      - name: Validate benchmarks
+        run: cargo bench --package skia-rs-bench -- --test
 
-  # ==========================================================================
-  # Security Audit
-  # ==========================================================================
-  audit:
-    name: Security Audit
-    runs-on: ubuntu-latest
-    continue-on-error: true  # Security audit is advisory
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: Run security audit
-        run: cargo audit || true
+  # The dependency security audit lives in audit.yml: it has to run on a
+  # schedule (advisories appear without any commit) and must not make
+  # unrelated pull requests fail.
 
   # ==========================================================================
   # Coverage
   # ==========================================================================
   coverage:
     name: Code Coverage
+    # Instrumented tests are slow: the heaviest shaping tests alone take
+    # several minutes each (see the `time_bound` test helpers).
+    timeout-minutes: 120
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -229,11 +426,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      # cargo-llvm-cov builds with `--cfg coverage`. Instrumented code runs
+      # many times slower, so the tests that bound wall-clock time scale
+      # their limits on `cfg!(coverage)` (the `time_bound` test helpers);
+      # nothing has to be set here for that.
       - name: Generate coverage
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
-        continue-on-error: true
-      - name: Upload coverage to Codecov
+      # The report is always kept as a workflow artifact, so it is available
+      # whether or not the upload below succeeds.
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 14
+      # Best-effort by design. No Codecov token is configured for this
+      # repository (and none is passed here, so no secret reaches this job,
+      # which also runs for fork pull requests); codecov-action v4 then
+      # relies on tokenless upload, which Codecov only accepts in some
+      # cases. `continue-on-error` and `fail_ci_if_error: false` make that
+      # explicit: a rejected or failed upload never fails CI. The coverage
+      # run above is what gates this job. To make uploads reliable, add a
+      # `CODECOV_TOKEN` repository secret and pass it as `token:` here.
+      - name: Upload coverage to Codecov (best-effort)
         uses: codecov/codecov-action@v4
+        continue-on-error: true
         with:
           files: lcov.info
           fail_ci_if_error: false
@@ -241,8 +459,15 @@ jobs:
   # ==========================================================================
   # Backend Conformance Testing
   # ==========================================================================
+  # Only the raster backend renders conformance images (skia-rs-gpu has no
+  # canvas renderer yet; see conformance/README.md). Every leg runs the same
+  # raster conformance test; the GPU legs (wgpu, vulkan, opengl, metal) do so
+  # with that backend's feature compiled in, so for them this job checks
+  # that the backend builds and does not change raster output. It does not
+  # render anything through a GPU.
   conformance:
-    name: Conformance (${{ matrix.backend }}, ${{ matrix.os }})
+    name: Conformance (raster, build ${{ matrix.backend }}, ${{ matrix.os }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     # The scripts are POSIX sh; Windows runners default to PowerShell.
     defaults:
@@ -296,10 +521,11 @@ jobs:
             features: "metal"
 
     steps:
+      # The `skia/` submodule is reference material only; nothing in the
+      # build reads it, so it is not checked out.
       - uses: actions/checkout@v4
         with:
           lfs: true
-          submodules: recursive
 
       - uses: actions/setup-node@v4
         with:
@@ -342,18 +568,13 @@ jobs:
         id: build
         run: cargo build --workspace --features "${{ matrix.features }}"
 
-      # Run conformance tests for this backend. This is the gate: the raster
-      # conformance test fails the job when any case exceeds MAX_RMSE
-      # (0.01), on every OS (the tolerance is meant to hold across platforms).
-      - name: Run conformance tests (${{ matrix.backend }})
+      # The raster conformance test, built with this leg's features. This is
+      # the gate: it fails the job when any case exceeds MAX_RMSE (0.01), on
+      # every OS (the tolerance is meant to hold across platforms). There is
+      # no per-backend conformance test yet, so a GPU leg renders nothing
+      # through its backend here.
+      - name: "Run raster conformance tests (features: ${{ matrix.backend }})"
         run: cargo test --workspace --features "${{ matrix.features }}" -- --test-threads=1 conformance
-        env:
-          SKIA_RS_BACKEND: ${{ matrix.backend }}
-          # Use software rendering in CI
-          LIBGL_ALWAYS_SOFTWARE: 1
-          MESA_GL_VERSION_OVERRIDE: 4.5
-          # Disable GPU for WGPU in CI (use CPU adapter)
-          WGPU_BACKEND: ${{ matrix.backend == 'wgpu' && 'gl' || '' }}
 
       # Generate test images. Only the raster backend has a canvas renderer;
       # the GPU backends are covered by the build and test steps above.
@@ -430,6 +651,7 @@ jobs:
   # ==========================================================================
   conformance-summary:
     name: Conformance Summary
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     needs: conformance
     if: always()
@@ -450,7 +672,7 @@ jobs:
           echo "# Backend Conformance Report" > $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Image comparison against the references runs for raster on Ubuntu;" >> $GITHUB_STEP_SUMMARY
-          echo "every row's conformance test gates the job (overall: ${{ needs.conformance.result }})." >> $GITHUB_STEP_SUMMARY
+          echo "every row runs the raster conformance test (GPU rows: with that backend built in), which gates the job (overall: ${{ needs.conformance.result }})." >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Backend | OS | Image comparison |" >> $GITHUB_STEP_SUMMARY
           echo "|---------|-----|------------------|" >> $GITHUB_STEP_SUMMARY

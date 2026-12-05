@@ -6,8 +6,16 @@ on:
       - 'v[0-9]+.*'
   workflow_dispatch:
 
+# Least privilege by default; only the `release` job is granted write access.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # libaom-sys (pulled in by `--all-features` through the AVIF codec) builds
+  # libaom with CMake, and libaom's CMakeLists declares a minimum version
+  # that CMake 4 refuses to configure without this override.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   # ==========================================================================
@@ -20,54 +28,104 @@ jobs:
     # ("Unsupported nasm: multipass optimization not supported"), since its
     # check greps `nasm -hf` output for "-Ox".
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       # Test fixtures (fonts, images) are stored in Git LFS; without this the
       # checkout leaves LFS pointer files and `include_bytes!` embeds the
       # pointer text, so tests like text_glyph_rendering fail to parse them.
+      # Full history: the release-branch check below needs to know which
+      # branches contain the tagged commit.
       - uses: actions/checkout@v4
         with:
           lfs: true
+          fetch-depth: 0
+
+      # Git flow: a release is cut from `main` (release/* and hotfix/* are
+      # merged there first). A tag on any other commit - a feature branch,
+      # `develop` - must not produce a GitHub release. Pre-release tags
+      # (`v1.2.0-rc.1`) may also sit on a `release/*` branch, which is where
+      # release candidates are prepared.
+      - name: Check the tag is on a release branch
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+          commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
+
+          if git merge-base --is-ancestor "$commit" origin/main; then
+            echo "$REF_NAME ($commit) is on main."
+            exit 0
+          fi
+
+          if [[ "$REF_NAME" == *-* ]]; then
+            while IFS= read -r branch; do
+              if git merge-base --is-ancestor "$commit" "$branch"; then
+                echo "Pre-release $REF_NAME ($commit) is on ${branch}."
+                exit 0
+              fi
+            done < <(git for-each-ref --format='%(refname)' 'refs/remotes/origin/release/')
+            echo "::error::pre-release tag $REF_NAME ($commit) is neither on main nor on a release/* branch"
+            exit 1
+          fi
+
+          echo "::error::tag $REF_NAME ($commit) is not on main; merge the release into main and tag that commit"
+          exit 1
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       # `cargo test --all-features` builds the codec-avif feature, whose
       # libaom-sys native build requires an assembler (nasm/yasm) and cmake.
+      # (CMAKE_POLICY_VERSION_MINIMUM in the workflow `env` belongs to this
+      # build too.) The step has its own short timeout: an apt mirror that
+      # stalls must not hold the release for the whole job timeout.
       - name: Install native build dependencies (avif/libaom)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm cmake
+          sudo apt-get install -y --no-install-recommends nasm cmake
 
+      # Every crate must be released at the version the tag names. Versions
+      # are read from `cargo metadata`, i.e. after `version.workspace = true`
+      # has been resolved, so workspace inheritance cannot hide a mismatch.
+      # (Ref names are attacker-influenced text: they reach the script through
+      # the environment, never by interpolation into it.)
       - name: Check version consistency
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          # Extract version from tag or Cargo.toml
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG_VERSION="${{ github.ref_name }}"
-            TAG_VERSION="${TAG_VERSION#v}"
-          else
-            TAG_VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          set -euo pipefail
+
+          metadata=$(cargo metadata --format-version 1 --no-deps --locked)
+          mapfile -t versions < <(jq -r '.packages[].version' <<< "$metadata" | sort -u)
+
+          if [[ ${#versions[@]} -ne 1 ]]; then
+            echo "::error::workspace crates do not share a single version"
+            jq -r '.packages[] | "  \(.name) \(.version)"' <<< "$metadata"
+            exit 1
           fi
+          WORKSPACE_VERSION="${versions[0]}"
+          echo "Workspace version: $WORKSPACE_VERSION"
 
-          echo "Tag version: $TAG_VERSION"
-
-          # Check each crate's version matches. Crates inherit the version
-          # from the workspace via `version.workspace = true`, so treat that
-          # line as "workspace" (already validated above) rather than trying
-          # to parse a literal out of it.
-          for cargo in crates/*/Cargo.toml; do
-            VERSION_LINE=$(grep '^version' "$cargo" | head -1)
-            if [ -z "$VERSION_LINE" ] || echo "$VERSION_LINE" | grep -q 'workspace'; then
-              CRATE_VERSION="workspace"
-            else
-              CRATE_VERSION=$(echo "$VERSION_LINE" | sed 's/.*"\(.*\)".*/\1/')
-            fi
-            if [ "$CRATE_VERSION" != "workspace" ] && [ "$CRATE_VERSION" != "$TAG_VERSION" ]; then
-              echo "Version mismatch in $cargo: $CRATE_VERSION != $TAG_VERSION"
+          if [[ "$REF" == refs/tags/* ]]; then
+            TAG_VERSION="${REF_NAME#v}"
+            echo "Tag version: $TAG_VERSION"
+            if [[ "$TAG_VERSION" != "$WORKSPACE_VERSION" ]]; then
+              echo "::error::tag $REF_NAME does not match the workspace version $WORKSPACE_VERSION"
               exit 1
             fi
-          done
-
-          echo "All versions match: $TAG_VERSION"
+            echo "Tag and all crate versions match: $WORKSPACE_VERSION"
+          else
+            echo "Not a tag build (manual run): all crates are at $WORKSPACE_VERSION; no release will be created."
+          fi
 
       - name: Run full test suite
         run: cargo test --workspace --all-features
@@ -84,6 +142,7 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     needs: validate
+    timeout-minutes: 90
     strategy:
       matrix:
         include:
@@ -98,14 +157,20 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
 
+    # This job produces the archives that are published with the release, so
+    # the third-party actions in it are pinned to full commit SHAs: a moved
+    # tag or branch cannot change what runs while the artifacts are built.
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The head of the action's `stable` branch when pinned; the toolchain
+      # is named explicitly so the pin does not decide which Rust is used.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -119,29 +184,73 @@ jobs:
       # resolve their host symbols at runtime) and when cross-compiling, so
       # exclude them from the release artifact build.
       - name: Build
-        run: cargo build --release --workspace --exclude skia-rs-python --exclude skia-rs-node --target ${{ matrix.target }}
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --workspace --exclude skia-rs-python --exclude skia-rs-node --target "$TARGET"
 
+      # The tarball is the C distribution of skia-rs-ffi: its shared and
+      # static libraries plus the header that declares them. Other cdylibs in
+      # the workspace (skia-rs-safe is one, for wasm-pack) are not part of
+      # it and must not satisfy the check, so a missing ffi library or header
+      # fails the job instead of shipping an unusable archive.
       - name: Package
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            cp target/${{ matrix.target }}/release/*.dll dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.lib dist/ 2>/dev/null || true
-          else
-            cp target/${{ matrix.target }}/release/*.so dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.dylib dist/ 2>/dev/null || true
-            cp target/${{ matrix.target }}/release/*.a dist/ 2>/dev/null || true
+          set -euo pipefail
+
+          release_dir="target/${TARGET}/release"
+          header="crates/skia-rs-ffi/include/skia_rs.h"
+          mkdir -p dist/lib dist/include
+
+          # libskia_rs_ffi.{so,dylib,a} on Unix; skia_rs_ffi.{dll,dll.lib,lib}
+          # on Windows.
+          shared=()
+          static=()
+          import_libs=()
+          for name in libskia_rs_ffi.so libskia_rs_ffi.dylib skia_rs_ffi.dll; do
+            if [[ -f "$release_dir/$name" ]]; then
+              shared+=("$release_dir/$name")
+            fi
+          done
+          for name in libskia_rs_ffi.a skia_rs_ffi.lib; do
+            if [[ -f "$release_dir/$name" ]]; then
+              static+=("$release_dir/$name")
+            fi
+          done
+          if [[ -f "$release_dir/skia_rs_ffi.dll.lib" ]]; then
+            import_libs+=("$release_dir/skia_rs_ffi.dll.lib")
           fi
-          tar -czvf skia-rs-${{ matrix.target }}.tar.gz dist/
+
+          if [[ ${#shared[@]} -eq 0 ]]; then
+            echo "::error::the skia-rs-ffi shared library was not produced in $release_dir"
+            exit 1
+          fi
+          if [[ ${#static[@]} -eq 0 ]]; then
+            echo "::error::the skia-rs-ffi static library was not produced in $release_dir"
+            exit 1
+          fi
+          if [[ ! -s "$header" ]]; then
+            echo "::error::$header is missing or empty"
+            exit 1
+          fi
+
+          cp "${shared[@]}" "${static[@]}" dist/lib/
+          if [[ ${#import_libs[@]} -gt 0 ]]; then
+            cp "${import_libs[@]}" dist/lib/
+          fi
+          cp "$header" dist/include/
+          tar -czvf "skia-rs-${TARGET}.tar.gz" dist/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: skia-rs-${{ matrix.target }}
           path: skia-rs-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
   # Publishing to crates.io is intentionally NOT automated here: it is always
   # done manually from a maintainer-controlled host box. Do not add a
@@ -155,10 +264,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      # Full history and tags: the release notes list the commits since the
+      # previous tag, which a shallow clone cannot see.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -166,20 +280,45 @@ jobs:
           path: artifacts/
 
       - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          echo "# skia-rs ${{ github.ref_name }}" > RELEASE_NOTES.md
-          echo "" >> RELEASE_NOTES.md
-          echo "## What's Changed" >> RELEASE_NOTES.md
-          echo "" >> RELEASE_NOTES.md
-          git log --oneline $(git describe --tags --abbrev=0 HEAD^)..HEAD >> RELEASE_NOTES.md 2>/dev/null || echo "Initial release" >> RELEASE_NOTES.md
+          set -euo pipefail
 
+          # The closest tag reachable from the commit before this one. There
+          # is none for the very first release (or a root commit); that case
+          # is handled explicitly rather than by a failing command.
+          previous_tag=""
+          if git rev-parse --verify --quiet "${TAG}^{commit}^" > /dev/null; then
+            previous_tag=$(git describe --tags --abbrev=0 "${TAG}^{commit}^" 2> /dev/null || true)
+          fi
+
+          {
+            echo "# skia-rs ${TAG}"
+            echo ""
+            echo "## What's Changed"
+            echo ""
+            if [[ -n "$previous_tag" ]]; then
+              echo "Changes since ${previous_tag}:"
+              echo ""
+              git log --no-merges --pretty='format:- %s (%h)' "${previous_tag}..${TAG}^{commit}"
+              echo ""
+            else
+              echo "Initial release."
+            fi
+          } > RELEASE_NOTES.md
+
+          cat RELEASE_NOTES.md
+
+      # Third-party action in a job with `contents: write`: pinned to a full
+      # commit SHA so a moved tag cannot change what runs here.
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           body_path: RELEASE_NOTES.md
           files: |
             artifacts/**/*.tar.gz
+          fail_on_unmatched_files: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

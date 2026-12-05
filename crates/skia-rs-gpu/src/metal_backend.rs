@@ -25,7 +25,29 @@ use crate::{
 };
 
 #[cfg(feature = "metal")]
+use metal::foreign_types::ForeignType;
+// `msg_send!` expands to `sel!`, which expands to `sel_impl!`; objc 0.2.7
+// names both unqualified, so all three must be in scope here.
+#[cfg(feature = "metal")]
+use metal::objc::{msg_send, sel, sel_impl};
+#[cfg(feature = "metal")]
 use metal::{Device, DeviceRef, MTLPixelFormat};
+
+/// Buffer length assumed when a device predates `-[MTLDevice maxBufferLength]`
+/// (macOS 10.14 / iOS 12): 256 MiB, the documented limit of those systems.
+#[cfg(feature = "metal")]
+const LEGACY_MAX_BUFFER_LENGTH: u64 = 256 * 1024 * 1024;
+
+/// `-[MTLDevice maxBufferLength]`, or [`LEGACY_MAX_BUFFER_LENGTH`] on systems
+/// that predate the property.
+#[cfg(feature = "metal")]
+fn device_max_buffer_length(device: &DeviceRef) -> u64 {
+    if device_responds_to(device, "maxBufferLength") {
+        device.max_buffer_length()
+    } else {
+        LEGACY_MAX_BUFFER_LENGTH
+    }
+}
 
 /// Metal feature set levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -594,11 +616,7 @@ impl MetalContext {
         let has = |selector: &str| device_responds_to(device, selector);
 
         // macOS 10.14 / iOS 12. Every Metal device supports >= 256 MiB.
-        let max_buffer_length = if has("maxBufferLength") {
-            device.max_buffer_length()
-        } else {
-            256 * 1024 * 1024
-        };
+        let max_buffer_length = device_max_buffer_length(device);
         let max_threads = device.max_threads_per_threadgroup();
         // macOS 10.13 / iOS 11. Every Metal device supports >= 16 KiB.
         let max_threadgroup_memory = if has("maxThreadgroupMemoryLength") {
@@ -837,26 +855,160 @@ impl MetalContext {
     }
 
     /// Create a new buffer with data.
+    ///
+    /// Metal cannot create a zero-length buffer (`newBufferWithBytes:` with
+    /// length 0 returns `nil`). An empty `data` therefore yields a 1-byte
+    /// zeroed buffer rather than an invalid handle. Use
+    /// [`Self::try_new_buffer_with_data`] to have that case reported
+    /// instead.
+    ///
+    /// # Panics
+    /// Panics if `data` is longer than the device's maximum buffer length or
+    /// if Metal fails to allocate the buffer (out of memory).
     #[must_use]
     pub fn new_buffer_with_data(&self, data: &[u8]) -> metal::Buffer {
-        self.device.new_buffer_with_data(
-            data.as_ptr().cast(),
-            data.len() as u64,
-            metal::MTLResourceOptions::StorageModeShared,
-        )
+        if data.is_empty() {
+            return self.new_buffer(1);
+        }
+        let limit = device_max_buffer_length(&self.device);
+        assert!(
+            data.len() as u64 <= limit,
+            "buffer of {} bytes exceeds the Metal device limit of {limit} bytes",
+            data.len()
+        );
+        self.raw_new_buffer_with_data(data)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {}-byte buffer", data.len()))
     }
 
     /// Create a new buffer with size.
+    ///
+    /// A `size` of 0 is rounded up to 1 byte: Metal returns `nil` for a
+    /// zero-length buffer. Use [`Self::try_new_buffer`] to have that case
+    /// reported instead.
+    ///
+    /// # Panics
+    /// Panics if `size` exceeds the device's maximum buffer length or if
+    /// Metal fails to allocate the buffer (out of memory).
     #[must_use]
     pub fn new_buffer(&self, size: u64) -> metal::Buffer {
-        self.device
-            .new_buffer(size, metal::MTLResourceOptions::StorageModeShared)
+        let size = size.max(1);
+        let limit = device_max_buffer_length(&self.device);
+        assert!(
+            size <= limit,
+            "buffer of {size} bytes exceeds the Metal device limit of {limit} bytes"
+        );
+        self.raw_new_buffer(size)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {size}-byte buffer"))
+    }
+
+    /// Fallible buffer creation: returns `None` for an empty `data`, for a
+    /// length above the device limit, or if Metal fails to allocate.
+    #[must_use]
+    pub fn try_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
+        if data.is_empty() || data.len() as u64 > device_max_buffer_length(&self.device) {
+            return None;
+        }
+        self.raw_new_buffer_with_data(data)
+    }
+
+    /// Fallible buffer creation: returns `None` for `size == 0`, for a size
+    /// above the device limit, or if Metal fails to allocate.
+    #[must_use]
+    pub fn try_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
+        if size == 0 || size > device_max_buffer_length(&self.device) {
+            return None;
+        }
+        self.raw_new_buffer(size)
+    }
+
+    // The three `raw_*` constructors below send the creation message
+    // themselves instead of calling `DeviceRef::new_buffer` /
+    // `new_buffer_with_data` / `new_texture`. metal-rs 0.29 returns the
+    // owned wrapper straight from `msg_send!`, and the wrapper is a
+    // `NonNull`: a `nil` result (allocation failure, invalid descriptor) is
+    // then an invalid value from the moment it exists, and a later
+    // `as_ptr().is_null()` check on it may legitimately be optimised to
+    // `false`. Receiving the raw pointer and testing it *before*
+    // `from_ptr` is the only sound order. Selectors and argument types are
+    // exactly those of the metal-rs 0.29 methods they replace.
+
+    /// `-[MTLDevice newBufferWithLength:options:]`, `None` on `nil`.
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    fn raw_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: `device` is a live `id<MTLDevice>`; the message returns a
+        // +1 retained `id<MTLBuffer>` or `nil`, and ownership of a non-nil
+        // result passes to the `Buffer` (released on drop).
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithLength:size
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
+        }
+    }
+
+    /// `-[MTLDevice newBufferWithBytes:length:options:]`, `None` on `nil`.
+    /// `data` must not be empty.
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    fn raw_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let bytes: *const std::ffi::c_void = data.as_ptr().cast();
+        let length = data.len() as u64;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: as in `raw_new_buffer`; Metal copies `length` bytes from
+        // `bytes`, which is exactly the extent of `data`.
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithBytes:bytes
+                                                               length:length
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
+        }
     }
 
     /// Create a new texture.
+    ///
+    /// Use [`Self::try_new_texture`] to have a rejected descriptor reported
+    /// instead.
+    ///
+    /// # Panics
+    /// Panics if Metal returns `nil`: the descriptor is not valid for this
+    /// device (zero or oversized dimensions, an unsupported pixel format)
+    /// or the allocation failed.
     #[must_use]
     pub fn new_texture(&self, descriptor: &metal::TextureDescriptorRef) -> metal::Texture {
-        self.device.new_texture(descriptor)
+        self.try_new_texture(descriptor)
+            .unwrap_or_else(|| panic!("Metal failed to create a texture for {descriptor:?}"))
+    }
+
+    /// Fallible texture creation: returns `None` if Metal returns `nil` for
+    /// the descriptor (invalid for this device, or out of memory).
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    #[must_use]
+    pub fn try_new_texture(
+        &self,
+        descriptor: &metal::TextureDescriptorRef,
+    ) -> Option<metal::Texture> {
+        let device: &DeviceRef = &self.device;
+        // SAFETY: `device` is a live `id<MTLDevice>` and `descriptor` a live
+        // `MTLTextureDescriptor`; the message returns a +1 retained
+        // `id<MTLTexture>` or `nil`.
+        unsafe {
+            let ptr: *mut metal::MTLTexture =
+                msg_send![device, newTextureWithDescriptor: descriptor];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Texture::from_ptr(ptr))
+            }
+        }
     }
 
     /// Create a new sampler state.
@@ -865,6 +1017,8 @@ impl MetalContext {
         &self,
         descriptor: &metal::SamplerDescriptorRef,
     ) -> metal::SamplerState {
+        // metal-rs 0.29: `DeviceRef::new_sampler`
+        // (`-[MTLDevice newSamplerStateWithDescriptor:]`).
         self.device.new_sampler(descriptor)
     }
 
@@ -1030,23 +1184,44 @@ mod tests {
         assert_eq!(filter, MetalSamplerMinMagFilter::Linear);
     }
 
-    /// Smoke test for the wgpu-routed Metal executor. On non-Apple hosts
-    /// (which is where CI usually runs) this returns Err cleanly; on
-    /// macOS/iOS with Metal support it produces a real Metal-backed
-    /// executor. Either outcome is a pass — the regression guard is
-    /// against panics or silent fallback to a different backend.
+    /// The wgpu-routed Metal executor, end to end.
+    ///
+    /// If wgpu cannot enumerate a Metal adapter on this host the test skips
+    /// (constructor must then fail cleanly with `DeviceCreation`). If an
+    /// adapter *is* present, device creation must succeed -- it used to fail
+    /// on adapters that cannot satisfy the full WebGPU default limits, and
+    /// the old test accepted that failure -- report the right backend, and
+    /// actually render: clear a surface through the executor and read the
+    /// pixels back.
     #[cfg(feature = "wgpu-backend")]
     #[test]
-    fn test_metal_wgpu_executor_construction_does_not_panic() {
-        match new_metal_wgpu_context() {
-            Ok(ctx) => {
-                assert_eq!(ctx.backend_type(), GpuBackendType::Metal);
-                let _executor = crate::wgpu_backend::WgpuExecutor::new(&ctx);
-            }
-            Err(GpuError::DeviceCreation(_)) => {
-                // Expected on non-Apple platforms.
-            }
-            Err(other) => panic!("unexpected error kind: {:?}", other),
+    fn test_metal_wgpu_executor_renders_when_adapter_present() {
+        use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
+        use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+
+        if !WgpuContext::adapter_available(wgpu::Backends::METAL) {
+            eprintln!("no Metal adapter for wgpu on this host; skipping");
+            assert!(matches!(
+                new_metal_wgpu_context(),
+                Err(GpuError::DeviceCreation(_))
+            ));
+            return;
         }
+        let ctx =
+            new_metal_wgpu_context().expect("Metal adapter present, device creation must succeed");
+        assert_eq!(ctx.backend_type(), GpuBackendType::Metal);
+
+        let surface = ctx
+            .create_surface(&GpuSurfaceProps::new(4, 4))
+            .expect("offscreen surface");
+        let executor = WgpuExecutor::new(&ctx);
+        let mut commands = CommandBuffer::new();
+        commands.clear(skia_rs_core::Color::from_argb(255, 0, 0, 255));
+        let stats = executor.execute(&surface, &commands).expect("execute");
+        assert_eq!(stats.clears, 1);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        assert!(surface.read_pixels(&mut pixels, 16));
+        assert!(pixels.chunks(4).all(|px| px == [0, 0, 255, 255]));
     }
 }

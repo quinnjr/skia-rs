@@ -32,18 +32,42 @@ pub fn random_points(rng: &mut impl Rng, count: usize, bounds: &Rect) -> Vec<Poi
 }
 
 /// Generate random rectangles within bounds.
+///
+/// Each rectangle is between 1 and `max_size` units on a side and lies inside
+/// `bounds`. `max_size` is capped at half the smaller dimension of `bounds`
+/// so that there is always room to position a rectangle.
+///
+/// Returns an empty vector when the request cannot be satisfied: `max_size`
+/// is NaN or (after capping) not greater than 1, or `bounds` is not finite.
 pub fn random_rects(
     rng: &mut impl Rng,
     count: usize,
     bounds: &Rect,
     max_size: Scalar,
 ) -> Vec<Rect> {
+    // Smallest side length generated; sizes are drawn from `MIN_SIZE..max_size`.
+    const MIN_SIZE: Scalar = 1.0;
+
+    let (width, height) = (bounds.width(), bounds.height());
+    if !width.is_finite() || !height.is_finite() || max_size.is_nan() {
+        return Vec::new();
+    }
+    let limit = width.min(height);
+
+    // `gen_range` panics on an empty range. Capping at `limit / 2` keeps the
+    // position ranges (`left..right - max_size`) non-empty whenever the size
+    // range (`MIN_SIZE..max_size`) is.
+    let max_size = max_size.min(limit / 2.0);
+    if max_size <= MIN_SIZE {
+        return Vec::new();
+    }
+
     (0..count)
         .map(|_| {
             let x = rng.gen_range(bounds.left..bounds.right - max_size);
             let y = rng.gen_range(bounds.top..bounds.bottom - max_size);
-            let w = rng.gen_range(1.0..max_size);
-            let h = rng.gen_range(1.0..max_size);
+            let w = rng.gen_range(MIN_SIZE..max_size);
+            let h = rng.gen_range(MIN_SIZE..max_size);
             Rect::from_xywh(x, y, w, h)
         })
         .collect()
@@ -235,4 +259,49 @@ pub mod canvas_sizes {
     pub const HD: (i32, i32) = (1920, 1080);
     /// 4K canvas.
     pub const UHD: (i32, i32) = (3840, 2160);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_rects_stay_inside_bounds() {
+        let mut rng = create_rng();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 500.0);
+        let rects = random_rects(&mut rng, 200, &bounds, 50.0);
+
+        assert_eq!(rects.len(), 200);
+        for rect in &rects {
+            assert!(rect.left >= bounds.left && rect.right <= bounds.right);
+            assert!(rect.top >= bounds.top && rect.bottom <= bounds.bottom);
+            assert!(rect.width() >= 1.0 && rect.height() >= 1.0);
+        }
+    }
+
+    #[test]
+    fn random_rects_does_not_panic_on_unsatisfiable_input() {
+        const NO_RECTS: [Rect; 0] = [];
+
+        let mut rng = create_rng();
+        let bounds = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+
+        // `max_size` too small for the 1.0 minimum side.
+        assert_eq!(random_rects(&mut rng, 4, &bounds, 1.0), NO_RECTS);
+        assert_eq!(random_rects(&mut rng, 4, &bounds, -5.0), NO_RECTS);
+        assert_eq!(random_rects(&mut rng, 4, &bounds, Scalar::NAN), NO_RECTS);
+
+        // `max_size` larger than the bounds is capped rather than panicking.
+        let capped = random_rects(&mut rng, 4, &bounds, 500.0);
+        assert_eq!(capped.len(), 4);
+        for rect in &capped {
+            assert!(rect.right <= bounds.right && rect.bottom <= bounds.bottom);
+        }
+
+        // Degenerate bounds.
+        let tiny = Rect::from_xywh(0.0, 0.0, 0.5, 0.5);
+        assert_eq!(random_rects(&mut rng, 4, &tiny, 50.0), NO_RECTS);
+        let infinite = Rect::new(0.0, 0.0, Scalar::INFINITY, 100.0);
+        assert_eq!(random_rects(&mut rng, 4, &infinite, 50.0), NO_RECTS);
+    }
 }

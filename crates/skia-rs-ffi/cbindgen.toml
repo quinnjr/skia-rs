@@ -51,6 +51,12 @@ exclude = [
     "Font",
     "CanvasState",
     "SamplingOptions",
+    "ColorSpace",
+    "TextBlob",
+    "Picture",
+    "PictureRef",
+    "Region",
+    "PathEffectRef",
 ]
 prefix = ""
 
@@ -66,6 +72,11 @@ prefix = ""
 "RefCounted_Image" = "sk_image_t"
 "RefCounted_TypefaceRef" = "sk_typeface_t"
 "RefCounted_Font" = "sk_font_t"
+"RefCounted_ColorSpace" = "sk_colorspace_t"
+"RefCounted_TextBlob" = "sk_textblob_t"
+"RefCounted_PictureRef" = "sk_picture_t"
+"RefCounted_Region" = "sk_region_t"
+"RefCounted_PathEffectRef" = "sk_patheffect_t"
 
 [fn]
 rename_args = "None"
@@ -94,6 +105,11 @@ allow_constexpr = true
 bitflags = false
 
 [parse]
-parse_deps = true
-include = ["skia-rs-core", "skia-rs-path", "skia-rs-paint"]
-extra_bindings = ["skia-rs-core", "skia-rs-path", "skia-rs-paint"]
+# Dependencies are deliberately NOT parsed. Every type in this crate's
+# exported signatures is either defined here (`sk_*_t` structs/typedefs) or
+# an opaque pointer, so cbindgen needs nothing from the other workspace
+# crates. Parsing them (`parse_deps` / `extra_bindings`) emits their
+# `pub const`s and enums (matrix index constants, sampling enums, color
+# constants, internal SkSL limits, ...) into the C header, none of which is
+# part of the C API, and makes the header change whenever those crates do.
+parse_deps = false

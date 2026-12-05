@@ -3,7 +3,11 @@
 use crate::canvas::{PageContent, PdfCanvas};
 use crate::font::{PdfFont, PdfFontManager, PdfFontType};
 use crate::image::PdfImageManager;
-use crate::pdfa::{PdfADocument, PdfAError, PdfAFontInfo, PdfALevel, PdfAValidator, XmpMetadata};
+use crate::pdfa::{
+    PRODUCER, PdfADocument, PdfAError, PdfAErrorCode, PdfAFontInfo, PdfALevel, PdfAValidator,
+    XmpMetadata, iso8601_to_pdf_date, pdf_date_to_iso8601,
+};
+use crate::syntax::{escape_pdf_name, fmt_scalar};
 use crate::transparency::TransparencyManager;
 use skia_rs_core::Scalar;
 use std::fmt::Write as _;
@@ -36,9 +40,15 @@ pub struct PdfMetadata {
     pub keywords: Option<String>,
     /// Creator application.
     pub creator: Option<String>,
-    /// Creation date (PDF format).
+    /// Creation date (PDF format, `D:YYYYMMDDHHmmSSOHH'mm'`), written as
+    /// the Info dictionary's `/CreationDate`.
+    ///
+    /// For PDF/A documents the value must be a well-formed PDF date so the
+    /// XMP `xmp:CreateDate` can be derived from it; if it is not, the
+    /// document's generated creation time is used for both instead.
     pub creation_date: Option<String>,
-    /// Modification date (PDF format).
+    /// Modification date (PDF format), written as the Info dictionary's
+    /// `/ModDate`. Handled like [`creation_date`](Self::creation_date).
     pub mod_date: Option<String>,
 }
 
@@ -155,20 +165,116 @@ impl PdfDocument {
 
     /// Validate the document against its configured PDF/A conformance level.
     ///
-    /// Returns `Ok(())` if no level is set (PDF/A validation is opt-in) and
-    /// otherwise delegates to [`PdfAValidator`]. This is called
-    /// automatically from [`write_to`](Self::write_to) when PDF/A is on.
+    /// Returns `Ok(())` if no level is set (PDF/A validation is opt-in).
+    /// Otherwise the validation model is brought up to date with the
+    /// document's current fonts, images, transparency state and metadata,
+    /// checked by [`PdfAValidator`], and then checked against the
+    /// document-level rules the model cannot express:
+    ///
+    /// - every font must be embedded — the standard 14 fonts are *not*
+    ///   exempt (ISO 19005-1 §6.3.4), so they fail with
+    ///   [`PdfAErrorCode::FontNotEmbedded`];
+    /// - no image may set `/Interpolate true` (ISO 19005-1 §6.2.4,
+    ///   19005-2 §6.2.8.3), reported as
+    ///   [`PdfAErrorCode::DisallowedImageCompression`];
+    /// - no image may be `DeviceCMYK`: the only output intent this writer
+    ///   emits is the sRGB (RGB) profile, and device CMYK is only allowed
+    ///   under a CMYK destination profile (ISO 19005-1 §6.2.3.3, 19005-2
+    ///   §6.2.4.3) — reported as [`PdfAErrorCode::UncalibratedColorSpace`];
+    /// - soft-masked images and soft-mask `ExtGState`s count as
+    ///   transparency, which PDF/A-1 forbids.
+    ///
+    /// This is called automatically from [`write_to`](Self::write_to) when
+    /// PDF/A is on.
     ///
     /// # Errors
     ///
-    /// Returns the list of [`PdfAError`]s reported by [`PdfAValidator`] if
-    /// the document does not conform to its configured PDF/A level.
+    /// Returns the list of [`PdfAError`]s if the document does not conform
+    /// to its configured PDF/A level.
     pub fn validate_pdfa(&self) -> Result<(), Vec<PdfAError>> {
         let Some(ref state) = self.pdfa else {
             return Ok(());
         };
+        let model = self.synced_pdfa_model(state);
         let mut validator = PdfAValidator::new(state.level);
-        validator.validate(&state.doc)
+        let mut errors = validator.validate(&model).err().unwrap_or_default();
+
+        // Text drawn with characters the embedded font has no glyph for is
+        // rendered with `.notdef`; PDF/A forbids referencing that glyph
+        // (ISO 19005-2 6.2.11.8), so such a document is not conforming.
+        for (i, font) in self.fonts.fonts().iter().enumerate() {
+            let missing: Vec<char> = font.missing_chars().collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let listed: Vec<String> = missing
+                .iter()
+                .take(8)
+                .map(|c| format!("U+{:04X}", u32::from(*c)))
+                .collect();
+            let more = if missing.len() > listed.len() {
+                format!(" and {} more", missing.len() - listed.len())
+            } else {
+                String::new()
+            };
+            errors.push(PdfAError {
+                code: PdfAErrorCode::FontMissingGlyph,
+                message: format!(
+                    "Font '{}' has no glyph for {}{more} used in drawn text; \
+                     PDF/A forbids text shown with .notdef",
+                    font.base_font,
+                    listed.join(", ")
+                ),
+                location: Some(format!("Font: {i}")),
+            });
+        }
+        for (i, image) in self.images.images().iter().enumerate() {
+            // A DCTDecode stream must really be a JPEG readers can decode:
+            // PDF/A requires every stream to decode with its declared filter.
+            if image.filter == crate::image::PdfImageFilter::DCTDecode
+                && !image.is_zero_sized()
+                && !crate::image::is_baseline_readable_jpeg(&image.data)
+            {
+                errors.push(PdfAError {
+                    code: PdfAErrorCode::DisallowedImageCompression,
+                    message: format!(
+                        "Image {i} is declared /DCTDecode but its data is not a JPEG \
+                         /DCTDecode can read (no SOI marker, no frame header, or not \
+                         an 8-bit baseline, extended or progressive frame)"
+                    ),
+                    location: Some(format!("Image: {i}")),
+                });
+            }
+            if image.interpolate && !image.is_zero_sized() {
+                errors.push(PdfAError {
+                    code: PdfAErrorCode::DisallowedImageCompression,
+                    message: format!(
+                        "Image {i} sets /Interpolate true, which PDF/A forbids \
+                         (set PdfImage::interpolate to false)"
+                    ),
+                    location: Some(format!("Image: {i}")),
+                });
+            }
+            let device_cmyk = !image.is_mask
+                && image.color_space == crate::image::PdfColorSpace::DeviceCMYK
+                && !image.is_zero_sized();
+            if device_cmyk {
+                errors.push(PdfAError {
+                    code: PdfAErrorCode::UncalibratedColorSpace,
+                    message: format!(
+                        "Image {i} uses DeviceCMYK, which PDF/A only allows under a CMYK \
+                         output intent (this document's output intent is sRGB)"
+                    ),
+                    location: Some(format!("Image: {i}")),
+                });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     /// Allocate a new object ID.
@@ -179,6 +285,9 @@ impl PdfDocument {
     }
 
     /// Begin a new page.
+    ///
+    /// A `width` or `height` that is non-finite, zero or negative is
+    /// replaced by 1 point (see [`PdfCanvas::new`]).
     ///
     /// The returned [`PdfCanvas`] borrows the document's font/image/
     /// transparency managers; finish it by passing it to
@@ -202,9 +311,10 @@ impl PdfDocument {
     /// finished (releasing those borrows) before the document can be
     /// mutably borrowed again.
     pub fn end_page(&mut self, page: PageContent) {
+        // A hand-built `PageContent` bypasses the canvas's own check.
         let p = PdfPage {
-            width: page.width,
-            height: page.height,
+            width: crate::canvas::sanitize_page_dimension(page.width),
+            height: crate::canvas::sanitize_page_dimension(page.height),
             content: page.content,
             object_id: page.object_id,
             used_fonts: page.used_fonts,
@@ -225,7 +335,9 @@ impl PdfDocument {
     /// The writer emits:
     /// 1. The PDF header (1.4 / 1.7 depending on PDF/A level).
     /// 2. Catalog, pages tree, per-page objects with fully populated
-    ///    `/Resources` dictionaries (fonts, images, ext-gstates).
+    ///    `/Resources` dictionaries (fonts, images, ext-gstates), plus the
+    ///    transparency-group form `XObject`s and soft-mask dictionaries
+    ///    registered with the [`TransparencyManager`].
     /// 3. Font dictionary, font descriptor, and (for TrueType) `FontFile2`
     ///    stream for every font referenced from any page.
     /// 4. Image `XObject` for every image referenced from any page.
@@ -233,6 +345,10 @@ impl PdfDocument {
     /// 6. For PDF/A-tagged docs: XMP metadata stream and output intent,
     ///    plus a trailer `/ID` entry derived from the document UUID.
     /// 7. The xref table and trailer.
+    ///
+    /// A document without pages is written with one blank US Letter page
+    /// (612 × 792 points), because a PDF whose page tree is empty is
+    /// rejected by readers; [`page_count`](Self::page_count) stays 0.
     ///
     /// Validates PDF/A conformance (when configured) before writing and
     /// returns a [`PdfError::Validation`] if validation fails. I/O errors
@@ -251,54 +367,118 @@ impl PdfDocument {
             return Err(PdfError::Validation(msgs));
         }
 
+        // A page tree without any page is not a usable PDF: readers reject
+        // the file ("document has no pages"). A document that was given no
+        // page is therefore written with a single blank US Letter page; the
+        // document itself is left without pages.
+        let blank = self.pages.is_empty();
+        if blank {
+            self.pages.push(PdfPage {
+                width: 612.0,
+                height: 792.0,
+                content: Vec::new(),
+                object_id: 0,
+                used_fonts: Vec::new(),
+                used_images: Vec::new(),
+                used_ext_gstates: Vec::new(),
+            });
+        }
+
         // Now do the actual emission using a dry-run offset tracker.
-        let mut ctx = WriteCtx::new(self);
-        ctx.emit(writer)?;
+        let result = WriteCtx::new(self).emit(writer);
+        if blank {
+            self.pages.clear();
+        }
+        result?;
         Ok(())
     }
 
-    /// Update the PDF/A validation model from the document's current
-    /// fonts, images, and transparency state.
+    /// Update the stored PDF/A validation model (and with it the XMP
+    /// metadata that gets written) from the document's current state.
     fn sync_pdfa_model(&mut self) {
-        let Some(ref mut state) = self.pdfa else {
-            return;
-        };
+        if let Some(model) = self.pdfa.as_ref().map(|s| self.synced_pdfa_model(s))
+            && let Some(state) = self.pdfa.as_mut()
+        {
+            state.doc = model;
+        }
+    }
 
-        // Fonts: embedded iff font_data present OR standard.
-        for font in self.fonts.fonts() {
+    /// Build an up-to-date copy of the PDF/A validation model from the
+    /// document's current fonts, images, transparency state and metadata.
+    ///
+    /// The XMP metadata in the returned model is filled from the same
+    /// [`PdfMetadata`] the Info dictionary is written from, so the two can
+    /// never disagree (ISO 19005-1 §6.7.3).
+    fn synced_pdfa_model(&self, state: &PdfAState) -> PdfADocument {
+        let mut doc = state.doc.clone();
+
+        // Fonts. Only fonts whose outlines are really written as a
+        // FontFile2 stream count as embedded; the standard 14 do not.
+        // Every font gets its own entry: two fonts may share a `BaseFont`
+        // name (an embedded "Helvetica" next to the standard one), and one
+        // must not hide the other from validation.
+        doc.fonts.clear();
+        for (i, font) in self.fonts.fonts().iter().enumerate() {
+            let embedded = font.is_embedded();
             let info = PdfAFontInfo {
-                // Standard 14 are implicitly embedded by the viewer.
-                is_embedded: matches!(font.font_type, PdfFontType::Type1)
-                    || font.font_data.is_some(),
-                has_cmap: true, // We always emit a ToUnicode CMap.
-                has_widths: !font.widths.is_empty() || matches!(font.font_type, PdfFontType::Type1),
+                is_embedded: embedded,
+                has_cmap: font.has_to_unicode(),
+                // /Widths (simple TrueType) or /W (CID) is only written
+                // alongside an embedded font program.
+                has_widths: embedded,
             };
-            state.doc.register_font(&font.base_font, info);
+            let key = if doc.fonts.contains_key(&font.base_font) {
+                format!("{} (font {i})", font.base_font)
+            } else {
+                font.base_font.clone()
+            };
+            doc.register_font(&key, info);
         }
 
         // Colors: anything with DeviceRGB/Gray/CMYK images counts.
-        for img in self.images.images() {
-            if matches!(
+        doc.features.content.uses_device_colors = self.images.images().iter().any(|img| {
+            matches!(
                 img.color_space,
                 crate::image::PdfColorSpace::DeviceRGB
                     | crate::image::PdfColorSpace::DeviceGray
                     | crate::image::PdfColorSpace::DeviceCMYK
-            ) {
-                state.doc.features.content.uses_device_colors = true;
+            )
+        });
+
+        // Transparency: any ExtGState with alpha < 1, a non-Normal blend
+        // mode or a soft mask, and any image carrying an /SMask.
+        let gstate_transparency = self.transparency.ext_gstates().iter().any(|gs| {
+            gs.fill_alpha.is_some_and(|a| a < 1.0)
+                || gs.stroke_alpha.is_some_and(|a| a < 1.0)
+                || gs
+                    .blend_mode
+                    .is_some_and(|m| m != crate::transparency::PdfBlendMode::Normal)
+                || gs.soft_mask.is_some()
+        });
+        let image_transparency = self
+            .images
+            .images()
+            .iter()
+            .any(|img| img.soft_mask_id.is_some());
+        doc.features.content.uses_transparency = gstate_transparency || image_transparency;
+
+        // Metadata: mirror the Info dictionary's source into XMP.
+        if let Some(xmp) = doc.xmp_metadata.as_mut() {
+            let md = &self.metadata;
+            xmp.title.clone_from(&md.title);
+            xmp.author.clone_from(&md.author);
+            xmp.subject.clone_from(&md.subject);
+            xmp.keywords = md.keywords.iter().cloned().collect();
+            xmp.creator = md.creator.clone().or_else(|| Some("skia-rs".to_string()));
+            if let Some(iso) = md.creation_date.as_deref().and_then(pdf_date_to_iso8601) {
+                xmp.create_date = Some(iso);
+            }
+            if let Some(iso) = md.mod_date.as_deref().and_then(pdf_date_to_iso8601) {
+                xmp.modify_date = Some(iso);
             }
         }
 
-        // Transparency: any ExtGState with alpha < 1 or non-Normal blend.
-        for gs in self.transparency.ext_gstates() {
-            let has_alpha =
-                gs.fill_alpha.is_some_and(|a| a < 1.0) || gs.stroke_alpha.is_some_and(|a| a < 1.0);
-            let has_blend = gs
-                .blend_mode
-                .is_some_and(|m| m != crate::transparency::PdfBlendMode::Normal);
-            if has_alpha || has_blend {
-                state.doc.features.content.uses_transparency = true;
-            }
-        }
+        doc
     }
 
     /// Check if metadata is present.
@@ -308,6 +488,46 @@ impl PdfDocument {
             || self.metadata.subject.is_some()
             || self.metadata.creator.is_some()
             || self.metadata.keywords.is_some()
+            || self.metadata.creation_date.is_some()
+            || self.metadata.mod_date.is_some()
+    }
+
+    /// The `/CreationDate` and `/ModDate` values to write to the Info
+    /// dictionary.
+    ///
+    /// For PDF/A documents both are derived from the (already synced) XMP
+    /// dates so the two representations name the same instant; otherwise
+    /// the caller's strings are written as given.
+    fn info_dates(&self) -> (Option<String>, Option<String>) {
+        self.pdfa.as_ref().map_or_else(
+            || {
+                (
+                    self.metadata.creation_date.clone(),
+                    self.metadata.mod_date.clone(),
+                )
+            },
+            |state| {
+                let xmp = state.doc.xmp_metadata.as_ref();
+                (
+                    xmp.and_then(|x| x.create_date.as_deref())
+                        .and_then(iso8601_to_pdf_date),
+                    xmp.and_then(|x| x.modify_date.as_deref())
+                        .and_then(iso8601_to_pdf_date),
+                )
+            },
+        )
+    }
+
+    /// The `/Creator` value to write to the Info dictionary: the caller's,
+    /// or — for PDF/A, where XMP always carries `xmp:CreatorTool` — the
+    /// same value the XMP packet uses.
+    fn info_creator(&self) -> Option<String> {
+        self.metadata.creator.clone().or_else(|| {
+            self.pdfa
+                .as_ref()
+                .and_then(|s| s.doc.xmp_metadata.as_ref())
+                .and_then(|x| x.creator.clone())
+        })
     }
 
     /// Build the info dictionary.
@@ -323,14 +543,21 @@ impl PdfDocument {
         if let Some(subject) = &self.metadata.subject {
             entries.push(format!("/Subject {}", pdf_text_string(subject)));
         }
-        if let Some(creator) = &self.metadata.creator {
-            entries.push(format!("/Creator {}", pdf_text_string(creator)));
+        if let Some(creator) = self.info_creator() {
+            entries.push(format!("/Creator {}", pdf_text_string(&creator)));
         }
         if let Some(keywords) = &self.metadata.keywords {
             entries.push(format!("/Keywords {}", pdf_text_string(keywords)));
         }
+        let (creation_date, mod_date) = self.info_dates();
+        if let Some(date) = creation_date {
+            entries.push(format!("/CreationDate {}", pdf_text_string(&date)));
+        }
+        if let Some(date) = mod_date {
+            entries.push(format!("/ModDate {}", pdf_text_string(&date)));
+        }
 
-        entries.push("/Producer (skia-rs)".to_string());
+        entries.push(format!("/Producer {}", pdf_text_string(PRODUCER)));
 
         format!("{} 0 obj\n<< {} >>\nendobj\n", id, entries.join(" "))
     }
@@ -366,7 +593,10 @@ fn pdf_text_string(s: &str) -> String {
 /// Private write-time state for emitting the document.
 struct WriteCtx<'a> {
     doc: &'a PdfDocument,
-    /// Object id → byte offset within the file.
+    /// `(object id, byte offset)` for every object actually written. The
+    /// xref table is built from this by object id, so an id that was
+    /// reserved but never written becomes a free entry instead of shifting
+    /// every later offset.
     offsets: Vec<(u32, u64)>,
     /// Monotonic running offset.
     offset: u64,
@@ -380,14 +610,20 @@ struct WriteCtx<'a> {
     font_desc_ids: Vec<Option<u32>>,
     /// Object IDs for each font's `FontFile2` stream (TrueType/Type0 only).
     font_file_ids: Vec<Option<u32>>,
-    /// Object IDs for each font's `ToUnicode` stream.
-    font_tounicode_ids: Vec<u32>,
+    /// Object IDs for each font's `ToUnicode` stream (`None` for symbolic
+    /// standard fonts, which get no `CMap`).
+    font_tounicode_ids: Vec<Option<u32>>,
     /// Object IDs for each Type0 font's `CIDFontType2` descendant dict.
     font_descendant_ids: Vec<Option<u32>>,
     /// Object IDs for each image's `XObject`.
     image_ids: Vec<u32>,
     /// Object IDs for each `ExtGState`.
     ext_gstate_ids: Vec<u32>,
+    /// Object IDs for each transparency-group form `XObject`.
+    group_ids: Vec<u32>,
+    /// Object IDs for each soft-mask dictionary (`None` when the mask's
+    /// group index is out of range, in which case it is not written).
+    soft_mask_ids: Vec<Option<u32>>,
     /// Object ID for the XMP metadata stream (PDF/A).
     metadata_id: Option<u32>,
     /// Object ID for the `OutputIntent` dict (PDF/A).
@@ -415,6 +651,8 @@ impl<'a> WriteCtx<'a> {
             font_descendant_ids: Vec::new(),
             image_ids: Vec::new(),
             ext_gstate_ids: Vec::new(),
+            group_ids: Vec::new(),
+            soft_mask_ids: Vec::new(),
             metadata_id: None,
             output_intent_id: None,
             icc_profile_id: None,
@@ -453,28 +691,26 @@ impl<'a> WriteCtx<'a> {
 
         // Fonts. Both simple TrueType fonts and Type0/CID fonts built on
         // TrueType outlines get a FontDescriptor + embedded FontFile2;
-        // Type0 fonts additionally get a CIDFontType2 descendant dict.
-        let needs_embed: Vec<bool> = self
+        // Type0 fonts additionally get a CIDFontType2 descendant dict. Ids
+        // are only reserved for objects that will really be written: a
+        // font with no data (see `build_font_dict`) gets none of them.
+        let font_plan: Vec<(bool, bool, bool)> = self
             .doc
             .fonts
             .fonts()
             .iter()
             .map(|f| {
-                matches!(f.font_type, PdfFontType::TrueType | PdfFontType::Type0)
-                    && f.font_data.is_some()
+                (
+                    f.is_embedded(),
+                    f.font_type == PdfFontType::Type0,
+                    f.has_to_unicode(),
+                )
             })
             .collect();
-        let is_type0: Vec<bool> = self
-            .doc
-            .fonts
-            .fonts()
-            .iter()
-            .map(|f| f.font_type == PdfFontType::Type0)
-            .collect();
-        for (&embed, &type0) in needs_embed.iter().zip(&is_type0) {
+        for &(embed, type0, to_unicode) in &font_plan {
             let id = self.alloc();
             self.font_ids.push(id);
-            let tu = self.alloc();
+            let tu = to_unicode.then(|| self.alloc());
             self.font_tounicode_ids.push(tu);
             if embed {
                 let desc = self.alloc();
@@ -485,7 +721,7 @@ impl<'a> WriteCtx<'a> {
                 self.font_desc_ids.push(None);
                 self.font_file_ids.push(None);
             }
-            if type0 {
+            if embed && type0 {
                 let descendant = self.alloc();
                 self.font_descendant_ids.push(Some(descendant));
             } else {
@@ -507,6 +743,24 @@ impl<'a> WriteCtx<'a> {
             self.ext_gstate_ids.push(id);
         }
 
+        // Transparency groups, then the soft masks that point at them.
+        let group_count = self.doc.transparency.groups().len();
+        for _ in 0..group_count {
+            let id = self.alloc();
+            self.group_ids.push(id);
+        }
+        let mask_has_group: Vec<bool> = self
+            .doc
+            .transparency
+            .soft_masks()
+            .iter()
+            .map(|m| usize::try_from(m.group_ref).is_ok_and(|i| i < group_count))
+            .collect();
+        for has_group in mask_has_group {
+            let id = has_group.then(|| self.alloc());
+            self.soft_mask_ids.push(id);
+        }
+
         // PDF/A auxiliary objects.
         if self.doc.pdfa.is_some() {
             self.metadata_id = Some(self.alloc());
@@ -514,8 +768,9 @@ impl<'a> WriteCtx<'a> {
             self.icc_profile_id = Some(self.alloc());
         }
 
-        // Info dict.
-        if self.doc.has_metadata() {
+        // Info dict. Always present for PDF/A so its dates and producer
+        // mirror the XMP packet.
+        if self.doc.has_metadata() || self.doc.pdfa.is_some() {
             self.info_id = Some(self.alloc());
         }
 
@@ -569,7 +824,12 @@ impl<'a> WriteCtx<'a> {
             self.offsets.push((page_id, self.offset));
             let page_obj = format!(
                 "{} 0 obj\n<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources {} >>\nendobj\n",
-                page_id, self.pages_id, page.width, page.height, content_id, resources
+                page_id,
+                self.pages_id,
+                fmt_scalar(page.width),
+                fmt_scalar(page.height),
+                content_id,
+                resources
             );
             self.write_bytes(writer, page_obj.as_bytes())?;
 
@@ -593,15 +853,17 @@ impl<'a> WriteCtx<'a> {
             self.write_bytes(writer, font_dict.as_bytes())?;
 
             // ToUnicode stream (raw, uncompressed).
-            self.offsets.push((self.font_tounicode_ids[i], self.offset));
-            let cmap = font.generate_to_unicode();
-            let tu = format!(
-                "{} 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
-                self.font_tounicode_ids[i],
-                cmap.len(),
-                cmap
-            );
-            self.write_bytes(writer, tu.as_bytes())?;
+            if let Some(tu_id) = self.font_tounicode_ids[i] {
+                self.offsets.push((tu_id, self.offset));
+                let cmap = font.generate_to_unicode();
+                let tu = format!(
+                    "{} 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                    tu_id,
+                    cmap.len(),
+                    cmap
+                );
+                self.write_bytes(writer, tu.as_bytes())?;
+            }
 
             // Font descriptor and FontFile2 for TTF.
             if let (Some(desc_id), Some(file_id)) = (self.font_desc_ids[i], self.font_file_ids[i]) {
@@ -641,33 +903,8 @@ impl<'a> WriteCtx<'a> {
             }
         }
 
-        // ---- Images ----
-        // `PdfImage::soft_mask_id` holds the *manager index* of the mask
-        // (set by `PdfImageManager::add_rgba`); translate to the real
-        // object id here so the emitted XObject reference is valid.
-        for (i, image) in self.doc.images.images().iter().enumerate() {
-            self.offsets.push((self.image_ids[i], self.offset));
-            let bytes = if let Some(mask_idx) = image.soft_mask_id {
-                let real_id = self
-                    .image_ids
-                    .get(mask_idx as usize)
-                    .copied()
-                    .unwrap_or(mask_idx);
-                let mut patched = image.clone();
-                patched.soft_mask_id = Some(real_id);
-                patched.to_pdf_xobject(self.image_ids[i])
-            } else {
-                image.to_pdf_xobject(self.image_ids[i])
-            };
-            self.write_bytes(writer, &bytes)?;
-        }
-
-        // ---- ExtGStates ----
-        for (i, gs) in self.doc.transparency.ext_gstates().iter().enumerate() {
-            self.offsets.push((self.ext_gstate_ids[i], self.offset));
-            let dict = gs.to_pdf_dict(self.ext_gstate_ids[i]);
-            self.write_bytes(writer, dict.as_bytes())?;
-        }
+        self.emit_images(writer)?;
+        self.emit_transparency(writer)?;
 
         // ---- PDF/A Metadata + OutputIntent ----
         if let Some(ref state) = self.doc.pdfa {
@@ -731,21 +968,27 @@ impl<'a> WriteCtx<'a> {
         }
 
         // ---- xref ----
+        // Built by object id: entry `n` describes object `n`. An id that
+        // was reserved but never written is entered as a free object, so a
+        // gap can never shift the offsets of the objects after it.
         let xref_offset = self.offset;
         self.write_bytes(writer, b"xref\n")?;
-        let size = self.offsets.len() + 1;
+        let size = self.next_id;
+        let mut table: Vec<Option<u64>> = vec![None; usize::try_from(size).unwrap_or(0)];
+        for &(id, off) in &self.offsets {
+            let slot = usize::try_from(id).ok().and_then(|i| table.get_mut(i));
+            if let Some(slot) = slot {
+                *slot = Some(off);
+            }
+        }
         self.write_bytes(writer, format!("0 {size}\n").as_bytes())?;
         self.write_bytes(writer, b"0000000000 65535 f \n")?;
-
-        let mut sorted = self.offsets.clone();
-        sorted.sort_by_key(|(id, _)| *id);
-
-        // Any holes (unlikely with our sequential allocator) get entered as
-        // free objects; the producer is strictly append-only so this won't
-        // happen in practice — assert in debug.
-        for (expected, (id, off)) in (1u32..).zip(sorted.iter()) {
-            debug_assert_eq!(*id, expected, "xref hole at {expected}");
-            self.write_bytes(writer, format!("{off:010} 00000 n \n").as_bytes())?;
+        for entry in table.iter().skip(1) {
+            let line = entry.map_or_else(
+                || "0000000000 65535 f \n".to_string(),
+                |off| format!("{off:010} 00000 n \n"),
+            );
+            self.write_bytes(writer, line.as_bytes())?;
         }
 
         // ---- Trailer ----
@@ -781,37 +1024,128 @@ impl<'a> WriteCtx<'a> {
         Ok(())
     }
 
+    /// Write every image `XObject`.
+    ///
+    /// `PdfImage::soft_mask_id` holds the *manager index* of the mask (set
+    /// by `PdfImageManager::add_rgba`); it is translated to the mask's real
+    /// object id here. An index that names no image — or a zero-sized mask —
+    /// is dropped rather than written as a dangling reference.
+    fn emit_images<W: Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        for (i, image) in self.doc.images.images().iter().enumerate() {
+            let id = self.image_ids[i];
+            let mask_id = image
+                .soft_mask_id
+                .and_then(|idx| usize::try_from(idx).ok())
+                .filter(|&idx| {
+                    self.doc
+                        .images
+                        .get(idx)
+                        .is_some_and(|mask| !mask.is_zero_sized())
+                })
+                .and_then(|idx| self.image_ids.get(idx).copied());
+            let bytes = if image.soft_mask_id == mask_id {
+                image.to_pdf_xobject(id)
+            } else {
+                let mut patched = image.clone();
+                patched.soft_mask_id = mask_id;
+                patched.to_pdf_xobject(id)
+            };
+            self.offsets.push((id, self.offset));
+            self.write_bytes(writer, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Write every `ExtGState`, transparency-group form `XObject` and
+    /// soft-mask dictionary registered with the transparency manager.
+    ///
+    /// `ExtGraphicsState::soft_mask` and `SoftMask::group_ref` are manager
+    /// indices; they are translated to object ids here, and references
+    /// that resolve to nothing are omitted.
+    fn emit_transparency<W: Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        for (i, gs) in self.doc.transparency.ext_gstates().iter().enumerate() {
+            let id = self.ext_gstate_ids[i];
+            let mut patched = gs.clone();
+            patched.soft_mask = gs
+                .soft_mask
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| self.soft_mask_ids.get(idx).copied().flatten());
+            self.offsets.push((id, self.offset));
+            self.write_bytes(writer, patched.to_pdf_dict(id).as_bytes())?;
+        }
+
+        for (i, group) in self.doc.transparency.groups().iter().enumerate() {
+            let id = self.group_ids[i];
+            self.offsets.push((id, self.offset));
+            self.write_bytes(writer, &group.to_pdf_xobject(id))?;
+        }
+
+        for (i, mask) in self.doc.transparency.soft_masks().iter().enumerate() {
+            let Some(id) = self.soft_mask_ids[i] else {
+                continue;
+            };
+            let group_id = usize::try_from(mask.group_ref)
+                .ok()
+                .and_then(|idx| self.group_ids.get(idx).copied());
+            let Some(group_id) = group_id else {
+                continue;
+            };
+            let mut patched = mask.clone();
+            patched.group_ref = group_id;
+            // No function objects exist in this writer to point /TR at.
+            patched.transfer = None;
+            self.offsets.push((id, self.offset));
+            self.write_bytes(writer, patched.to_pdf_dict(id).as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn build_resources_dict(&self, page: &PdfPage) -> String {
         let mut parts = Vec::new();
 
+        // Indices that name no registered resource (possible when a
+        // `PageContent` is built by hand) are skipped rather than indexed.
+
         // /Font
-        if !page.used_fonts.is_empty() {
-            let mut entries = Vec::new();
-            for &font_idx in &page.used_fonts {
-                let id = self.font_ids[font_idx];
-                entries.push(format!("/F{} {} 0 R", font_idx + 1, id));
-            }
-            parts.push(format!("/Font << {} >>", entries.join(" ")));
+        let fonts: Vec<String> = page
+            .used_fonts
+            .iter()
+            .filter_map(|&idx| Some(format!("/F{} {} 0 R", idx + 1, self.font_ids.get(idx)?)))
+            .collect();
+        if !fonts.is_empty() {
+            parts.push(format!("/Font << {} >>", fonts.join(" ")));
         }
 
-        // /XObject (images + transparency-group forms)
-        if !page.used_images.is_empty() {
-            let mut entries = Vec::new();
-            for &img_idx in &page.used_images {
-                let id = self.image_ids[img_idx];
-                entries.push(format!("/Im{} {} 0 R", img_idx + 1, id));
-            }
-            parts.push(format!("/XObject << {} >>", entries.join(" ")));
+        // /XObject (images)
+        let images: Vec<String> = page
+            .used_images
+            .iter()
+            .filter(|&&idx| {
+                self.doc
+                    .images
+                    .get(idx)
+                    .is_some_and(|img| !img.is_zero_sized())
+            })
+            .filter_map(|&idx| Some(format!("/Im{} {} 0 R", idx + 1, self.image_ids.get(idx)?)))
+            .collect();
+        if !images.is_empty() {
+            parts.push(format!("/XObject << {} >>", images.join(" ")));
         }
 
         // /ExtGState
-        if !page.used_ext_gstates.is_empty() {
-            let mut entries = Vec::new();
-            for &gs_idx in &page.used_ext_gstates {
-                let id = self.ext_gstate_ids[gs_idx];
-                entries.push(format!("/GS{} {} 0 R", gs_idx + 1, id));
-            }
-            parts.push(format!("/ExtGState << {} >>", entries.join(" ")));
+        let gstates: Vec<String> = page
+            .used_ext_gstates
+            .iter()
+            .filter_map(|&idx| {
+                Some(format!(
+                    "/GS{} {} 0 R",
+                    idx + 1,
+                    self.ext_gstate_ids.get(idx)?
+                ))
+            })
+            .collect();
+        if !gstates.is_empty() {
+            parts.push(format!("/ExtGState << {} >>", gstates.join(" ")));
         }
 
         // /ProcSet — always include PDF, Text, ImageC for compatibility.
@@ -820,56 +1154,72 @@ impl<'a> WriteCtx<'a> {
         format!("<< {} >>", parts.join(" "))
     }
 
+    /// Build the font dictionary for font `i`.
+    ///
+    /// A TrueType / Type0 font is only written as such when its font
+    /// program is embedded (descriptor + `FontFile2`, plus the CID
+    /// descendant for Type0). A font of those types — or of the
+    /// unsupported `OpenTypeCff` type — that has no usable data is written
+    /// as the standard Helvetica font instead, so the dictionary is always
+    /// complete and never references an object that is not written.
     fn build_font_dict(&self, font: &PdfFont, i: usize) -> String {
         let id = self.font_ids[i];
-        let to_unicode_id = self.font_tounicode_ids[i];
         let mut dict = format!("{id} 0 obj\n<<\n");
+        dict.push_str("/Type /Font\n");
 
-        match font.font_type {
-            PdfFontType::Type1 => {
-                dict.push_str("/Type /Font\n");
+        match (font.font_type, self.font_desc_ids[i]) {
+            (PdfFontType::Type1, _) => {
                 dict.push_str("/Subtype /Type1\n");
-                let _ = writeln!(dict, "/BaseFont /{}", font.base_font);
+                let _ = writeln!(dict, "/BaseFont /{}", escape_pdf_name(&font.base_font));
                 if let Some(ref enc) = font.encoding {
-                    let _ = writeln!(dict, "/Encoding /{enc}");
+                    let _ = writeln!(dict, "/Encoding /{}", escape_pdf_name(enc));
                 }
             }
-            PdfFontType::TrueType => {
-                dict.push_str("/Type /Font\n");
+            (PdfFontType::TrueType, Some(desc_id)) => {
                 dict.push_str("/Subtype /TrueType\n");
                 let _ = writeln!(dict, "/BaseFont /{}", font.pdf_base_font());
-                let _ = writeln!(dict, "/FirstChar {}", font.first_char);
-                let _ = writeln!(dict, "/LastChar {}", font.last_char);
+                // A simple font addresses single-byte codes only.
+                let first = font.first_char.min(255);
+                let last = font.last_char.clamp(first, 255);
+                let _ = writeln!(dict, "/FirstChar {first}");
+                let _ = writeln!(dict, "/LastChar {last}");
 
+                // A code the font has no glyph for is drawn with `.notdef`,
+                // so that is the width it must be listed with.
+                let missing = font.notdef_width();
                 dict.push_str("/Widths [");
-                for code in font.first_char..=font.last_char {
-                    let w = font.widths.get(&code).copied().unwrap_or(0);
+                for code in first..=last {
+                    let w = font.widths.get(&code).copied().unwrap_or(missing);
                     let _ = write!(dict, "{w} ");
                 }
                 dict.push_str("]\n");
 
-                if let Some(desc_id) = self.font_desc_ids[i] {
-                    let _ = writeln!(dict, "/FontDescriptor {desc_id} 0 R");
-                }
+                let _ = writeln!(dict, "/FontDescriptor {desc_id} 0 R");
                 if let Some(ref enc) = font.encoding {
-                    let _ = writeln!(dict, "/Encoding /{enc}");
+                    let _ = writeln!(dict, "/Encoding /{}", escape_pdf_name(enc));
                 }
             }
-            PdfFontType::OpenTypeCff | PdfFontType::Type0 => {
-                dict.push_str("/Type /Font\n");
+            (PdfFontType::Type0, Some(_)) => {
                 dict.push_str("/Subtype /Type0\n");
                 let _ = writeln!(dict, "/BaseFont /{}", font.pdf_base_font());
                 dict.push_str("/Encoding /Identity-H\n");
                 // PDF 32000-1 §9.7.3: a Type0 font's glyphs come entirely
                 // from its descendant CID font — without this array the
                 // font has no outlines at all.
-                if let Some(desc_id) = self.font_descendant_ids[i] {
-                    let _ = writeln!(dict, "/DescendantFonts [{desc_id} 0 R]");
+                if let Some(descendant_id) = self.font_descendant_ids[i] {
+                    let _ = writeln!(dict, "/DescendantFonts [{descendant_id} 0 R]");
                 }
+            }
+            (PdfFontType::TrueType | PdfFontType::Type0 | PdfFontType::OpenTypeCff, _) => {
+                dict.push_str("/Subtype /Type1\n");
+                dict.push_str("/BaseFont /Helvetica\n");
+                dict.push_str("/Encoding /WinAnsiEncoding\n");
             }
         }
 
-        let _ = writeln!(dict, "/ToUnicode {to_unicode_id} 0 R");
+        if let Some(to_unicode_id) = self.font_tounicode_ids[i] {
+            let _ = writeln!(dict, "/ToUnicode {to_unicode_id} 0 R");
+        }
         dict.push_str(">>\nendobj\n");
         dict
     }
@@ -1082,5 +1432,36 @@ mod tests {
                 panic!("expected validation error, got unsupported error: {msg}")
             }
         }
+    }
+
+    /// A document that was given no page is written with one blank page: a
+    /// page tree with `/Count 0` is rejected by readers.
+    #[test]
+    fn test_document_without_pages_is_written_with_a_blank_page() {
+        let mut doc = PdfDocument::new();
+        let bytes = doc.to_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("/Type /Pages /Kids [3 0 R] /Count 1"),
+            "{text}"
+        );
+        assert!(text.contains("/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"));
+        assert!(text.contains("/Length 0"));
+        // The document itself is unchanged, and writing it again gives the
+        // same single page.
+        assert_eq!(doc.page_count(), 0);
+        let again = doc.to_bytes().unwrap();
+        assert_eq!(again.len(), bytes.len());
+        assert!(String::from_utf8_lossy(&again).contains("/Count 1"));
+
+        // A document with a page gets no extra one.
+        let mut doc = PdfDocument::new();
+        let canvas = doc.begin_page(100.0, 50.0);
+        let page = canvas.finish();
+        doc.end_page(page);
+        let text = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
+        assert!(text.contains("/Count 1"), "{text}");
+        assert!(text.contains("/MediaBox [0 0 100 50]"));
+        assert!(!text.contains("612"));
     }
 }

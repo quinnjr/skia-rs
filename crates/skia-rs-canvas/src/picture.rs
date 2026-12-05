@@ -9,9 +9,35 @@ use skia_rs_paint::{BlendMode, Paint};
 use skia_rs_path::Path;
 use std::sync::Arc;
 
+/// How deeply pictures may be nested during playback.
+///
+/// A picture can draw other pictures ([`DrawCommand::DrawPicture`]), and
+/// each level of nesting is played back recursively. A picture nested more
+/// deeply than this below the one being played (through
+/// [`Picture::playback`] or [`Canvas::draw_picture`]) is skipped, so that a
+/// long chain of pictures cannot overflow the stack.
+pub const MAX_PICTURE_NESTING_DEPTH: usize = 64;
+
+/// How many commands of *nested* pictures one playback executes.
+///
+/// A picture that draws another picture twice, which draws a third twice,
+/// and so on, executes `2^depth` commands from a handful of recorded ones.
+/// So the commands of the pictures nested inside the one being played
+/// (through [`Picture::playback`] or [`Canvas::draw_picture`]) share one
+/// allowance for the whole playback, however they are nested: once it is
+/// spent, the remaining commands of nested pictures are skipped (each
+/// picture's saves are still balanced). The outermost picture's own
+/// commands are not counted: their number is the size of the picture the
+/// caller holds. The same limit bounds what flattening a nested picture
+/// into a recording canvas can record.
+pub const MAX_NESTED_PICTURE_OPS: usize = 1 << 20;
+
 /// A recorded picture that can be played back to a canvas.
 ///
 /// Corresponds to Skia's `SkPicture`.
+///
+/// Dropping a picture does not recurse through the pictures it draws, so a
+/// chain of nested pictures of any depth can be dropped.
 #[derive(Debug, Clone)]
 pub struct Picture {
     /// The recorded drawing commands.
@@ -52,24 +78,38 @@ impl Picture {
     /// `SetMatrix` commands compose with it (`setMatrix(initialCTM * recorded)`,
     /// per `SkCanvasPriv`/`SkPicturePlayback`) instead of clobbering it.
     ///
-    /// Like `SkPicturePlayback` (via `SkAutoCanvasRestore`), playback is
-    /// wrapped in a save/restore, so a recording with unbalanced saves or a
-    /// leftover transform cannot leak state into the caller's later draws.
-    /// Restores that would pop below that save are dropped, as `SkRecorder`
-    /// drops unbalanced restores, so the caller's own saves are never undone.
+    /// Playback is isolated like `SkRecordDraw`'s `SkAutoCanvasRestore`: it
+    /// runs inside its own save, so the canvas's matrix, clip and save count
+    /// are exactly what they were once it returns. A recorded `Restore` with
+    /// no matching recorded save is ignored (as `SkRecorder` drops
+    /// unbalanced restores) rather than popping state (or compositing a
+    /// layer) that belongs to the caller.
     ///
     /// Played into a recording canvas, the wrapper is recorded too (as
     /// `SkRecordDraw` under `SkAutoCanvasRestore` records it), so the
     /// picture's top-level transforms and clips cannot leak into the
     /// recording's later draws; a re-recorded picture grows by that pair.
+    ///
+    /// Pictures nested more than [`MAX_PICTURE_NESTING_DEPTH`] levels deep
+    /// are not played, and nested pictures stop playing once the playback
+    /// has executed [`MAX_NESTED_PICTURE_OPS`] of their commands.
     pub fn playback(&self, canvas: &mut Canvas) {
-        let restore_count = canvas.save();
+        if !canvas.enter_picture() {
+            return;
+        }
+        self.playback_commands(canvas);
+        canvas.leave_picture();
+    }
+
+    fn playback_commands(&self, canvas: &mut Canvas) {
         let initial = *canvas.total_matrix();
+        let restore_count = canvas.save();
+        let floor = canvas.save_count();
         for command in &self.commands {
-            if matches!(command, DrawCommand::Restore) && canvas.save_count() <= restore_count + 1 {
-                continue;
+            if !canvas.charge_picture_op() {
+                break;
             }
-            command.execute_with_base(canvas, &initial);
+            command.execute_with_base(canvas, &initial, floor);
         }
         canvas.restore_to_count(restore_count);
     }
@@ -84,6 +124,45 @@ impl Picture {
     #[must_use]
     pub const fn approximate_op_count(&self) -> usize {
         self.commands.len()
+    }
+}
+
+/// Move the nested pictures out of `commands` onto `pending`.
+fn take_nested_pictures(commands: &mut [DrawCommand], pending: &mut Vec<PictureRef>) {
+    for command in commands {
+        if matches!(command, DrawCommand::DrawPicture { .. })
+            && let DrawCommand::DrawPicture { picture, .. } =
+                std::mem::replace(command, DrawCommand::Save)
+        {
+            pending.push(picture);
+        }
+    }
+}
+
+impl Drop for Picture {
+    /// Release nested pictures iteratively.
+    ///
+    /// The derived drop would recurse once per nesting level (picture ->
+    /// command -> `Arc<Picture>` -> picture ...) and overflow the stack on a
+    /// deep chain. Instead the nested pictures this one holds the last
+    /// reference to are unlinked and emptied one by one from a work list.
+    fn drop(&mut self) {
+        if !self
+            .commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::DrawPicture { .. }))
+        {
+            return;
+        }
+        let mut pending: Vec<PictureRef> = Vec::new();
+        take_nested_pictures(&mut self.commands, &mut pending);
+        while let Some(picture) = pending.pop() {
+            // `None`: someone else still holds it, and will release it.
+            if let Some(mut inner) = Arc::into_inner(picture) {
+                take_nested_pictures(&mut inner.commands, &mut pending);
+                // `inner` drops here with no nested pictures left.
+            }
+        }
     }
 }
 
@@ -299,21 +378,25 @@ impl DrawCommand {
     /// ([`Picture::playback`]) captures the CTM once up front instead.
     pub fn execute(&self, canvas: &mut Canvas) {
         let base = *canvas.total_matrix();
-        self.execute_with_base(canvas, &base);
+        self.execute_with_base(canvas, &base, 1);
     }
 
-    /// Execute this command with `base` as the CTM captured at playback start.
+    /// Execute this command with `base` as the CTM captured at playback
+    /// start. `Restore` is ignored unless the canvas's save count is above
+    /// `min_save_count`, so playback cannot pop saves it did not make.
     #[allow(
         clippy::too_many_lines,
         reason = "single exhaustive dispatch match mirroring SkPicturePlayback::draw; splitting would obscure the 1:1 command mapping"
     )]
-    fn execute_with_base(&self, canvas: &mut Canvas, base: &Matrix) {
+    fn execute_with_base(&self, canvas: &mut Canvas, base: &Matrix, min_save_count: usize) {
         match self {
             Self::Save => {
                 canvas.save();
             }
             Self::Restore => {
-                canvas.restore();
+                if canvas.save_count() > min_save_count {
+                    canvas.restore();
+                }
             }
             Self::SaveLayer {
                 bounds,
@@ -528,6 +611,9 @@ impl RecordingCanvas {
     }
 
     /// Record a restore command.
+    ///
+    /// Like `SkCanvas::restore`, this is a no-op when there is no matching
+    /// save, so a recording can never contain an unbalanced `Restore`.
     pub fn restore(&mut self) {
         // Like SkRecorder, a restore with no save to undo is dropped.
         if self.inner.save_count > 1 {
@@ -549,12 +635,12 @@ impl RecordingCanvas {
     /// `SaveLayerFlags::INIT_WITH_PREVIOUS`), like `SkCanvas::saveLayer`
     /// with a `SaveLayerRec`.
     pub fn save_layer_rec(&mut self, rec: &crate::SaveLayerRec<'_>) {
-        self.inner.save_count += 1;
         self.inner.commands.push(DrawCommand::SaveLayer {
             bounds: rec.bounds.copied(),
             paint: rec.paint.cloned(),
             flags: rec.flags,
         });
+        self.inner.save_count += 1;
     }
 
     /// Record a translate command.
@@ -1035,6 +1121,105 @@ mod tests {
     }
 
     #[test]
+    fn test_picture_playback_does_not_leak_state() {
+        // (Only state is recorded, so any pixel comes from the draw below.)
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+        canvas.translate(10.0, 20.0);
+        let picture = recorder.finish_recording().unwrap();
+
+        // SkPicture::playback is wrapped in a save/restore
+        // (SkAutoCanvasRestore in SkRecordDraw): the recorded translate
+        // affects draws inside the picture but must not leak into the
+        // caller's matrix, clip or save count.
+        let mut buffer = PixelBuffer::new(100, 100);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.save();
+        let count_before = canvas.save_count();
+        picture.playback(&mut canvas);
+        assert!(canvas.total_matrix().is_identity());
+        assert_eq!(canvas.save_count(), count_before);
+
+        // A draw after playback lands untranslated.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 5.0, 5.0), &paint);
+        drop(canvas);
+        assert_eq!(buffer.get_pixel(2, 2).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(12, 22).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_playback_isolates_state_and_ignores_unbalanced_restore() {
+        // A hand-built command stream with a stray Restore, an unclosed
+        // Save, a clip and a translate. Playback must (a) not pop the
+        // caller's own save, (b) leave matrix/clip/save count untouched.
+        let mut red = Paint::new();
+        red.set_color32(Color::from_argb(255, 255, 0, 0));
+        let commands = vec![
+            DrawCommand::Restore,
+            DrawCommand::Restore,
+            DrawCommand::Save,
+            DrawCommand::Translate { dx: 10.0, dy: 0.0 },
+            DrawCommand::ClipRect {
+                rect: Rect::from_xywh(0.0, 0.0, 4.0, 4.0),
+                op: crate::ClipOp::Intersect,
+                anti_alias: false,
+            },
+            DrawCommand::DrawRect {
+                rect: Rect::from_xywh(0.0, 0.0, 20.0, 20.0),
+                paint: red,
+            },
+        ];
+        let picture = Picture::from_parts(commands, Rect::from_xywh(0.0, 0.0, 40.0, 40.0));
+
+        let mut buffer = PixelBuffer::new(40, 40);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.save();
+            canvas.translate(0.0, 20.0); // caller state that must survive
+            let count_before = canvas.save_count();
+            let matrix_before = *canvas.total_matrix();
+            let clip_before = canvas.clip_bounds();
+
+            picture.playback(&mut canvas);
+
+            assert_eq!(canvas.save_count(), count_before);
+            assert_eq!(*canvas.total_matrix(), matrix_before);
+            assert_eq!(canvas.clip_bounds(), clip_before);
+
+            // The caller's translate(0, 20) is still in effect and the
+            // picture's clip is gone.
+            let mut blue = Paint::new();
+            blue.set_color32(Color::from_argb(255, 0, 0, 255));
+            canvas.draw_rect(&Rect::from_xywh(30.0, 0.0, 5.0, 5.0), &blue);
+        }
+        // Picture content: caller translate (0,20) + recorded (10,0),
+        // clipped to 4x4.
+        assert_eq!(buffer.get_pixel(11, 21).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(15, 21).unwrap().alpha(), 0);
+        // Had the stray Restores popped the caller's save, the picture
+        // would have drawn at y = 0..4 instead.
+        assert_eq!(buffer.get_pixel(11, 1).unwrap().alpha(), 0);
+        // Post-playback draw: caller translate intact, no leaked clip.
+        assert_eq!(buffer.get_pixel(32, 22).unwrap().blue(), 255);
+        assert_eq!(buffer.get_pixel(32, 2).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_recording_canvas_restore_without_save_records_nothing() {
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+        canvas.restore();
+        canvas.save();
+        canvas.restore();
+        canvas.restore();
+        let picture = recorder.finish_recording().unwrap();
+        // Only the balanced save/restore pair is recorded.
+        assert_eq!(picture.approximate_op_count(), 2);
+    }
+
+    #[test]
     fn test_picture_playback_draws_pixels() {
         // Before the Canvas/Backing unification, Picture::playback received a
         // Canvas whose draw methods were TODO stubs, so replay produced no
@@ -1256,10 +1441,22 @@ mod tests {
             picture.playback(&mut canvas);
         }
 
-        // Arc playback should complete without panicking. Exact pixel verification
-        // depends on arc implementation details (whether it fills, strokes, etc).
-        // For now, verify the command was recorded and executed.
         assert_eq!(picture.approximate_op_count(), 1);
+        // A filled 0..90 degree wedge of the circle centered (50, 50),
+        // radius 40: the lower-right quadrant.
+        let buffer = surface.pixel_buffer();
+        let inside = buffer.get_pixel(65, 65).unwrap();
+        assert_eq!(
+            (inside.red(), inside.blue(), inside.alpha()),
+            (128, 128, 255)
+        );
+        // Other quadrants are untouched.
+        assert_eq!(buffer.get_pixel(35, 65).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(65, 35).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(35, 35).unwrap().alpha(), 0);
+        // Inside the quadrant's bounding box but beyond the arc
+        // (distance from center ~49.5 > 40).
+        assert_eq!(buffer.get_pixel(85, 85).unwrap().alpha(), 0);
     }
 
     #[test]
@@ -1373,5 +1570,215 @@ mod tests {
             pixel.blue() > 200,
             "scaled rect should draw at scaled position"
         );
+    }
+
+    #[test]
+    fn test_recording_canvas_save_count_is_tracked_incrementally() {
+        // save()/restore() used to rescan the whole command list: this
+        // recording (400k saves/restores among 1.2M commands) was quadratic.
+        let start = std::time::Instant::now();
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+        for _ in 0..200_000 {
+            assert_eq!(canvas.save(), 1);
+            canvas.translate(1.0, 0.0);
+            canvas.translate(-1.0, 0.0);
+            canvas.restore();
+        }
+        // Counts: saves and layers nest, restore never goes below 1.
+        assert_eq!(canvas.save(), 1);
+        canvas.save_layer(None, None);
+        assert_eq!(canvas.save(), 3);
+        canvas.restore();
+        canvas.restore();
+        canvas.restore();
+        canvas.restore(); // unbalanced: not recorded
+        assert_eq!(canvas.save(), 1);
+        let picture = recorder.finish_recording().unwrap();
+        assert_eq!(picture.approximate_op_count(), 800_000 + 7);
+        assert!(start.elapsed() < crate::time_bound(10));
+
+        // A new recording starts from save count 1 again.
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+        canvas.restore();
+        assert_eq!(canvas.save(), 1);
+        assert_eq!(
+            recorder.finish_recording().unwrap().approximate_op_count(),
+            1
+        );
+    }
+
+    /// A chain of `depth` pictures, each drawing the next; the innermost
+    /// one clears to red.
+    fn nested_chain(depth: usize) -> PictureRef {
+        let cull = Rect::new(0.0, 0.0, 8.0, 8.0);
+        let mut picture = Arc::new(Picture::from_parts(
+            vec![DrawCommand::Clear {
+                color: Color::from_argb(255, 255, 0, 0),
+            }],
+            cull,
+        ));
+        for _ in 0..depth {
+            picture = Arc::new(Picture::from_parts(
+                vec![DrawCommand::DrawPicture {
+                    picture,
+                    matrix: None,
+                    paint: None,
+                }],
+                cull,
+            ));
+        }
+        picture
+    }
+
+    /// Run `f` on a thread with a small stack.
+    fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_deeply_nested_pictures_play_and_drop_without_overflowing() {
+        on_small_stack(|| {
+            let chain = nested_chain(100_000);
+            let mut buffer = PixelBuffer::new(8, 8);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                chain.playback(&mut canvas);
+                canvas.draw_picture(&chain, None, None);
+                assert_eq!(canvas.save_count(), 1);
+            }
+            // Nested far beyond the limit: the innermost clear never ran.
+            assert_eq!(buffer.get_pixel(4, 4).unwrap().alpha(), 0);
+
+            // Recording such a chain flattens what is within the limit.
+            let mut commands = Vec::new();
+            {
+                let mut canvas = Canvas::new_recording(&mut commands, 8, 8);
+                canvas.draw_picture(&chain, None, None);
+            }
+            drop(commands);
+
+            // A second reference keeps the chain alive; dropping both ends
+            // releases all 100 000 links iteratively.
+            let other = Arc::clone(&chain);
+            drop(chain);
+            drop(other);
+        });
+    }
+
+    #[test]
+    fn test_nested_picture_fan_out_shares_one_work_budget() {
+        // Each level draws the level below twice: 2^40 leaf draws from 81
+        // recorded commands. Playback must stop at the nested-command
+        // allowance, and leave the canvas balanced and usable.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 1.0, 1.0), &paint);
+        let mut level = recorder.finish_recording().unwrap();
+        for _ in 0..40 {
+            let mut recorder = PictureRecorder::new();
+            let canvas = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            canvas.draw_picture(&level, None, None);
+            canvas.draw_picture(&level, None, None);
+            level = recorder.finish_recording().unwrap();
+        }
+
+        // Counted, not timed: a recording canvas flattens what is played
+        // into it, so the commands it receives are the work done.
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 8, 8);
+            let saves = canvas.save_count();
+            level.playback(&mut canvas);
+            assert_eq!(canvas.save_count(), saves);
+        }
+        let rects = commands
+            .iter()
+            .filter(|c| matches!(c, DrawCommand::DrawRect { .. }))
+            .count();
+        assert!(rects > 0);
+        assert!(rects <= MAX_NESTED_PICTURE_OPS, "{rects} leaf draws");
+        // Every nested command executed records at most itself and the
+        // two save/restore pairs that wrap a nested picture.
+        assert!(
+            commands.len() <= 5 * MAX_NESTED_PICTURE_OPS + 64,
+            "{} commands recorded",
+            commands.len()
+        );
+        drop(commands);
+
+        // The allowance is per outermost playback: a later, honest picture
+        // is played in full, on the same canvas.
+        let mut buffer = PixelBuffer::new(8, 8);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            level.playback(&mut canvas);
+            assert_eq!(canvas.save_count(), 1);
+            let mut recorder = PictureRecorder::new();
+            let rec = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            rec.draw_rect(&Rect::from_xywh(4.0, 4.0, 2.0, 2.0), &paint);
+            let inner = recorder.finish_recording().unwrap();
+            let mut recorder = PictureRecorder::new();
+            let rec = recorder.begin_recording(Rect::from_xywh(0.0, 0.0, 8.0, 8.0));
+            rec.draw_picture(&inner, None, None);
+            recorder.finish_recording().unwrap().playback(&mut canvas);
+        }
+        assert_eq!(buffer.get_pixel(0, 0).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn test_nesting_up_to_the_limit_is_played() {
+        on_small_stack(|| {
+            for (depth, drawn) in [
+                (0, true),
+                (MAX_PICTURE_NESTING_DEPTH, true),
+                (MAX_PICTURE_NESTING_DEPTH + 1, false),
+            ] {
+                let chain = nested_chain(depth);
+                let mut buffer = PixelBuffer::new(8, 8);
+                {
+                    let mut canvas = Canvas::new_raster(&mut buffer);
+                    chain.playback(&mut canvas);
+                }
+                assert_eq!(
+                    buffer.get_pixel(4, 4).unwrap().alpha() == 255,
+                    drawn,
+                    "depth {depth}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_dropping_a_shared_nested_picture_keeps_the_other_owner_intact() {
+        let inner = nested_chain(3);
+        let outer = Arc::new(Picture::from_parts(
+            vec![
+                DrawCommand::DrawPicture {
+                    picture: Arc::clone(&inner),
+                    matrix: None,
+                    paint: None,
+                },
+                DrawCommand::Save,
+            ],
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+        ));
+        drop(outer);
+        // `inner` is still whole and still draws.
+        assert_eq!(Arc::strong_count(&inner), 1);
+        let mut buffer = PixelBuffer::new(8, 8);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            inner.playback(&mut canvas);
+        }
+        assert_eq!(buffer.get_pixel(4, 4).unwrap().alpha(), 255);
     }
 }

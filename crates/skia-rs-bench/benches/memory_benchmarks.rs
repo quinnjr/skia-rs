@@ -1,6 +1,12 @@
-//! Memory usage benchmarks for skia-rs.
+//! Allocation-heavy benchmarks for skia-rs.
 //!
-//! These benchmarks measure memory allocation patterns rather than speed.
+//! Like every other suite here these are Criterion benchmarks: they measure
+//! the *time* taken by operations whose cost is dominated by allocating,
+//! growing, cloning and freeing memory (surfaces, paths, paints, batches).
+//! They do not count bytes or allocations - no tracking allocator is
+//! installed in this binary. For allocation counts and peak usage run
+//! `cargo run --example memory_profile -p skia-rs-bench --release`, which
+//! installs `skia_rs_bench::memory::TrackingAllocator`.
 #![allow(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,

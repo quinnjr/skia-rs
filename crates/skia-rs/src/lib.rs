@@ -29,7 +29,9 @@
 //! This crate uses feature flags to control which components are included:
 //!
 //! - **default** = `["std", "codec", "svg"]` - Standard features for most use cases
-//! - **std** - Standard library support (disable for `no_std` environments)
+//! - **std** - Standard library support. Always required today: the
+//!   underlying crates are not `no_std`, so this feature only forwards to
+//!   their (default-on) `std` features and cannot be meaningfully disabled.
 //! - **serde** - Serialization support via serde
 //!
 //! ### Image Codecs
@@ -78,7 +80,6 @@
 //! - [`skottie`](https://docs.rs/skia-rs-skottie) - Lottie/Skottie animation
 //! - [`ffi`](https://docs.rs/skia-rs-ffi) - C FFI bindings
 
-#![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 #![warn(clippy::all)]

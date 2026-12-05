@@ -4,6 +4,47 @@
 //! unit-tested on the host, even though today it is only consumed by the
 //! `wasm32` bindings (see `wasm.rs`).
 
+/// Largest raster surface, in bytes, the bindings will allocate.
+///
+/// Same bound as Skia's `SkSurfaceValidateRasterInfo` (`kMaxTotalSize =
+/// SK_MaxS32`). It also equals `isize::MAX` on `wasm32`, the largest
+/// allocation Rust permits there.
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(
+        dead_code,
+        reason = "only consumed by the wasm32-gated bindings in wasm.rs"
+    )
+)]
+pub const MAX_SURFACE_BYTES: u64 = i32::MAX as u64;
+
+/// Validate JS-supplied surface dimensions for an RGBA8888 raster surface.
+///
+/// Returns the dimensions as the `i32` pair `Surface` expects, or `None` if
+/// either is zero, does not fit in `i32`, or `width * height * 4` exceeds
+/// [`MAX_SURFACE_BYTES`]. The size is computed in `u64` so it cannot wrap
+/// even where `usize` is 32 bits: on `wasm32`, `32768 * 32768 * 4` wraps to
+/// 0 in `usize` arithmetic, which used to yield a "successfully created"
+/// surface with no backing pixels.
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(
+        dead_code,
+        reason = "only consumed by the wasm32-gated bindings in wasm.rs"
+    )
+)]
+pub fn checked_surface_dimensions(width: u32, height: u32) -> Option<(i32, i32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = i32::try_from(width).ok()?;
+    let h = i32::try_from(height).ok()?;
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    (bytes <= MAX_SURFACE_BYTES).then_some((w, h))
+}
+
 /// Convert premultiplied RGBA8888 bytes — as stored by
 /// [`skia_rs_canvas::Surface`] (surfaces created via
 /// `Surface::new_raster_n32_premul` hold **premultiplied** pixels in
@@ -31,6 +72,43 @@ pub fn premul_rgba_to_image_data(pixels: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_dimensions_accepts_ordinary_sizes() {
+        assert_eq!(checked_surface_dimensions(800, 600), Some((800, 600)));
+        assert_eq!(checked_surface_dimensions(1, 1), Some((1, 1)));
+        // 16384 x 16384 x 4 = 1 GiB: under the cap.
+        assert_eq!(
+            checked_surface_dimensions(16384, 16384),
+            Some((16384, 16384))
+        );
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_zero() {
+        assert_eq!(checked_surface_dimensions(0, 10), None);
+        assert_eq!(checked_surface_dimensions(10, 0), None);
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_sizes_that_wrap_a_32_bit_usize() {
+        // 32768 * 32768 * 4 == 2^32 wraps to 0 on wasm32.
+        assert_eq!(checked_surface_dimensions(32768, 32768), None);
+        // 65536 * 65536 * 4 == 2^34.
+        assert_eq!(checked_surface_dimensions(65536, 65536), None);
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_values_outside_i32_and_the_byte_cap() {
+        assert_eq!(checked_surface_dimensions(u32::MAX, 1), None);
+        assert_eq!(checked_surface_dimensions(1, u32::MAX), None);
+        assert_eq!(checked_surface_dimensions(u32::MAX, u32::MAX), None);
+        // Just over the cap: 2^29 pixels * 4 = 2^31 bytes > i32::MAX.
+        assert_eq!(checked_surface_dimensions(1 << 29, 1), None);
+        // Largest single row under the cap.
+        let w = (1 << 29) - 1;
+        assert!(checked_surface_dimensions(w, 1).is_some());
+    }
 
     #[test]
     fn no_channel_swap_opaque_pixel() {

@@ -5,8 +5,16 @@ use skia_rs_core::{Color, Matrix, Point, Rect, Scalar};
 use skia_rs_path::Path;
 use std::collections::HashMap;
 
+/// Maximum element nesting depth.
+///
+/// Accepted by the parser and walked by the renderer and stylesheet
+/// application. Deeper documents are rejected at parse time (and deeper
+/// programmatically built subtrees are ignored) so that the recursive DOM
+/// walks cannot overflow the stack.
+pub const MAX_NESTING_DEPTH: usize = 256;
+
 /// SVG document.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SvgDom {
     /// Root element.
     pub root: SvgNode,
@@ -26,8 +34,30 @@ pub struct SvgDom {
     pub stylesheet: Stylesheet,
 }
 
+impl Default for SvgDom {
+    /// An empty document: a visible, fully opaque root `<svg>` element with
+    /// no children, a zero intrinsic size, no `viewBox`, the default
+    /// `preserveAspectRatio` and an empty stylesheet.
+    fn default() -> Self {
+        Self {
+            root: SvgNode::new(SvgNodeKind::Svg),
+            width: 0.0,
+            height: 0.0,
+            view_box: None,
+            preserve_aspect_ratio: PreserveAspectRatio::default(),
+            stylesheet: Stylesheet::default(),
+        }
+    }
+}
+
 impl SvgDom {
     /// Create a new empty SVG DOM.
+    ///
+    /// The root is a visible, opaque `<svg>` element, so children added to
+    /// [`root`](Self::root) render. The intrinsic size starts at zero: set
+    /// [`width`](Self::width) and [`height`](Self::height) (or a
+    /// [`view_box`](Self::view_box)) before rendering, since a document
+    /// with no area draws nothing.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -155,7 +185,7 @@ pub enum SvgNodeKind {
 /// `render::PresentationState`. `opacity` is *not* inherited (it composites
 /// the element/group as a unit) so it stays a plain `Scalar` defaulting to
 /// `1.0`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SvgNode {
     /// Node kind.
     pub kind: SvgNodeKind,
@@ -179,12 +209,23 @@ pub struct SvgNode {
     pub stroke_opacity: Option<Scalar>,
     /// Element/group opacity (not inherited; default `1.0`).
     pub opacity: Scalar,
-    /// Visibility.
+    /// Whether the element is displayed. `false` models `display: none`:
+    /// the element and its whole subtree are not rendered. (The inherited
+    /// `visibility` property is kept in `attributes["visibility"]`.)
     pub visible: bool,
     /// Child nodes.
     pub children: Vec<Self>,
     /// Custom attributes.
     pub attributes: HashMap<String, String>,
+}
+
+impl Default for SvgNode {
+    /// A visible, fully opaque `<g>` with nothing specified — the same as
+    /// [`SvgNode::new`] with [`SvgNodeKind::Group`]. (A field-wise default
+    /// would be an invisible node of opacity zero.)
+    fn default() -> Self {
+        Self::new(SvgNodeKind::default())
+    }
 }
 
 impl SvgNode {
@@ -219,24 +260,46 @@ impl SvgNode {
         self.children.push(child);
     }
 
-    /// Find a node by ID.
+    /// Find a node by ID: the first match in document order, searching this
+    /// node and all of its descendants.
+    ///
+    /// The search is iterative, so it is safe on arbitrarily deep
+    /// (programmatically built) trees.
     #[must_use]
     pub fn find_by_id(&self, id: &str) -> Option<&Self> {
-        if self.id.as_deref() == Some(id) {
-            return Some(self);
-        }
-        for child in &self.children {
-            if let Some(found) = child.find_by_id(id) {
-                return Some(found);
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.id.as_deref() == Some(id) {
+                return Some(node);
             }
+            // Reversed so that children are visited in document order.
+            stack.extend(node.children.iter().rev());
         }
         None
     }
 
-    /// Get the bounds of this node.
+    /// Get the bounds of this node: its own geometry for a shape, path or
+    /// text, otherwise the union of its descendants' geometry.
+    ///
+    /// The walk is iterative, so it is safe on arbitrarily deep
+    /// (programmatically built) trees.
     #[must_use]
     pub fn bounds(&self) -> Rect {
-        match &self.kind {
+        let mut bounds = Rect::EMPTY;
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node.own_bounds() {
+                Some(own) => bounds = bounds.join(&own),
+                None => stack.extend(node.children.iter().rev()),
+            }
+        }
+        bounds
+    }
+
+    /// Bounds of a graphics element's own geometry; `None` for containers
+    /// (whose bounds are those of their children).
+    fn own_bounds(&self) -> Option<Rect> {
+        Some(match &self.kind {
             SvgNodeKind::Rect(r) => Rect::from_xywh(r.x, r.y, r.width, r.height),
             SvgNodeKind::Circle(c) => Rect::from_xywh(c.cx - c.r, c.cy - c.r, c.r * 2.0, c.r * 2.0),
             SvgNodeKind::Ellipse(e) => {
@@ -249,17 +312,48 @@ impl SvgNode {
                 l.y1.max(l.y2),
             ),
             SvgNodeKind::Path(p) => p.bounds(),
-            _ => {
-                // Calculate from children
-                let mut bounds = Rect::EMPTY;
-                for child in &self.children {
-                    let child_bounds = child.bounds();
-                    bounds = bounds.join(&child_bounds);
-                }
-                bounds
-            }
-        }
+            SvgNodeKind::Polyline(points) | SvgNodeKind::Polygon(points) => points_bounds(points),
+            SvgNodeKind::Text(t) => text_bounds(t),
+            _ => return None,
+        })
     }
+}
+
+/// Bounding box of a point list (`Rect::EMPTY` when there are no points).
+fn points_bounds(points: &[Point]) -> Rect {
+    let Some(first) = points.first() else {
+        return Rect::EMPTY;
+    };
+    let mut bounds = Rect::new(first.x, first.y, first.x, first.y);
+    for p in &points[1..] {
+        bounds.left = bounds.left.min(p.x);
+        bounds.top = bounds.top.min(p.y);
+        bounds.right = bounds.right.max(p.x);
+        bounds.bottom = bounds.bottom.max(p.y);
+    }
+    bounds
+}
+
+/// Approximate bounding box of a text run: the advance width of the content
+/// (honouring `text-anchor`) by one em, positioned with the baseline at `y`
+/// and a 0.8/0.2 ascent/descent split.
+fn text_bounds(text: &SvgText) -> Rect {
+    if text.content.is_empty() {
+        return Rect::EMPTY;
+    }
+    let size = text.font_size.max(1.0);
+    let width = skia_rs_text::Font::from_size(size).measure_text(&text.content);
+    let left = match text.text_anchor {
+        TextAnchor::Start => text.x,
+        TextAnchor::Middle => text.x - width / 2.0,
+        TextAnchor::End => text.x - width,
+    };
+    Rect::new(
+        left,
+        size.mul_add(-0.8, text.y),
+        left + width,
+        size.mul_add(0.2, text.y),
+    )
 }
 
 /// SVG paint (fill or stroke).
@@ -484,5 +578,111 @@ mod tests {
 
         assert_eq!(group.children.len(), 1);
         assert!(group.find_by_id("group1").is_some());
+    }
+
+    #[test]
+    fn test_bounds_for_point_shapes_and_text() {
+        let pts = vec![
+            Point::new(10.0, 5.0),
+            Point::new(110.0, 5.0),
+            Point::new(60.0, 85.0),
+        ];
+        for kind in [
+            SvgNodeKind::Polygon(pts.clone()),
+            SvgNodeKind::Polyline(pts),
+        ] {
+            let b = SvgNode::new(kind).bounds();
+            assert!((b.left - 10.0).abs() < 0.001 && (b.top - 5.0).abs() < 0.001);
+            assert!((b.width() - 100.0).abs() < 0.001 && (b.height() - 80.0).abs() < 0.001);
+        }
+        assert!(
+            SvgNode::new(SvgNodeKind::Polygon(Vec::new()))
+                .bounds()
+                .is_empty()
+        );
+
+        let text = SvgNode::new(SvgNodeKind::Text(SvgText {
+            x: 10.0,
+            y: 50.0,
+            content: "Hi".to_string(),
+            font_family: None,
+            font_size: 20.0,
+            font_weight: 400,
+            text_anchor: TextAnchor::Start,
+        }));
+        let b = text.bounds();
+        assert!((b.height() - 20.0).abs() < 0.001, "one em tall, got {b:?}");
+        assert!(b.top < 50.0 && b.bottom > 50.0, "straddles the baseline");
+        assert!(b.width() >= 0.0);
+    }
+    /// `Default` used to be derived, which made every default node — and
+    /// the root of `SvgDom::new()` — invisible with opacity 0.
+    #[test]
+    fn test_defaults_are_visible_and_opaque() {
+        let node = SvgNode::default();
+        assert!(node.visible);
+        assert!((node.opacity - 1.0).abs() < f32::EPSILON);
+        assert!(matches!(node.kind, SvgNodeKind::Group));
+        assert!(node.transform.is_identity());
+
+        for dom in [SvgDom::new(), SvgDom::default()] {
+            assert!(dom.root.visible);
+            assert!((dom.root.opacity - 1.0).abs() < f32::EPSILON);
+            assert!(matches!(dom.root.kind, SvgNodeKind::Svg));
+            assert_eq!(dom.root.children.len(), 0);
+            assert_eq!(dom.view_box, None);
+            assert_eq!(dom.preserve_aspect_ratio, PreserveAspectRatio::default());
+        }
+    }
+
+    /// `find_by_id` and `bounds` do not recurse, so a very deep
+    /// programmatically built tree cannot overflow the stack.
+    #[test]
+    fn find_by_id_and_bounds_handle_very_deep_trees() {
+        let mut node = SvgNode::new(SvgNodeKind::Rect(SvgRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            rx: 0.0,
+            ry: 0.0,
+        }));
+        node.id = Some("leaf".into());
+        for _ in 0..200_000 {
+            let mut parent = SvgNode::new(SvgNodeKind::Group);
+            parent.add_child(node);
+            node = parent;
+        }
+        assert!(node.find_by_id("leaf").is_some());
+        assert!(node.find_by_id("missing").is_none());
+        let bounds = node.bounds();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (1.0, 2.0, 4.0, 6.0)
+        );
+        // Dropping a tree this deep recursively would overflow the stack
+        // too: take it apart from the top.
+        let mut next = Some(node);
+        while let Some(mut current) = next {
+            next = current.children.pop();
+        }
+    }
+
+    /// Document order is kept: the first of several matches wins.
+    #[test]
+    fn find_by_id_returns_the_first_match_in_document_order() {
+        let mut root = SvgNode::new(SvgNodeKind::Group);
+        let mut first = SvgNode::new(SvgNodeKind::Group);
+        let mut nested = SvgNode::new(SvgNodeKind::Rect(SvgRect::default()));
+        nested.id = Some("x".into());
+        first.add_child(nested);
+        let mut second = SvgNode::new(SvgNodeKind::Circle(SvgCircle::default()));
+        second.id = Some("x".into());
+        root.add_child(first);
+        root.add_child(second);
+        assert!(matches!(
+            root.find_by_id("x").unwrap().kind,
+            SvgNodeKind::Rect(_)
+        ));
     }
 }

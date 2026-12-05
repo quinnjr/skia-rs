@@ -59,10 +59,14 @@ fuzz_target!(|input: FuzzInput| {
     let translated = result.translated(input.translate.0 as i32, input.translate.1 as i32);
     let _translated_bounds = translated.bounds();
 
-    // Test containment
+    // Test containment. Region rects are half-open ([left, right) x
+    // [top, bottom)), so the top-left corner is always inside. (The midpoint
+    // `(left + right) / 2` is not a valid probe: integer division truncates
+    // toward zero, which for a 1-wide rect at negative coordinates such as
+    // [-3, -2) yields -2 - the excluded right edge.)
     for irect in result.iter() {
-        let center_x = (irect.left + irect.right) / 2;
-        let center_y = (irect.top + irect.bottom) / 2;
-        assert!(result.contains(center_x, center_y));
+        assert!(irect.left < irect.right && irect.top < irect.bottom);
+        assert!(result.contains(irect.left, irect.top));
+        assert!(result.contains(irect.right - 1, irect.bottom - 1));
     }
 });

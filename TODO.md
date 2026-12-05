@@ -32,7 +32,8 @@
 
 - [ ] **Publishing** (manual steps)
   - [ ] Create git tag `v0.1.0`
-  - [ ] Publish crates in dependency order:
+  - [ ] Publish crates in dependency order (`./scripts/publish.sh --execute`
+        does this, skipping versions that are already on crates.io):
     1. `cargo publish -p skia-rs-core`
     2. `cargo publish -p skia-rs-path`
     3. `cargo publish -p skia-rs-paint`
@@ -42,8 +43,10 @@
     7. `cargo publish -p skia-rs-gpu`
     8. `cargo publish -p skia-rs-svg`
     9. `cargo publish -p skia-rs-pdf`
-    10. `cargo publish -p skia-rs-ffi`
-    11. `cargo publish -p skia-rs-safe`
+    10. `cargo publish -p skia-rs-skottie`
+    11. `cargo publish -p skia-rs-ffi`
+    12. `cargo publish -p skia-rs-safe`
+    13. `cargo publish -p skia-rs` (the umbrella crate, always last)
   - [ ] Create GitHub release with changelog
   - [ ] Announce release
 
@@ -76,9 +79,9 @@
 - Text shaping via rustybuzz integration with full Unicode support
 - GPU backends: wgpu (WebGPU), Vulkan (ash), OpenGL (glow), Metal (metal-rs)
 - Comprehensive benchmark suite (47-68x performance improvements)
-- 17 fuzz targets covering all major subsystems
-- Full CI/CD pipeline with GitHub Actions (5 workflows)
-- Conformance testing framework with visual diff comparison
+- 23 fuzz targets covering all major subsystems
+- CI/CD pipeline with GitHub Actions (6 workflows: ci, audit, benchmark, codeql, fuzz, release)
+- Raster conformance: `conformance_gen` example, committed reference images (`conformance/reference/`, rendered by skia-rs itself) and a gating test in CI; no comparison against upstream Skia yet
 - C FFI with auto-generated headers via cbindgen
 - Python bindings (PyO3) and Node.js bindings (napi-rs)
 - Color space conversion (sRGB, linear, Display P3, XYZ, Lab)
@@ -94,43 +97,45 @@
 
 ---
 
-## 🚨 Foundation API Completion (Current Priority)
+## Foundation API Completion (done)
 
 **Audit completed:** 2026-04-23  
 **Total gaps:** 57 (23 critical, 27 nice-to-have, 7 test coverage)  
-**Estimated effort:** 9-12 weeks  
-**Status:** Ready for implementation
+**Status:** Complete. Every gap of this audit is marked RESOLVED in the
+crates' GAPS.md files (`crates/skia-rs-core/GAPS.md`,
+`crates/skia-rs-path/GAPS.md`, `crates/skia-rs-paint/GAPS.md`); the list
+below is kept as a record, with the original effort estimates.
 
-### Critical Gaps by Priority
+### Critical Gaps (all resolved)
 
 #### Immediate (1-3 days)
-- [ ] **Paint filter fields** (1 day) - Quick fix unlocking 810 lines of filter.rs module
+- [x] **Paint filter fields** (1 day) - Quick fix unlocking 810 lines of filter.rs module
   - Add `mask_filter`, `color_filter`, `image_filter` fields to Paint struct
   - See: `crates/skia-rs-paint/GAPS.md` GAP-C1
   
-- [ ] **BlendMode::apply()** (2-3 days) - Unblocks entire blend system
+- [x] **BlendMode::apply()** (2-3 days) - Unblocks entire blend system
   - Implement Porter-Duff and separable/non-separable blend mode operations
   - See: `crates/skia-rs-paint/GAPS.md` GAP-C6
 
 #### Short-term (1-2 weeks)
-- [ ] **Matrix divide-by-zero** (30 minutes) - Prevents inf/NaN in perspective transforms
+- [x] **Matrix divide-by-zero** (30 minutes) - Prevents inf/NaN in perspective transforms
   - Add w==0 guard in Matrix::map_point()
   - See: `crates/skia-rs-core/GAPS.md` GAP-C4
 
-- [ ] **Region::union() optimization** (1-2 days) - Prevents O(n) degradation
+- [x] **Region::union() optimization** (1-2 days) - Prevents O(n) degradation
   - Implement rectangle coalescing to prevent unbounded growth
   - See: `crates/skia-rs-core/GAPS.md` GAP-C3
 
-- [ ] **IccProfile parsing** (3-5 days) - Enable color-managed workflows
+- [x] **IccProfile parsing** (3-5 days) - Enable color-managed workflows
   - Parse ICC tag table instead of hardcoding sRGB
   - See: `crates/skia-rs-core/GAPS.md` GAP-C1
 
-- [ ] **Orphan file consolidation** (1-2 days) - Remove duplicate Matrix implementations
+- [x] **Orphan file consolidation** (1-2 days) - Remove duplicate Matrix implementations
   - Consolidate geometry.rs Matrix and orphan matrix.rs
   - Delete or expose orphan scalar.rs
   - See: `crates/skia-rs-core/GAPS.md` GAP-C5
 
-- [ ] **Shader implementations** (1-2 weeks) - Complete stub shader types
+- [x] **Shader implementations** (1-2 weeks) - Complete stub shader types
   - TwoPointConicalGradient::sample() (2-3 days)
   - BlendShader::sample() (depends on BlendMode::apply)
   - PerlinNoiseShader::sample() (3-4 days)
@@ -140,23 +145,23 @@
   - See: `crates/skia-rs-paint/GAPS.md` GAP-C3 through GAP-C8
 
 #### Medium-term (2-4 weeks)
-- [ ] **Boolean path operations** (2-3 weeks) - Handle partial overlaps correctly
+- [x] **Boolean path operations** (2-3 weeks) - Handle partial overlaps correctly
   - Implement Greiner-Hormann or Vatti clipping algorithm
   - Fix subtract_polygon() to handle partial overlaps
   - Replace convex-only constraint with robust algorithm
   - See: `crates/skia-rs-path/GAPS.md` GAP-C4, GAP-C5
 
-- [ ] **DashEffect curve handling** (3-5 days) - Fix visibly incorrect dashed curves
+- [x] **DashEffect curve handling** (3-5 days) - Fix visibly incorrect dashed curves
   - Apply dash intervals along flattened curve segments
   - See: `crates/skia-rs-path/GAPS.md` GAP-C6
 
-- [ ] **SkSL backends** (1 week) - Complete WGSL and MSL code generation
+- [x] **SkSL backends** (1 week) - Complete WGSL and MSL code generation
   - WGSL: 8 missing statement types (3-4 days)
   - MSL: Fix function body emission (2-3 days)
   - See: `crates/skia-rs-paint/GAPS.md` GAP-C11, GAP-C12
 
 #### Long-term (3+ weeks)
-- [ ] **PathMeasure implementation** (2-3 weeks) - Most complex gap
+- [x] **PathMeasure implementation** (2-3 weeks) - Most complex gap
   - Curve flattening with adaptive tolerance
   - Cumulative length table per contour
   - Point/tangent/matrix lookup via binary search
@@ -164,21 +169,20 @@
   - **Unblocks:** TrimEffect, Path1DEffect
   - See: `crates/skia-rs-path/GAPS.md` GAP-C1
 
-### Nice-to-Have Improvements (27 gaps)
+### Nice-to-Have Improvements (27 gaps, all resolved)
 
-See individual GAPS.md files for complete list:
+See individual GAPS.md files for the list and the resolutions:
 - `crates/skia-rs-core/GAPS.md` - 7 nice-to-have gaps
 - `crates/skia-rs-path/GAPS.md` - 8 nice-to-have gaps  
 - `crates/skia-rs-paint/GAPS.md` - 12 nice-to-have gaps
 
-### Test Coverage Priorities
+### Test Coverage
 
-**Zero test coverage:**
-- `skia-rs-path`: path.rs, builder.rs, measure.rs
-- `skia-rs-core`: Point3, RRect, Size, most Matrix44 ops, ICC parsing, complex Region ops
-- `skia-rs-paint`: Several shader types, filter implementations
-
-**Recommendation:** Add tests as part of gap implementation using TDD approach.
+The audit listed modules without any tests (`skia-rs-path` path.rs,
+builder.rs and measure.rs; several `skia-rs-core` types; several
+`skia-rs-paint` shaders and filters). All of them have unit tests now; the
+remaining test gaps are tracked per crate in the "Test Coverage Gaps"
+sections of the GAPS.md files.
 
 ### References
 - Audit summary: `docs/superpowers/plans/audit-summary.md`
@@ -220,11 +224,12 @@ See individual GAPS.md files for complete list:
   └── tests/
       └── conformance/      # Pixel-perfect conformance tests
   ```
-- [x] Set up CI/CD with conformance testing against original Skia
-  - GitHub Actions workflows: ci.yml, conformance.yml, fuzz.yml, benchmark.yml, release.yml
-  - Conformance test framework with JSON test case definitions
-- [x] Create benchmarking infrastructure (criterion-based, 8 benchmark suites)
-- [x] Create fuzzing infrastructure (17 fuzz targets)
+- [x] Set up CI/CD
+  - GitHub Actions workflows: ci.yml, audit.yml, benchmark.yml, codeql.yml, fuzz.yml, release.yml
+- [ ] Conformance testing against original Skia in CI
+  - `cargo test -p skia-rs-safe --test conformance` (the `Conformance` jobs in ci.yml) compares raster output with self-rendered references in `conformance/reference/`; references generated by the original Skia do not exist yet (see `tests/conformance/README.md`)
+- [x] Create benchmarking infrastructure (criterion-based, 9 benchmark suites)
+- [x] Create fuzzing infrastructure (23 fuzz targets)
 
 ---
 
@@ -596,11 +601,13 @@ void sk_surface_draw_circle(surface, cx, cy, radius, paint);
 - [x] Test blend modes
 
 ### 11.2 Conformance Testing
-- [x] Pixel-perfect comparison framework (ImageMagick RMSE)
-- [x] Automated test image generation (CI workflow)
-- [x] Fuzzy matching for anti-aliasing differences (tolerance settings)
-- [x] Test case definitions (JSON format)
-- [x] Test across all supported backends (raster, wgpu, vulkan, opengl, metal)
+- [x] Comparison framework: `crates/skia-rs-safe/tests/conformance.rs` computes a normalized RMSE per case in the test itself (no ImageMagick needed) and fails above `MAX_RMSE` (0.01)
+- [x] Automated test image generation (`conformance_gen` example; CI Conformance job)
+- [x] Fuzzy matching for anti-aliasing differences (the RMSE threshold)
+- [x] Raster regression references (`conformance/reference/*.png`, rendered by skia-rs itself)
+- [ ] References rendered by the original Skia (see `tests/conformance/README.md`)
+- [ ] A runner for the JSON test case definitions in `tests/conformance/tests/` (the definitions exist; nothing reads them yet)
+- [ ] Test across the GPU backends (wgpu, vulkan, opengl, metal): only the wgpu backend has device tests, and none compares against reference images
 - [x] Performance regression tests (benchmark CI with comparison)
 
 ### 11.3 Fuzz Testing
@@ -687,7 +694,7 @@ void sk_surface_draw_circle(surface, cx, cy, radius, paint);
 
 ## Non-Goals (Out of Scope)
 
-- [x] ~~Skia's Android-specific APIs~~ (Implemented! See `skia-rs-safe::android`)
+- [ ] Skia's Android-specific APIs (not implemented: `skia-rs-safe::android` only provides API-shaped, simulation-only stand-ins; nothing binds the NDK)
 - [ ] ~~Skia's deprecated APIs~~
 - [x] ~~100% binary compatibility (source compatibility only)~~ (Implemented! See `skia-rs-ffi::abi` - C ABI-compatible structs)
 - [x] ~~GPU shader debugging tools~~ (Implemented! See `skia-rs-gpu::debug` - ShaderDebugger, ShaderProfiler)

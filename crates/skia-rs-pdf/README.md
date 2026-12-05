@@ -12,23 +12,34 @@ PDF generation for [skia-rs](https://github.com/quinnjr/skia-rs), a pure Rust im
 ## Usage
 
 ```rust
-use skia_rs_pdf::{PdfDocument, PdfPage};
+use skia_rs_core::{Color, Rect};
+use skia_rs_paint::Paint;
+use skia_rs_pdf::{PdfDocument, StandardFont};
 
-// Create a document
-let mut doc = PdfDocument::new();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create a document
+    let mut doc = PdfDocument::new();
 
-// Add a page
-let mut page = PdfPage::new(612.0, 792.0); // Letter size
-let canvas = page.canvas();
+    // Begin a page (US Letter, in points) and draw through its canvas
+    let mut canvas = doc.begin_page(612.0, 792.0);
 
-// Draw on the page (same API as Surface)
-canvas.draw_rect(&rect, &paint);
-canvas.draw_string("Hello, PDF!", 100.0, 100.0, &font, &paint);
+    let mut paint = Paint::new();
+    paint.set_color32(Color::from_rgb(41, 128, 185));
+    canvas.draw_rect(&Rect::from_xywh(72.0, 72.0, 200.0, 100.0), &paint);
 
-doc.add_page(page);
+    canvas.use_standard_font(StandardFont::Helvetica);
+    paint.set_color32(Color::BLACK);
+    canvas.draw_text("Hello, PDF!", 72.0, 220.0, 24.0, &paint)?;
 
-// Save to file
-doc.save("output.pdf")?;
+    // Finish the page and hand it back to the document
+    let page = canvas.finish();
+    doc.end_page(page);
+
+    // Serialize and save
+    std::fs::write("output.pdf", doc.to_bytes()?)?;
+
+    Ok(())
+}
 ```
 
 ## License

@@ -581,6 +581,27 @@ impl GLPolygonMode {
 }
 
 /// OpenGL-based GPU context.
+///
+/// # Safety contract
+///
+/// OpenGL state is bound to *one thread at a time*: every GL call acts on the
+/// context that is current on the calling thread, and calling into GL with no
+/// current context (or a different one) is undefined behaviour. Rust cannot
+/// see or enforce that, so:
+///
+/// * Every method that issues GL calls directly ([`Self::clear_color`],
+///   [`Self::viewport`], the `draw_*` family, ...) is an `unsafe fn` whose
+///   caller must guarantee the wrapped context is current on the calling
+///   thread. The `draw_*` methods additionally require the bound buffers to
+///   cover the requested ranges, since GL does not bounds-check draws.
+/// * The safe [`GpuContext`] methods ([`GpuContext::flush`],
+///   [`GpuContext::submit_and_wait`]) only touch GL when called on the thread
+///   that created this object, where the constructor's contract guarantees
+///   the context is current; on any other thread they do nothing.
+///
+/// This type is `Send + Sync` (required by [`GpuContext`]) so it can be
+/// *stored* in shared structures, not so that GL may be driven from several
+/// threads.
 // Cached binding state (`current_vao`/`current_program`/`current_framebuffer`)
 // is retained for future state-tracking use even when not read directly.
 #[cfg(feature = "opengl")]
@@ -598,6 +619,10 @@ pub struct OpenGLContext {
     current_program: Option<glow::Program>,
     /// Current bound framebuffer.
     current_framebuffer: Option<glow::Framebuffer>,
+    /// Thread the context was created on (and is current on, per the
+    /// constructor contract). The safe trait methods only issue GL calls
+    /// from this thread.
+    owner_thread: std::thread::ThreadId,
 }
 
 #[cfg(feature = "opengl")]
@@ -605,11 +630,14 @@ impl OpenGLContext {
     /// Create a new OpenGL context from a glow context.
     ///
     /// # Safety
-    /// The provided glow context must be valid and current.
+    /// The provided glow context must be valid and current on the calling
+    /// thread, and must stay current on this thread whenever the safe
+    /// [`GpuContext`] methods of the returned object are called from it
+    /// (see the [type-level contract](OpenGLContext#safety-contract)).
     ///
     /// # Errors
-    /// Returns [`GpuError::DeviceCreation`] if the `GL_VERSION` string cannot
-    /// be parsed or the context is older than the default minimum version.
+    /// Returns [`GpuError::DeviceCreation`] if the version string cannot be parsed
+    /// or the context is older than the default minimum version.
     pub unsafe fn from_glow(gl: glow::Context) -> GpuResult<Self> {
         // SAFETY: gl is valid per function contract
         unsafe { Self::from_glow_with_config(gl, OpenGLContextConfig::default()) }
@@ -618,7 +646,10 @@ impl OpenGLContext {
     /// Create a new OpenGL context with configuration.
     ///
     /// # Safety
-    /// The provided glow context must be valid and current.
+    /// The provided glow context must be valid and current on the calling
+    /// thread, and must stay current on this thread whenever the safe
+    /// [`GpuContext`] methods of the returned object are called from it
+    /// (see the [type-level contract](OpenGLContext#safety-contract)).
     ///
     /// # Errors
     /// Returns [`GpuError::DeviceCreation`] if the `GL_VERSION` string cannot
@@ -665,7 +696,14 @@ impl OpenGLContext {
 
             // Enable debug output if requested (without callback for simplicity)
             if config.debug && caps.debug_output {
-                gl.enable(glow::DEBUG_OUTPUT);
+                // `GL_DEBUG_OUTPUT` is a KHR_debug / GL 4.3 enum. A context
+                // that only has ARB_debug_output (where messages are always
+                // on) rejects it with GL_INVALID_ENUM, leaving a stale error
+                // for the caller's next `glGetError`.
+                if Self::has_debug_output_enable(version, gl.supported_extensions()) {
+                    gl.enable(glow::DEBUG_OUTPUT);
+                }
+                // Same value as `GL_DEBUG_OUTPUT_SYNCHRONOUS_ARB`.
                 gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
             }
 
@@ -676,27 +714,51 @@ impl OpenGLContext {
                 current_vao: None,
                 current_program: None,
                 current_framebuffer: None,
+                owner_thread: std::thread::current().id(),
             })
         }
     }
 
     /// Parse OpenGL version string.
+    ///
+    /// Handles the three shapes drivers produce:
+    ///
+    /// * desktop: `"4.6.0 NVIDIA 550.54"`;
+    /// * OpenGL ES: `"OpenGL ES 3.2 Mesa 24.0"`;
+    /// * WebGL: `"WebGL 2.0 (OpenGL ES 3.0 Chromium)"`, or just `"WebGL 2.0"`.
+    ///
+    /// For WebGL the version that matters is the OpenGL ES one it is
+    /// equivalent to (WebGL 1 = ES 2.0, WebGL 2 = ES 3.0). Taking the first
+    /// two numbers of the string, as was done before, read every WebGL 2
+    /// context as "ES 2.0".
     fn parse_version(version: &str) -> GpuResult<(u32, u32, bool)> {
-        let is_es = version.contains("ES");
-        let numbers: Vec<&str> = version
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let numbers = |text: &str| -> Option<(u32, u32)> {
+            let mut parts = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty());
+            let major = parts.next()?.parse().unwrap_or(0);
+            let minor = parts.next()?.parse().unwrap_or(0);
+            Some((major, minor))
+        };
+        let unparsable =
+            || GpuError::DeviceCreation(format!("Failed to parse OpenGL version: {version}"));
 
-        if numbers.len() >= 2 {
-            let major = numbers[0].parse().unwrap_or(0);
-            let minor = numbers[1].parse().unwrap_or(0);
-            Ok((major, minor, is_es))
-        } else {
-            Err(GpuError::DeviceCreation(format!(
-                "Failed to parse OpenGL version: {version}"
-            )))
+        // An explicit "OpenGL ES x.y" wins wherever it appears.
+        if let Some(index) = version.find("OpenGL ES") {
+            let (major, minor) = numbers(&version[index..]).ok_or_else(unparsable)?;
+            return Ok((major, minor, true));
         }
+        // A bare "WebGL x.y": map to the equivalent OpenGL ES version.
+        if version.trim_start().starts_with("WebGL") {
+            let (webgl_major, _) = numbers(version).ok_or_else(unparsable)?;
+            return match webgl_major {
+                1 => Ok((2, 0, true)),
+                2 => Ok((3, 0, true)),
+                _ => Err(unparsable()),
+            };
+        }
+        let (major, minor) = numbers(version).ok_or_else(unparsable)?;
+        Ok((major, minor, version.contains("ES")))
     }
 
     /// Parse GLSL version string.
@@ -709,10 +771,24 @@ impl OpenGLContext {
         if numbers.len() >= 2 {
             let major: u32 = numbers[0].parse().ok()?;
             let minor: u32 = numbers[1].parse().ok()?;
-            Some(major * 100 + minor)
+            // Checked: the string comes from the driver, and a nonsense
+            // version must read as "unknown", not overflow.
+            major.checked_mul(100)?.checked_add(minor)
         } else {
             None
         }
+    }
+
+    /// True if `glEnable(GL_DEBUG_OUTPUT)` is valid on this context: desktop
+    /// GL 4.3+, OpenGL ES 3.2+ or the `GL_KHR_debug` extension.
+    /// `GL_ARB_debug_output` alone does not define that enable.
+    fn has_debug_output_enable(
+        version: OpenGLVersion,
+        extensions: &std::collections::HashSet<String>,
+    ) -> bool {
+        version.meets(&OpenGLVersion::GL_4_3)
+            || version.meets(&OpenGLVersion::GLES_3_2)
+            || extensions.contains("GL_KHR_debug")
     }
 
     /// Detect device type from renderer/vendor strings.
@@ -767,8 +843,9 @@ impl OpenGLContext {
     ) -> OpenGLCaps {
         // SAFETY: gl is valid per function contract
         unsafe {
-            // GL reports limits as GLint; reinterpret as unsigned exactly as before.
-            let get_int = |pname| gl.get_parameter_i32(pname).cast_unsigned();
+            // GL reports limits as signed ints; a negative value means the query
+            // failed, which is reported as 0.
+            let get_int = |pname| u32::try_from(gl.get_parameter_i32(pname)).unwrap_or(0);
             let get_float = |pname| gl.get_parameter_f32(pname);
 
             let max_texture_size = get_int(glow::MAX_TEXTURE_SIZE);
@@ -848,7 +925,10 @@ impl OpenGLContext {
             let max_viewport_dims = {
                 let mut dims = [0i32; 2];
                 gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut dims);
-                [dims[0].cast_unsigned(), dims[1].cast_unsigned()]
+                [
+                    u32::try_from(dims[0]).unwrap_or(0),
+                    u32::try_from(dims[1]).unwrap_or(0),
+                ]
             };
 
             OpenGLCaps {
@@ -911,21 +991,27 @@ impl OpenGLContext {
     }
 
     /// Get list of supported extensions.
-    unsafe fn get_extensions(gl: &glow::Context) -> Vec<String> {
-        // SAFETY: gl is valid per function contract
-        unsafe {
-            // A negative count can only come from a broken driver; treat it as none.
-            let num_extensions =
-                u32::try_from(gl.get_parameter_i32(glow::NUM_EXTENSIONS)).unwrap_or(0);
-            (0..num_extensions)
-                .map(|i| gl.get_parameter_indexed_string(glow::EXTENSIONS, i))
-                .collect()
-        }
+    ///
+    /// Uses the set glow collected when the context was wrapped, which is
+    /// right on every flavour: glow itself picks `glGetStringi` (GL / GLES
+    /// 3.0+), the single `GL_EXTENSIONS` string (older contexts, where the
+    /// indexed query is not loaded) or `getSupportedExtensions()` (WebGL,
+    /// where neither GL query works).
+    fn get_extensions(gl: &glow::Context) -> Vec<String> {
+        gl.supported_extensions().iter().cloned().collect()
     }
 
     /// Get the glow context.
     pub const fn gl(&self) -> &glow::Context {
         &self.gl
+    }
+
+    /// True when called on the thread this context was created on -- the
+    /// only thread on which the constructor guarantees the GL context is
+    /// current.
+    #[must_use]
+    pub fn on_owner_thread(&self) -> bool {
+        std::thread::current().id() == self.owner_thread
     }
 
     /// Get OpenGL capabilities.
@@ -934,7 +1020,11 @@ impl OpenGLContext {
     }
 
     /// Clear the color buffer.
-    pub fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
         unsafe {
             self.gl.clear_color(r, g, b, a);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
@@ -942,15 +1032,28 @@ impl OpenGLContext {
     }
 
     /// Clear the depth buffer.
-    pub fn clear_depth(&self, depth: f32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn clear_depth(&self, depth: f32) {
         unsafe {
-            self.gl.clear_depth_f32(depth);
+            // `clear_depth` dispatches to `glClearDepth` on desktop GL and
+            // `glClearDepthf` on GLES. Calling `clear_depth_f32` directly
+            // requires `glClearDepthf`, which only exists on GLES and
+            // desktop GL >= 4.1; on a 3.3-4.0 context glow panics because
+            // the entry point is not loaded.
+            self.gl.clear_depth(f64::from(depth));
             self.gl.clear(glow::DEPTH_BUFFER_BIT);
         }
     }
 
     /// Clear the stencil buffer.
-    pub fn clear_stencil(&self, stencil: i32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn clear_stencil(&self, stencil: i32) {
         unsafe {
             self.gl.clear_stencil(stencil);
             self.gl.clear(glow::STENCIL_BUFFER_BIT);
@@ -958,84 +1061,132 @@ impl OpenGLContext {
     }
 
     /// Set the viewport.
-    pub fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             self.gl.viewport(x, y, width, height);
         }
     }
 
     /// Set the scissor rect.
-    pub fn scissor(&self, x: i32, y: i32, width: i32, height: i32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn scissor(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             self.gl.scissor(x, y, width, height);
         }
     }
 
     /// Enable scissor test.
-    pub fn enable_scissor(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn enable_scissor(&self) {
         unsafe {
             self.gl.enable(glow::SCISSOR_TEST);
         }
     }
 
     /// Disable scissor test.
-    pub fn disable_scissor(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn disable_scissor(&self) {
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
         }
     }
 
     /// Enable depth test.
-    pub fn enable_depth_test(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn enable_depth_test(&self) {
         unsafe {
             self.gl.enable(glow::DEPTH_TEST);
         }
     }
 
     /// Disable depth test.
-    pub fn disable_depth_test(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn disable_depth_test(&self) {
         unsafe {
             self.gl.disable(glow::DEPTH_TEST);
         }
     }
 
     /// Set depth function.
-    pub fn depth_func(&self, func: GLCompareFunc) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn depth_func(&self, func: GLCompareFunc) {
         unsafe {
             self.gl.depth_func(func.to_gl());
         }
     }
 
     /// Set depth mask.
-    pub fn depth_mask(&self, enabled: bool) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn depth_mask(&self, enabled: bool) {
         unsafe {
             self.gl.depth_mask(enabled);
         }
     }
 
     /// Enable blending.
-    pub fn enable_blend(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn enable_blend(&self) {
         unsafe {
             self.gl.enable(glow::BLEND);
         }
     }
 
     /// Disable blending.
-    pub fn disable_blend(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn disable_blend(&self) {
         unsafe {
             self.gl.disable(glow::BLEND);
         }
     }
 
     /// Set blend function.
-    pub fn blend_func(&self, src: GLBlendFactor, dst: GLBlendFactor) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn blend_func(&self, src: GLBlendFactor, dst: GLBlendFactor) {
         unsafe {
             self.gl.blend_func(src.to_gl(), dst.to_gl());
         }
     }
 
     /// Set blend function separate.
-    pub fn blend_func_separate(
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn blend_func_separate(
         &self,
         src_rgb: GLBlendFactor,
         dst_rgb: GLBlendFactor,
@@ -1053,35 +1204,55 @@ impl OpenGLContext {
     }
 
     /// Set blend equation.
-    pub fn blend_equation(&self, mode: GLBlendEquation) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn blend_equation(&self, mode: GLBlendEquation) {
         unsafe {
             self.gl.blend_equation(mode.to_gl());
         }
     }
 
     /// Set blend color.
-    pub fn blend_color(&self, r: f32, g: f32, b: f32, a: f32) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn blend_color(&self, r: f32, g: f32, b: f32, a: f32) {
         unsafe {
             self.gl.blend_color(r, g, b, a);
         }
     }
 
     /// Enable face culling.
-    pub fn enable_cull_face(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn enable_cull_face(&self) {
         unsafe {
             self.gl.enable(glow::CULL_FACE);
         }
     }
 
     /// Disable face culling.
-    pub fn disable_cull_face(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn disable_cull_face(&self) {
         unsafe {
             self.gl.disable(glow::CULL_FACE);
         }
     }
 
     /// Set cull face mode.
-    pub fn cull_face(&self, mode: GLCullFace) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn cull_face(&self, mode: GLCullFace) {
         unsafe {
             match mode {
                 GLCullFace::None => self.gl.disable(glow::CULL_FACE),
@@ -1102,35 +1273,93 @@ impl OpenGLContext {
     }
 
     /// Set front face winding.
-    pub fn front_face(&self, winding: GLFrontFace) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn front_face(&self, winding: GLFrontFace) {
         unsafe {
             self.gl.front_face(winding.to_gl());
         }
     }
 
     /// Set polygon mode.
-    pub fn polygon_mode(&self, mode: GLPolygonMode) {
+    ///
+    /// No-op on OpenGL ES, which has no `glPolygonMode` (polygons are always
+    /// filled there).
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn polygon_mode(&self, mode: GLPolygonMode) {
+        // `glPolygonMode` does not exist in OpenGL ES; glow would panic on
+        // the unloaded entry point. ES only ever fills polygons.
+        if self.caps.version.is_some_and(|v| v.is_es) {
+            return;
+        }
         unsafe {
             self.gl.polygon_mode(glow::FRONT_AND_BACK, mode.to_gl());
         }
     }
 
     /// Draw arrays.
-    pub fn draw_arrays(&self, mode: u32, first: i32, count: i32) {
+    ///
+    /// # Safety
+    /// * The GL context wrapped by this object must be current on the calling
+    ///   thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    /// * A complete draw state must be bound: a linked program, a vertex
+    ///   array with every enabled attribute backed by a live buffer and, for
+    ///   indexed draws, an element array buffer.
+    /// * Every vertex/index/instance the call addresses must lie inside the
+    ///   bound buffers. OpenGL does not bounds-check draws: an out-of-range
+    ///   `first`, `count`, `offset` or `instance_count` makes the driver read
+    ///   outside the buffers (undefined behaviour).
+    /// * `mode` and `element_type` must be valid GL enums for the call.
+    pub unsafe fn draw_arrays(&self, mode: u32, first: i32, count: i32) {
         unsafe {
             self.gl.draw_arrays(mode, first, count);
         }
     }
 
     /// Draw elements.
-    pub fn draw_elements(&self, mode: u32, count: i32, element_type: u32, offset: i32) {
+    ///
+    /// # Safety
+    /// * The GL context wrapped by this object must be current on the calling
+    ///   thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    /// * A complete draw state must be bound: a linked program, a vertex
+    ///   array with every enabled attribute backed by a live buffer and, for
+    ///   indexed draws, an element array buffer.
+    /// * Every vertex/index/instance the call addresses must lie inside the
+    ///   bound buffers. OpenGL does not bounds-check draws: an out-of-range
+    ///   `first`, `count`, `offset` or `instance_count` makes the driver read
+    ///   outside the buffers (undefined behaviour).
+    /// * `mode` and `element_type` must be valid GL enums for the call.
+    pub unsafe fn draw_elements(&self, mode: u32, count: i32, element_type: u32, offset: i32) {
         unsafe {
             self.gl.draw_elements(mode, count, element_type, offset);
         }
     }
 
     /// Draw arrays instanced.
-    pub fn draw_arrays_instanced(&self, mode: u32, first: i32, count: i32, instance_count: i32) {
+    ///
+    /// # Safety
+    /// * The GL context wrapped by this object must be current on the calling
+    ///   thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    /// * A complete draw state must be bound: a linked program, a vertex
+    ///   array with every enabled attribute backed by a live buffer and, for
+    ///   indexed draws, an element array buffer.
+    /// * Every vertex/index/instance the call addresses must lie inside the
+    ///   bound buffers. OpenGL does not bounds-check draws: an out-of-range
+    ///   `first`, `count`, `offset` or `instance_count` makes the driver read
+    ///   outside the buffers (undefined behaviour).
+    /// * `mode` and `element_type` must be valid GL enums for the call.
+    pub unsafe fn draw_arrays_instanced(
+        &self,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instance_count: i32,
+    ) {
         unsafe {
             self.gl
                 .draw_arrays_instanced(mode, first, count, instance_count);
@@ -1138,7 +1367,19 @@ impl OpenGLContext {
     }
 
     /// Draw elements instanced.
-    pub fn draw_elements_instanced(
+    ///
+    /// # Safety
+    /// * The GL context wrapped by this object must be current on the calling
+    ///   thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    /// * A complete draw state must be bound: a linked program, a vertex
+    ///   array with every enabled attribute backed by a live buffer and, for
+    ///   indexed draws, an element array buffer.
+    /// * Every vertex/index/instance the call addresses must lie inside the
+    ///   bound buffers. OpenGL does not bounds-check draws: an out-of-range
+    ///   `first`, `count`, `offset` or `instance_count` makes the driver read
+    ///   outside the buffers (undefined behaviour).
+    /// * `mode` and `element_type` must be valid GL enums for the call.
+    pub unsafe fn draw_elements_instanced(
         &self,
         mode: u32,
         count: i32,
@@ -1153,19 +1394,162 @@ impl OpenGLContext {
     }
 
     /// Finish all pending commands.
-    pub fn finish(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn finish(&self) {
         unsafe {
             self.gl.finish();
         }
     }
 
     /// Flush pending commands.
-    pub fn flush_gl(&self) {
+    ///
+    /// # Safety
+    /// The GL context wrapped by this object must be current on the calling
+    /// thread (see the [type-level contract](OpenGLContext#safety-contract)).
+    pub unsafe fn flush_gl(&self) {
         unsafe {
             self.gl.flush();
         }
     }
 }
+
+/// Compile-time proof that the raw GL wrappers are `unsafe fn`.
+///
+/// They forward unchecked arguments to the driver and require a current
+/// context, so calling one outside an `unsafe` block must not compile. (A
+/// unit test cannot check this: a safe `fn` item coerces to an `unsafe fn`
+/// pointer, so "does it coerce" passes either way.)
+///
+/// The first example is the control: it differs from each `compile_fail`
+/// example below only by the `unsafe` block, and must compile. That pins the
+/// failures to the missing `unsafe` (error E0133) rather than to a typo or a
+/// changed signature.
+///
+/// ```
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     // SAFETY: never executed; this only has to type-check.
+///     unsafe {
+///         ctx.draw_arrays(4, 0, 3);
+///         ctx.draw_elements(4, 3, 0x1405, 0);
+///         ctx.draw_arrays_instanced(4, 0, 3, 1);
+///         ctx.draw_elements_instanced(4, 3, 0x1405, 0, 1);
+///         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+///         ctx.clear_depth(1.0);
+///         ctx.viewport(0, 0, 4, 4);
+///         ctx.polygon_mode(skia_rs_gpu::opengl_backend::GLPolygonMode::Line);
+///         ctx.finish();
+///         ctx.flush_gl();
+///     }
+/// }
+/// ```
+///
+/// `draw_arrays` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_arrays(4, 0, 3);
+/// }
+/// ```
+///
+/// `draw_elements` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_elements(4, 3, 0x1405, 0);
+/// }
+/// ```
+///
+/// `draw_arrays_instanced` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_arrays_instanced(4, 0, 3, 1);
+/// }
+/// ```
+///
+/// `draw_elements_instanced` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.draw_elements_instanced(4, 3, 0x1405, 0, 1);
+/// }
+/// ```
+///
+/// `clear_color` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+/// }
+/// ```
+///
+/// `clear_depth` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.clear_depth(1.0);
+/// }
+/// ```
+///
+/// `viewport` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.viewport(0, 0, 4, 4);
+/// }
+/// ```
+///
+/// `polygon_mode` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.polygon_mode(skia_rs_gpu::opengl_backend::GLPolygonMode::Line);
+/// }
+/// ```
+///
+/// `finish` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.finish();
+/// }
+/// ```
+///
+/// `flush_gl` without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use skia_rs_gpu::opengl_backend::OpenGLContext;
+/// # #[allow(dead_code)]
+/// fn calls(ctx: &OpenGLContext) {
+///     ctx.flush_gl();
+/// }
+/// ```
+#[cfg(all(doctest, feature = "opengl"))]
+#[allow(dead_code)]
+struct UnsafeWrapperDoctests;
 
 #[cfg(feature = "opengl")]
 impl GpuContext for OpenGLContext {
@@ -1178,11 +1562,18 @@ impl GpuContext for OpenGLContext {
     }
 
     fn flush(&self) {
-        self.flush_gl();
+        if self.on_owner_thread() {
+            // SAFETY: we are on the thread the context was created on, where
+            // the constructor's contract guarantees it is current.
+            unsafe { self.flush_gl() };
+        }
     }
 
     fn submit_and_wait(&self) {
-        self.finish();
+        if self.on_owner_thread() {
+            // SAFETY: as in `flush`.
+            unsafe { self.finish() };
+        }
     }
 
     fn is_valid(&self) -> bool {
@@ -1207,6 +1598,10 @@ impl GpuContext for OpenGLContext {
 /// wgpu can enumerate. This is expected on headless CI without GPU access;
 /// callers should degrade gracefully.
 #[cfg(all(feature = "opengl", feature = "wgpu-backend"))]
+///
+/// # Errors
+/// Returns [`GpuError::DeviceCreation`] if wgpu finds no OpenGL adapter or
+/// cannot create a device on it.
 pub fn new_opengl_wgpu_context() -> GpuResult<crate::wgpu_backend::WgpuContext> {
     crate::wgpu_backend::WgpuContext::new_with_backends_blocking(wgpu::Backends::GL)
 }
@@ -1226,8 +1621,8 @@ impl OpenGLContext {
     /// need access to the device/queue for custom surface creation.
     ///
     /// # Errors
-    /// Returns [`GpuError::DeviceCreation`] if wgpu cannot find a GL adapter
-    /// (see [`new_opengl_wgpu_context`]).
+    /// Returns [`GpuError::DeviceCreation`] if wgpu finds no OpenGL adapter or
+    /// cannot create a device on it.
     pub fn new_wgpu_executor(
         &self,
     ) -> GpuResult<(
@@ -1279,38 +1674,181 @@ mod tests {
         assert!(caps.version.is_none());
     }
 
+    #[cfg(feature = "opengl")]
     #[test]
-    fn test_blend_factor() {
-        let factor = GLBlendFactor::SrcAlpha;
-        assert_eq!(factor, GLBlendFactor::SrcAlpha);
+    fn test_enum_to_gl_constants() {
+        assert_eq!(GLBlendFactor::SrcAlpha.to_gl(), glow::SRC_ALPHA);
+        assert_eq!(
+            GLBlendFactor::OneMinusSrcAlpha.to_gl(),
+            glow::ONE_MINUS_SRC_ALPHA
+        );
+        assert_eq!(GLBlendFactor::default().to_gl(), glow::ONE);
+        assert_eq!(
+            GLBlendEquation::ReverseSubtract.to_gl(),
+            glow::FUNC_REVERSE_SUBTRACT
+        );
+        assert_eq!(GLCompareFunc::Less.to_gl(), glow::LESS);
+        assert_eq!(GLCompareFunc::default().to_gl(), glow::ALWAYS);
+        assert_eq!(GLStencilOp::IncrWrap.to_gl(), glow::INCR_WRAP);
+        assert_eq!(GLFrontFace::Cw.to_gl(), glow::CW);
+        assert_eq!(GLPolygonMode::Line.to_gl(), glow::LINE);
+        assert_eq!(GLShaderType::Compute.to_gl(), glow::COMPUTE_SHADER);
+
+        let rgba = texture_format_to_gl(TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            (rgba.internal_format, rgba.format, rgba.data_type),
+            (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE)
+        );
+        let depth = texture_format_to_gl(TextureFormat::Depth24Stencil8);
+        assert_eq!(depth.format, glow::DEPTH_STENCIL);
     }
 
+    #[cfg(feature = "opengl")]
     #[test]
-    fn test_compare_func() {
-        let func = GLCompareFunc::Less;
-        assert_eq!(func, GLCompareFunc::Less);
+    fn test_parse_version_strings() {
+        assert_eq!(
+            OpenGLContext::parse_version("4.6.0 NVIDIA 550.54").unwrap(),
+            (4, 6, false)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("OpenGL ES 3.2 Mesa 24.0").unwrap(),
+            (3, 2, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("OpenGL ES 2.0").unwrap(),
+            (2, 0, true)
+        );
+        assert!(matches!(
+            OpenGLContext::parse_version("garbage"),
+            Err(GpuError::DeviceCreation(_))
+        ));
+        assert_eq!(OpenGLContext::parse_glsl_version("4.60 NVIDIA"), Some(460));
+        assert_eq!(
+            OpenGLContext::parse_glsl_version("OpenGL ES GLSL ES 3.20"),
+            Some(320)
+        );
+        assert_eq!(OpenGLContext::parse_glsl_version(""), None);
+        // A nonsense driver string must not overflow `major * 100 + minor`.
+        assert_eq!(OpenGLContext::parse_glsl_version("4294967295.99"), None);
+        assert_eq!(OpenGLContext::parse_glsl_version("42949672.99"), None);
+        assert_eq!(
+            OpenGLContext::parse_glsl_version("42949672.95"),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            OpenGLContext::detect_device_type("llvmpipe (LLVM 17)", "Mesa"),
+            GpuDeviceType::Cpu
+        );
+        assert_eq!(
+            OpenGLContext::detect_device_type("GeForce RTX 4090", "NVIDIA Corporation"),
+            GpuDeviceType::Discrete
+        );
     }
 
-    /// Smoke test for the wgpu-routed executor. On hosts without a GL
-    /// driver this returns Err rather than panicking — the test passes in
-    /// either outcome, the point is to catch a regression where the
-    /// adapter construction panics or produces a wgpu instance with the
-    /// wrong backend mask.
+    #[cfg(feature = "opengl")]
+    #[test]
+    fn test_parse_webgl_version_strings() {
+        // Regression: the first two numbers were taken, so WebGL 2 (which
+        // is OpenGL ES 3.0) parsed as ES 2.0.
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 2.0 (OpenGL ES 3.0 Chromium)").unwrap(),
+            (3, 0, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 1.0 (OpenGL ES 2.0 Chromium)").unwrap(),
+            (2, 0, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 2.0").unwrap(),
+            (3, 0, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("WebGL 1.0").unwrap(),
+            (2, 0, true)
+        );
+        assert!(OpenGLContext::parse_version("WebGL 7.0").is_err());
+        assert!(OpenGLContext::parse_version("OpenGL ES").is_err());
+        // Unchanged shapes.
+        assert_eq!(
+            OpenGLContext::parse_version("OpenGL ES 3.1 v1.r32p1").unwrap(),
+            (3, 1, true)
+        );
+        assert_eq!(
+            OpenGLContext::parse_version("3.3 (Core Profile) Mesa 24.0.5").unwrap(),
+            (3, 3, false)
+        );
+    }
+
+    #[cfg(feature = "opengl")]
+    #[test]
+    fn test_debug_output_enable_needs_khr_debug_or_core() {
+        // Regression: `GL_DEBUG_OUTPUT` was enabled on contexts with only
+        // `GL_ARB_debug_output`, which do not define it.
+        let set = |names: &[&str]| -> std::collections::HashSet<String> {
+            names.iter().map(|n| (*n).to_string()).collect()
+        };
+        let arb_only = set(&["GL_ARB_debug_output"]);
+        let khr = set(&["GL_KHR_debug"]);
+        let gl33 = OpenGLVersion::GL_3_3;
+        assert!(!OpenGLContext::has_debug_output_enable(gl33, &arb_only));
+        assert!(OpenGLContext::has_debug_output_enable(gl33, &khr));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GL_4_3,
+            &set(&[])
+        ));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_2,
+            &set(&[])
+        ));
+        assert!(!OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_0,
+            &arb_only
+        ));
+        assert!(OpenGLContext::has_debug_output_enable(
+            OpenGLVersion::GLES_3_0,
+            &khr
+        ));
+    }
+
+    /// The wgpu-routed OpenGL executor, end to end.
+    ///
+    /// If wgpu cannot enumerate a OpenGL adapter on this host the test skips
+    /// (constructor must then fail cleanly with `DeviceCreation`). If an
+    /// adapter *is* present, device creation must succeed -- it used to fail
+    /// on adapters that cannot satisfy the full WebGPU default limits, and
+    /// the old test accepted that failure -- report the right backend, and
+    /// actually render: clear a surface through the executor and read the
+    /// pixels back.
     #[cfg(feature = "wgpu-backend")]
     #[test]
-    fn test_opengl_wgpu_executor_construction_does_not_panic() {
-        match new_opengl_wgpu_context() {
-            Ok(ctx) => {
-                // Confirm the resulting adapter is actually the GL backend,
-                // not a silent fallback to Vulkan/Metal/DX12. wgpu reports
-                // this through `adapter_info().backend`.
-                assert_eq!(ctx.backend_type(), GpuBackendType::OpenGL);
-                let _executor = crate::wgpu_backend::WgpuExecutor::new(&ctx);
-            }
-            Err(GpuError::DeviceCreation(_)) => {
-                // Expected on headless CI without a GL driver.
-            }
-            Err(other) => panic!("unexpected error kind: {other:?}"),
+    fn test_opengl_wgpu_executor_renders_when_adapter_present() {
+        use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
+        use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+        let _device_lock = crate::device_test::lock();
+
+        if !WgpuContext::adapter_available(wgpu::Backends::GL) {
+            crate::device_test::skip("wgpu finds no OpenGL adapter on this host");
+            assert!(matches!(
+                new_opengl_wgpu_context(),
+                Err(GpuError::DeviceCreation(_))
+            ));
+            return;
         }
+        let ctx = new_opengl_wgpu_context()
+            .expect("OpenGL adapter present, device creation must succeed");
+        assert_eq!(ctx.backend_type(), GpuBackendType::OpenGL);
+
+        let surface = ctx
+            .create_surface(&GpuSurfaceProps::new(4, 4))
+            .expect("offscreen surface");
+        let executor = WgpuExecutor::new(&ctx);
+        let mut commands = CommandBuffer::new();
+        commands.clear(skia_rs_core::Color::from_argb(255, 0, 0, 255));
+        let stats = executor.execute(&surface, &commands).expect("execute");
+        assert_eq!(stats.clears, 1);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        assert!(surface.read_pixels(&mut pixels, 16));
+        assert!(pixels.chunks(4).all(|px| px == [0, 0, 255, 255]));
     }
 }

@@ -142,6 +142,14 @@ pub struct Canvas<'a> {
     /// [`Canvas::restore`], at which point it is composited back onto the
     /// enclosing target.
     layer_stack: Vec<Layer>,
+    /// How many pictures are currently being played back into this canvas,
+    /// one inside the other (see
+    /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)).
+    picture_depth: usize,
+    /// Commands of nested pictures the playback in progress may still
+    /// execute (see
+    /// [`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS)).
+    nested_picture_ops: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -170,6 +178,8 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -189,6 +199,8 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -206,6 +218,8 @@ impl<'a> Canvas<'a> {
             width,
             height,
             layer_stack: Vec::new(),
+            picture_depth: 0,
+            nested_picture_ops: 0,
         }
     }
 
@@ -221,6 +235,41 @@ impl<'a> Canvas<'a> {
     #[must_use]
     pub const fn height(&self) -> i32 {
         self.height
+    }
+
+    /// Note that a picture starts playing into this canvas. Returns `false`
+    /// (and counts nothing) when it is nested too deeply to be played.
+    pub(crate) const fn enter_picture(&mut self) -> bool {
+        if self.picture_depth > crate::picture::MAX_PICTURE_NESTING_DEPTH {
+            return false;
+        }
+        if self.picture_depth == 0 {
+            // An outermost playback starts with a full allowance.
+            self.nested_picture_ops = crate::picture::MAX_NESTED_PICTURE_OPS;
+        }
+        self.picture_depth += 1;
+        true
+    }
+
+    /// Account for one command of the picture being played. Returns `false`
+    /// when it must not be executed: it belongs to a nested picture and the
+    /// playback's allowance for those
+    /// ([`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS))
+    /// is spent. The outermost picture's own commands are never refused.
+    pub(crate) const fn charge_picture_op(&mut self) -> bool {
+        if self.picture_depth <= 1 {
+            return true;
+        }
+        if self.nested_picture_ops == 0 {
+            return false;
+        }
+        self.nested_picture_ops -= 1;
+        true
+    }
+
+    /// Note that the picture last entered has finished playing.
+    pub(crate) const fn leave_picture(&mut self) {
+        self.picture_depth = self.picture_depth.saturating_sub(1);
     }
 
     /// Get the current save count.
@@ -245,7 +294,7 @@ impl<'a> Canvas<'a> {
     /// Get the current clip bounds.
     #[inline]
     #[must_use]
-    pub fn clip_bounds(&self) -> Rect {
+    pub const fn clip_bounds(&self) -> Rect {
         self.clip_stack.bounds()
     }
 
@@ -387,10 +436,6 @@ impl<'a> Canvas<'a> {
     /// popped, composited onto its parent target (the next layer below, or
     /// the base backing) through the clip that was active at `save_layer`.
     ///
-    /// # Panics
-    ///
-    /// Never panics in practice: `should_pop_layer` is only true when
-    /// `layer_stack` is non-empty.
     pub fn restore(&mut self) {
         if self.save_count <= 1 {
             return;
@@ -759,12 +804,10 @@ impl<'a> Canvas<'a> {
             let dy = offset_y + y;
             for x in x_range.clone() {
                 let dx = offset_x + x;
-                let src_offset = usize::try_from(y).unwrap_or(0) * src_buf.stride
-                    + usize::try_from(x).unwrap_or(0) * 4;
-                let sr = src_buf.pixels[src_offset];
-                let sg = src_buf.pixels[src_offset + 1];
-                let sb = src_buf.pixels[src_offset + 2];
-                let sa_raw = src_buf.pixels[src_offset + 3];
+                let Some(layer_px) = src_buf.get_pixel(x, y) else {
+                    continue;
+                };
+                let sa_raw = layer_px.alpha();
                 if sa_raw == 0
                     && matches!(
                         blend_mode,
@@ -784,19 +827,11 @@ impl<'a> Canvas<'a> {
                 }
 
                 // Layer pixels are PREMULTIPLIED.
-                let mut src = Color::from_argb(sa_raw, sr, sg, sb);
+                let mut src = layer_px;
 
                 // Color filters operate on unpremultiplied color.
                 if let Some(cf) = &color_filter {
-                    let unpremul = skia_rs_core::unpremultiply_color(src);
-                    let filtered = cf.filter_color(skia_rs_core::Color4f::from_color(unpremul));
-                    let clamped = skia_rs_core::Color4f::new(
-                        filtered.r.clamp(0.0, 1.0),
-                        filtered.g.clamp(0.0, 1.0),
-                        filtered.b.clamp(0.0, 1.0),
-                        filtered.a.clamp(0.0, 1.0),
-                    );
-                    src = skia_rs_core::premultiply_color(clamped.to_color());
+                    src = crate::raster::filter_premul_color(cf.as_ref(), src);
                 }
 
                 // Scale all four premultiplied channels by the paint alpha;
@@ -901,7 +936,14 @@ impl<'a> Canvas<'a> {
     /// Under a rotated/skewed CTM the mapped rect is a quad, so the clip is
     /// applied as a path; `map_rect` (which would clip to the quad's
     /// bounding box) is only used for axis-aligned CTMs.
+    ///
+    /// As `SkCanvas::clipRect`, a non-finite rect is ignored (nothing is
+    /// clipped or recorded) and the rect is sorted first.
     pub fn clip_rect(&mut self, rect: &Rect, op: ClipOp, do_anti_alias: bool) {
+        if !rect.is_finite() {
+            return;
+        }
+        let rect = &sorted_rect(rect);
         let matrix = *self.total_matrix();
 
         if matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 && !matrix.has_perspective() {
@@ -959,13 +1001,13 @@ impl<'a> Canvas<'a> {
         op: ClipOp,
         do_anti_alias: bool,
     ) {
-        let matrix = *self.total_matrix();
         let mut path_builder = skia_rs_path::PathBuilder::new();
         path_builder.add_round_rect(rect, rx, ry);
-        let mut path = path_builder.build();
-        path.transform(&matrix);
-
-        let device_bounds = IRect::new(0, 0, self.width, self.height);
+        // As clip_path: cut at the w plane under perspective, and size the
+        // mask to the shape within the current target (a layer may extend
+        // past the device).
+        let path = device_clip_path(&path_builder.build(), self.total_matrix());
+        let device_bounds = self.clip_mask_area(&path.bounds(), op, false);
         self.clip_stack
             .clip_path_with_op(&path, &device_bounds, op, do_anti_alias);
 
@@ -997,15 +1039,11 @@ impl<'a> Canvas<'a> {
     #[inline]
     fn with_rasterizer<R>(&mut self, f: impl FnOnce(&mut Rasterizer<'_>) -> R) -> Option<R> {
         use skia_rs_core::cast::scalar_from_i32;
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-
         let matrix = *self.matrix_stack.last().unwrap();
-        // Lend the clip stack to the rasterizer and take it back after the
-        // draw (its saves balance within a draw), instead of cloning it, and
-        // every clip mask in it, per draw. A panicking draw still returns
-        // it (the panic is resumed after), so a caught panic cannot leave the
-        // canvas with an empty clip.
-        let clip_stack = std::mem::replace(&mut self.clip_stack, ClipStack::new(&Rect::EMPTY));
+        // Borrowed, not cloned or moved out: the stack (with every saved AA
+        // mask) lives in a field disjoint from the layer stack and the
+        // backing, so a panicking draw cannot leave the canvas without it.
+        let clip_stack = &self.clip_stack;
 
         // An active layer takes priority over the base backing. The layer
         // buffer is positioned at its device origin, so we pre-compose a
@@ -1021,24 +1059,318 @@ impl<'a> Canvas<'a> {
             };
             let mut raster = Rasterizer::new(&mut layer.buffer);
             raster.set_matrix(&adjusted);
-            raster.set_clip_stack(clip_stack);
+            raster.set_clip_stack_ref(clip_stack);
             raster.set_origin(ox, oy);
-            let result = catch_unwind(AssertUnwindSafe(|| f(&mut raster)));
-            self.clip_stack = raster.take_clip_stack();
-            return Some(result.unwrap_or_else(|panic| resume_unwind(panic)));
+            return Some(f(&mut raster));
         }
 
         if let Backing::Raster(buffer) = &mut self.backing {
             let mut raster = Rasterizer::new(buffer);
             raster.set_matrix(&matrix);
-            raster.set_clip_stack(clip_stack);
-            let result = catch_unwind(AssertUnwindSafe(|| f(&mut raster)));
-            self.clip_stack = raster.take_clip_stack();
-            Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
+            raster.set_clip_stack_ref(clip_stack);
+            Some(f(&mut raster))
         } else {
-            self.clip_stack = clip_stack;
             None
         }
+    }
+
+    /// The device rect of the pixels draws currently land in: the top
+    /// layer's buffer, or the raster backing. `None` without pixels.
+    fn target_device_bounds(&self) -> Option<IRect> {
+        if let Some(layer) = self.layer_stack.last() {
+            let (x, y) = layer.device_origin;
+            return Some(IRect::new(
+                x,
+                y,
+                x.saturating_add(layer.buffer.width),
+                y.saturating_add(layer.buffer.height),
+            ));
+        }
+        match &self.backing {
+            Backing::Raster(buffer) => Some(IRect::new(0, 0, buffer.width, buffer.height)),
+            _ => None,
+        }
+    }
+
+    /// The device area a mask-filtered draw's coverage mask must cover, as
+    /// Skia's `SkDraw::ComputeMaskBounds`: the shape's device bounds (from
+    /// `bounds`, its local bounds with the stroke, outset for AA) and the
+    /// clip bounds, each outset by the filter's reach (`reach` device
+    /// pixels), intersected. Without shape bounds (or under perspective)
+    /// it is the outset clip. `None` when the draw cannot reach the clip.
+    fn mask_filter_area(&self, bounds: Option<&Rect>, reach: i32) -> Option<IRect> {
+        let target = self.target_device_bounds()?;
+        let clip = self.clip_stack.bounds().round_out().intersect(&target)?;
+        let outset = |r: IRect, by: i32| {
+            IRect::new(
+                r.left.saturating_sub(by),
+                r.top.saturating_sub(by),
+                r.right.saturating_add(by),
+                r.bottom.saturating_add(by),
+            )
+        };
+        let clip_area = outset(clip, reach);
+        let ctm = self.total_matrix();
+        let shape = bounds
+            .filter(|b| b.is_finite() && !ctm.has_perspective())
+            .map(|b| ctm.map_rect(&sorted_rect(b)))
+            .filter(Rect::is_finite);
+        let Some(shape) = shape else {
+            return Some(clip_area);
+        };
+        // A pixel for the AA fringe and one for hairlines, whose width is in
+        // device pixels whatever the CTM.
+        let shape = outset(shape.round_out(), reach.saturating_add(2));
+        let left = shape.left.max(clip_area.left);
+        let top = shape.top.max(clip_area.top);
+        let right = shape.right.min(clip_area.right);
+        let bottom = shape.bottom.min(clip_area.bottom);
+        (left < right && top < bottom).then(|| IRect::new(left, top, right, bottom))
+    }
+
+    /// Runs the rasterizer draw `draw` of `paint`, applying the paint's mask
+    /// filter as Skia's `SkMaskFilterBase::filterPath` does: the shape's
+    /// coverage is drawn into a mask covering the shape's device bounds
+    /// within the clip bounds, both outset by the filter's reach (so shape
+    /// parts just outside the clip can spread into view, see
+    /// [`mask_filter_area`](Self::mask_filter_area)), the filter (its
+    /// parameters mapped by the CTM) runs on the mask, and the paint's
+    /// source is blended through the filtered mask and then the clip.
+    ///
+    /// `bounds` is the shape's local bounds including the stroke (see
+    /// [`paint_fast_bounds`]); `None` when unknown (e.g. an inverse fill).
+    ///
+    /// A mask past [`MAX_MASK_FILTER_PIXELS`] (or four times the target's
+    /// pixels, if more) is drawn and filtered at a reduced resolution and
+    /// scaled back up: a blur that wide is smooth, while cutting the area
+    /// would leave the shape's coverage outside it empty and the blurred
+    /// result faint.
+    fn raster_draw(
+        &mut self,
+        paint: &Paint,
+        bounds: Option<&Rect>,
+        draw: impl FnOnce(&mut Rasterizer<'_>, &Paint),
+    ) {
+        use skia_rs_core::cast::{ceil_to_i32, scalar_from_i32};
+
+        let Some(mask_filter) = paint.mask_filter() else {
+            self.with_rasterizer(|raster| draw(raster, paint));
+            return;
+        };
+        let Some(target) = self.target_device_bounds() else {
+            return;
+        };
+        let ctm = *self.total_matrix();
+        // How far the filter can spread coverage, in device pixels (a
+        // Gaussian is negligible past 3 sigma; mapped sigmas are clamped
+        // as in Skia).
+        let reach = mask_filter
+            .map_params(&ctm)
+            .unwrap_or_else(|| mask_filter.clone())
+            .blur_radius()
+            .map_or(0, |sigma| ceil_to_i32(sigma * 3.0).max(0));
+        let Some(area) = self.mask_filter_area(bounds, reach) else {
+            return;
+        };
+        let (area_w, area_h) = crate::clip::irect_span(&area);
+        let (target_w, target_h) = crate::clip::irect_span(&target);
+        let budget = target_w
+            .saturating_mul(target_h)
+            .saturating_mul(4)
+            .max(MAX_MASK_FILTER_PIXELS);
+        let pixels = area_w.saturating_mul(area_h);
+        // The mask's size and its scale from device pixels (1 unless the
+        // area is over budget).
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "spans and budgets are far below 2^53; the scaled sizes are clamped to the budget"
+        )]
+        let (width, height, scale_x, scale_y) = if pixels <= budget {
+            (area_w, area_h, 1.0_f64, 1.0_f64)
+        } else {
+            let s = (budget as f64 / pixels as f64).sqrt();
+            let w = ((area_w as f64 * s).floor() as i64).max(1);
+            let h = ((area_h as f64 * s).floor() as i64).max(1);
+            (w, h, w as f64 / area_w as f64, h as f64 / area_h as f64)
+        };
+        let (Ok(width_i32), Ok(height_i32)) = (i32::try_from(width), i32::try_from(height)) else {
+            return;
+        };
+        let Some(mut coverage) = PixelBuffer::try_new(width_i32, height_i32) else {
+            return;
+        };
+        let scaled = pixels > budget;
+        #[allow(clippy::cast_possible_truncation, reason = "scale factors in (0, 1]")]
+        let device_to_mask = Matrix::scale(scale_x as Scalar, scale_y as Scalar).concat(
+            &Matrix::translate(-scalar_from_i32(area.left), -scalar_from_i32(area.top)),
+        );
+        let to_mask = device_to_mask.concat(&ctm);
+        {
+            // The shape's coverage: opaque white, no source effects.
+            let mut shape = paint.clone();
+            shape.set_shader(None);
+            shape.set_color_filter(None);
+            shape.set_mask_filter(None);
+            shape.set_color32(Color::WHITE);
+            shape.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+            let mut raster = Rasterizer::new(&mut coverage);
+            raster.set_matrix(&to_mask);
+            if scaled {
+                // The mask's own pixels: no device origin to keep.
+                raster.set_clip(Rect::new(
+                    0.0,
+                    0.0,
+                    scalar_from_i32(width_i32),
+                    scalar_from_i32(height_i32),
+                ));
+            } else {
+                raster.set_origin(area.left, area.top);
+                raster.set_clip(Rect::new(
+                    scalar_from_i32(area.left),
+                    scalar_from_i32(area.top),
+                    scalar_from_i32(area.right),
+                    scalar_from_i32(area.bottom),
+                ));
+            }
+            draw(&mut raster, &shape);
+        }
+        let width = usize::try_from(coverage.width).unwrap_or(0);
+        let height = usize::try_from(coverage.height).unwrap_or(0);
+        let mut mask: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                let row = &coverage.pixels[y * coverage.stride..y * coverage.stride + width * 4];
+                row.as_chunks::<4>().0.iter().map(|px| px[3])
+            })
+            .collect();
+        drop(coverage);
+        let filter = mask_filter_for_mask(mask_filter, &ctm, &device_to_mask, scaled);
+        filter.apply_mask(&mut mask, width, height);
+        if !scaled {
+            self.with_rasterizer(|raster| {
+                raster.blit_mask(&mask, width, (area.left, area.top), paint);
+            });
+            return;
+        }
+        self.blit_scaled_mask(&mask, (width, height), (scale_x, scale_y), &area, paint);
+    }
+
+    /// Blits the `size` mask `mask`, drawn over device rect `area` at
+    /// `scale` mask pixels per device pixel, scaled back up over the part
+    /// of `area` that can be seen (within the clip and the target).
+    fn blit_scaled_mask(
+        &mut self,
+        mask: &[u8],
+        size: (usize, usize),
+        scale: (f64, f64),
+        area: &IRect,
+        paint: &Paint,
+    ) {
+        let Some(visible) = self
+            .target_device_bounds()
+            .and_then(|t| self.clip_stack.bounds().round_out().intersect(&t))
+            .and_then(|r| r.intersect(area))
+        else {
+            return;
+        };
+        let full = upsample_mask(
+            mask,
+            size,
+            scale,
+            (visible.left - area.left, visible.top - area.top),
+            (visible.width(), visible.height()),
+        );
+        let full_width = usize::try_from(visible.width()).unwrap_or(0);
+        self.with_rasterizer(|raster| {
+            raster.blit_mask(&full, full_width, (visible.left, visible.top), paint);
+        });
+    }
+
+    /// Skia's `AutoLayerForImageFilter`: when `paint` has an image filter
+    /// and this canvas draws pixels, runs `draw` with the filter (and the
+    /// blend mode) taken off the paint, inside an implicit layer whose paint
+    /// carries them, so the filter runs once over the whole draw's output
+    /// and the result is blended through the current clip on restore.
+    /// Returns `false` (doing nothing) otherwise; recordings keep the
+    /// filter on the recorded paint for playback.
+    ///
+    /// `bounds` is the draw's local fast bounds (see [`paint_fast_bounds`])
+    /// passed as the layer's bounds hint, as Skia passes the draw's bounds:
+    /// the layer then covers the draw and its filtered output, and a
+    /// destructive blend mode (`DstIn`, `Src`, `Clear`, ...) leaves the
+    /// rest of the canvas alone. `None` (unbounded, e.g. `draw_paint`)
+    /// covers the clip.
+    fn draw_with_image_filter(
+        &mut self,
+        paint: &Paint,
+        bounds: Option<Rect>,
+        draw: impl FnOnce(&mut Self, &Paint),
+    ) -> bool {
+        let Some(filter) = paint.image_filter() else {
+            return false;
+        };
+        if !matches!(self.backing, Backing::Raster(_)) {
+            return false;
+        }
+        let mut restore_paint = Paint::new();
+        restore_paint.set_image_filter(Some(filter.clone()));
+        restore_paint.set_blend_mode(paint.blend_mode());
+        let mut draw_paint = paint.clone();
+        draw_paint.set_image_filter(None);
+        draw_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+        let count = self.save_layer(&SaveLayerRec {
+            bounds: bounds.as_ref(),
+            paint: Some(&restore_paint),
+            flags: SaveLayerFlags::NONE,
+        });
+        draw(self, &draw_paint);
+        self.restore_to_count(count);
+        true
+    }
+
+    /// [`Self::draw_with_image_filter`] for a text call, on raster and
+    /// recording canvases alike: when `paint` has an image filter, runs
+    /// `draw` with the filter and the blend mode taken off the paint, in
+    /// one layer around the whole call that applies them, as Skia's
+    /// `drawTextBlob` wraps the blob in one `AutoLayerForImageFilter`.
+    /// The layer's bounds hint is `bounds` (the text's local bounds, see
+    /// [`text_bounds`], computed charging `budget`) with the rest of the
+    /// paint's reach; `None` covers the clip. A recording keeps the layer,
+    /// so its glyphs (drawn one by one) are filtered together on playback,
+    /// as drawn directly.
+    ///
+    /// Like the filter layer of any other draw call, the layer's pixels are
+    /// not charged to `budget`: there is one per call, bounded by the text
+    /// (or the clip). Returns `None` (doing nothing) when there is no
+    /// filter or the canvas has no backing, else whether `draw` (which
+    /// returns whether the budget covered the text) drew it all.
+    #[cfg(feature = "text")]
+    fn draw_text_with_image_filter(
+        &mut self,
+        paint: &Paint,
+        bounds: impl FnOnce(&mut skia_rs_text::GlyphWorkBudget) -> Option<Rect>,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+        draw: impl FnOnce(&mut Self, &Paint, &mut skia_rs_text::GlyphWorkBudget) -> bool,
+    ) -> Option<bool> {
+        let filter = paint.image_filter()?;
+        if matches!(self.backing, Backing::Null) {
+            return None;
+        }
+        let mut restore_paint = Paint::new();
+        restore_paint.set_image_filter(Some(filter.clone()));
+        restore_paint.set_blend_mode(paint.blend_mode());
+        let mut draw_paint = paint.clone();
+        draw_paint.set_image_filter(None);
+        draw_paint.set_blend_mode(skia_rs_paint::BlendMode::SrcOver);
+        let hint = bounds(budget).and_then(|b| paint_fast_bounds(&draw_paint, &b, false));
+        let count = self.save_layer(&SaveLayerRec {
+            bounds: hint.as_ref(),
+            paint: Some(&restore_paint),
+            flags: SaveLayerFlags::NONE,
+        });
+        let drawn = draw(self, &draw_paint, budget);
+        self.restore_to_count(count);
+        Some(drawn)
     }
 
     // =========================================================================
@@ -1119,6 +1451,10 @@ impl<'a> Canvas<'a> {
     /// like `SkCanvas::drawPaint`. The clip is honored per pixel; the CTM
     /// only affects shader sampling, not the filled geometry.
     pub fn draw_paint(&mut self, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, None, Self::draw_paint) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) => self.fill_device_clip(paint),
             Backing::Recording(commands) => {
@@ -1131,7 +1467,19 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a point.
+    ///
+    /// Like `SkCanvas::drawPoint` (`drawPoints(kPoints, 1, ..)`): with a
+    /// positive stroke width the point is a width-sized square (butt or
+    /// square cap) or circle (round cap); width 0 is a one-pixel hairline.
     pub fn draw_point(&mut self, pt: Point, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            points_bounds(&[pt]).and_then(|b| paint_fast_bounds(paint, &b, true)),
+            |c, p| c.draw_point(pt, p),
+        ) {
+            return;
+        }
         match &mut self.backing {
             // SkCanvas::drawPoint is drawPoints(kPoints, 1): a positive
             // stroke width, a path effect or a mask filter draws a
@@ -1144,7 +1492,8 @@ impl<'a> Canvas<'a> {
                 self.draw_points(PointMode::Points, &[pt], paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_point(pt, paint));
+                // (No mask filter here: those draw width-sized shapes.)
+                self.raster_draw(paint, None, |raster, p| raster.draw_point(pt, p));
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawPoint {
@@ -1161,6 +1510,14 @@ impl<'a> Canvas<'a> {
     /// Empty input produces no output. Odd-count input in `Lines` mode
     /// drops the orphan trailing point.
     pub fn draw_points(&mut self, mode: PointMode, points: &[Point], paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            points_bounds(points).and_then(|b| paint_fast_bounds(paint, &b, true)),
+            |c, p| c.draw_points(mode, points, p),
+        ) {
+            return;
+        }
         if points.is_empty() {
             return;
         }
@@ -1218,6 +1575,14 @@ impl<'a> Canvas<'a> {
     /// segment is always stroked, and the paint's path effect (e.g. a dash)
     /// is applied to it.
     pub fn draw_line(&mut self, p0: Point, p1: Point, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            paint_fast_bounds(paint, &Rect::new(p0.x, p0.y, p1.x, p1.y), true),
+            |c, p| c.draw_line(p0, p1, p),
+        ) {
+            return;
+        }
         if paint.path_effect().is_some() && matches!(self.backing, Backing::Raster(_)) {
             let mut builder = skia_rs_path::PathBuilder::new();
             builder.move_to(p0.x, p0.y).line_to(p1.x, p1.y);
@@ -1229,7 +1594,10 @@ impl<'a> Canvas<'a> {
 
         match &mut self.backing {
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_line(p0, p1, paint));
+                let bounds = stroked_bounds(paint, &Rect::new(p0.x, p0.y, p1.x, p1.y), true);
+                self.raster_draw(paint, bounds.as_ref(), |raster, p| {
+                    raster.draw_line(p0, p1, p);
+                });
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawLine {
@@ -1316,7 +1684,10 @@ impl<'a> Canvas<'a> {
             return;
         }
         let Some(effect) = paint.path_effect() else {
-            self.with_rasterizer(|raster| raster.draw_path(path, paint));
+            let bounds = path_draw_bounds(path, paint);
+            self.raster_draw(paint, bounds.as_ref(), |raster, p| {
+                raster.draw_path(path, p);
+            });
             return;
         };
         let mut rec = stroke_rec_from_paint(paint);
@@ -1325,7 +1696,10 @@ impl<'a> Canvas<'a> {
         let final_path = filtered.as_ref().unwrap_or(path);
         let styled = paint_with_stroke_rec(paint, rec);
         let styled = styled.as_ref().unwrap_or(paint);
-        self.with_rasterizer(|raster| raster.draw_path(final_path, styled));
+        let bounds = path_draw_bounds(final_path, styled);
+        self.raster_draw(styled, bounds.as_ref(), |raster, p| {
+            raster.draw_path(final_path, p);
+        });
     }
 
     /// Draw a rectangle.
@@ -1339,6 +1713,12 @@ impl<'a> Canvas<'a> {
         if !rect.is_finite() {
             return;
         }
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, paint_fast_bounds(paint, rect, false), |c, p| {
+            c.draw_rect(rect, p);
+        }) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) if paint.path_effect().is_some() => {
                 // SkCanvas::drawRect sorts the rect first, which fixes the
@@ -1348,7 +1728,10 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_rect(rect, paint));
+                let bounds = stroked_bounds(paint, rect, false);
+                self.raster_draw(paint, bounds.as_ref(), |raster, p| {
+                    raster.draw_rect(rect, p);
+                });
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawRect {
@@ -1370,6 +1753,12 @@ impl<'a> Canvas<'a> {
         if !rect.is_finite() {
             return;
         }
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, paint_fast_bounds(paint, rect, false), |c, p| {
+            c.draw_oval(rect, p);
+        }) {
+            return;
+        }
         let rect = sorted_rect(rect);
         match &mut self.backing {
             Backing::Raster(_) if paint.path_effect().is_some() => {
@@ -1378,7 +1767,10 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_oval(&rect, paint));
+                let bounds = stroked_bounds(paint, &rect, false);
+                self.raster_draw(paint, bounds.as_ref(), |raster, p| {
+                    raster.draw_oval(&rect, p);
+                });
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawOval {
@@ -1400,6 +1792,23 @@ impl<'a> Canvas<'a> {
         if !(center.x.is_finite() && center.y.is_finite() && radius.is_finite()) {
             return;
         }
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            paint_fast_bounds(
+                paint,
+                &Rect::new(
+                    center.x - radius,
+                    center.y - radius,
+                    center.x + radius,
+                    center.y + radius,
+                ),
+                false,
+            ),
+            |c, p| c.draw_circle(center, radius, p),
+        ) {
+            return;
+        }
         // SkCanvas::drawCircle clamps a negative radius to 0 for every draw
         // (a zero-size oval draws nothing), not only with a path effect.
         let radius = radius.max(0.0);
@@ -1418,7 +1827,16 @@ impl<'a> Canvas<'a> {
                 self.rasterize_path(&b.build(), paint);
             }
             Backing::Raster(_) => {
-                self.with_rasterizer(|raster| raster.draw_circle(center, radius, paint));
+                let oval = Rect::new(
+                    center.x - radius,
+                    center.y - radius,
+                    center.x + radius,
+                    center.y + radius,
+                );
+                let bounds = stroked_bounds(paint, &oval, false);
+                self.raster_draw(paint, bounds.as_ref(), |raster, p| {
+                    raster.draw_circle(center, radius, p);
+                });
             }
             Backing::Recording(commands) => {
                 commands.push(DrawCommand::DrawCircle {
@@ -1461,6 +1879,12 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, paint_fast_bounds(paint, oval, false), |c, p| {
+            c.draw_arc(oval, start_angle, sweep_angle, use_center, p);
+        }) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) => {
                 // Build the arc path here so recording stays authoritative
@@ -1488,6 +1912,12 @@ impl<'a> Canvas<'a> {
     /// Draw a rounded rectangle.
     pub fn draw_round_rect(&mut self, rect: &Rect, rx: Scalar, ry: Scalar, paint: &Paint) {
         if !rect.is_finite() {
+            return;
+        }
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(paint, paint_fast_bounds(paint, rect, false), |c, p| {
+            c.draw_round_rect(rect, rx, ry, p);
+        }) {
             return;
         }
         // SkCanvas::drawRoundRect: drawRect unless both radii are positive
@@ -1537,6 +1967,16 @@ impl<'a> Canvas<'a> {
     /// [`PathEffect`]: skia_rs_path::PathEffect
     /// [`StrokeRec`]: skia_rs_path::StrokeRec
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            (!path.fill_type().is_inverse())
+                .then(|| path.bounds())
+                .and_then(|b| paint_fast_bounds(paint, &b, false)),
+            |c, p| c.draw_path(path, p),
+        ) {
+            return;
+        }
         match &mut self.backing {
             Backing::Raster(_) => self.rasterize_path(path, paint),
             Backing::Recording(commands) => {
@@ -1553,12 +1993,23 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a picture.
+    ///
+    /// A picture nested more than
+    /// [`MAX_PICTURE_NESTING_DEPTH`](crate::picture::MAX_PICTURE_NESTING_DEPTH)
+    /// levels below the one being played is skipped, and nested pictures
+    /// stop playing once one outermost playback has executed
+    /// [`MAX_NESTED_PICTURE_OPS`](crate::picture::MAX_NESTED_PICTURE_OPS)
+    /// of their commands.
     pub fn draw_picture(
         &mut self,
         picture: &crate::Picture,
         matrix: Option<&Matrix>,
         paint: Option<&Paint>,
     ) {
+        // Too deep: skip it without touching the save stack or a layer.
+        if self.picture_depth > crate::picture::MAX_PICTURE_NESTING_DEPTH {
+            return;
+        }
         // SkCanvas::onDrawPicture (SkAutoCanvasMatrixPaint): a non-null
         // paint wraps the playback in an implicit saveLayer(bounds, paint),
         // with the cull rect mapped through `matrix` (the layer is made
@@ -1654,15 +2105,29 @@ impl<'a> Canvas<'a> {
         clippy::similar_names,
         reason = "src_x_edges/src_y_edges and dst_x_edges/dst_y_edges are paired coordinate arrays; the x/y naming is the clearest option"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_image_lattice(
         &mut self,
         image: &skia_rs_codec::Image,
         lattice: &ImageLattice,
         dst: &Rect,
-        _filter_mode: FilterMode,
+        filter_mode: FilterMode,
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::{floor_to_i32, scalar_from_i32};
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, paint_fast_bounds(paint, dst, false), |c, p| {
+                c.draw_image_lattice(image, lattice, dst, filter_mode, Some(p));
+            })
+        {
+            return;
+        }
+        let paint = paint.map(without_mask_filter);
+        let paint = paint.as_ref();
 
         let src_w = scalar_from_i32(image.width());
         let src_h = scalar_from_i32(image.height());
@@ -1745,7 +2210,9 @@ impl<'a> Canvas<'a> {
     /// `RSXform` in `xforms`. Optional per-sprite tint colors can be provided.
     ///
     /// Each sprite is drawn using `save`/`concat`/`draw_image_rect`/`restore` to
-    /// handle rotation, scale, and translation. Tint colors are accepted but
+    /// handle rotation, scale, and translation. As in Skia, the atlas
+    /// replaces the paint's shader (an alpha-only atlas takes the paint
+    /// color). Tint colors are accepted but
     /// not applied in this baseline implementation (requires color-filter-on-draw
     /// hookup tracked separately).
     #[cfg(feature = "codec")]
@@ -1753,17 +2220,45 @@ impl<'a> Canvas<'a> {
         clippy::too_many_arguments,
         reason = "mirrors SkCanvas::drawAtlas's parameter shape (atlas, xforms, tex rects, colors, blend mode, sampling, paint); bundling would break parity with the upstream API"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_atlas(
         &mut self,
         atlas: &skia_rs_codec::Image,
         xforms: &[RSXform],
         sprites: &[Rect],
-        _colors: Option<&[Color]>,
-        _blend_mode: skia_rs_paint::BlendMode,
-        _sampling: FilterMode,
+        colors: Option<&[Color]>,
+        blend_mode: skia_rs_paint::BlendMode,
+        sampling: FilterMode,
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::saturate_to_i32;
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, None, |c, p| {
+                c.draw_atlas(
+                    atlas,
+                    xforms,
+                    sprites,
+                    colors,
+                    blend_mode,
+                    sampling,
+                    Some(p),
+                );
+            })
+        {
+            return;
+        }
+        // SkCanvas::onDrawAtlas2 replaces the paint's shader with the atlas
+        // image shader, so an alpha-only atlas takes the paint color.
+        let paint = paint.map(|paint| {
+            let mut paint = without_mask_filter(paint);
+            paint.set_shader(None);
+            paint
+        });
+        let paint = paint.as_ref();
         // Truncate-toward-zero-then-saturate, matching the previous `as i32`
         // cast exactly for all finite inputs (only differs from `as i32` on
         // NaN, which cannot arise from finite sprite-rect coordinates here).
@@ -1819,12 +2314,16 @@ impl<'a> Canvas<'a> {
         clippy::many_single_char_names,
         reason = "u/v (patch parameters) and r/g/b/a (color channels) plus idx_tl/idx_tr/idx_bl/idx_br (quad corner indices) are the standard names for Coons-patch and per-pixel color math"
     )]
+    #[allow(
+        clippy::only_used_in_recursion,
+        reason = "the implicit image-filter layer redraws with the same arguments; the parameters are otherwise unsupported"
+    )]
     pub fn draw_patch(
         &mut self,
         cubic_points: &[Point; 12],
         colors: Option<&[Color; 4]>,
-        _tex_coords: Option<&[Point; 4]>,
-        _blend_mode: skia_rs_paint::BlendMode,
+        tex_coords: Option<&[Point; 4]>,
+        blend_mode: skia_rs_paint::BlendMode,
         paint: &Paint,
     ) {
         // Subdivide the patch into an N×N grid
@@ -1888,6 +2387,17 @@ impl<'a> Canvas<'a> {
         }
 
         use skia_rs_core::cast::{f32_to_u8_sat, scalar_from_i32};
+
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            points_bounds(cubic_points).and_then(|b| paint_fast_bounds(paint, &b, false)),
+            |c, p| {
+                c.draw_patch(cubic_points, colors, tex_coords, blend_mode, p);
+            },
+        ) {
+            return;
+        }
 
         // Build a grid of vertices
         let n_scalar = scalar_from_i32(i32::try_from(N).unwrap_or(i32::MAX));
@@ -2023,9 +2533,13 @@ impl<'a> Canvas<'a> {
     /// with no outline (e.g. space, .notdef without data) are skipped.
     ///
     /// Colored glyphs (COLR v0/v1, SVG-in-OpenType) are rendered via
-    /// [`Canvas::draw_color_glyph`]; the `paint` is honoured for alpha,
-    /// blend mode, and filters, but the glyph's own fill data overrides
-    /// the color/shader of `paint`.
+    /// [`Canvas::draw_color_glyph`]: the glyph's own fill data overrides
+    /// the color/shader of `paint`, whose alpha, blend mode and color and
+    /// image filters apply to the composed glyph as a whole.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]: the
+    /// outlines and colour layers of all its glyphs together may cost
+    /// what the budget allows, and glyphs past its end are skipped.
     #[cfg(feature = "text")]
     pub fn draw_glyphs(
         &mut self,
@@ -2035,13 +2549,59 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        let mut budget = font.work_budget();
+        budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        // SkCanvas's AutoLayerForImageFilter, bounded by the glyphs.
+        let at = |i: usize| {
+            let pos = positions.get(i).copied().unwrap_or(Point::zero());
+            Point::new(origin.x + pos.x, origin.y + pos.y)
+        };
+        if self
+            .draw_text_with_image_filter(
+                paint,
+                |budget| {
+                    text_bounds(
+                        font,
+                        paint,
+                        glyph_ids.iter().copied().zip((0..).map(at)),
+                        budget,
+                    )
+                },
+                &mut budget,
+                |c, p, budget| {
+                    c.draw_glyphs_budgeted(glyph_ids, positions, origin, font, p, budget);
+                    true
+                },
+            )
+            .is_some()
+        {
+            return;
+        }
+        self.draw_glyphs_budgeted(glyph_ids, positions, origin, font, paint, &mut budget);
+    }
+
+    /// [`Self::draw_glyphs`] with `paint`'s image filter (if any) applied
+    /// by the caller, charging `budget`.
+    #[cfg(feature = "text")]
+    fn draw_glyphs_budgeted(
+        &mut self,
+        glyph_ids: &[u16],
+        positions: &[Point],
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
         for (i, &glyph) in glyph_ids.iter().enumerate() {
+            if budget.is_exhausted() {
+                break;
+            }
             let pos = positions.get(i).copied().unwrap_or(Point::zero());
             let at = Point::new(origin.x + pos.x, origin.y + pos.y);
-            if self.draw_color_glyph(glyph, at, font, paint) {
+            if self.draw_color_glyph_budgeted(glyph, at, font, paint, budget) {
                 continue;
             }
-            if let Some(path) = font.glyph_path(glyph) {
+            if let Some(path) = plain_glyph_path(font, glyph, budget) {
                 self.draw_glyph_outline(&path, at.x, at.y, font, paint);
             }
         }
@@ -2264,6 +2824,7 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        // (draw_string applies an image filter, around the text.)
         let text_width = font.measure_text(text);
         let adjusted_x = match align {
             TextAlign::Left => x,
@@ -2283,6 +2844,14 @@ impl<'a> Canvas<'a> {
     /// as a path using the current paint, matrix, and clip stack. Glyphs
     /// with no outline (space, non-printing, dataless default typeface) are
     /// silently skipped.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`] made
+    /// [for the text](skia_rs_text::GlyphWorkBudget::for_text): text of
+    /// ordinary glyphs is drawn whatever its length; with a font whose
+    /// glyphs are individually expensive, the glyphs past the budget are
+    /// not drawn ([`Self::draw_string_with_budget`] tells). Long text is
+    /// shaped in chunks; see [`skia_rs_text::Shaper::shape_with_budget`]
+    /// for what that means at a chunk boundary.
     #[cfg(feature = "text")]
     pub fn draw_string(
         &mut self,
@@ -2292,19 +2861,93 @@ impl<'a> Canvas<'a> {
         font: &skia_rs_text::Font,
         paint: &Paint,
     ) {
+        let mut budget = font.work_budget_for(text);
+        self.draw_string_with_budget(text, x, y, font, paint, &mut budget);
+    }
+
+    /// [`Self::draw_string`], charging the outlines and colour layers of
+    /// the glyphs to `budget`. Returns `false` when the budget ran out
+    /// and the glyphs past that point were not drawn.
+    ///
+    /// The pixels colour (COLR) glyphs draw are charged to a pixel-work
+    /// allowance sized for this canvas's clip, which the call
+    /// [grants](skia_rs_text::GlyphWorkBudget::grant_pixel_allowance)
+    /// `budget`, and past that to `budget` itself. The allowance belongs
+    /// to the budget: calls sharing one budget share one allowance (the
+    /// largest any of them granted), so a shared budget bounds their
+    /// total work, pixels included. As the allowance covers every clip
+    /// pixel drawn by many layers, a grid of colour glyphs drawn one per
+    /// call under one budget made for all of them is drawn whole, as it
+    /// is in one call.
+    #[cfg(feature = "text")]
+    pub fn draw_string_with_budget(
+        &mut self,
+        text: &str,
+        x: Scalar,
+        y: Scalar,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        budget.grant_pixel_allowance(self.colr_pixel_allowance());
         // Prefer rustybuzz shaping when the typeface has real font data.
         // It handles ligatures, kerning, complex scripts correctly.
-        let shaper = skia_rs_text::Shaper::new();
-        if let Some(runs) = shaper.shape_auto(text, font) {
+        let runs = skia_rs_text::Shaper::new().shape_auto(text, font);
+        // SkCanvas's AutoLayerForImageFilter, bounded by the text.
+        let bounds = |budget: &mut skia_rs_text::GlyphWorkBudget| {
+            let runs = runs.as_ref()?;
+            let mut pen = Point::new(x, y);
+            let mut at = Vec::new();
+            for g in runs.iter().flat_map(|run| &run.glyphs) {
+                at.push((
+                    g.glyph_id.0,
+                    Point::new(pen.x + g.x_offset, pen.y + g.y_offset),
+                ));
+                pen = Point::new(pen.x + g.x_advance, pen.y + g.y_advance);
+            }
+            text_bounds(font, paint, at.into_iter(), budget)
+        };
+        if let Some(finished) =
+            self.draw_text_with_image_filter(paint, bounds, budget, |c, p, budget| {
+                c.draw_shaped_string(text, runs.as_deref(), x, y, font, p, budget)
+            })
+        {
+            return finished;
+        }
+        self.draw_shaped_string(text, runs.as_deref(), x, y, font, paint, budget)
+    }
+
+    /// [`Self::draw_string_with_budget`] of `text` shaped into `runs`
+    /// (`None`: not shaped), with `paint`'s image filter (if any) applied
+    /// by the caller.
+    #[cfg(feature = "text")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "draw_string_with_budget's arguments and its shaping"
+    )]
+    fn draw_shaped_string(
+        &mut self,
+        text: &str,
+        runs: Option<&[skia_rs_text::ShapedRun]>,
+        x: Scalar,
+        y: Scalar,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        if let Some(runs) = runs {
             let mut pen_x = x;
             let mut pen_y = y;
             for run in runs {
-                for g in run.glyphs {
+                for g in &run.glyphs {
+                    if budget.is_exhausted() {
+                        return false;
+                    }
                     let glyph_x = pen_x + g.x_offset;
                     let glyph_y = pen_y + g.y_offset;
                     let at = Point::new(glyph_x, glyph_y);
-                    if !self.draw_color_glyph(g.glyph_id.0, at, font, paint)
-                        && let Some(path) = font.glyph_path(g.glyph_id.0)
+                    if !self.draw_color_glyph_budgeted(g.glyph_id.0, at, font, paint, budget)
+                        && let Some(path) = plain_glyph_path(font, g.glyph_id.0, budget)
                     {
                         self.draw_glyph_outline(&path, glyph_x, glyph_y, font, paint);
                     }
@@ -2312,22 +2955,26 @@ impl<'a> Canvas<'a> {
                     pen_y += g.y_advance;
                 }
             }
-            return;
+            return !budget.is_exhausted();
         }
 
         // Fallback path: no shape output (dataless typeface). Walk the
         // characters, advancing by font.glyph_advance per glyph.
         let mut pen_x = x;
         for c in text.chars() {
+            if budget.is_exhausted() {
+                return false;
+            }
             let glyph = font.char_to_glyph(c);
             let at = Point::new(pen_x, y);
-            if !self.draw_color_glyph(glyph, at, font, paint)
-                && let Some(path) = font.glyph_path(glyph)
+            if !self.draw_color_glyph_budgeted(glyph, at, font, paint, budget)
+                && let Some(path) = plain_glyph_path(font, glyph, budget)
             {
                 self.draw_glyph_outline(&path, pen_x, y, font, paint);
             }
-            pen_x += font.glyph_advance(glyph);
+            pen_x += font.glyph_advance_with_budget(glyph, budget);
         }
+        !budget.is_exhausted()
     }
 
     /// Draw a color glyph if the font carries color data for it.
@@ -2339,10 +2986,14 @@ impl<'a> Canvas<'a> {
     /// Returns `true` when color-glyph rendering happened, `false` when the
     /// glyph is a plain outline (caller should fall back to `draw_path`).
     ///
-    /// The base `paint` supplies alpha scaling, blend mode, anti-aliasing,
-    /// and filters. The glyph's own paint data (colors, gradient stops,
-    /// composite modes, transforms) overrides the base paint's color and
-    /// shader.
+    /// The glyph's own paint data (colors, gradient stops, composite modes,
+    /// transforms) overrides the base paint's color and shader. As Skia
+    /// draws a colour glyph as one image (or, at large sizes, a drawable in
+    /// a layer) with the text paint, the base `paint`'s alpha, blend mode,
+    /// color filter and image filter apply to the composed glyph as a
+    /// whole, its anti-aliasing to every layer, and its color (made opaque)
+    /// is the COLR foreground color. Its style, stroke, path effect and mask
+    /// filter do not apply: colour glyph layers are always filled.
     #[cfg(feature = "text")]
     pub fn draw_color_glyph(
         &mut self,
@@ -2350,6 +3001,51 @@ impl<'a> Canvas<'a> {
         origin: Point,
         font: &skia_rs_text::Font,
         paint: &Paint,
+    ) -> bool {
+        if !font.glyph_is_color(glyph) {
+            return false;
+        }
+        let mut budget = skia_rs_text::GlyphWorkBudget::new();
+        budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        if paint.image_filter().is_none() {
+            return self.draw_color_glyph_budgeted(glyph, origin, font, paint, &mut budget);
+        }
+        // SkCanvas's AutoLayerForImageFilter, bounded by the glyph, only
+        // around a glyph this draws: one without COLR layers is left to
+        // the caller.
+        let Some(layers) =
+            font.glyph_color_layers_with_budget(glyph, 0, colr_foreground(paint), &mut budget)
+        else {
+            return false;
+        };
+        let drawn = self.draw_text_with_image_filter(
+            paint,
+            |budget| text_bounds(font, paint, std::iter::once((glyph, origin)), budget),
+            &mut budget,
+            |c, p, budget| {
+                c.draw_colr_layers(&layers, origin, font, p, budget);
+                true
+            },
+        );
+        if drawn.is_none() {
+            self.draw_colr_layers(&layers, origin, font, paint, &mut budget);
+        }
+        true
+    }
+
+    /// [`Self::draw_color_glyph`], charging the paint-graph walk and every
+    /// layer outline to the drawing operation's shared `budget`, and the
+    /// pixels the layers draw to its pixel allowance
+    /// ([`Self::colr_pixel_allowance`]) and, past that, to the rest of it.
+    /// Layers they do not cover are not drawn.
+    #[cfg(feature = "text")]
+    fn draw_color_glyph_budgeted(
+        &mut self,
+        glyph: u16,
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
     ) -> bool {
         if !font.glyph_is_color(glyph) {
             return false;
@@ -2364,11 +3060,11 @@ impl<'a> Canvas<'a> {
         // renderer lives in `skia-rs-svg`, which depends on canvas — pulling
         // it in from here would create a dependency cycle. The umbrella
         // `skia-rs` crate wires SVG glyphs through a thin adapter instead.
-        let foreground: u32 = paint.color32().into();
-        if let Some(layers) = font.glyph_color_layers(glyph, 0, foreground) {
-            for layer in layers {
-                self.draw_colr_layer(&layer, origin, font, paint);
-            }
+        // The paint's alpha applies to the glyph as a whole, once.
+        if let Some(layers) =
+            font.glyph_color_layers_with_budget(glyph, 0, colr_foreground(paint), budget)
+        {
+            self.draw_colr_layers(&layers, origin, font, paint, budget);
             return true;
         }
 
@@ -2378,38 +3074,339 @@ impl<'a> Canvas<'a> {
         false
     }
 
+    /// Draw a color glyph's COLR `layers` in order at `origin`.
+    ///
+    /// `PaintComposite` groups become nested layers, as in Skia's COLR v1
+    /// painter: each group a layer opens is a `save_layer` composited onto
+    /// its parent with the group's mode when the next layer leaves it.
+    /// Every group is bounded by the glyph's bounds (Skia draws a colour
+    /// glyph into a glyph-sized image, or clipped to its bounds), and its
+    /// pixels are charged to `budget`: when the budget cannot cover a
+    /// group, or the open groups would hold more than
+    /// [`MAX_COLR_OPEN_GROUP_PIXELS`], drawing stops there. So are the
+    /// pixels every layer fills.
+    ///
+    /// When `paint` is not opaque `SrcOver` without a color filter, the
+    /// whole glyph is drawn into one more glyph-sized layer composited
+    /// with the paint's alpha, blend mode and color filter, as Skia draws
+    /// the glyph's image (or drawable) with the paint. The paint's image
+    /// filter is not applied here: the text call runs it once around all
+    /// its glyphs ([`Self::draw_text_with_image_filter`]).
+    ///
+    /// The `ClipList` boxes of a run of consecutive layers that share them
+    /// (and their groups) are applied once for the whole run, as one rect
+    /// when they map to axis-aligned rects; their mask area is charged to
+    /// `budget` too.
+    #[cfg(feature = "text")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass over the layers keeping the group, clip and budget state in step"
+    )]
+    fn draw_colr_layers(
+        &mut self,
+        layers: &[skia_rs_text::ColorGlyphLayer],
+        origin: Point,
+        font: &skia_rs_text::Font,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
+        let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
+        let units_to_glyph = colr_units_to_glyph(font);
+        // Every layer's outline in canvas space (layers the budget does not
+        // cover, and those that draw nothing, have none), and the glyph's
+        // bounds: the union of what the layers can cover. A group's content
+        // never reaches past it, and as every group's backdrop is an
+        // isolated group, compositing its transparent remainder changes
+        // nothing outside it either.
+        let mut outlines = Vec::with_capacity(layers.len());
+        let mut bounds = Rect::EMPTY;
+        for layer in layers {
+            if budget.is_exhausted() {
+                break;
+            }
+            if layer.paint.is_transparent() {
+                outlines.push(None);
+                continue;
+            }
+            let outline = plain_glyph_path(font, layer.glyph, budget)
+                .map(|o| o.transformed(&place.concat(&layer.transform)));
+            if let Some(o) = &outline {
+                let mut reach = Some(o.bounds());
+                if let Some(units) = &units_to_glyph {
+                    for clip_box in &layer.clip_boxes {
+                        let m = place.concat(&clip_box.transform).concat(units);
+                        reach = reach.and_then(|r| r.intersect(&m.map_rect(&clip_box.rect)));
+                    }
+                }
+                if let Some(r) = reach {
+                    bounds = bounds.union(&r);
+                }
+            }
+            outlines.push(outline);
+        }
+
+        // Layers are filled opaque with `SrcOver` (only anti-aliasing comes
+        // from `paint`); the rest of `paint` applies to the glyph as a whole.
+        let mut layer_paint = Paint::new();
+        layer_paint.set_anti_alias(paint.is_anti_alias());
+        let mut open_pixels = 0u64;
+        let glyph_layer = if colr_glyph_needs_layer(paint) {
+            let mut glyph_paint = Paint::new();
+            glyph_paint.set_alpha(paint.alpha());
+            glyph_paint.set_blend_mode(paint.blend_mode());
+            glyph_paint.set_color_filter(paint.color_filter().cloned());
+            // Skia draws the glyph as an image (or a drawable clipped to
+            // its bounds): a color filter that makes transparent black
+            // visible tints the glyph's rect, not the whole clip.
+            let count = self.save();
+            self.clip_colr_glyph_bounds(&bounds);
+            let rec = SaveLayerRec {
+                bounds: Some(&bounds),
+                paint: Some(&glyph_paint),
+                ..SaveLayerRec::default()
+            };
+            let pixels = irect_pixels(&self.layer_bounds(&rec));
+            let work = colr_group_pixel_work(&glyph_paint);
+            if pixels > MAX_COLR_OPEN_GROUP_PIXELS
+                || !budget.charge_pixels(pixels.saturating_mul(work))
+            {
+                self.restore_to_count(count);
+                let _ = budget.charge(u64::MAX);
+                return;
+            }
+            open_pixels = pixels;
+            self.save_layer(&rec);
+            Some(count)
+        } else {
+            None
+        };
+
+        // Open groups: (group id, save count to restore it to, pixels).
+        let mut open: Vec<(u32, usize, u64)> = Vec::new();
+        // The clip boxes applied for the current run: (index of the layer
+        // they came from, save count to restore them to).
+        let mut clipped: Option<(usize, usize)> = None;
+        'layers: for (i, (layer, outline)) in layers.iter().zip(&outlines).enumerate() {
+            if budget.is_exhausted() {
+                break;
+            }
+            let shared = open
+                .iter()
+                .zip(&layer.groups)
+                .take_while(|((id, ..), g)| *id == g.id)
+                .count();
+            let regroup = shared < open.len() || shared < layer.groups.len();
+            if let Some((from, count)) = clipped
+                && (regroup || layers[from].clip_boxes != layer.clip_boxes)
+            {
+                self.restore_to_count(count);
+                clipped = None;
+            }
+            if let Some(&(_, count, _)) = open.get(shared) {
+                self.restore_to_count(count);
+                open_pixels -= open[shared..].iter().map(|g| g.2).sum::<u64>();
+                open.truncate(shared);
+            }
+            for group in &layer.groups[shared..] {
+                let mut group_paint = Paint::new();
+                group_paint.set_blend_mode(colr_composite_to_blend(group.mode));
+                let rec = SaveLayerRec {
+                    bounds: Some(&bounds),
+                    paint: Some(&group_paint),
+                    ..SaveLayerRec::default()
+                };
+                let pixels = irect_pixels(&self.layer_bounds(&rec));
+                if open_pixels.saturating_add(pixels) > MAX_COLR_OPEN_GROUP_PIXELS
+                    || !budget
+                        .charge_pixels(pixels.saturating_mul(colr_group_pixel_work(&group_paint)))
+                {
+                    // Out of budget: stop the glyph (and the text) here.
+                    let _ = budget.charge(u64::MAX);
+                    break 'layers;
+                }
+                let count = self.save_layer(&rec);
+                open_pixels += pixels;
+                open.push((group.id, count, pixels));
+            }
+            if clipped.is_none()
+                && !layer.clip_boxes.is_empty()
+                && let Some(units) = &units_to_glyph
+            {
+                let count = self.save();
+                clipped = Some((i, count));
+                if !self.clip_colr_boxes(&layer.clip_boxes, &place, units, paint, budget) {
+                    break;
+                }
+            }
+            if let Some(outline) = outline
+                && !self.draw_colr_layer(layer, outline, &place, font, &layer_paint, budget)
+            {
+                // Out of budget: stop the glyph (and the text) here.
+                let _ = budget.charge(u64::MAX);
+                break;
+            }
+        }
+        let first = open.first().map(|g| g.1);
+        let clip = clipped.map(|c| c.1);
+        if let Some(count) = glyph_layer.into_iter().chain(first).chain(clip).min() {
+            self.restore_to_count(count);
+        }
+    }
+
+    /// Intersect the clip with the device pixels a COLR glyph with
+    /// (canvas-space) `bounds` covers: its bounds mapped to the device and
+    /// rounded out, the rect of the image Skia draws the glyph as (under
+    /// rotation, the local bounds of that rect; under perspective, the
+    /// bounds themselves).
+    #[cfg(feature = "text")]
+    fn clip_colr_glyph_bounds(&mut self, bounds: &Rect) {
+        let ctm = *self.total_matrix();
+        let local = if ctm.has_perspective() {
+            None
+        } else {
+            let device = Rect::from(ctm.map_rect(bounds).round_out());
+            ctm.invert().map(|inverse| inverse.map_rect(&device))
+        };
+        self.clip_rect(&local.unwrap_or(*bounds), ClipOp::Intersect, false);
+    }
+
+    /// The pixel work a text-drawing call grants its
+    /// [`skia_rs_text::GlyphWorkBudget`] for COLR glyphs, spent before the
+    /// rest of the budget
+    /// ([`skia_rs_text::GlyphWorkBudget::grant_pixel_allowance`]; calls
+    /// sharing a budget share one allowance):
+    /// [`COLR_PIXEL_WORK_PER_CLIP_PIXEL`] per device pixel of the current
+    /// clip, at most [`MAX_COLR_PIXEL_ALLOWANCE`].
+    ///
+    /// A glyph's layer, group and clip-mask pixels grow with the square of
+    /// the font size, while the text budget grows with the number of
+    /// characters: a line of large emoji would run out of it. What the
+    /// glyphs can draw is bounded by the clip instead: this covers every
+    /// clip pixel drawn by many layers (emoji of 20 to 50 layers, each
+    /// about the glyph's size), and bounds what glyphs of thousands of
+    /// layers can draw.
+    #[cfg(feature = "text")]
+    fn colr_pixel_allowance(&self) -> u64 {
+        let device = self.clip_mask_bounds();
+        let clip = self.clip_stack.bounds().round_out();
+        let area = device.intersect(&clip).map_or(0, |r| irect_pixels(&r));
+        area.saturating_mul(COLR_PIXEL_WORK_PER_CLIP_PIXEL)
+            .min(MAX_COLR_PIXEL_ALLOWANCE)
+    }
+
+    /// Intersect the clip with every COLR `ClipList` box of `boxes`, in
+    /// font units: scaled into glyph space by `units_to_glyph`, mapped by
+    /// the transform active where each applied and placed by `place`.
+    /// Boxes that all map to axis-aligned rects are intersected into one
+    /// rect clip (as `SkClipStack` merges intersecting AA rects). The mask
+    /// area is charged to `budget`; returns `false` (having clipped
+    /// nothing) when the budget cannot cover it.
+    #[cfg(feature = "text")]
+    fn clip_colr_boxes(
+        &mut self,
+        boxes: &[skia_rs_text::ColorClipBox],
+        place: &Matrix,
+        units_to_glyph: &Matrix,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        let anti_alias = paint.is_anti_alias();
+        let maps: Vec<Matrix> = boxes
+            .iter()
+            .map(|b| place.concat(&b.transform).concat(units_to_glyph))
+            .collect();
+        if maps.iter().all(Matrix::is_scale_translate) {
+            let mut rect = maps[0].map_rect(&boxes[0].rect);
+            for (b, m) in boxes.iter().zip(&maps).skip(1) {
+                rect = rect.intersect(&m.map_rect(&b.rect)).unwrap_or(Rect::EMPTY);
+            }
+            let device = self.total_matrix().map_rect_clipped(&rect);
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+                return false;
+            }
+            self.clip_rect(&rect, ClipOp::Intersect, anti_alias);
+            return true;
+        }
+        for (b, m) in boxes.iter().zip(&maps) {
+            let mut builder = skia_rs_path::PathBuilder::new();
+            builder.add_rect(&b.rect);
+            let clip = builder.build().transformed(m);
+            let device = self.total_matrix().map_rect_clipped(&clip.bounds());
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+                return false;
+            }
+            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
+        }
+        true
+    }
+
+    /// Draw one COLR layer whose `outline` is already in canvas space,
+    /// within the clip boxes [`Self::draw_colr_layers`] applied, with
+    /// `layer_paint` (its anti-aliasing) and the layer's own fill. The
+    /// clip glyph's mask and the filled pixels are charged to `budget`;
+    /// returns `false` (having drawn nothing) when it cannot cover them.
     #[cfg(feature = "text")]
     fn draw_colr_layer(
         &mut self,
         layer: &skia_rs_text::ColorGlyphLayer,
-        origin: Point,
+        outline: &Path,
+        place: &Matrix,
         font: &skia_rs_text::Font,
-        base_paint: &Paint,
-    ) {
-        // Layer outline in glyph space.
-        let Some(mut outline) = font.glyph_path(layer.glyph) else {
-            return;
-        };
-        // Apply the layer's in-glyph transform, then translate to origin.
-        outline = outline.transformed(&layer.transform);
-        let place = skia_rs_core::Matrix::translate(origin.x, origin.y);
-        outline = outline.transformed(&place);
-
+        layer_paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) -> bool {
+        // The paint's geometry (gradient points) is in glyph space but has
+        // its own transform: a PaintTransform inside the layer's PaintGlyph
+        // moves the paint, not the outline (nor the clip glyph, which has
+        // the transform of its own PaintGlyph).
+        let anti_alias = layer_paint.is_anti_alias();
+        let mut restore_to = None;
         // Clip the outline by clip_glyph's outline if set.
-        if let Some(clip_id) = layer.clip_glyph
-            && let Some(clip_path) = font.glyph_path(clip_id)
-        {
-            let clip = clip_path.transformed(&layer.transform).transformed(&place);
-            self.save();
-            self.clip_path(&clip, ClipOp::Intersect, base_paint.is_anti_alias());
-            self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
-            self.restore();
-            return;
+        if let Some(clip_id) = layer.clip_glyph {
+            let Some(clip_path) = plain_glyph_path(font, clip_id, budget) else {
+                return !budget.is_exhausted();
+            };
+            let clip = clip_path.transformed(&place.concat(&layer.clip_transform));
+            let device = self.total_matrix().map_rect_clipped(&clip.bounds());
+            let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+            if !budget.charge_pixels(area.saturating_mul(COLR_CLIP_PIXEL_WORK)) {
+                return false;
+            }
+            restore_to = Some(self.save());
+            self.clip_path(&clip, ClipOp::Intersect, anti_alias);
         }
 
-        self.fill_colr_layer(&outline, &layer.paint, layer.composite_mode, base_paint);
+        // Inside PaintComposite groups the layer is drawn with SourceOver:
+        // the composite mode applies when its group is composited.
+        let composite = if layer.groups.is_empty() {
+            layer.composite_mode
+        } else {
+            skia_rs_text::CompositeMode::SourceOver
+        };
+        let work = if layer.paint.is_gradient() {
+            COLR_SHADER_FILL_PIXEL_WORK
+        } else {
+            COLR_SOLID_FILL_PIXEL_WORK
+        };
+        let device = self.total_matrix().map_rect_clipped(&outline.bounds());
+        let area = irect_pixels(&self.clip_mask_area(&device, ClipOp::Intersect, false));
+        let covered = budget.charge_pixels(area.saturating_mul(work));
+        if covered {
+            self.fill_colr_layer(
+                outline,
+                &layer.paint,
+                composite,
+                layer_paint,
+                &place.concat(&layer.paint_transform),
+            );
+        }
+        if let Some(count) = restore_to {
+            self.restore_to_count(count);
+        }
+        covered
     }
-
     #[cfg(feature = "text")]
     fn fill_colr_layer(
         &mut self,
@@ -2417,6 +3414,7 @@ impl<'a> Canvas<'a> {
         glyph_paint: &skia_rs_text::GlyphPaint,
         composite: skia_rs_text::CompositeMode,
         base: &Paint,
+        to_canvas: &Matrix,
     ) {
         use skia_rs_paint::{LinearGradient, RadialGradient, SweepGradient};
         use skia_rs_text::GlyphPaint;
@@ -2486,6 +3484,15 @@ impl<'a> Canvas<'a> {
                 p.set_shader(Some(Arc::new(g) as _));
             }
         }
+        // Gradients are defined in glyph space: map them by the paint's
+        // transform.
+        if let Some(shader) = p.shader().cloned()
+            && !to_canvas.is_identity()
+        {
+            p.set_shader(Some(Arc::new(skia_rs_paint::LocalMatrixShader::new(
+                shader, *to_canvas,
+            ))));
+        }
 
         self.draw_path(outline, &p);
     }
@@ -2514,6 +3521,54 @@ impl<'a> Canvas<'a> {
 // Null backings; adding recording variants is tracked by P5-9 / P5-6.
 // =============================================================================
 
+/// The paint's opaque color for drawing an alpha-only image, as Skia's
+/// `SkImageShader` colors alpha-only images with the paint color (opaque
+/// black without a paint), the rule `ImageShader::sample` applies through
+/// `enter_paint_color`; `None` for an image with color channels. A paint
+/// shader takes precedence (see [`alpha_only_image_shader`]).
+#[cfg(feature = "codec")]
+fn alpha_only_image_rgb(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> Option<[f32; 3]> {
+    image.color_type().is_alpha_only().then(|| {
+        let color = paint.map_or(skia_rs_core::Color4f::new(0.0, 0.0, 0.0, 1.0), Paint::color);
+        [color.r, color.g, color.b].map(|c| c.clamp(0.0, 1.0))
+    })
+}
+
+/// The paint's shader when it colors an alpha-only `image`: Skia's
+/// `SkMakeBitmapShaderForPaint` draws such an image as
+/// `SkShaders::Blend(kDstIn, paint shader, image shader)`, i.e. the paint
+/// shader's color (sampled in the draw's local space, with the paint color
+/// in context for any alpha-only image shader inside it) scaled by the
+/// image alpha. `None` for an image with color channels or a paint without
+/// a shader.
+#[cfg(feature = "codec")]
+fn alpha_only_image_shader<'p>(
+    image: &skia_rs_codec::Image,
+    paint: Option<&'p Paint>,
+) -> Option<&'p dyn skia_rs_paint::Shader> {
+    let paint = paint.filter(|_| image.color_type().is_alpha_only())?;
+    paint.shader().map(AsRef::as_ref)
+}
+
+/// An image pixel as read by `Image::read_pixel`, premultiplied, with an
+/// alpha-only image's color taken from `alpha_only_rgb`. The paint's alpha
+/// is not applied here.
+#[cfg(feature = "codec")]
+fn image_color_premul(
+    color: skia_rs_core::Color4f,
+    image_is_premul: bool,
+    alpha_only_rgb: Option<[f32; 3]>,
+) -> skia_rs_core::Color4f {
+    if let Some([r, g, b]) = alpha_only_rgb {
+        let a = color.a;
+        skia_rs_core::Color4f::new(r * a, g * a, b * a, a)
+    } else if image_is_premul {
+        color
+    } else {
+        color.premul()
+    }
+}
+
 impl Canvas<'_> {
     /// Draw an image at the specified position.
     #[cfg(feature = "codec")]
@@ -2537,6 +3592,15 @@ impl Canvas<'_> {
     }
 
     /// Draw an image with source and destination rectangles.
+    ///
+    /// The paint's alpha, blend mode, color filter, mask filter and image
+    /// filter apply. An alpha-only image is colored by the paint's shader,
+    /// or without one by the paint's color (Skia's
+    /// `SkMakeBitmapShaderForPaint`); the shader of any other image's paint
+    /// is ignored. With a mask filter, as in Skia's
+    /// `SkBitmapDevice::drawImageRect`, the destination rectangle is drawn
+    /// (through the mask filter) with a clamped image shader mapping `src`
+    /// onto `dst`.
     #[cfg(feature = "codec")]
     #[allow(
         clippy::too_many_lines,
@@ -2558,11 +3622,27 @@ impl Canvas<'_> {
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::{ceil_to_i32, floor_to_i32, saturate_to_i32, scalar_from_i32};
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, paint_fast_bounds(paint, dst, false), |c, p| {
+                c.draw_image_rect(image, src, dst, Some(p));
+            })
+        {
+            return;
+        }
 
         let src_rect = src
             .copied()
             .unwrap_or_else(|| skia_rs_core::IRect::new(0, 0, image.width(), image.height()));
         if dst.is_empty() || src_rect.width() <= 0 || src_rect.height() <= 0 {
+            return;
+        }
+        if let Some(paint) = paint
+            && paint.mask_filter().is_some()
+        {
+            if matches!(self.backing, Backing::Raster(_)) {
+                self.draw_image_rect_with_mask_filter(image, src_rect, dst, paint);
+            }
             return;
         }
 
@@ -2589,7 +3669,15 @@ impl Canvas<'_> {
         // Paint alpha is applied exactly ONCE (to all four premultiplied
         // channels).
         let alpha = paint.map_or(1.0, |p| p.alpha().clamp(0.0, 1.0));
+        // The color filter runs on each image color after the paint alpha,
+        // as on any shaded draw.
+        let color_filter = paint.and_then(Paint::color_filter).map(AsRef::as_ref);
         let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+        let alpha_only_rgb = alpha_only_image_rgb(image, paint);
+        let alpha_only_shader = alpha_only_image_shader(image, paint);
+        // SkImageShader: an alpha-only image shader anywhere in the paint's
+        // shader (or color filter) takes its color from the paint.
+        let _paint_color = paint.map(|p| skia_rs_paint::shader::enter_paint_color(Some(p.color())));
 
         let dst_x_start = floor_to_i32(visible_dst.left);
         let dst_x_end = ceil_to_i32(visible_dst.right);
@@ -2684,21 +3772,31 @@ impl Canvas<'_> {
 
                 if let Some(src_color) = image.read_pixel(src_x, src_y) {
                     // Convert to premultiplied bytes for the premul pipeline.
-                    let premul4 = if image_is_premul {
-                        src_color
-                    } else {
-                        src_color.premul()
-                    };
-                    // Apply paint alpha once to the premultiplied color; the
-                    // clip coverage then blends like every other partial
-                    // coverage (lerp toward the blend result).
-                    let to_byte = |v: f32| skia_rs_core::cast::f32_to_u8_sat(v * alpha * 255.0);
-                    let color = Color::from_argb(
-                        to_byte(premul4.a),
-                        to_byte(premul4.r),
-                        to_byte(premul4.g),
-                        to_byte(premul4.b),
+                    let premul4 = alpha_only_shader.map_or_else(
+                        || image_color_premul(src_color, image_is_premul, alpha_only_rgb),
+                        |shader| {
+                            // DstIn: the paint shader's color times the
+                            // image alpha.
+                            let c = skia_rs_paint::shader::sample_with_local_matrix(
+                                shader, local.x, local.y,
+                            );
+                            let a = src_color.a;
+                            skia_rs_core::Color4f::new(c.r * a, c.g * a, c.b * a, c.a * a)
+                        },
                     );
+                    // Apply paint alpha once on the premultiplied color. A
+                    // premul-tagged image may still carry channels above
+                    // its alpha; clamp so the pipeline invariant holds.
+                    let to_byte = |v: f32| skia_rs_core::cast::f32_to_u8_sat(v * alpha * 255.0);
+                    let a = to_byte(premul4.a);
+                    let color = Color::from_argb(
+                        a,
+                        to_byte(premul4.r).min(a),
+                        to_byte(premul4.g).min(a),
+                        to_byte(premul4.b).min(a),
+                    );
+                    let color = color_filter
+                        .map_or(color, |cf| crate::raster::filter_premul_color(cf, color));
 
                     buffer.blend_pixel_coverage(
                         dst_x - buf_offset_x,
@@ -2710,6 +3808,102 @@ impl Canvas<'_> {
                 }
             }
         }
+    }
+
+    /// `draw_image_rect` for a paint with a mask filter, as Skia's
+    /// `SkBitmapDevice::drawImageRect` does it: `src` is clipped to the
+    /// image (and `dst` with it), and `dst` is drawn as a rect whose paint
+    /// shades it with the `src` pixels, clamped at their edges, so the mask
+    /// filter runs on the rect's coverage.
+    #[cfg(feature = "codec")]
+    fn draw_image_rect_with_mask_filter(
+        &mut self,
+        image: &skia_rs_codec::Image,
+        src: skia_rs_core::IRect,
+        dst: &Rect,
+        paint: &Paint,
+    ) {
+        use skia_rs_core::cast::{f32_to_u8_sat, scalar_from_i32};
+        use skia_rs_paint::shader::{ImageShader, SamplingOptions, TileMode};
+
+        let Some(subset) = src.intersect(&skia_rs_core::IRect::new(
+            0,
+            0,
+            image.width(),
+            image.height(),
+        )) else {
+            return;
+        };
+        let scale_x = dst.width() / scalar_from_i32(src.width());
+        let scale_y = dst.height() / scalar_from_i32(src.height());
+        let dst = Rect::new(
+            scalar_from_i32(subset.left - src.left).mul_add(scale_x, dst.left),
+            scalar_from_i32(subset.top - src.top).mul_add(scale_y, dst.top),
+            scalar_from_i32(subset.right - src.left).mul_add(scale_x, dst.left),
+            scalar_from_i32(subset.bottom - src.top).mul_add(scale_y, dst.top),
+        );
+        let Ok(info) = skia_rs_core::pixel::ImageInfo::new_rgba8888(
+            subset.width(),
+            subset.height(),
+            skia_rs_core::AlphaType::Premul,
+        ) else {
+            return;
+        };
+        // The subset as tightly packed premultiplied RGBA, converted as the
+        // unfiltered image draw converts each pixel.
+        let len = usize::try_from(subset.width())
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(subset.height()).unwrap_or(0))
+            .saturating_mul(4);
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(len).is_err() {
+            return;
+        }
+        let image_is_premul = image.alpha_type() == skia_rs_core::AlphaType::Premul;
+        let alpha_only_rgb = alpha_only_image_rgb(image, Some(paint));
+        for y in subset.top..subset.bottom {
+            for x in subset.left..subset.right {
+                let color = image.read_pixel(x, y).unwrap_or_default();
+                let color = image_color_premul(color, image_is_premul, alpha_only_rgb);
+                let a = f32_to_u8_sat(color.a * 255.0);
+                pixels.extend_from_slice(&[
+                    f32_to_u8_sat(color.r * 255.0).min(a),
+                    f32_to_u8_sat(color.g * 255.0).min(a),
+                    f32_to_u8_sat(color.b * 255.0).min(a),
+                    a,
+                ]);
+            }
+        }
+        let shader = ImageShader::with_pixels(
+            std::sync::Arc::new(pixels),
+            info,
+            TileMode::Clamp,
+            TileMode::Clamp,
+            SamplingOptions::NEAREST,
+        )
+        .with_local_matrix(
+            Matrix::translate(dst.left, dst.top).concat(&Matrix::scale(scale_x, scale_y)),
+        );
+        let shader: std::sync::Arc<dyn skia_rs_paint::Shader> = std::sync::Arc::new(shader);
+        // SkMakeBitmapShaderForPaint: the paint's shader colors an
+        // alpha-only image.
+        let shader = match paint
+            .shader()
+            .filter(|_| image.color_type().is_alpha_only())
+        {
+            Some(paint_shader) => std::sync::Arc::new(skia_rs_paint::shader::BlendShader::new(
+                skia_rs_paint::BlendMode::DstIn,
+                paint_shader.clone(),
+                shader,
+            )),
+            None => shader,
+        };
+        // SkCanvas's clean_paint_for_drawImage: images are always filled.
+        let mut image_paint = paint.clone();
+        image_paint.set_shader(Some(shader));
+        image_paint.set_style(skia_rs_paint::Style::Fill);
+        image_paint.set_path_effect(None);
+        self.draw_rect(&dst, &image_paint);
     }
 
     /// Draw an image with nine-patch stretching.
@@ -2726,9 +3920,33 @@ impl Canvas<'_> {
         paint: Option<&Paint>,
     ) {
         use skia_rs_core::cast::scalar_from_i32;
+        // SkCanvas's AutoLayerForImageFilter.
+        if let Some(paint) = paint
+            && self.draw_with_image_filter(paint, paint_fast_bounds(paint, dst, false), |c, p| {
+                c.draw_image_nine(image, center, dst, Some(p));
+            })
+        {
+            return;
+        }
 
         let img_w = image.width();
         let img_h = image.height();
+
+        // SkCanvas::drawImageNine requires the center to lie inside the
+        // image; anything else (including values that would overflow the
+        // edge arithmetic) draws the image as a single stretched rect.
+        if center.left < 0
+            || center.top < 0
+            || center.right > img_w
+            || center.bottom > img_h
+            || center.left > center.right
+            || center.top > center.bottom
+        {
+            self.draw_image_rect(image, None, dst, paint);
+            return;
+        }
+        let paint = paint.map(without_mask_filter);
+        let paint = paint.as_ref();
 
         let left_w = scalar_from_i32(center.left);
         let right_w = scalar_from_i32(img_w - center.right);
@@ -2841,6 +4059,14 @@ impl Canvas<'_> {
 
     /// Draw a region.
     pub fn draw_region(&mut self, region: &skia_rs_core::Region, paint: &Paint) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            paint_fast_bounds(paint, &Rect::from(region.bounds()), false),
+            |c, p| c.draw_region(region, p),
+        ) {
+            return;
+        }
         // Recorded as a region: playback picks rect-by-rect or the outline
         // for its own matrix and paint (and the union is not computed now).
         if let Backing::Recording(commands) = &mut self.backing {
@@ -2901,6 +4127,16 @@ impl Canvas<'_> {
         colors: Option<&[Color]>,
         paint: &Paint,
     ) {
+        // SkCanvas's AutoLayerForImageFilter.
+        if self.draw_with_image_filter(
+            paint,
+            points_bounds(positions).and_then(|b| paint_fast_bounds(paint, &b, false)),
+            |c, p| {
+                c.draw_vertices(mode, positions, colors, p);
+            },
+        ) {
+            return;
+        }
         if positions.len() < 3 {
             return;
         }
@@ -3083,11 +4319,22 @@ impl Canvas<'_> {
         let default_color = paint.color32().to_color4f();
         let modulate =
             |c: skia_rs_core::Color4f| skia_rs_core::Color4f::new(c.r, c.g, c.b, c.a * paint_alpha);
-        let col0 = modulate(c0.map_or(default_color, |c| c.to_color4f()));
-        let col1 = modulate(c1.map_or(default_color, |c| c.to_color4f()));
-        let col2 = modulate(c2.map_or(default_color, |c| c.to_color4f()));
+        // (Without vertex colors the paint color is used, which already
+        // carries the paint alpha: modulating it again would square it.)
+        let col0 = c0.map_or(default_color, |c| modulate(c.to_color4f()));
+        let col1 = c1.map_or(default_color, |c| modulate(c.to_color4f()));
+        let col2 = c2.map_or(default_color, |c| modulate(c.to_color4f()));
         let uniform = c0 == c1 && c1 == c2;
-        let uniform_color = skia_rs_core::premultiply_color(col0.to_color());
+        // The paint's color filter runs on the final (modulated) color.
+        let color_filter = paint.color_filter().map(AsRef::as_ref);
+        let finish = |c: skia_rs_core::Color4f| {
+            let c = c.to_color();
+            color_filter.map_or_else(
+                || skia_rs_core::premultiply_color(c),
+                |cf| crate::raster::filter_color(cf, c.to_color4f()),
+            )
+        };
+        let uniform_color = finish(col0);
 
         // Bounding box.
         let min_x = floor_to_i32(p0.x.min(p1.x).min(p2.x));
@@ -3123,7 +4370,11 @@ impl Canvas<'_> {
 
         // Only pixels inside the clip can change: clamp the box to its
         // bounds, so a far-off vertex cannot loop over billions of pixels.
-        let clip = clip_stack.bounds().round_out();
+        // The target buffer bounds the box too, so the loop is bounded by
+        // the surface whatever the clip stack reports.
+        let Some(clip) = clip_within_buffer(clip_stack, buffer, buf_offset_x, buf_offset_y) else {
+            return;
+        };
         let (min_x, max_x) = (min_x.max(clip.left), max_x.min(clip.right));
         let (min_y, max_y) = (min_y.max(clip.top), max_y.min(clip.bottom));
 
@@ -3171,15 +4422,7 @@ impl Canvas<'_> {
                     let g = col0.g.mul_add(w0, col1.g.mul_add(w1, col2.g * w2));
                     let b = col0.b.mul_add(w0, col1.b.mul_add(w1, col2.b * w2));
                     let a = col0.a.mul_add(w0, col1.a.mul_add(w1, col2.a * w2));
-                    skia_rs_core::premultiply_color(
-                        skia_rs_core::Color4f::new(
-                            r.clamp(0.0, 1.0),
-                            g.clamp(0.0, 1.0),
-                            b.clamp(0.0, 1.0),
-                            a.clamp(0.0, 1.0),
-                        )
-                        .to_color(),
-                    )
+                    finish(skia_rs_core::Color4f::new(r, g, b, a))
                 };
 
                 // Partial coverage lerps toward the blend result, as for
@@ -3203,6 +4446,9 @@ impl Canvas<'_> {
     /// drawing the same string.
     ///
     /// Glyphs with no outline (space, missing glyphs) are silently skipped.
+    ///
+    /// The whole call shares one [`skia_rs_text::GlyphWorkBudget`]; glyphs
+    /// past its end are not drawn.
     #[cfg(feature = "text")]
     pub fn draw_text_blob(
         &mut self,
@@ -3211,30 +4457,230 @@ impl Canvas<'_> {
         y: Scalar,
         paint: &Paint,
     ) {
+        // Unlimited when every font of the blob is trusted.
+        let trusted = |run: &skia_rs_text::GlyphRun| {
+            run.font
+                .typeface()
+                .is_some_and(skia_rs_text::Typeface::is_trusted)
+        };
+        let mut budget = if blob.runs().iter().all(trusted) {
+            skia_rs_text::GlyphWorkBudget::unlimited()
+        } else {
+            skia_rs_text::GlyphWorkBudget::new()
+        };
+        budget.grant_pixel_allowance(self.colr_pixel_allowance());
+        // SkCanvas's AutoLayerForImageFilter, bounded by the blob.
+        let bounds = |budget: &mut skia_rs_text::GlyphWorkBudget| {
+            blob.runs()
+                .iter()
+                .map(|run| {
+                    let at = (0..run.glyphs.len()).map(|i| blob_glyph_at(run, i, x, y));
+                    text_bounds(&run.font, paint, run.glyphs.iter().copied().zip(at), budget)
+                })
+                .try_fold(None, |acc: Option<Rect>, b| {
+                    let b = b?;
+                    Some(Some(acc.map_or(b, |a| a.union(&b))))
+                })
+                .flatten()
+        };
+        if self
+            .draw_text_with_image_filter(paint, bounds, &mut budget, |c, p, budget| {
+                c.draw_text_blob_budgeted(blob, x, y, p, budget);
+                true
+            })
+            .is_some()
+        {
+            return;
+        }
+        self.draw_text_blob_budgeted(blob, x, y, paint, &mut budget);
+    }
+
+    /// [`Self::draw_text_blob`] with `paint`'s image filter (if any)
+    /// applied by the caller, charging `budget`.
+    #[cfg(feature = "text")]
+    fn draw_text_blob_budgeted(
+        &mut self,
+        blob: &skia_rs_text::TextBlob,
+        x: Scalar,
+        y: Scalar,
+        paint: &Paint,
+        budget: &mut skia_rs_text::GlyphWorkBudget,
+    ) {
         for run in blob.runs() {
             let font = &run.font;
             for (i, &glyph) in run.glyphs.iter().enumerate() {
-                // `i` is a glyph index; the precision loss of the usize->f32
-                // cast is irrelevant for this fallback position estimate (only
-                // matters beyond 2^24 glyphs in a single run).
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "glyph index for a fallback position estimate"
-                )]
-                let pos = run
-                    .positions
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| Point::new(i as Scalar * font.size() * 0.5, 0.0));
-
-                if let Some(path) = font.glyph_path(glyph) {
-                    let gx = x + run.origin.x + pos.x;
-                    let gy = y + run.origin.y + pos.y;
+                if budget.is_exhausted() {
+                    return;
+                }
+                let Point { x: gx, y: gy } = blob_glyph_at(run, i, x, y);
+                // Colour glyphs first, as draw_glyphs and draw_string do.
+                if self.draw_color_glyph_budgeted(glyph, Point::new(gx, gy), font, paint, budget) {
+                    continue;
+                }
+                if let Some(path) = plain_glyph_path(font, glyph, budget) {
                     self.draw_glyph_outline(&path, gx, gy, font, paint);
                 }
             }
         }
     }
+}
+
+/// `mask_filter` with its parameters mapped into the pixels of a mask
+/// `device_to_mask` maps device space into (see
+/// [`MaskFilter::map_params`](skia_rs_paint::filter::MaskFilter::map_params)).
+///
+/// A `scaled` (reduced-resolution) mask maps into device space first, where
+/// Skia clamps a blur's sigma (`SkBlurMaskFilterImpl::computeXformedSigma`),
+/// then down to the mask without clamping again; clamping after the
+/// downscale would let the device sigma pass the clamp.
+fn mask_filter_for_mask(
+    mask_filter: &skia_rs_paint::filter::MaskFilterRef,
+    ctm: &Matrix,
+    device_to_mask: &Matrix,
+    scaled: bool,
+) -> skia_rs_paint::filter::MaskFilterRef {
+    if scaled {
+        let device = mask_filter
+            .map_params(ctm)
+            .unwrap_or_else(|| mask_filter.clone());
+        device.map_params(device_to_mask).unwrap_or(device)
+    } else {
+        mask_filter
+            .map_params(&device_to_mask.concat(ctm))
+            .unwrap_or_else(|| mask_filter.clone())
+    }
+}
+
+/// The most pixels a mask filter's coverage mask covers at full
+/// resolution, unless the draw's target is larger (see
+/// [`Canvas::raster_draw`]).
+const MAX_MASK_FILTER_PIXELS: i64 = 1 << 24;
+
+/// Bilinearly scales the `size` mask `mask`, drawn at `scale` mask pixels
+/// per device pixel, up to the device pixels `out_size` starting at
+/// `offset` (device pixels from the mask's origin). Samples past the mask
+/// clamp to its edge.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "mask sizes and offsets are bounded by the mask budget; sample positions are clamped into the mask"
+)]
+fn upsample_mask(
+    mask: &[u8],
+    size: (usize, usize),
+    scale: (f64, f64),
+    offset: (i32, i32),
+    out_size: (i32, i32),
+) -> Vec<u8> {
+    let (w, h) = size;
+    let out_w = usize::try_from(out_size.0).unwrap_or(0);
+    let out_h = usize::try_from(out_size.1).unwrap_or(0);
+    if w == 0 || h == 0 || mask.len() < w * h {
+        return vec![0; out_w * out_h];
+    }
+    // For each output column/row: the two source indices and the weight
+    // of the second.
+    let taps = |n: usize, start: i32, scale: f64, len: usize| -> Vec<(usize, usize, f64)> {
+        (0..n)
+            .map(|i| {
+                let pos = (f64::from(start) + i as f64 + 0.5).mul_add(scale, -0.5);
+                let pos = pos.clamp(0.0, (len - 1) as f64);
+                let i0 = pos.floor() as usize;
+                let i1 = (i0 + 1).min(len - 1);
+                (i0, i1, pos - i0 as f64)
+            })
+            .collect()
+    };
+    let xs = taps(out_w, offset.0, scale.0, w);
+    let ys = taps(out_h, offset.1, scale.1, h);
+    let mut out = Vec::with_capacity(out_w * out_h);
+    for &(y0, y1, fy) in &ys {
+        let (r0, r1) = (&mask[y0 * w..y0 * w + w], &mask[y1 * w..y1 * w + w]);
+        for &(x0, x1, fx) in &xs {
+            let top = f64::from(r0[x0]).mul_add(1.0 - fx, f64::from(r0[x1]) * fx);
+            let bottom = f64::from(r1[x0]).mul_add(1.0 - fx, f64::from(r1[x1]) * fx);
+            let v = top.mul_add(1.0 - fy, bottom * fy);
+            out.push(v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// `SkStrokeRec::GetInflationRadius` for `paint`: how far its stroke
+/// reaches past the geometry, in local units (1 for a hairline, whose
+/// width is in device pixels: Skia's approximation). `force_stroke` for
+/// draws that always stroke (lines).
+fn stroke_inflation(paint: &Paint, force_stroke: bool) -> Scalar {
+    use skia_rs_paint::{StrokeCap, StrokeJoin, Style};
+    if paint.style() == Style::Fill && !force_stroke {
+        return 0.0;
+    }
+    let width = paint.stroke_width();
+    if width < 0.0 {
+        return 0.0;
+    }
+    if width == 0.0 {
+        return 1.0;
+    }
+    let mut multiplier: Scalar = 1.0;
+    if paint.stroke_join() == StrokeJoin::Miter {
+        multiplier = multiplier.max(paint.stroke_miter());
+    }
+    if paint.stroke_cap() == StrokeCap::Square {
+        multiplier = multiplier.max(std::f32::consts::SQRT_2);
+    }
+    width / 2.0 * multiplier
+}
+
+/// The local bounds `raw` geometry drawn with `paint` may cover: `raw`
+/// (sorted) outset by the stroke ([`stroke_inflation`]). `None` when not
+/// finite.
+fn stroked_bounds(paint: &Paint, raw: &Rect, force_stroke: bool) -> Option<Rect> {
+    let r = stroke_inflation(paint, force_stroke);
+    let b = sorted_rect(raw).inset(-r, -r);
+    b.is_finite().then_some(b)
+}
+
+/// `SkPaint::computeFastBounds` for an image-filter layer's hint: the
+/// geometry's bounds with the stroke and the mask filter's blur
+/// (3 sigma, in local units). `None` (the layer covers the clip) when the
+/// paint has a path effect, whose output can go anywhere.
+fn paint_fast_bounds(paint: &Paint, raw: &Rect, force_stroke: bool) -> Option<Rect> {
+    if paint.path_effect().is_some() {
+        return None;
+    }
+    let b = stroked_bounds(paint, raw, force_stroke)?;
+    let blur = paint
+        .mask_filter()
+        .and_then(|f| f.blur_radius())
+        .map_or(0.0, |sigma| (sigma * 3.0).max(0.0));
+    let b = b.inset(-blur, -blur);
+    b.is_finite().then_some(b)
+}
+
+/// The local bounds drawing `path` with `paint` may cover (`None` for an
+/// inverse fill, which covers the clip).
+fn path_draw_bounds(path: &Path, paint: &Paint) -> Option<Rect> {
+    if path.fill_type().is_inverse() {
+        return None;
+    }
+    stroked_bounds(paint, &path.bounds(), false)
+}
+
+/// The bounds of `points` (`None` when empty or not finite).
+fn points_bounds(points: &[Point]) -> Option<Rect> {
+    let first = points.first()?;
+    let mut b = Rect::new(first.x, first.y, first.x, first.y);
+    for p in &points[1..] {
+        b = Rect::new(
+            b.left.min(p.x),
+            b.top.min(p.y),
+            b.right.max(p.x),
+            b.bottom.max(p.y),
+        );
+    }
+    (b.is_finite() && points.iter().all(|p| p.x.is_finite() && p.y.is_finite())).then_some(b)
 }
 
 /// `rect` with its edges ordered (`SkRect::makeSorted`).
@@ -3321,6 +4767,44 @@ impl skia_rs_path::PathEffect for UnculledEffect {
     }
 }
 
+/// The clip's pixel bounds intersected with the device rectangle of
+/// `buffer`, whose top-left pixel is at `(offset_x, offset_y)`. `None` when
+/// they do not overlap.
+fn clip_within_buffer(
+    clip_stack: &ClipStack,
+    buffer: &PixelBuffer,
+    offset_x: i32,
+    offset_y: i32,
+) -> Option<IRect> {
+    let buffer_rect = IRect::new(
+        offset_x,
+        offset_y,
+        offset_x.saturating_add(buffer.width.max(0)),
+        offset_y.saturating_add(buffer.height.max(0)),
+    );
+    clip_stack.bounds().round_out().intersect(&buffer_rect)
+}
+
+/// The glyph's outline without the font's fake bold.
+///
+/// The canvas applies fake bold itself, as a stroke shaped by the CTM (see
+/// `draw_glyph_outline`), so it must start from the plain outline whether or
+/// not [`skia_rs_text::Font::glyph_path`] emboldens the path it returns.
+#[cfg(feature = "text")]
+fn plain_glyph_path(
+    font: &skia_rs_text::Font,
+    glyph: u16,
+    budget: &mut skia_rs_text::GlyphWorkBudget,
+) -> Option<Path> {
+    if font.is_embolden() {
+        let mut plain = font.clone();
+        plain.set_embolden(false);
+        plain.glyph_path_with_budget(glyph, budget)
+    } else {
+        font.glyph_path_with_budget(glyph, budget)
+    }
+}
+
 /// `paint` with fake bold folded into its stroke the way the stroke record
 /// folds it (`useStrokeForFakeBold`): a fill becomes stroke-and-fill of the
 /// extra width with Skia's fake-bold stroke defaults; a stroke widens.
@@ -3342,6 +4826,25 @@ fn paint_with_fake_bold(paint: &Paint, font: &skia_rs_text::Font) -> Paint {
         }
     }
     folded
+}
+
+/// How much further than `paint`'s own stroke ([`stroke_inflation`]) the
+/// glyphs of `font` drawn with `paint` reach because of fake bold: the
+/// folded stroke's reach ([`paint_with_fake_bold`]) less the paint's, so
+/// that bounds grown by both cover the stroke Skia's
+/// `SkStrokeRec::GetInflationRadius` gives the folded record. For a fill
+/// that is the fake-bold stroke's miter limit (4) times half its width: a
+/// sharp corner's miter reaches that far. The stroke runs in local space,
+/// on the outline `scale_x` and `skew_x` already shaped, so the reach is
+/// the same along both axes.
+#[cfg(feature = "text")]
+fn fake_bold_inflation(font: &skia_rs_text::Font, paint: &Paint) -> Scalar {
+    if !font.is_embolden() {
+        return 0.0;
+    }
+    let folded = stroke_inflation(&paint_with_fake_bold(paint, font), false);
+    let grow = (folded - stroke_inflation(paint, false)).max(0.0);
+    if grow.is_finite() { grow } else { 0.0 }
 }
 
 /// Skia emboldens glyph outlines in the scaler context with a fresh
@@ -3857,6 +5360,224 @@ pub enum PointMode {
 // keep the dispatching simple.
 // -----------------------------------------------------------------------------
 
+// Work (in [`skia_rs_text::GlyphWorkBudget`] units, about a nanosecond
+// each) charged per device pixel a COLR glyph draws. Measured in release
+// builds on 2048 x 2048 rasters, rounded up to cover the worst case
+// measured (a layer may be any shape, so the fill is charged for its
+// whole bounds, and a rectangle fills all of them).
+
+/// Per pixel of every layer a COLR glyph opens (its `PaintComposite`
+/// groups, and the layer applying the paint's alpha or blend mode):
+/// allocated, cleared, drawn into and composited. Measured 25 to 45 ns
+/// with content (`SrcOver` 25, Porter-Duff modes 23 to 26, `Hue` 42).
+#[cfg(feature = "text")]
+const COLR_GROUP_PIXEL_WORK: u64 = 48;
+
+/// Per pixel of such a layer whose paint has a color filter, on top of
+/// [`COLR_GROUP_PIXEL_WORK`] (measured 30 to 50 ns more).
+#[cfg(feature = "text")]
+const COLR_FILTER_PIXEL_WORK: u64 = 64;
+
+/// Per pixel of every clip mask a COLR glyph builds (`ClipList` boxes and
+/// clip glyphs): measured 6 to 7 ns for an anti-aliased rect or path.
+#[cfg(feature = "text")]
+const COLR_CLIP_PIXEL_WORK: u64 = 8;
+
+/// Per pixel of the bounds of a layer filled with a solid colour:
+/// measured 13 ns opaque, 17 ns translucent or under a clip mask
+/// (anti-aliased).
+#[cfg(feature = "text")]
+const COLR_SOLID_FILL_PIXEL_WORK: u64 = 16;
+
+/// Per pixel of the bounds of a layer filled with a gradient: measured
+/// 36 to 51 ns (linear, radial, sweep; anti-aliased).
+#[cfg(feature = "text")]
+const COLR_SHADER_FILL_PIXEL_WORK: u64 = 48;
+
+/// The pixel work a text-drawing call grants its budget for COLR glyphs
+/// per device pixel of the clip ([`Canvas::colr_pixel_allowance`]): about 20 layers
+/// of 48 units (a gradient fill) over every pixel. Measured, Segoe UI
+/// Emoji glyphs are charged up to about 800 per pixel of their em square.
+#[cfg(feature = "text")]
+const COLR_PIXEL_WORK_PER_CLIP_PIXEL: u64 = 1 << 10;
+
+/// Most pixel work a text-drawing call grants its budget for COLR glyphs,
+/// spent before the rest of the budget (about four seconds of work at
+/// most: a 1000 x 1000 clip allows a quarter of it). Calls sharing a
+/// budget share one allowance.
+#[cfg(feature = "text")]
+const MAX_COLR_PIXEL_ALLOWANCE: u64 = 1 << 32;
+
+/// The work charged per pixel of a COLR layer composited with `paint`.
+#[cfg(feature = "text")]
+fn colr_group_pixel_work(paint: &Paint) -> u64 {
+    if paint.color_filter().is_some() {
+        COLR_GROUP_PIXEL_WORK + COLR_FILTER_PIXEL_WORK
+    } else {
+        COLR_GROUP_PIXEL_WORK
+    }
+}
+
+/// The COLR foreground color text drawn with `paint` uses: its color,
+/// made opaque (the paint's alpha applies to the glyph as a whole).
+#[cfg(feature = "text")]
+fn colr_foreground(paint: &Paint) -> u32 {
+    u32::from(paint.color32()) | 0xFF00_0000
+}
+
+/// Whether a COLR glyph drawn with `paint` (without an image filter,
+/// which gets a layer of its own) needs a layer to apply the paint to
+/// the composed glyph: anything but opaque `SrcOver` without a color
+/// filter.
+#[cfg(feature = "text")]
+fn colr_glyph_needs_layer(paint: &Paint) -> bool {
+    paint.alpha() < 1.0
+        || paint.blend_mode() != skia_rs_paint::BlendMode::SrcOver
+        || paint.color_filter().is_some()
+}
+
+/// Most device pixels the open `PaintComposite` group layers of one COLR
+/// glyph may hold at once (four bytes each): two layers of 4096 x 4096.
+/// A glyph nesting more stops drawing there.
+#[cfg(feature = "text")]
+const MAX_COLR_OPEN_GROUP_PIXELS: u64 = 1 << 25;
+
+/// The local bounds `glyphs` of `font` drawn at their origins may cover:
+/// the font's bounding box (`head`), as `scale_x` and `skew_x` shape the
+/// outlines and grown by fake bold's reach with `paint`
+/// ([`fake_bold_inflation`]), at each finite origin, as Skia bounds a run of
+/// positioned glyphs (`SkTextBlobBuilder::ConservativeRunBounds`). When
+/// the font has no bounding box, the glyphs' own bounds
+/// ([`glyph_outline_bounds`], charging `budget`), as Skia's
+/// `GlyphRun::sourceBounds` falls back to. `None` (unknown) when neither
+/// is known, and when no origin is finite.
+#[cfg(feature = "text")]
+fn text_bounds(
+    font: &skia_rs_text::Font,
+    paint: &Paint,
+    glyphs: impl Iterator<Item = (u16, Point)>,
+    budget: &mut skia_rs_text::GlyphWorkBudget,
+) -> Option<Rect> {
+    let raw = font.typeface()?.raw_metrics()?;
+    if raw.units_per_em == 0 {
+        return None;
+    }
+    let (x_min, y_min, x_max, y_max) = raw.bbox;
+    if x_min >= x_max || y_min >= y_max {
+        return glyph_outline_bounds(font, paint, glyphs, budget);
+    }
+    let scale = font.size() / Scalar::from(raw.units_per_em);
+    let map = |x: i16, y: i16| {
+        let (px, py) = (Scalar::from(x) * scale, -Scalar::from(y) * scale);
+        Point::new(font.scale_x().mul_add(px, font.skew_x() * py), py)
+    };
+    let corners = [
+        map(x_min, y_min),
+        map(x_min, y_max),
+        map(x_max, y_min),
+        map(x_max, y_max),
+    ];
+    let grow = fake_bold_inflation(font, paint);
+    let glyph = points_bounds(&corners)?.inset(-grow, -grow);
+    let mut bounds: Option<Rect> = None;
+    for (_, o) in glyphs.filter(|(_, o)| o.x.is_finite() && o.y.is_finite()) {
+        let r = glyph.offset(o.x, o.y);
+        bounds = Some(bounds.map_or(r, |b| b.union(&r)));
+    }
+    bounds.filter(Rect::is_finite)
+}
+
+/// The local bounds of `glyphs` of `font` (one without a bounding box)
+/// drawn at their origins, from the glyphs themselves: the union of each
+/// glyph's outline bounds, a colour glyph's being the union of its COLR
+/// layers' outline bounds under their transforms (as Skia computes a
+/// colour glyph's bounds from its layers), grown by fake bold's reach with
+/// `paint` ([`fake_bold_inflation`]). Each
+/// distinct glyph is looked at once, charging `budget`; `None` when it
+/// does not cover them, when nothing has an outline, and when no origin
+/// is finite.
+#[cfg(feature = "text")]
+fn glyph_outline_bounds(
+    font: &skia_rs_text::Font,
+    paint: &Paint,
+    glyphs: impl Iterator<Item = (u16, Point)>,
+    budget: &mut skia_rs_text::GlyphWorkBudget,
+) -> Option<Rect> {
+    let grow = fake_bold_inflation(font, paint);
+    let mut plain = font.clone();
+    plain.set_embolden(false);
+    let mut own: std::collections::BTreeMap<u16, Option<Rect>> = std::collections::BTreeMap::new();
+    let mut bounds: Option<Rect> = None;
+    for (glyph, o) in glyphs.filter(|(_, o)| o.x.is_finite() && o.y.is_finite()) {
+        let r = *own.entry(glyph).or_insert_with(|| {
+            let r = match font.glyph_color_layers_with_budget(glyph, 0, 0xFF00_0000, budget) {
+                Some(layers) => layers.iter().fold(Rect::EMPTY, |acc, layer| {
+                    let r = plain.glyph_bounds_with_budget(layer.glyph, budget);
+                    if r.is_empty() {
+                        acc
+                    } else {
+                        acc.union(&layer.transform.map_rect(&r))
+                    }
+                }),
+                None => plain.glyph_bounds_with_budget(glyph, budget),
+            };
+            (!r.is_empty()).then(|| r.inset(-grow, -grow))
+        });
+        if budget.is_exhausted() {
+            return None;
+        }
+        if let Some(r) = r {
+            let r = r.offset(o.x, o.y);
+            bounds = Some(bounds.map_or(r, |b| b.union(&r)));
+        }
+    }
+    bounds.filter(Rect::is_finite)
+}
+
+/// Where `draw_text_blob` at `(x, y)` draws glyph `i` of `run`.
+#[cfg(feature = "text")]
+fn blob_glyph_at(run: &skia_rs_text::GlyphRun, i: usize, x: Scalar, y: Scalar) -> Point {
+    // `i` is a glyph index; the precision loss of the usize->f32 cast is
+    // irrelevant for this fallback position estimate (only matters beyond
+    // 2^24 glyphs in a single run).
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "glyph index for a fallback position estimate"
+    )]
+    let pos = run
+        .positions
+        .get(i)
+        .copied()
+        .unwrap_or_else(|| Point::new(i as Scalar * run.font.size() * 0.5, 0.0));
+    Point::new(x + run.origin.x + pos.x, y + run.origin.y + pos.y)
+}
+
+/// The number of pixels in `r` (0 when empty).
+#[cfg(feature = "text")]
+fn irect_pixels(r: &IRect) -> u64 {
+    let w = i64::from(r.right) - i64::from(r.left);
+    let h = i64::from(r.bottom) - i64::from(r.top);
+    u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0)
+}
+
+/// The matrix from COLR font units (y down) into the glyph space outlines
+/// are drawn in: scaled by `size / units_per_em`, then condensed and
+/// sheared by the font's `scale_x` and `skew_x`, as glyph outlines are.
+/// `None` without a typeface or with a zero `units_per_em`.
+#[cfg(feature = "text")]
+fn colr_units_to_glyph(font: &skia_rs_text::Font) -> Option<Matrix> {
+    let upem = font.typeface()?.units_per_em();
+    if upem == 0 {
+        return None;
+    }
+    let scale = font.size() / Scalar::from(upem);
+    let mut m = Matrix::IDENTITY;
+    m.values[Matrix::SCALE_X] = scale * font.scale_x();
+    m.values[Matrix::SKEW_X] = scale * font.skew_x();
+    m.values[Matrix::SCALE_Y] = scale;
+    Some(m)
+}
+
 #[cfg(feature = "text")]
 fn stops_to_color4f(
     stops: &[skia_rs_text::GradientStop],
@@ -4228,11 +5949,24 @@ mod tests {
         let clip_rect = Rect::from_xywh(10.5, 10.5, 50.0, 50.0);
         c.clip_rect(&clip_rect, ClipOp::Intersect, true);
 
-        // The clip stack should now be AA (though we can't easily verify the
-        // exact coverage values without reaching into internals, we can at
-        // least verify the canvas doesn't crash and maintains state correctly).
         let clip_bounds = c.clip_bounds();
         assert!(clip_bounds.contains(Point::new(30.0, 30.0)));
+        assert!(c.clip_stack.is_anti_aliased());
+
+        // Fill everything: the interior is opaque, the half-covered edge
+        // column/row is ~50%, and outside the clip nothing is drawn.
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        c.draw_rect(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0), &paint);
+        drop(c);
+        assert_eq!(buffer.get_pixel(30, 30).unwrap().alpha(), 255);
+        let left = buffer.get_pixel(10, 30).unwrap().alpha();
+        assert!((110..=145).contains(&left), "left edge alpha {left}");
+        let bottom = buffer.get_pixel(30, 60).unwrap().alpha();
+        assert!((110..=145).contains(&bottom), "bottom edge alpha {bottom}");
+        assert_eq!(buffer.get_pixel(9, 30).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(61, 30).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(5, 5).unwrap().alpha(), 0);
     }
 
     #[test]
@@ -4839,12 +6573,17 @@ mod tests {
             "Expected red contribution in first triangle"
         );
 
-        // Second triangle (1,2,3): green, blue, yellow
+        // Second triangle (1,2,3): green, blue, yellow. (45, 45) sits next
+        // to the yellow vertex (weight ~0.78), so it must be yellow: strong
+        // red AND green, little blue.
         let c1 = buffer.get_pixel(45, 45).unwrap();
         assert!(
-            c1.green() > 100 || c1.red() > 100,
-            "Expected yellow-ish in second triangle"
+            c1.red() > 150 && c1.green() > 150 && c1.blue() < 80,
+            "Expected yellow in second triangle, got {c1:?}"
         );
+        // Outside the strip's square: untouched black background.
+        let outside = buffer.get_pixel(60, 60).unwrap();
+        assert_eq!((outside.red(), outside.green(), outside.blue()), (0, 0, 0));
     }
 
     #[test]
@@ -4996,14 +6735,35 @@ mod tests {
         assert_eq!(pixel.blue(), 100);
     }
 
+    /// A `w x h` premultiplied RGBA image whose pixel (x, y) is
+    /// `(x * 20, y * 20, 100, 255)`, so every sampled position is
+    /// identifiable.
+    #[cfg(feature = "codec")]
+    fn coordinate_image(w: u8, h: u8) -> skia_rs_codec::Image {
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[x * 20, y * 20, 100, 255]);
+            }
+        }
+        let info = skia_rs_codec::ImageInfo::new(
+            i32::from(w),
+            i32::from(h),
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        skia_rs_codec::Image::from_raster_data_owned(info, pixels, usize::from(w) * 4).unwrap()
+    }
+
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_image_lattice_single_cell() {
-        // Lattice with one division in each axis creates a 2x2 grid of cells
-        let mut buffer = PixelBuffer::new(40, 40);
+        // One division per axis: a 2x2 grid of cells, scaled 10x10 -> 40x40
+        // (4x). Every destination pixel must sample source pixel (x/4, y/4).
+        let mut buffer = PixelBuffer::new(50, 50);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(10, 10, 0xFF_FF0000).unwrap();
+        let image = coordinate_image(10, 10);
         let lattice = ImageLattice::new(vec![5], vec![5]);
         canvas.draw_image_lattice(
             &image,
@@ -5012,19 +6772,36 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        drop(canvas);
 
-        // Should draw something without panicking
+        for &(x, y) in &[(1, 1), (18, 6), (22, 6), (6, 22), (38, 38), (21, 19)] {
+            let p = buffer.get_pixel(x, y).unwrap();
+            let (sx, sy) = (u8::try_from(x / 4).unwrap(), u8::try_from(y / 4).unwrap());
+            assert_eq!(
+                (p.red(), p.green(), p.blue(), p.alpha()),
+                (sx * 20, sy * 20, 100, 255),
+                "dst ({x}, {y})"
+            );
+        }
+        // Nothing outside the destination rect.
+        assert_eq!(buffer.get_pixel(41, 20).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(20, 41).unwrap().alpha(), 0);
     }
 
     #[test]
     #[cfg(feature = "codec")]
-    fn test_draw_image_lattice_empty_divs() {
-        // Lattice with no divs = single cell = full image
+    fn test_draw_image_lattice_transparent_cell_is_skipped() {
         let mut buffer = PixelBuffer::new(40, 40);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(10, 10, 0xFF_00FF00).unwrap();
-        let lattice = ImageLattice::new(vec![], vec![]);
+        let image = coordinate_image(10, 10);
+        let mut lattice = ImageLattice::new(vec![5], vec![5]);
+        lattice.rect_types = Some(vec![
+            LatticeRectType::Transparent,
+            LatticeRectType::Default,
+            LatticeRectType::Default,
+            LatticeRectType::Default,
+        ]);
         canvas.draw_image_lattice(
             &image,
             &lattice,
@@ -5032,18 +6809,50 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        drop(canvas);
 
-        // Should behave like draw_image_rect
+        // Top-left cell skipped, the other three drawn.
+        assert_eq!(buffer.get_pixel(10, 10).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(30, 10).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(10, 30).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(30, 30).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_lattice_empty_divs() {
+        // Lattice with no divs = single cell = full image, i.e. exactly
+        // what draw_image_rect produces.
+        let image = coordinate_image(10, 10);
+        let dst = Rect::from_xywh(4.0, 4.0, 30.0, 20.0);
+
+        let mut via_lattice = PixelBuffer::new(40, 40);
+        Canvas::new_raster(&mut via_lattice).draw_image_lattice(
+            &image,
+            &ImageLattice::new(vec![], vec![]),
+            &dst,
+            FilterMode::Nearest,
+            None,
+        );
+        let mut via_rect = PixelBuffer::new(40, 40);
+        Canvas::new_raster(&mut via_rect).draw_image_rect(&image, None, &dst, None);
+
+        assert_eq!(via_lattice.pixels, via_rect.pixels);
+        // And it actually drew: dst (19, 14) samples source (5, 5).
+        let p = via_lattice.get_pixel(19, 14).unwrap();
+        assert_eq!((p.red(), p.green(), p.alpha()), (100, 100, 255));
+        assert_eq!(via_lattice.get_pixel(2, 2).unwrap().alpha(), 0);
     }
 
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_atlas_empty() {
-        // Empty xforms/sprites should be a no-op
+        // Empty xforms/sprites is a no-op: no pixel is touched and the
+        // save count is balanced.
         let mut buffer = PixelBuffer::new(10, 10);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(100, 100, 0xFF_0000FF).unwrap();
+        let image = coordinate_image(10, 10);
         canvas.draw_atlas(
             &image,
             &[],
@@ -5053,20 +6862,22 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
-
-        // Should not panic
+        assert_eq!(canvas.save_count(), 1);
+        drop(canvas);
+        assert!(buffer.pixels.iter().all(|&b| b == 0));
     }
 
     #[test]
     #[cfg(feature = "codec")]
     fn test_draw_atlas_single_sprite() {
-        // Single sprite with translation
-        let mut buffer = PixelBuffer::new(100, 100);
+        // Sprite = atlas sub-rect (2..6, 4..8), placed with its origin at
+        // (10, 10) by the RSXform's translation.
+        let mut buffer = PixelBuffer::new(40, 40);
         let mut canvas = Canvas::new_raster(&mut buffer);
 
-        let image = skia_rs_codec::Image::from_color(100, 100, 0xFF_FFFF00).unwrap();
+        let image = coordinate_image(10, 10);
         let xforms = [RSXform::from_scale_translate(1.0, 10.0, 10.0)];
-        let sprites = [Rect::from_xywh(0.0, 0.0, 10.0, 10.0)];
+        let sprites = [Rect::new(2.0, 4.0, 6.0, 8.0)];
 
         canvas.draw_atlas(
             &image,
@@ -5077,8 +6888,337 @@ mod tests {
             FilterMode::Nearest,
             None,
         );
+        assert_eq!(canvas.save_count(), 1);
+        assert!(canvas.total_matrix().is_identity());
+        drop(canvas);
 
-        // Should draw sprite at (10, 10) without panicking
+        // Device (10 + i, 10 + j) shows atlas pixel (2 + i, 4 + j).
+        for &(i, j) in &[(0u8, 0u8), (3, 0), (0, 3), (3, 3), (1, 2)] {
+            let p = buffer
+                .get_pixel(10 + i32::from(i), 10 + i32::from(j))
+                .unwrap();
+            assert_eq!(
+                (p.red(), p.green(), p.blue(), p.alpha()),
+                ((2 + i) * 20, (4 + j) * 20, 100, 255),
+                "sprite texel ({i}, {j})"
+            );
+        }
+        // Exactly the 4x4 sprite was drawn.
+        let drawn = buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] != 0)
+            .count();
+        assert_eq!(drawn, 16);
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_with_channels_above_alpha_does_not_overflow() {
+        // A premul-tagged image whose color channels exceed alpha used to
+        // overflow the SrcOver byte add. It must clamp to the invariant.
+        let info = skia_rs_codec::ImageInfo::new(
+            2,
+            2,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let pixels = [255u8, 255, 255, 10].repeat(4);
+        let image = skia_rs_codec::Image::from_raster_data_owned(info, pixels, 8).unwrap();
+
+        let mut buffer = PixelBuffer::new(4, 4);
+        buffer.clear(Color::WHITE);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.draw_image(&image, 1.0, 1.0, None);
+        drop(canvas);
+
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!(
+            (p.red(), p.green(), p.blue(), p.alpha()),
+            (255, 255, 255, 255)
+        );
+        // Over transparent, the stored pixel obeys r,g,b <= a.
+        let mut buffer = PixelBuffer::new(4, 4);
+        Canvas::new_raster(&mut buffer).draw_image(&image, 1.0, 1.0, None);
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue(), p.alpha()), (10, 10, 10, 10));
+    }
+
+    // =========================================================================
+    // Full-code-review regression tests
+    // =========================================================================
+
+    #[test]
+    fn test_fractional_bw_clip_keeps_last_pixel_row_and_column() {
+        // Non-AA clip rects round to nearest: 20.6 -> 21 keeps pixel 20
+        // (center 20.5), 20.4 -> 20 drops it. Solid fills used to truncate
+        // the clip and lose row/column 20; shader fills did not.
+        let mut solid = Paint::new();
+        solid.set_color32(Color::from_argb(255, 255, 0, 0));
+        let mut shaded = Paint::new();
+        shaded.set_shader(Some(skia_rs_paint::shader::shaders::linear_gradient(
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            vec![
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+            ],
+            None,
+            skia_rs_paint::shader::TileMode::Clamp,
+        )));
+
+        for paint in [&solid, &shaded] {
+            let mut buffer = PixelBuffer::new(40, 40);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(&Rect::new(0.0, 0.0, 20.6, 20.4), ClipOp::Intersect, false);
+            assert_eq!(canvas.clip_bounds(), Rect::new(0.0, 0.0, 21.0, 20.0));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 40.0, 40.0), paint);
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(20, 19).unwrap().red(), 255, "column 20");
+            assert_eq!(buffer.get_pixel(21, 19).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(20, 20).unwrap().alpha(), 0, "row 20");
+            assert_eq!(buffer.get_pixel(5, 19).unwrap().red(), 255);
+        }
+    }
+
+    #[test]
+    fn test_clear_through_aa_clip_keeps_destination_under_partial_coverage() {
+        // clear() is drawColor(kSrc): through a half-covered AA clip edge
+        // it must mix with the destination, not punch a translucent hole.
+        let mut buffer = PixelBuffer::new(20, 20);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(&Rect::new(4.5, 0.0, 20.0, 20.0), ClipOp::Intersect, true);
+        canvas.clear(Color::from_argb(255, 255, 0, 0));
+        drop(canvas);
+
+        let edge = buffer.get_pixel(4, 10).unwrap();
+        assert_eq!(edge.alpha(), 255, "{edge:?}");
+        assert!((120..=135).contains(&edge.red()), "{edge:?}");
+        assert!((120..=135).contains(&edge.blue()), "{edge:?}");
+        let inside = buffer.get_pixel(10, 10).unwrap();
+        assert_eq!((inside.red(), inside.blue()), (255, 0));
+        let outside = buffer.get_pixel(2, 10).unwrap();
+        assert_eq!((outside.red(), outside.blue()), (0, 255));
+    }
+
+    #[test]
+    fn test_layer_applies_enclosing_aa_clip_exactly_once() {
+        // The clip in effect at save_layer is applied when the layer is
+        // composited — not also to the draws into the layer, which would
+        // square the coverage (50% -> 25%).
+        let mut buffer = PixelBuffer::new(20, 20);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(&Rect::new(4.5, 0.0, 20.0, 20.0), ClipOp::Intersect, true);
+        canvas.save_layer(&SaveLayerRec::default());
+        canvas.draw_color(
+            Color::from_argb(255, 255, 0, 0),
+            skia_rs_paint::BlendMode::SrcOver,
+        );
+        canvas.restore();
+        drop(canvas);
+
+        let edge = buffer.get_pixel(4, 10).unwrap().alpha();
+        assert!((120..=135).contains(&edge), "edge alpha {edge}");
+        assert_eq!(buffer.get_pixel(10, 10).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(3, 10).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn test_layer_composites_through_outer_clip_not_inner_clip() {
+        // A clip made *inside* a layer shapes the layer contents only. The
+        // composite covers the whole layer through the enclosing clip, so a
+        // Src layer replaces everything under the layer — also outside the
+        // inner clip, where the layer is transparent.
+        let mut buffer = PixelBuffer::new(20, 20);
+        buffer.clear(Color::from_argb(255, 0, 0, 255));
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 12.0, 20.0),
+            ClipOp::Intersect,
+            false,
+        );
+
+        let mut layer_paint = Paint::new();
+        layer_paint.set_blend_mode(skia_rs_paint::BlendMode::Src);
+        let rec = SaveLayerRec {
+            bounds: None,
+            paint: Some(&layer_paint),
+            flags: SaveLayerFlags::NONE,
+        };
+        canvas.save_layer(&rec);
+        // Inside the layer the clip restarts at the layer bounds.
+        assert_eq!(canvas.clip_bounds(), Rect::from_xywh(0.0, 0.0, 12.0, 20.0));
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 5.0, 5.0),
+            ClipOp::Intersect,
+            false,
+        );
+        let mut red = Paint::new();
+        red.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 20.0, 20.0), &red);
+        canvas.restore();
+        // The outer clip is back after restore.
+        assert_eq!(canvas.clip_bounds(), Rect::from_xywh(0.0, 0.0, 12.0, 20.0));
+        drop(canvas);
+
+        // Inner clip area: red.
+        let p = buffer.get_pixel(2, 2).unwrap();
+        assert_eq!((p.red(), p.blue(), p.alpha()), (255, 0, 255));
+        // Inside the layer, outside the inner clip: replaced by transparent.
+        assert_eq!(buffer.get_pixel(8, 10).unwrap().alpha(), 0);
+        // Outside the enclosing clip: untouched blue.
+        let p = buffer.get_pixel(15, 10).unwrap();
+        assert_eq!((p.blue(), p.alpha()), (255, 255));
+    }
+
+    #[test]
+    fn test_draw_vertices_shared_edges_are_drawn_exactly_once() {
+        // Two translucent triangles forming a quad (the draw_patch cell
+        // layout). Every pixel of the quad must be blended exactly once:
+        // no double-blended diagonal seam, no gap.
+        let mut buffer = PixelBuffer::new(14, 14);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 255, 255));
+        let (tl, tr, br, bl) = (
+            Point::new(2.0, 2.0),
+            Point::new(12.0, 2.0),
+            Point::new(12.0, 12.0),
+            Point::new(2.0, 12.0),
+        );
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[tl, tr, br, tl, br, bl],
+            None,
+            &paint,
+        );
+        drop(canvas);
+
+        for y in 0..14 {
+            for x in 0..14 {
+                let expected = if (2..12).contains(&x) && (2..12).contains(&y) {
+                    128
+                } else {
+                    0
+                };
+                assert_eq!(
+                    buffer.get_pixel(x, y).unwrap().alpha(),
+                    expected,
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_draw_vertices_huge_and_non_finite_triangles_are_bounded() {
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(16, 16);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+
+        // A triangle 1e9 pixels across: only the 16x16 surface is scanned.
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[
+                Point::new(-10.0, -10.0),
+                Point::new(1e9, -10.0),
+                Point::new(-10.0, 1e9),
+            ],
+            None,
+            &paint,
+        );
+        // A NaN vertex draws nothing (it used to fill the bounding box of
+        // the other two vertices).
+        let mut green = Paint::new();
+        green.set_color32(Color::from_argb(255, 0, 255, 0));
+        canvas.draw_vertices(
+            VertexMode::Triangles,
+            &[
+                Point::new(0.0, 0.0),
+                Point::new(16.0, 16.0),
+                Point::new(f32::NAN, 3.0),
+            ],
+            None,
+            &green,
+        );
+        drop(canvas);
+
+        assert!(start.elapsed() < crate::time_bound(10));
+        for &(x, y) in &[(0, 0), (15, 15), (8, 3)] {
+            let p = buffer.get_pixel(x, y).unwrap();
+            assert_eq!((p.red(), p.green(), p.alpha()), (255, 0, 255), "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn test_huge_draws_through_canvas_are_bounded() {
+        // Canvas-level versions of the unbounded-loop scenarios: "infinite"
+        // rects, a zoomed AA circle and a huge clip under rotation.
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(32, 32);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_rect(&Rect::new(f32::MIN, f32::MIN, f32::MAX, f32::MAX), &paint);
+
+        canvas.save();
+        canvas.rotate(30.0);
+        canvas.clip_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), ClipOp::Intersect, false);
+        canvas.restore();
+
+        canvas.save();
+        canvas.scale(1000.0, 1000.0);
+        let mut green = Paint::new();
+        green.set_color32(Color::from_argb(255, 0, 255, 0));
+        green.set_anti_alias(true);
+        canvas.draw_circle(Point::new(0.0, 0.0), 1000.0, &green);
+        canvas.restore();
+        drop(canvas);
+
+        assert!(start.elapsed() < crate::time_bound(10));
+        let p = buffer.get_pixel(16, 16).unwrap();
+        assert_eq!((p.red(), p.green(), p.alpha()), (0, 255, 255));
+    }
+
+    #[test]
+    fn test_aa_clip_on_huge_null_canvas_does_not_panic() {
+        // AA clips used to allocate (and index) a full-device mask with
+        // i32 `width * height`: a panic on large Null/Recording canvases.
+        let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+        canvas.clip_rect(&Rect::new(10.5, 10.5, 50.0, 50.0), ClipOp::Intersect, true);
+        assert_eq!(canvas.clip_bounds(), Rect::new(10.0, 10.0, 50.0, 50.0));
+        assert!(!canvas.quick_reject(&Rect::from_xywh(20.0, 20.0, 5.0, 5.0)));
+        assert!(canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+
+        let mut cmds = Vec::new();
+        let mut rec = Canvas::new_recording(&mut cmds, 60_000, 60_000);
+        let mut builder = skia_rs_path::PathBuilder::new();
+        builder.add_circle(30_000.0, 30_000.0, 20.0);
+        rec.clip_path(&builder.build(), ClipOp::Intersect, true);
+        assert!(!rec.quick_reject(&Rect::from_xywh(29_990.0, 29_990.0, 20.0, 20.0)));
+        assert!(rec.quick_reject(&Rect::from_xywh(0.0, 0.0, 100.0, 100.0)));
+    }
+
+    #[test]
+    fn test_round_rect_corner_is_circular() {
+        // Corner radius 40 centered (50, 50): the corner arc is a true
+        // quarter circle, not the quad bulge (which reaches 1.06 r).
+        let mut buffer = PixelBuffer::new(120, 120);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        canvas.draw_round_rect(&Rect::new(10.0, 10.0, 110.0, 110.0), 40.0, 40.0, &paint);
+        drop(canvas);
+        // Along the corner diagonal: distance 38.9 from the corner center
+        // is inside, 41.7 is outside (the quad bulge would fill out to 42.4).
+        assert_eq!(buffer.get_pixel(22, 22).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(20, 20).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(60, 60).unwrap().alpha(), 255);
     }
 
     // =========================================================================
@@ -5878,5 +8018,3372 @@ mod tests {
         let _ = PointMode::Points;
         let _ = PointMode::Lines;
         let _ = PointMode::Polygon;
+    }
+
+    // =========================================================================
+    // Second-pass review regression tests
+    // =========================================================================
+
+    #[test]
+    fn test_canvas_draw_line_and_points_honor_stroke_width() {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_style(Style::Stroke);
+        paint.set_stroke_width(10.0);
+
+        // draw_line, direct and through a recorded picture.
+        let mut direct = PixelBuffer::new(100, 100);
+        Canvas::new_raster(&mut direct).draw_line(
+            Point::new(10.0, 50.0),
+            Point::new(90.0, 50.0),
+            &paint,
+        );
+        let mut cmds = Vec::new();
+        Canvas::new_recording(&mut cmds, 100, 100).draw_line(
+            Point::new(10.0, 50.0),
+            Point::new(90.0, 50.0),
+            &paint,
+        );
+        let picture = crate::Picture::from_parts(cmds, Rect::from_xywh(0.0, 0.0, 100.0, 100.0));
+        let mut replayed = PixelBuffer::new(100, 100);
+        picture.playback(&mut Canvas::new_raster(&mut replayed));
+        for buffer in [&direct, &replayed] {
+            assert_eq!(buffer.get_pixel(50, 46).unwrap().red(), 255);
+            assert_eq!(buffer.get_pixel(50, 54).unwrap().red(), 255);
+            assert_eq!(buffer.get_pixel(50, 43).unwrap().alpha(), 0);
+            assert_eq!(buffer.get_pixel(50, 56).unwrap().alpha(), 0);
+        }
+
+        // PointMode::Lines / Polygon stroke too.
+        for mode in [PointMode::Lines, PointMode::Polygon] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            Canvas::new_raster(&mut buffer).draw_points(
+                mode,
+                &[Point::new(50.0, 10.0), Point::new(50.0, 90.0)],
+                &paint,
+            );
+            assert_eq!(buffer.get_pixel(46, 50).unwrap().red(), 255, "{mode:?}");
+            assert_eq!(buffer.get_pixel(54, 50).unwrap().red(), 255, "{mode:?}");
+            assert_eq!(buffer.get_pixel(43, 50).unwrap().alpha(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_canvas_draw_point_matches_draw_points() {
+        // drawPoint == drawPoints(kPoints, 1): same pixels, direct and
+        // through a recorded picture, for every cap.
+        for cap in [
+            skia_rs_paint::StrokeCap::Butt,
+            skia_rs_paint::StrokeCap::Round,
+        ] {
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            paint.set_stroke_width(10.0);
+            paint.set_stroke_cap(cap);
+            let pt = Point::new(20.0, 20.0);
+
+            let mut single = PixelBuffer::new(40, 40);
+            Canvas::new_raster(&mut single).draw_point(pt, &paint);
+            let mut many = PixelBuffer::new(40, 40);
+            Canvas::new_raster(&mut many).draw_points(PointMode::Points, &[pt], &paint);
+            let mut cmds = Vec::new();
+            Canvas::new_recording(&mut cmds, 40, 40).draw_point(pt, &paint);
+            let picture = crate::Picture::from_parts(cmds, Rect::from_xywh(0.0, 0.0, 40.0, 40.0));
+            let mut replayed = PixelBuffer::new(40, 40);
+            picture.playback(&mut Canvas::new_raster(&mut replayed));
+
+            assert_eq!(single.get_pixel(16, 20).unwrap().red(), 255, "{cap:?}");
+            assert_eq!(single.get_pixel(24, 20).unwrap().red(), 255, "{cap:?}");
+            assert_eq!(single.get_pixel(13, 20).unwrap().alpha(), 0, "{cap:?}");
+            assert_eq!(single.pixels, many.pixels, "{cap:?}");
+            assert_eq!(single.pixels, replayed.pixels, "{cap:?}");
+        }
+    }
+
+    #[test]
+    fn test_save_layer_fractional_bounds_keep_partially_covered_edge() {
+        // Layer bounds round OUT: the 40%-covered column 0 of an AA rect
+        // starting at x = 0.6 must survive the layer round trip.
+        let rect = Rect::new(0.6, 0.0, 10.0, 10.0);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint.set_anti_alias(true);
+
+        let mut direct = PixelBuffer::new(12, 12);
+        Canvas::new_raster(&mut direct).draw_rect(&rect, &paint);
+
+        let mut layered = PixelBuffer::new(12, 12);
+        {
+            let mut canvas = Canvas::new_raster(&mut layered);
+            canvas.save_layer(&SaveLayerRec {
+                bounds: Some(&rect),
+                paint: None,
+                flags: SaveLayerFlags::NONE,
+            });
+            canvas.draw_rect(&rect, &paint);
+            canvas.restore();
+        }
+
+        let edge = layered.get_pixel(0, 5).unwrap().alpha();
+        assert!((95..=110).contains(&edge), "edge alpha {edge}");
+        assert_eq!(layered.get_pixel(5, 5).unwrap().alpha(), 255);
+        assert_eq!(direct.pixels, layered.pixels);
+    }
+
+    #[test]
+    fn test_draws_do_not_copy_the_clip_stack() {
+        // Every draw used to clone the whole clip stack, i.e. one AA mask
+        // per save level: 64 saves x 1 MB x 3000 draws ~= 190 GB of copies.
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(1024, 1024);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.clip_rect(
+            &Rect::new(0.5, 0.5, 1023.5, 1023.5),
+            ClipOp::Intersect,
+            true,
+        );
+        // Building the saves copies the mask once per level (64 MB total).
+        for _ in 0..64 {
+            canvas.save();
+        }
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        for i in 0u16..3000 {
+            let x = f32::from(i % 1000) + 5.0;
+            canvas.draw_point(Point::new(x, 500.0), &paint);
+        }
+        canvas.restore_to_count(1);
+        drop(canvas);
+        assert_eq!(buffer.get_pixel(505, 500).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(505, 501).unwrap().alpha(), 0);
+        assert!(
+            start.elapsed() < crate::time_bound(20),
+            "3000 clipped draws took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_non_aa_path_clip_fill_cost_is_bounded() {
+        // A rotated (diamond) non-AA clip over a 2000-row surface, then a
+        // full-surface fill through it: seconds-to-minutes before (cubic
+        // region build, linear per-pixel containment).
+        let start = std::time::Instant::now();
+        let mut buffer = PixelBuffer::new(2000, 2000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.translate(1000.0, 1000.0);
+        canvas.rotate(45.0);
+        canvas.clip_rect(
+            &Rect::new(-700.0, -700.0, 700.0, 700.0),
+            ClipOp::Intersect,
+            false,
+        );
+        canvas.reset_matrix();
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 255, 0));
+        canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 2000.0, 2000.0), &paint);
+        drop(canvas);
+
+        // Diamond |x - 1000| + |y - 1000| <= ~990.
+        assert_eq!(buffer.get_pixel(1000, 1000).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1000, 20).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1980, 1000).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1400, 600).unwrap().green(), 255);
+        assert_eq!(buffer.get_pixel(1600, 400).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(100, 100).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(1000, 5).unwrap().alpha(), 0);
+        assert!(
+            start.elapsed() < crate::time_bound(30),
+            "clip + fill took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_huge_null_canvas_clips_stay_bounded_and_do_not_clip_everything() {
+        let start = std::time::Instant::now();
+        let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+        // AA difference as the first clip: only the hole is removed.
+        canvas.clip_rect(&Rect::new(10.0, 10.0, 20.0, 20.0), ClipOp::Difference, true);
+        assert!(!canvas.clip_bounds().is_empty());
+        assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+        assert_eq!(canvas.clip_stack.get_coverage(15, 15), 0);
+        assert_eq!(canvas.clip_stack.get_coverage(500, 500), 255);
+
+        // A rotated non-AA clip of a huge rect neither hangs nor empties
+        // the clip.
+        canvas.save();
+        canvas.rotate(30.0);
+        canvas.clip_rect(&Rect::new(-1e9, -1e9, 1e9, 1e9), ClipOp::Intersect, false);
+        assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+        canvas.restore();
+        assert!(start.elapsed() < crate::time_bound(10));
+    }
+
+    #[test]
+    #[cfg(feature = "codec")]
+    fn test_draw_image_nine_with_invalid_center_does_not_overflow() {
+        // A center outside the image (here at the i32 extremes) used to
+        // overflow `img_w - center.right`. Like SkCanvas::drawImageNine it
+        // now draws the whole image stretched into dst.
+        let image = coordinate_image(10, 10);
+        let dst = Rect::from_xywh(0.0, 0.0, 20.0, 20.0);
+        for center in [
+            IRect::new(i32::MIN, i32::MIN, i32::MIN, i32::MIN),
+            IRect::new(2, 2, i32::MAX, i32::MAX),
+            IRect::new(-5, 2, 8, 8),
+            IRect::new(8, 2, 2, 8),
+        ] {
+            let mut nine = PixelBuffer::new(20, 20);
+            Canvas::new_raster(&mut nine).draw_image_nine(&image, &center, &dst, None);
+            let mut plain = PixelBuffer::new(20, 20);
+            Canvas::new_raster(&mut plain).draw_image_rect(&image, None, &dst, None);
+            assert_eq!(nine.pixels, plain.pixels, "{center:?}");
+            assert_eq!(nine.get_pixel(10, 10).unwrap().alpha(), 255);
+        }
+
+        // A valid center still nine-patches: corners keep their size.
+        let mut buffer = PixelBuffer::new(20, 20);
+        Canvas::new_raster(&mut buffer).draw_image_nine(
+            &image,
+            &IRect::new(2, 2, 8, 8),
+            &dst,
+            None,
+        );
+        let p = buffer.get_pixel(1, 1).unwrap();
+        assert_eq!((p.red(), p.green()), (20, 20));
+        let p = buffer.get_pixel(19, 19).unwrap();
+        assert_eq!((p.red(), p.green()), (180, 180));
+    }
+
+    #[test]
+    fn test_huge_clip_rects_are_clamped_not_emptied() {
+        // A +/-1.2e9 clip rect rounds to an IRect wider than i32::MAX,
+        // which `IRect::is_empty` reports as empty. Intersect must leave
+        // drawing unaffected; Difference must remove everything.
+        let huge = Rect::new(-1.2e9, -1.2e9, 1.2e9, 1.2e9);
+        let hole = Rect::from_xywh(8.0, 8.0, 4.0, 4.0);
+        let mut red = Paint::new();
+        red.set_color32(Color::from_argb(255, 255, 0, 0));
+        let fill = Rect::from_xywh(0.0, 0.0, 20.0, 20.0);
+
+        for anti_alias in [false, true] {
+            // `with_hole` puts the clip in region state first; without it
+            // the huge rect meets the plain device-rect clip.
+            for with_hole in [false, true] {
+                let tag = format!("aa={anti_alias} hole={with_hole}");
+
+                // Intersect: same pixels as without the huge clip.
+                let mut expected = PixelBuffer::new(20, 20);
+                let mut actual = PixelBuffer::new(20, 20);
+                for (buffer, clip_huge) in [(&mut expected, false), (&mut actual, true)] {
+                    let mut canvas = Canvas::new_raster(buffer);
+                    if with_hole {
+                        canvas.clip_rect(&hole, ClipOp::Difference, false);
+                    }
+                    if clip_huge {
+                        canvas.clip_rect(&huge, ClipOp::Intersect, anti_alias);
+                    }
+                    canvas.draw_rect(&fill, &red);
+                }
+                assert_eq!(expected.pixels, actual.pixels, "{tag}");
+                assert_eq!(actual.get_pixel(2, 2).unwrap().red(), 255, "{tag}");
+                assert_eq!(actual.get_pixel(19, 19).unwrap().red(), 255, "{tag}");
+                assert_eq!(
+                    actual.get_pixel(10, 10).unwrap().alpha() == 0,
+                    with_hole,
+                    "{tag}"
+                );
+
+                // Difference: nothing inside the device survives.
+                let mut buffer = PixelBuffer::new(20, 20);
+                {
+                    let mut canvas = Canvas::new_raster(&mut buffer);
+                    if with_hole {
+                        canvas.clip_rect(&hole, ClipOp::Difference, false);
+                    }
+                    canvas.clip_rect(&huge, ClipOp::Difference, anti_alias);
+                    canvas.draw_rect(&fill, &red);
+                }
+                assert!(buffer.pixels.iter().all(|&b| b == 0), "{tag}");
+
+                // The same on a very large logical canvas.
+                let mut canvas = Canvas::new(i32::MAX, i32::MAX);
+                if with_hole {
+                    canvas.clip_rect(&hole, ClipOp::Difference, false);
+                }
+                canvas.save();
+                canvas.clip_rect(&huge, ClipOp::Intersect, anti_alias);
+                assert_eq!(canvas.clip_stack.get_coverage(2, 2), 255, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_000_000_000, 1_000_000_000),
+                    255,
+                    "{tag}"
+                );
+                assert_eq!(canvas.clip_stack.get_coverage(1_500_000_000, 5), 0, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(10, 10) == 0,
+                    with_hole,
+                    "{tag}"
+                );
+                assert!(!canvas.quick_reject(&Rect::from_xywh(100.0, 100.0, 5.0, 5.0)));
+                canvas.restore();
+
+                canvas.clip_rect(&huge, ClipOp::Difference, anti_alias);
+                assert_eq!(canvas.clip_stack.get_coverage(2, 2), 0, "{tag}");
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_000_000_000, 1_000_000_000),
+                    0,
+                    "{tag}"
+                );
+                assert_eq!(
+                    canvas.clip_stack.get_coverage(1_500_000_000, 5),
+                    255,
+                    "{tag}"
+                );
+            }
+        }
+    }
+
+    /// A TrueType font whose "A" (glyph 2) is a `COLR` v0 glyph of 200
+    /// layers, every layer the same simple glyph (glyph 1) of 16 384
+    /// points — the largest outline the text crate's per-glyph budgets
+    /// let through.
+    #[cfg(feature = "text")]
+    fn heavy_colour_layer_font() -> Vec<u8> {
+        const POINTS: u16 = 16_384;
+        const LAYERS: u16 = 200;
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+
+        // glyf: glyph 0 and 2 empty, glyph 1 one contour of POINTS
+        // on-curve points at the origin (run-length encoded flags).
+        let mut glyph = Vec::new();
+        be16(&mut glyph, 1);
+        for v in [0u16, 0, 1000, 1000] {
+            be16(&mut glyph, v);
+        }
+        be16(&mut glyph, POINTS - 1);
+        be16(&mut glyph, 0);
+        for _ in 0..POINTS / 256 {
+            glyph.extend_from_slice(&[0x39, 255]);
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len(), glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let hmtx = vec![0x01, 0xF4, 0, 0];
+
+        // cmap: one format 12 subtable mapping "A" to glyph 2.
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for v in [28u32, 0, 1, 0x41, 0x41, 2] {
+            be32(&mut cmap, v);
+        }
+
+        // CPAL: one palette with one opaque colour.
+        let mut cpal = Vec::new();
+        for v in [0u16, 1, 1, 1] {
+            be16(&mut cpal, v);
+        }
+        be32(&mut cpal, 14);
+        be16(&mut cpal, 0);
+        cpal.extend_from_slice(&[0x33, 0x22, 0x11, 0xFF]);
+
+        // COLR v0: base glyph 2 with LAYERS layers of glyph 1.
+        let mut colr = Vec::new();
+        be16(&mut colr, 0);
+        be16(&mut colr, 1);
+        be32(&mut colr, 14);
+        be32(&mut colr, 20);
+        be16(&mut colr, LAYERS);
+        for v in [2u16, 0, LAYERS] {
+            be16(&mut colr, v);
+        }
+        for _ in 0..LAYERS {
+            be16(&mut colr, 1);
+            be16(&mut colr, 0);
+        }
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"COLR", colr),
+            (b"CPAL", cpal),
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    /// Regression: every glyph and every colour layer of a drawn string
+    /// was outlined on its own budget, so 50 colour glyphs of 200 heavy
+    /// layers each built 164 million path segments (seconds, gigabytes).
+    /// One drawing operation now shares one glyph work budget.
+    #[cfg(feature = "text")]
+    #[test]
+    fn draw_string_shares_one_work_budget_between_colour_layers() {
+        use skia_rs_text::{Font, GlyphWorkBudget, MAX_TEXT_CALL_WORK, OUTLINE_SEGMENT_WORK};
+        use std::sync::Arc;
+
+        let typeface = skia_rs_text::Typeface::from_data(heavy_colour_layer_font())
+            .expect("the font is accepted");
+        let font = Font::new(Arc::new(typeface), 16.0);
+        assert!(font.glyph_is_color(2));
+        let layers = font.glyph_color_layers(2, 0, 0xFF00_0000).expect("layers");
+        assert_eq!(layers.len(), 200);
+        let layer_segments = font.glyph_path(1).expect("layer outline").verb_count();
+        assert!(layer_segments >= 16_384);
+
+        // What one drawing operation may outline: far less than the
+        // 50 x 200 layers of the string below.
+        let affordable =
+            usize::try_from(MAX_TEXT_CALL_WORK / OUTLINE_SEGMENT_WORK).unwrap() / layer_segments;
+        assert!(affordable < 200, "{affordable} layers fit one budget");
+        let mut budget = GlyphWorkBudget::new();
+        let outlined = (0..200)
+            .filter(|_| font.glyph_path_with_budget(1, &mut budget).is_some())
+            .count();
+        assert!(outlined <= affordable && budget.is_exhausted());
+
+        let text = "A".repeat(50);
+        let started = std::time::Instant::now();
+        let mut canvas = Canvas::new_null(64, 64);
+        let paint = Paint::new();
+        canvas.draw_string(&text, 8.0, 32.0, &font, &paint);
+        // The budgeted variant says whether everything was drawn: not
+        // these fifty glyphs of 200 heavy layers each, but a short string
+        // of plain glyphs.
+        let mut budget = GlyphWorkBudget::for_text(&text);
+        assert!(!canvas.draw_string_with_budget(&text, 8.0, 32.0, &font, &paint, &mut budget));
+        assert!(budget.is_exhausted());
+        let mut budget = GlyphWorkBudget::for_text("\u{1}\u{1}");
+        assert!(canvas.draw_string_with_budget(
+            "\u{1}\u{1}",
+            8.0,
+            32.0,
+            &font,
+            &paint,
+            &mut budget
+        ));
+        canvas.draw_glyphs(&[2; 50], &[Point::zero(); 50], Point::zero(), &font, &paint);
+        let blob = skia_rs_text::TextBlob::from_text(&text, &font, Point::zero());
+        canvas.draw_text_blob(&blob, 0.0, 0.0, &paint);
+        let elapsed = started.elapsed();
+        assert!(elapsed < crate::time_bound(3), "drawing took {elapsed:?}");
+    }
+
+    /// Two non-anti-aliased clips to 45-degree hatches (about 100 000 spans
+    /// each) and a difference clip combine in time linear in the spans: the
+    /// pairwise region ops this replaces took 6 s and 2 s here.
+    #[test]
+    fn test_complex_region_clips_are_fast() {
+        let hatch = |slant: Scalar| {
+            let mut b = skia_rs_path::PathBuilder::new();
+            for i in 0..100u8 {
+                let x = Scalar::from(i) * 10.0;
+                b.move_to(x, 0.0)
+                    .line_to(x + 3.0, 0.0)
+                    .line_to(x + 3.0 + slant, 1000.0)
+                    .line_to(x + slant, 1000.0)
+                    .close();
+            }
+            b.build()
+        };
+        let (forward, backward) = (hatch(1000.0), hatch(-1000.0));
+        let mut buffer = PixelBuffer::new(1000, 1000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+
+        let start = std::time::Instant::now();
+        canvas.clip_path(&forward, ClipOp::Intersect, false);
+        canvas.clip_path(&backward, ClipOp::Intersect, false);
+        canvas.save();
+        canvas.clip_path(&backward, ClipOp::Difference, false);
+        let elapsed = start.elapsed();
+        assert!(elapsed < crate::time_bound(3), "clips took {elapsed:?}");
+        // Everything was subtracted again...
+        assert!(canvas.clip_bounds().is_empty());
+        canvas.restore();
+        // ...and the intersection of the hatches is back: where the stripes
+        // starting at x = 0 and x = 990 cross (row 495).
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 0, 0, 255));
+        canvas.draw_paint(&paint);
+        drop(canvas);
+        assert_eq!(buffer.get_pixel(496, 495).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(500, 495).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(496, 400).unwrap().alpha(), 0);
+    }
+
+    /// A triangle whose edge functions overflow to NaN draws nothing rather
+    /// than flooding the clip.
+    #[test]
+    fn test_triangle_with_overflowing_edge_function_is_not_flooded() {
+        let mut buffer = PixelBuffer::new(20, 20);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 0, 255, 0));
+            canvas.draw_vertices(
+                VertexMode::Triangles,
+                &[
+                    Point::new(-3e38, -3e38),
+                    Point::new(3e38, 3e38),
+                    Point::new(3e38, -3e38),
+                ],
+                None,
+                &paint,
+            );
+        }
+        // The edge vectors overflow to infinity and the edge functions to
+        // `inf - inf`: the triangle cannot be resolved and is skipped.
+        // (5, 15) lies outside it in any case (below its diagonal edge).
+        assert_eq!(buffer.get_pixel(5, 15).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(15, 5).unwrap().alpha(), 0);
+    }
+}
+
+/// `SkCanvas`'s `clean_paint_for_lattice` / `clean_paint_for_drawVertices`:
+/// nine-patch, lattice and atlas draws ignore the paint's mask filter
+/// (each cell would otherwise be blurred on its own).
+#[cfg(feature = "codec")]
+fn without_mask_filter(paint: &Paint) -> Paint {
+    let mut paint = paint.clone();
+    paint.set_mask_filter(None);
+    paint
+}
+
+/// The paint's color, mask and image filters on ordinary (non-layer) draws.
+#[cfg(test)]
+mod paint_filter_tests {
+    use super::*;
+    use skia_rs_paint::filter::{
+        BlurImageFilter, BlurMaskFilter, BlurStyle, ColorMatrixFilter, OffsetImageFilter,
+    };
+    use std::sync::Arc;
+
+    fn red_paint() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    fn rgba(c: Color) -> (u8, u8, u8, u8) {
+        (c.red(), c.green(), c.blue(), c.alpha())
+    }
+
+    #[test]
+    fn color_filter_applies_to_solid_draws() {
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &paint);
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[test]
+    fn color_filter_applies_to_shader_draws() {
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_shader(Some(Arc::new(skia_rs_paint::shader::ColorShader::new(
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+            ))));
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_path(
+                &{
+                    let mut b = skia_rs_path::PathBuilder::new();
+                    b.add_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0));
+                    b.build()
+                },
+                &paint,
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[test]
+    fn color_filter_applies_to_vertices() {
+        let mut buffer = PixelBuffer::new(20, 20);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            let positions = [
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 0.0),
+                Point::new(0.0, 20.0),
+            ];
+            canvas.draw_vertices(VertexMode::Triangles, &positions, None, &paint);
+        }
+        assert_eq!(rgba(buffer.get_pixel(3, 3).unwrap()), (0, 255, 255, 255));
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn color_filter_applies_to_images() {
+        let info = skia_rs_codec::ImageInfo::new(
+            2,
+            2,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let image =
+            skia_rs_codec::Image::from_raster_data_owned(info, [255, 0, 0, 255].repeat(4), 8)
+                .unwrap();
+        let mut buffer = PixelBuffer::new(10, 10);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color_filter(Some(Arc::new(ColorMatrixFilter::invert())));
+            canvas.draw_image_rect(
+                &image,
+                None,
+                &Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+                Some(&paint),
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(5, 5).unwrap()), (0, 255, 255, 255));
+    }
+
+    /// A premultiplied RGBA image `width` x `height` whose pixel at column
+    /// `x` is `color(x)`.
+    #[cfg(feature = "codec")]
+    fn columns_image(
+        width: i32,
+        height: i32,
+        color: impl Fn(i32) -> [u8; 4],
+    ) -> skia_rs_codec::Image {
+        let info = skia_rs_codec::ImageInfo::new(
+            width,
+            height,
+            skia_rs_core::ColorType::Rgba8888,
+            skia_rs_core::AlphaType::Premul,
+        );
+        let pixels = (0..height)
+            .flat_map(|_| (0..width).flat_map(&color))
+            .collect();
+        let row_bytes = usize::try_from(width).unwrap() * 4;
+        skia_rs_codec::Image::from_raster_data_owned(info, pixels, row_bytes).unwrap()
+    }
+
+    #[cfg(feature = "codec")]
+    fn blur_paint() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+        paint
+    }
+
+    #[cfg(feature = "codec")]
+    fn all_pixels(buffer: &PixelBuffer) -> Vec<(u8, u8, u8, u8)> {
+        (0..buffer.height)
+            .flat_map(|y| (0..buffer.width).map(move |x| (x, y)))
+            .map(|(x, y)| rgba(buffer.get_pixel(x, y).unwrap()))
+            .collect()
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_blurs_an_image_like_a_rect() {
+        // SkBitmapDevice::drawImageRect: with a mask filter, the dst rect is
+        // drawn with an image shader, so a solid image blurs exactly like a
+        // rect filled with its color.
+        let image = columns_image(4, 4, |_| [255, 0, 0, 255]);
+        let draw = |draw: &dyn Fn(&mut Canvas<'_>)| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            draw(&mut Canvas::new_raster(&mut buffer));
+            all_pixels(&buffer)
+        };
+        let dst = Rect::from_xywh(10.0, 12.0, 16.0, 12.0);
+        let rect = draw(&|c| {
+            let mut paint = red_paint();
+            paint.set_mask_filter(blur_paint().mask_filter().cloned());
+            c.draw_rect(&dst, &paint);
+        });
+        let image_rect = draw(&|c| c.draw_image_rect(&image, None, &dst, Some(&blur_paint())));
+        assert_eq!(image_rect, rect);
+        assert!(rect[8 + 40 * 18].3 > 0, "the blur spreads");
+
+        let at = Rect::from_xywh(10.0, 12.0, 4.0, 4.0);
+        let rect = draw(&|c| {
+            let mut paint = red_paint();
+            paint.set_mask_filter(blur_paint().mask_filter().cloned());
+            c.draw_rect(&at, &paint);
+        });
+        let image = draw(&|c| c.draw_image(&image, 10.0, 12.0, Some(&blur_paint())));
+        assert_eq!(image, rect);
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_image_shader_maps_src_to_dst() {
+        // Columns 0..2 red, 2..4 blue; draw src columns 1..3 (red, blue)
+        // stretched over a 40-wide dst: red on the left half, blue on the
+        // right, and the blur's spill outside the dst clamps to the edges.
+        let image = columns_image(4, 4, |x| {
+            if x < 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        });
+        let mut buffer = PixelBuffer::new(60, 40);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.draw_image_rect(
+                &image,
+                Some(&skia_rs_core::IRect::new(1, 0, 3, 4)),
+                &Rect::from_xywh(10.0, 5.0, 40.0, 30.0),
+                Some(&blur_paint()),
+            );
+        }
+        assert_eq!(rgba(buffer.get_pixel(20, 20).unwrap()), (255, 0, 0, 255));
+        assert_eq!(rgba(buffer.get_pixel(29, 20).unwrap()), (255, 0, 0, 255));
+        assert_eq!(rgba(buffer.get_pixel(30, 20).unwrap()), (0, 0, 255, 255));
+        assert_eq!(rgba(buffer.get_pixel(40, 20).unwrap()), (0, 0, 255, 255));
+        let left = buffer.get_pixel(8, 20).unwrap();
+        assert!(left.alpha() > 0 && left.blue() == 0, "{left:?}");
+        let right = buffer.get_pixel(51, 20).unwrap();
+        assert!(right.alpha() > 0 && right.red() == 0, "{right:?}");
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn mask_filter_image_respects_paint_alpha_and_clip() {
+        let image = columns_image(4, 4, |_| [255, 0, 0, 255]);
+        let mut buffer = PixelBuffer::new(40, 40);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(
+                &Rect::from_xywh(0.0, 0.0, 20.0, 40.0),
+                ClipOp::Intersect,
+                false,
+            );
+            let mut paint = blur_paint();
+            paint.set_alpha(0.5);
+            canvas.draw_image_rect(
+                &image,
+                None,
+                &Rect::from_xywh(5.0, 5.0, 30.0, 30.0),
+                Some(&paint),
+            );
+        }
+        let inside = buffer.get_pixel(12, 20).unwrap().alpha();
+        assert!((126..=129).contains(&inside), "half alpha: {inside}");
+        assert_eq!(buffer.get_pixel(25, 20).unwrap().alpha(), 0, "clipped");
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn nine_lattice_and_atlas_ignore_the_mask_filter() {
+        // SkCanvas strips the mask filter from drawImageLattice/Nine
+        // (clean_paint_for_lattice) and drawAtlas
+        // (clean_paint_for_drawVertices): no per-cell blur.
+        let image = columns_image(6, 6, |x| [0, 40 * u8::try_from(x).unwrap(), 0, 255]);
+        let draw = |paint: &Paint| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                let dst = Rect::from_xywh(5.0, 5.0, 30.0, 30.0);
+                canvas.draw_image_nine(
+                    &image,
+                    &skia_rs_core::IRect::new(2, 2, 4, 4),
+                    &dst,
+                    Some(paint),
+                );
+                canvas.draw_image_lattice(
+                    &image,
+                    &ImageLattice::new(vec![3], vec![3]),
+                    &dst,
+                    FilterMode::Nearest,
+                    Some(paint),
+                );
+                canvas.draw_atlas(
+                    &image,
+                    &[RSXform {
+                        scos: 1.0,
+                        ssin: 0.0,
+                        tx: 2.0,
+                        ty: 2.0,
+                    }],
+                    &[Rect::from_xywh(0.0, 0.0, 6.0, 6.0)],
+                    None,
+                    skia_rs_paint::BlendMode::SrcOver,
+                    FilterMode::Nearest,
+                    Some(paint),
+                );
+            }
+            all_pixels(&buffer)
+        };
+        assert_eq!(draw(&blur_paint()), draw(&Paint::new()));
+    }
+
+    #[test]
+    fn mask_filter_blurs_the_coverage() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+            canvas.draw_rect(&Rect::from_xywh(10.0, 10.0, 10.0, 10.0), &paint);
+        }
+        let outside = buffer.get_pixel(8, 15).unwrap();
+        assert!(
+            outside.alpha() > 0,
+            "blur spreads past the rect: {outside:?}"
+        );
+        assert_eq!(outside.green(), 0);
+        let edge = buffer.get_pixel(10, 15).unwrap().alpha();
+        assert!((100..=180).contains(&edge), "edge is about half: {edge}");
+        assert_eq!(buffer.get_pixel(0, 0).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn mask_filter_output_goes_through_the_clip() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(
+                &Rect::from_xywh(0.0, 0.0, 15.0, 30.0),
+                ClipOp::Intersect,
+                false,
+            );
+            let mut paint = red_paint();
+            paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(BlurStyle::Normal, 2.0))));
+            // The shape lies outside the clip; its blur reaches into it.
+            canvas.draw_rect(&Rect::from_xywh(16.0, 10.0, 10.0, 10.0), &paint);
+        }
+        assert!(buffer.get_pixel(14, 15).unwrap().alpha() > 0);
+        assert_eq!(buffer.get_pixel(16, 15).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn mask_filter_sigma_follows_the_matrix() {
+        // SkBlurMaskFilter respects the CTM: sigma 1 under scale(4) blurs
+        // like sigma 4 at identity.
+        let draw = |scale: Scalar, sigma: Scalar| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.scale(scale, scale);
+                let mut paint = red_paint();
+                paint.set_mask_filter(Some(Arc::new(BlurMaskFilter::new(
+                    BlurStyle::Normal,
+                    sigma,
+                ))));
+                let s = 10.0 / scale;
+                canvas.draw_rect(&Rect::from_xywh(s, s, 2.0 * s, 2.0 * s), &paint);
+            }
+            (0..40)
+                .map(|x| buffer.get_pixel(x, 20).unwrap().alpha())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(4.0, 1.0), draw(1.0, 4.0));
+    }
+
+    #[test]
+    fn image_filter_applies_to_a_draw() {
+        let mut buffer = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(Arc::new(OffsetImageFilter::new(5.0, 0.0, None))));
+            canvas.draw_rect(&Rect::from_xywh(5.0, 5.0, 10.0, 10.0), &paint);
+        }
+        assert_eq!(buffer.get_pixel(7, 10).unwrap().alpha(), 0, "moved away");
+        assert_eq!(rgba(buffer.get_pixel(17, 10).unwrap()), (255, 0, 0, 255));
+        assert_eq!(buffer.get_pixel(17, 20).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn image_filter_runs_once_over_the_whole_draw() {
+        // A blurred draw with an image filter matches the same draw in an
+        // explicit filtered layer (AutoLayerForImageFilter).
+        let filter: skia_rs_paint::filter::ImageFilterRef = Arc::new(BlurImageFilter::new(
+            2.0,
+            2.0,
+            skia_rs_paint::shader::TileMode::Decal,
+        ));
+        let mut implicit = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut implicit);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(filter.clone()));
+            paint.set_blend_mode(skia_rs_paint::BlendMode::Src);
+            canvas.draw_points(
+                PointMode::Points,
+                &[Point::new(10.0, 10.0), Point::new(13.0, 10.0)],
+                &{
+                    let mut p = paint.clone();
+                    p.set_stroke_width(4.0);
+                    p
+                },
+            );
+        }
+        let mut explicit = PixelBuffer::new(30, 30);
+        {
+            let mut canvas = Canvas::new_raster(&mut explicit);
+            let mut layer = Paint::new();
+            layer.set_image_filter(Some(filter));
+            layer.set_blend_mode(skia_rs_paint::BlendMode::Src);
+            canvas.save_layer(&SaveLayerRec {
+                bounds: None,
+                paint: Some(&layer),
+                flags: SaveLayerFlags::NONE,
+            });
+            let mut paint = red_paint();
+            paint.set_stroke_width(4.0);
+            canvas.draw_points(
+                PointMode::Points,
+                &[Point::new(10.0, 10.0), Point::new(13.0, 10.0)],
+                &paint,
+            );
+            canvas.restore();
+        }
+        assert!(
+            implicit.pixels == explicit.pixels,
+            "the implicit layer must match an explicit one"
+        );
+        assert!(implicit.get_pixel(5, 10).unwrap().alpha() > 0);
+    }
+
+    #[test]
+    fn recorded_draws_keep_their_filters() {
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 10, 10);
+            let mut paint = red_paint();
+            paint.set_image_filter(Some(Arc::new(OffsetImageFilter::new(1.0, 0.0, None))));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 5.0, 5.0), &paint);
+        }
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            DrawCommand::DrawRect { paint, .. } if paint.image_filter().is_some()
+        ));
+    }
+}
+
+/// COLR layers drawn by `draw_colr_layer`.
+#[cfg(all(test, feature = "text"))]
+mod colr_layer_tests {
+    use super::*;
+    use skia_rs_text::{
+        ColorClipBox, ColorGlyphLayer, ColorLayerGroup, CompositeMode, Font, GlyphPaint,
+        GradientExtend, GradientStop, Typeface,
+    };
+    use std::sync::Arc;
+
+    const DEMO_TTF: &[u8] = include_bytes!("../tests/fixtures/demo.ttf");
+    const ORIGIN: Point = Point::new(100.0, 300.0);
+
+    fn demo_font() -> Font {
+        Font::new(
+            Arc::new(Typeface::from_data(DEMO_TTF.to_vec()).unwrap()),
+            200.0,
+        )
+    }
+
+    /// Draws glyph 1 of the demo font as a COLR layer at [`ORIGIN`].
+    fn draw_layer(layer: &ColorGlyphLayer) -> PixelBuffer {
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let font = demo_font();
+            let mut budget = font.work_budget();
+            canvas.draw_colr_layers(
+                std::slice::from_ref(layer),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
+        }
+        buffer
+    }
+
+    const fn layer(paint: GlyphPaint, transform: Matrix) -> ColorGlyphLayer {
+        ColorGlyphLayer {
+            glyph: 1,
+            paint,
+            transform,
+            paint_transform: transform,
+            clip_glyph: None,
+            clip_transform: Matrix::IDENTITY,
+            clip_boxes: Vec::new(),
+            composite_mode: CompositeMode::SourceOver,
+            groups: Vec::new(),
+        }
+    }
+
+    /// Opaque pixels as (x, y, color).
+    fn opaque(buffer: &PixelBuffer) -> Vec<(i32, i32, Color)> {
+        let mut out = Vec::new();
+        for y in 0..buffer.height {
+            for x in 0..buffer.width {
+                let c = buffer.get_pixel(x, y).unwrap();
+                if c.alpha() == 255 {
+                    out.push((x, y, c));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn colr_gradients_follow_the_glyph_origin_and_transform() {
+        // Red to blue across glyph-space x 0..200; the layer is moved 30 px
+        // right by its PaintTransform and drawn at x = 100. The gradient
+        // must move with the outline: blue = 255 * (x - 130) / 200.
+        let paint = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let buffer = draw_layer(&layer(paint, Matrix::translate(30.0, 0.0)));
+        let pixels = opaque(&buffer);
+        assert!(pixels.len() > 100, "the glyph is drawn");
+        for (x, _, c) in pixels {
+            let t =
+                ((skia_rs_core::cast::scalar_from_i32(x) + 0.5 - 130.0) / 200.0).clamp(0.0, 1.0);
+            let expected = t * 255.0;
+            assert!(
+                (Scalar::from(c.blue()) - expected).abs() <= 4.0,
+                "x {x}: blue {} expected {expected}",
+                c.blue()
+            );
+        }
+    }
+
+    #[test]
+    fn colr_paint_transform_moves_the_gradient_but_not_the_outline() {
+        // PaintGlyph(1, PaintTransform(translate 30, gradient)): the
+        // outline stays where it is, only the gradient moves.
+        let paint = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let unmoved = draw_layer(&layer(paint.clone(), Matrix::IDENTITY));
+        let mut moved = layer(paint, Matrix::IDENTITY);
+        moved.paint_transform = Matrix::translate(30.0, 0.0);
+        let moved = draw_layer(&moved);
+        let coverage = |b: &PixelBuffer| -> Vec<(i32, i32)> {
+            opaque(b).into_iter().map(|(x, y, _)| (x, y)).collect()
+        };
+        assert_eq!(coverage(&moved), coverage(&unmoved), "outline unmoved");
+        let pixels = opaque(&moved);
+        assert!(pixels.len() > 100, "the glyph is drawn");
+        for (x, _, c) in pixels {
+            let t =
+                ((skia_rs_core::cast::scalar_from_i32(x) + 0.5 - 130.0) / 200.0).clamp(0.0, 1.0);
+            let expected = t * 255.0;
+            assert!(
+                (Scalar::from(c.blue()) - expected).abs() <= 4.0,
+                "x {x}: blue {} expected {expected}",
+                c.blue()
+            );
+        }
+    }
+
+    #[test]
+    fn colr_clip_boxes_clip_the_layer() {
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let full = draw_layer(&layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY));
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        // The left quarter of the em (in font units, y down): 50 px.
+        clipped.clip_boxes = vec![ColorClipBox {
+            rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+            transform: Matrix::IDENTITY,
+        }];
+        let clipped = draw_layer(&clipped);
+        let right_of_box = |b: &PixelBuffer| {
+            (0..b.height)
+                .flat_map(|y| (151..b.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| b.get_pixel(x, y).unwrap().alpha() > 0)
+                .count()
+        };
+        assert!(right_of_box(&full) > 0, "the glyph reaches past the box");
+        assert_eq!(right_of_box(&clipped), 0);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+    }
+
+    /// Pixel count with alpha > 0 right of `x`.
+    fn drawn_right_of(b: &PixelBuffer, x: i32) -> usize {
+        (0..b.height)
+            .flat_map(|y| (x..b.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| b.get_pixel(x, y).unwrap().alpha() > 0)
+            .count()
+    }
+
+    #[test]
+    fn colr_clip_boxes_move_with_their_transform() {
+        // PaintTransform(translate 120 px) → PaintColrGlyph(X) whose
+        // ClipList box covers X's left quarter: the box moves with the
+        // outline, so the layer is drawn left of 150 + 120 px only.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let moved = Matrix::translate(120.0, 0.0);
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), moved);
+        clipped.clip_boxes = vec![ColorClipBox {
+            rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+            transform: moved,
+        }];
+        let clipped = draw_layer(&clipped);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+        assert_eq!(drawn_right_of(&clipped, 271), 0);
+        let full = draw_layer(&layer(GlyphPaint::Solid(0xFFFF_0000), moved));
+        assert!(
+            drawn_right_of(&full, 271) > 0,
+            "the glyph reaches past the box"
+        );
+    }
+
+    #[test]
+    fn colr_layers_are_clipped_by_every_clip_box() {
+        // The base glyph's box (left quarter) still clips inside a nested
+        // PaintColrGlyph's (wide open) box.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        clipped.clip_boxes = vec![
+            ColorClipBox {
+                rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+            ColorClipBox {
+                rect: Rect::new(-upem * 4.0, -upem * 4.0, upem * 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+        ];
+        let clipped = draw_layer(&clipped);
+        assert!(!opaque(&clipped).is_empty(), "the part inside is drawn");
+        assert_eq!(drawn_right_of(&clipped, 151), 0);
+    }
+
+    #[test]
+    fn colr_paint_composite_draws_into_an_isolated_group() {
+        // PaintComposite{backdrop: Glyph(A, blue), SourceIn,
+        // source: Glyph(B = A moved 40 px right, red)} on opaque white: red
+        // only where A and B overlap, white everywhere else (SourceIn
+        // never reaches the page; the backdrop outside B is dropped).
+        const OUTER: ColorLayerGroup = ColorLayerGroup {
+            id: 0,
+            mode: CompositeMode::SourceOver,
+        };
+        const SOURCE: ColorLayerGroup = ColorLayerGroup {
+            id: 1,
+            mode: CompositeMode::SourceIn,
+        };
+        let shift = Matrix::translate(40.0, 0.0);
+        let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        backdrop.groups = vec![OUTER];
+        let mut source = layer(GlyphPaint::Solid(0xFFFF_0000), shift);
+        source.groups = vec![OUTER, SOURCE];
+        source.composite_mode = CompositeMode::SourceIn;
+
+        let font = demo_font();
+        let draw = |layers: &[ColorGlyphLayer]| {
+            let mut buffer = PixelBuffer::new(400, 400);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clear(Color::WHITE);
+                let mut budget = font.work_budget();
+                canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+            }
+            buffer
+        };
+        let a = draw(&[layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)]);
+        let b = draw(&[layer(GlyphPaint::Solid(0xFFFF_0000), shift)]);
+        let composite = draw(&[backdrop, source]);
+
+        let white = (255, 255, 255, 255);
+        let (mut overlap, mut b_only, mut a_only) = (0, 0, 0);
+        for y in 0..400 {
+            for x in 0..400 {
+                let in_a = rgba_at(&a, x, y) == (0, 0, 255, 255);
+                let in_b = rgba_at(&b, x, y) == (255, 0, 0, 255);
+                let got = rgba_at(&composite, x, y);
+                match (in_a, in_b) {
+                    (true, true) => {
+                        overlap += 1;
+                        assert_eq!(got, (255, 0, 0, 255), "overlap at ({x}, {y})");
+                    }
+                    (false, true) => {
+                        b_only += 1;
+                        assert_eq!(got, white, "source outside the backdrop at ({x}, {y})");
+                    }
+                    (true, false) => {
+                        a_only += 1;
+                        assert_eq!(got, white, "backdrop outside the source at ({x}, {y})");
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+        assert!(overlap > 0 && b_only > 0 && a_only > 0);
+    }
+
+    /// A COLR v0 font whose "A" (glyph 2, no outline of its own) is one
+    /// layer of glyph 1, a full-em square, in opaque blue.
+    fn blue_square_colour_font() -> Vec<u8> {
+        layered_square_colour_font(1)
+    }
+
+    /// A COLR v0 font whose "A" (glyph 2, advance one em) is `layers`
+    /// layers of glyph 1, a full-em square, in opaque blue.
+    fn layered_square_colour_font(layers: u16) -> Vec<u8> {
+        square_colour_font(layers, false)
+    }
+
+    /// [`layered_square_colour_font`]; with `real`, the font also has a
+    /// bounding box in its `head` (the full-em square) and maps "B" to
+    /// glyph 1, the plain square outline.
+    fn square_colour_font(layers: u16, real: bool) -> Vec<u8> {
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut glyph = Vec::new();
+        for v in [1u16, 0, 0, 1000, 1000, 3, 0] {
+            be16(&mut glyph, v);
+        }
+        glyph.extend_from_slice(&[1, 1, 1, 1]);
+        for v in [0i16, 1000, 0, -1000, 0, 0, 1000, 0] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len(), glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        if real {
+            // xMin, yMin, xMax, yMax.
+            head[40..42].copy_from_slice(&1000u16.to_be_bytes());
+            head[42..44].copy_from_slice(&1000u16.to_be_bytes());
+        }
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let hmtx = vec![0x03, 0xE8, 0, 0];
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        let groups: &[u32] = if real {
+            &[40, 0, 2, 0x41, 0x41, 2, 0x42, 0x42, 1]
+        } else {
+            &[28, 0, 1, 0x41, 0x41, 2]
+        };
+        for &v in groups {
+            be32(&mut cmap, v);
+        }
+        // CPAL: one palette, one colour (BGRA): opaque blue.
+        let mut cpal = Vec::new();
+        for v in [0u16, 1, 1, 1] {
+            be16(&mut cpal, v);
+        }
+        be32(&mut cpal, 14);
+        be16(&mut cpal, 0);
+        cpal.extend_from_slice(&[0xFF, 0, 0, 0xFF]);
+        // COLR v0: base glyph 2, `layers` layers of glyph 1 in palette
+        // entry 0.
+        let mut colr = Vec::new();
+        be16(&mut colr, 0);
+        be16(&mut colr, 1);
+        be32(&mut colr, 14);
+        be32(&mut colr, 20);
+        be16(&mut colr, layers);
+        for v in [2u16, 0, layers] {
+            be16(&mut colr, v);
+        }
+        for _ in 0..layers {
+            be16(&mut colr, 1);
+            be16(&mut colr, 0);
+        }
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"COLR", colr),
+            (b"CPAL", cpal),
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    #[test]
+    fn text_blobs_draw_colour_glyphs() {
+        let typeface = Typeface::from_data(blue_square_colour_font()).unwrap();
+        let font = Font::new(Arc::new(typeface), 20.0);
+        assert!(font.glyph_is_color(2));
+        let blob = skia_rs_text::TextBlob::from_text("A", &font, Point::zero());
+        let draw = |blob_draw: bool| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                let mut paint = Paint::new();
+                paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                if blob_draw {
+                    canvas.draw_text_blob(&blob, 10.0, 30.0, &paint);
+                } else {
+                    canvas.draw_string("A", 10.0, 30.0, &font, &paint);
+                }
+            }
+            buffer
+        };
+        let (blob_pixels, string_pixels) = (draw(true), draw(false));
+        assert_eq!(
+            rgba_at(&string_pixels, 20, 20),
+            (0, 0, 255, 255),
+            "draw_string draws the colour layer"
+        );
+        assert_eq!(blob_pixels.pixels, string_pixels.pixels);
+    }
+
+    fn rgba_at(buffer: &PixelBuffer, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        let c = buffer.get_pixel(x, y).unwrap();
+        (c.red(), c.green(), c.blue(), c.alpha())
+    }
+
+    /// `n` `PaintComposite{backdrop: glyph 1, SourceIn, source: glyph 1
+    /// moved 40 px right}` in a row.
+    fn composites(n: u32) -> Vec<ColorGlyphLayer> {
+        let shift = Matrix::translate(40.0, 0.0);
+        let mut layers = Vec::new();
+        for k in 0..n {
+            let outer = ColorLayerGroup {
+                id: 2 * k,
+                mode: CompositeMode::SourceOver,
+            };
+            let source_group = ColorLayerGroup {
+                id: 2 * k + 1,
+                mode: CompositeMode::SourceIn,
+            };
+            let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+            backdrop.groups = vec![outer];
+            let mut source = layer(GlyphPaint::Solid(0xFFFF_0000), shift);
+            source.groups = vec![outer, source_group];
+            source.composite_mode = CompositeMode::SourceIn;
+            layers.push(backdrop);
+            layers.push(source);
+        }
+        layers
+    }
+
+    /// Records `layers` on a `size` x `size` canvas; returns the commands
+    /// and the budget spent.
+    fn record(layers: &[ColorGlyphLayer], size: i32, limit: u64) -> (Vec<DrawCommand>, u64) {
+        let font = demo_font();
+        let mut commands = Vec::new();
+        let mut budget = skia_rs_text::GlyphWorkBudget::with_limit(limit);
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, size, size);
+            canvas.draw_colr_layers(layers, ORIGIN, &font, &Paint::new(), &mut budget);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        (commands, limit - budget.remaining())
+    }
+
+    fn count(commands: &[DrawCommand], f: impl Fn(&DrawCommand) -> bool) -> usize {
+        commands.iter().filter(|c| f(c)).count()
+    }
+
+    #[test]
+    fn colr_composite_groups_are_bounded_by_the_glyph() {
+        // On a huge canvas, every group layer is the glyph's size, not the
+        // device's.
+        let (commands, _) = record(&composites(1), 20_000, u64::MAX);
+        let glyph = demo_font().glyph_path(1).unwrap().bounds();
+        let reach = Rect::new(
+            ORIGIN.x + glyph.left,
+            ORIGIN.y + glyph.top,
+            ORIGIN.x + glyph.right + 40.0,
+            ORIGIN.y + glyph.bottom,
+        );
+        let mut layers = 0;
+        for c in &commands {
+            if let DrawCommand::SaveLayer { bounds, .. } = c {
+                layers += 1;
+                let b = bounds.expect("a group layer has bounds");
+                assert!(
+                    b.left >= reach.left - 1.0
+                        && b.top >= reach.top - 1.0
+                        && b.right <= reach.right + 1.0
+                        && b.bottom <= reach.bottom + 1.0,
+                    "group {b:?} within the glyph {reach:?}"
+                );
+            }
+        }
+        assert_eq!(layers, 2);
+    }
+
+    #[test]
+    fn colr_composite_groups_are_charged_to_the_budget() {
+        // 2000 glyph-sized groups cost far more than the default budget:
+        // drawing stops part way, with every group closed.
+        let (commands, spent) = record(&composites(1000), 4000, 1 << 26);
+        let layers = count(&commands, |c| matches!(c, DrawCommand::SaveLayer { .. }));
+        assert!(layers > 0 && layers < 2000, "{layers} group layers");
+        assert_eq!(spent, 1 << 26, "the budget is exhausted");
+        // One group's pixels are charged.
+        let (_, one) = record(&composites(1)[..1], 4000, u64::MAX);
+        let (_, none) = record(
+            &[layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)],
+            4000,
+            u64::MAX,
+        );
+        assert!(
+            one - none >= 100 * 100 * COLR_GROUP_PIXEL_WORK,
+            "charged {}",
+            one - none
+        );
+    }
+
+    #[test]
+    fn colr_open_groups_are_capped() {
+        // One layer nested in 120 groups, its glyph scaled to cover most
+        // of a 4096 x 4096 canvas: only as many groups open as the cap on
+        // their pixels allows.
+        let mut deep = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::scale(100.0, 100.0));
+        deep.groups = (0..120)
+            .map(|id| ColorLayerGroup {
+                id,
+                mode: CompositeMode::SourceOver,
+            })
+            .collect();
+        let (commands, _) = record(&[deep], 4096, u64::MAX);
+        let device = Rect::from_xywh(0.0, 0.0, 4096.0, 4096.0);
+        let mut layers = 0;
+        let mut pixels = 0;
+        for c in &commands {
+            if let DrawCommand::SaveLayer { bounds, .. } = c {
+                layers += 1;
+                let b = bounds.unwrap().intersect(&device).unwrap();
+                pixels += irect_pixels(&b.round_out());
+            }
+        }
+        assert!(layers > 0 && layers < 120, "{layers} open groups");
+        assert!(pixels <= MAX_COLR_OPEN_GROUP_PIXELS, "{pixels} pixels open");
+    }
+
+    #[test]
+    fn colr_clip_boxes_are_applied_once_per_run() {
+        // 1000 layers sharing two axis-aligned boxes: one rect clip.
+        let font = demo_font();
+        let upem = Scalar::from(font.typeface().unwrap().units_per_em());
+        let boxes = vec![
+            ColorClipBox {
+                rect: Rect::new(0.0, -upem * 4.0, upem / 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+            ColorClipBox {
+                rect: Rect::new(-upem * 4.0, -upem * 4.0, upem * 4.0, upem * 4.0),
+                transform: Matrix::IDENTITY,
+            },
+        ];
+        let mut clipped = layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY);
+        clipped.clip_boxes = boxes;
+        let layers = vec![clipped; 1000];
+        let (commands, _) = record(&layers, 1000, u64::MAX);
+        let clips = count(&commands, |c| {
+            matches!(
+                c,
+                DrawCommand::ClipRect { .. } | DrawCommand::ClipPath { .. }
+            )
+        });
+        assert_eq!(clips, 1);
+        // The mask area is charged (layers of a glyph without outline
+        // fill nothing, so only the clip is charged).
+        let mut hollow = layers[0].clone();
+        hollow.glyph = u16::MAX;
+        let (_, spent) = record(&vec![hollow; 1000], 1000, u64::MAX);
+        let plain = vec![layer(GlyphPaint::Solid(0xFFFF_0000), Matrix::IDENTITY); 1000];
+        let mut plain_hollow = plain[0].clone();
+        plain_hollow.glyph = u16::MAX;
+        let (_, unclipped) = record(&vec![plain_hollow; 1000], 1000, u64::MAX);
+        assert!(spent - unclipped >= 40 * 100 * COLR_CLIP_PIXEL_WORK);
+    }
+
+    /// Draws `layers` at [`ORIGIN`] with `paint` on a 400 x 400 raster
+    /// cleared to `background`.
+    fn draw_with(layers: &[ColorGlyphLayer], paint: &Paint, background: Color) -> PixelBuffer {
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clear(background);
+            let font = demo_font();
+            let mut budget = font.work_budget();
+            canvas.draw_colr_layers(layers, ORIGIN, &font, paint, &mut budget);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        buffer
+    }
+
+    /// The device pixels glyph 1 covers drawn by `m` at [`ORIGIN`] on a
+    /// `size` x `size` canvas (its bounds, outset for anti-aliasing).
+    fn glyph_area(m: &Matrix, size: i32) -> u64 {
+        let glyph = demo_font().glyph_path(1).unwrap().bounds();
+        let device = Matrix::translate(ORIGIN.x, ORIGIN.y)
+            .concat(m)
+            .map_rect(&glyph)
+            .round_out();
+        let outset = IRect::new(
+            device.left - 1,
+            device.top - 1,
+            device.right + 1,
+            device.bottom + 1,
+        );
+        irect_pixels(&outset.intersect(&IRect::new(0, 0, size, size)).unwrap())
+    }
+
+    #[test]
+    fn colr_layer_fills_are_charged_to_the_budget() {
+        // 1000 layers, each filling most of a 1000 x 1000 canvas: their
+        // pixels cost far more than the default budget, so drawing stops
+        // part way with every save restored.
+        let big = Matrix::scale(10.0, 10.0);
+        let layers = vec![layer(GlyphPaint::Solid(0xFF00_00FF), big); 1000];
+        let (commands, spent) = record(&layers, 1000, 1 << 26);
+        let fills = count(&commands, |c| matches!(c, DrawCommand::DrawPath { .. }));
+        assert!(fills > 0 && fills < 100, "{fills} layers filled");
+        assert_eq!(spent, 1 << 26, "the budget is exhausted");
+        // A layer's fill is charged for the pixels it covers, at the
+        // solid or the shader rate.
+        let area = glyph_area(&big, 1000);
+        let (_, outline) = record(&[], 1000, u64::MAX);
+        let (_, solid) = record(&layers[..1], 1000, u64::MAX);
+        assert!(
+            solid - outline >= area * COLR_SOLID_FILL_PIXEL_WORK,
+            "charged {}",
+            solid - outline
+        );
+        let gradient = GlyphPaint::LinearGradient {
+            p0: Point::new(0.0, 0.0),
+            p1: Point::new(200.0, 0.0),
+            p2: Point::new(0.0, 200.0),
+            stops: vec![
+                GradientStop::new(0.0, 0xFFFF_0000),
+                GradientStop::new(1.0, 0xFF00_00FF),
+            ],
+            extend: GradientExtend::Pad,
+        };
+        let (_, shaded) = record(&[layer(gradient, big)], 1000, u64::MAX);
+        assert!(
+            shaded - solid >= area * (COLR_SHADER_FILL_PIXEL_WORK - COLR_SOLID_FILL_PIXEL_WORK)
+        );
+    }
+
+    #[test]
+    fn colr_clip_glyph_masks_are_charged_to_the_budget() {
+        let big = Matrix::scale(10.0, 10.0);
+        let plain = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        let mut clipped = plain.clone();
+        clipped.clip_glyph = Some(1);
+        clipped.clip_transform = big;
+        let (_, unclipped) = record(&[plain], 1000, u64::MAX);
+        let (_, spent) = record(&[clipped], 1000, u64::MAX);
+        let area = glyph_area(&big, 1000);
+        // The mask covers the clip glyph's pixels; the layer's own fill
+        // (inside it) and outline are far cheaper.
+        assert!(
+            spent >= area * COLR_CLIP_PIXEL_WORK && unclipped < area,
+            "{spent} (unclipped {unclipped}) for {area} pixels"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "pins the per-pixel costs to the measurements they document"
+    )]
+    fn colr_pixel_costs_cover_the_measured_costs() {
+        // Release-build measurements (ns per pixel, about a budget unit):
+        // composited layers 25 to 45, a color filter 30 to 50 more, clip
+        // masks 7, solid fills 17, gradient fills 51.
+        assert!(COLR_GROUP_PIXEL_WORK >= 45);
+        assert!(COLR_FILTER_PIXEL_WORK >= 50);
+        assert!(COLR_CLIP_PIXEL_WORK >= 7);
+        assert!(COLR_SOLID_FILL_PIXEL_WORK >= 17 - 1);
+        assert!(COLR_SHADER_FILL_PIXEL_WORK >= 48);
+    }
+
+    #[test]
+    fn colr_glyphs_apply_the_paint_to_the_whole_glyph() {
+        let typeface = Typeface::from_data(blue_square_colour_font()).unwrap();
+        let font = Font::new(Arc::new(typeface), 20.0);
+        let draw = |paint: &Paint| {
+            let mut buffer = PixelBuffer::new(40, 40);
+            {
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clear(Color::WHITE);
+                canvas.draw_glyphs(&[2], &[Point::zero()], Point::new(10.0, 30.0), &font, paint);
+            }
+            rgba_at(&buffer, 20, 20)
+        };
+        let mut half = Paint::new();
+        half.set_color32(Color::from_argb(128, 255, 0, 0));
+        let (r, g, b, a) = draw(&half);
+        assert!(
+            (126..=128).contains(&r) && (126..=128).contains(&g) && b == 255 && a == 255,
+            "half the blue glyph over white: {:?}",
+            (r, g, b, a)
+        );
+        let mut dst = Paint::new();
+        dst.set_blend_mode(skia_rs_paint::BlendMode::Dst);
+        assert_eq!(draw(&dst), (255, 255, 255, 255), "Dst keeps the page");
+        let mut clear = Paint::new();
+        clear.set_blend_mode(skia_rs_paint::BlendMode::Clear);
+        assert_eq!(draw(&clear).3, 0, "Clear erases under the glyph");
+    }
+
+    #[test]
+    fn colr_paint_alpha_applies_once_to_composited_glyphs() {
+        // composites(1) on a transparent canvas: red where both squares
+        // overlap. With the paint at half alpha the overlap is half red,
+        // not a quarter (alpha applied to backdrop and source each).
+        let mut half = Paint::new();
+        half.set_alpha(0.5);
+        let opaque = draw_with(&composites(1), &Paint::new(), Color::TRANSPARENT);
+        let faded = draw_with(&composites(1), &half, Color::TRANSPARENT);
+        let mut overlap = 0;
+        for y in 0..400 {
+            for x in 0..400 {
+                if rgba_at(&opaque, x, y) == (255, 0, 0, 255) {
+                    overlap += 1;
+                    let a = rgba_at(&faded, x, y).3;
+                    assert!((126..=129).contains(&a), "alpha {a} at ({x}, {y})");
+                }
+            }
+        }
+        assert!(overlap > 0);
+    }
+
+    #[test]
+    fn colr_layers_are_filled_whatever_the_paint_style() {
+        // Colour glyphs are drawn filled: a stroke (or mask filter) on the
+        // text paint does not grow the layers, inside composite groups or
+        // not.
+        let mut stroke = Paint::new();
+        stroke.set_style(skia_rs_paint::Style::Stroke);
+        stroke.set_stroke_width(20.0);
+        let mut blurred = Paint::new();
+        blurred.set_mask_filter(Some(Arc::new(skia_rs_paint::BlurMaskFilter::new(
+            skia_rs_paint::BlurStyle::Normal,
+            8.0,
+        ))));
+        let plain = [layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY)];
+        for layers in [&plain[..], &composites(1)[..]] {
+            let filled = draw_with(layers, &Paint::new(), Color::WHITE);
+            for paint in [&stroke, &blurred] {
+                let drawn = draw_with(layers, paint, Color::WHITE);
+                assert!(drawn.pixels == filled.pixels, "drawn filled");
+            }
+        }
+    }
+
+    #[test]
+    fn colr_empty_erasing_groups_erase_the_backdrop() {
+        // PaintComposite{backdrop: blue glyph, SourceIn, source: nothing}:
+        // the walker records the empty source group with a transparent
+        // layer; compositing it erases the backdrop.
+        const OUTER: ColorLayerGroup = ColorLayerGroup {
+            id: 0,
+            mode: CompositeMode::SourceOver,
+        };
+        const SOURCE: ColorLayerGroup = ColorLayerGroup {
+            id: 1,
+            mode: CompositeMode::SourceIn,
+        };
+        let mut backdrop = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        backdrop.groups = vec![OUTER];
+        let mut empty = layer(GlyphPaint::Solid(0), Matrix::IDENTITY);
+        empty.glyph = 0;
+        empty.groups = vec![OUTER, SOURCE];
+        empty.composite_mode = CompositeMode::SourceIn;
+        let kept = draw_with(std::slice::from_ref(&backdrop), &Paint::new(), Color::WHITE);
+        assert!(!opaque(&kept).iter().all(|p| p.2 == Color::WHITE));
+        let erased = draw_with(&[backdrop, empty], &Paint::new(), Color::WHITE);
+        assert!(
+            opaque(&erased).len() == 400 * 400
+                && opaque(&erased).iter().all(|p| p.2 == Color::WHITE),
+            "the backdrop is erased"
+        );
+    }
+
+    /// "A" of [`layered_square_colour_font`] with `layers` layers at
+    /// `size`.
+    fn layered_font(layers: u16, size: Scalar) -> Font {
+        let typeface = Typeface::from_data(layered_square_colour_font(layers)).unwrap();
+        Font::new(Arc::new(typeface), size)
+    }
+
+    fn fills(commands: &[DrawCommand]) -> usize {
+        count(commands, |c| matches!(c, DrawCommand::DrawPath { .. }))
+    }
+
+    #[test]
+    fn colr_emoji_lines_are_drawn_whole_at_any_size() {
+        // 50 emoji-like glyphs of 48 full-em layers each (Segoe UI Emoji's
+        // are charged up to about as much) in one line on a 1000 x 1000
+        // canvas, with the budget made for the text: all drawn, however
+        // large, as Skia draws them.
+        for (size, on_canvas) in [(32.0, 32), (64.0, 16), (128.0, 8), (256.0, 4)] {
+            let font = layered_font(48, size);
+            let text = "A".repeat(50);
+            let mut commands = Vec::new();
+            let mut budget = font.work_budget_for(&text);
+            let drawn = Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+                &text,
+                0.0,
+                size,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
+            assert!(drawn, "{size} px: the whole line is drawn");
+            // Every glyph on the canvas is drawn whole.
+            assert!(
+                fills(&commands) >= on_canvas * 48,
+                "{size} px: {} layers drawn",
+                fills(&commands)
+            );
+        }
+    }
+
+    #[test]
+    fn colr_pixel_allowance_scales_with_the_clip() {
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+        assert_eq!(
+            canvas.colr_pixel_allowance(),
+            1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL
+        );
+        canvas.clip_rect(
+            &Rect::from_xywh(0.0, 0.0, 100.0, 50.0),
+            ClipOp::Intersect,
+            false,
+        );
+        assert_eq!(
+            canvas.colr_pixel_allowance(),
+            100 * 50 * COLR_PIXEL_WORK_PER_CLIP_PIXEL
+        );
+        let mut huge = Vec::new();
+        let canvas = Canvas::new_recording(&mut huge, 100_000, 100_000);
+        assert_eq!(canvas.colr_pixel_allowance(), MAX_COLR_PIXEL_ALLOWANCE);
+    }
+
+    #[test]
+    fn colr_glyphs_of_many_layers_stay_bounded() {
+        // Glyphs of 1024 layers, each filling the whole 1000 x 1000
+        // canvas (16 M units): 64 of them in one call stop once the pixel
+        // allowance and the call's budget are spent.
+        let font = layered_font(1024, 2000.0);
+        let layer_work = 1000 * 1000 * COLR_SOLID_FILL_PIXEL_WORK;
+        let allowance = 1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL;
+        let text = "A".repeat(64);
+        let most = |budget: u64| usize::try_from((allowance + budget) / layer_work).unwrap();
+
+        let mut commands = Vec::new();
+        Canvas::new_recording(&mut commands, 1000, 1000).draw_glyphs(
+            &[2; 64],
+            &[Point::zero(); 64],
+            Point::new(0.0, 1000.0),
+            &font,
+            &Paint::new(),
+        );
+        let drawn = fills(&commands);
+        assert!(
+            drawn > 0 && drawn <= most(font.work_budget().remaining()),
+            "{drawn} layers"
+        );
+
+        let mut commands = Vec::new();
+        let mut budget = font.work_budget_for(&text);
+        let limit = budget.remaining();
+        let finished = Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+            &text,
+            0.0,
+            1000.0,
+            &font,
+            &Paint::new(),
+            &mut budget,
+        );
+        let drawn = fills(&commands);
+        assert!(!finished && budget.is_exhausted());
+        assert!(drawn > 0 && drawn <= most(limit), "{drawn} layers");
+    }
+
+    #[test]
+    fn colr_pixel_allowance_is_shared_by_calls_sharing_a_budget() {
+        // Eight one-glyph calls sharing a budget, each glyph of 60 layers
+        // filling the whole canvas: one glyph spends most of the pixel
+        // allowance without running out. Together the calls get one
+        // allowance, not one each.
+        let font = layered_font(60, 2000.0);
+        let layer_work = 1000 * 1000 * COLR_SOLID_FILL_PIXEL_WORK;
+        let allowance = 1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL;
+        let mut budget = font.work_budget_for("AAAAAAAA");
+        let limit = budget.remaining();
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+        for _ in 0..8 {
+            canvas.draw_string_with_budget("A", 0.0, 1000.0, &font, &Paint::new(), &mut budget);
+        }
+        drop(canvas);
+        let drawn = fills(&commands);
+        let most = usize::try_from((allowance + limit) / layer_work).unwrap();
+        assert!(
+            drawn > 0 && drawn <= most,
+            "{drawn} layers (at most {most})"
+        );
+    }
+
+    #[test]
+    fn colr_emoji_grids_are_drawn_whole_at_any_size() {
+        // The 50 emoji of colr_emoji_lines_are_drawn_whole_at_any_size in
+        // a grid of one-glyph calls: each with its own budget, and all
+        // sharing one budget made for the 50 of them.
+        for size in [32.0, 64.0, 128.0, 256.0] {
+            let font = layered_font(48, size);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "small positive sizes"
+            )]
+            let per_row = (1000.0 / size) as usize;
+            let on_canvas = 50.min(per_row * per_row);
+            #[allow(clippy::cast_precision_loss, reason = "small grid indices")]
+            let at = |i: usize| {
+                (
+                    (i % per_row) as Scalar * size,
+                    (i / per_row + 1) as Scalar * size,
+                )
+            };
+            let mut commands = Vec::new();
+            let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+            for i in 0..50 {
+                let (x, y) = at(i);
+                canvas.draw_string("A", x, y, &font, &Paint::new());
+            }
+            drop(canvas);
+            assert!(
+                fills(&commands) >= on_canvas * 48,
+                "{size} px, own budgets: {} layers drawn",
+                fills(&commands)
+            );
+            let mut commands = Vec::new();
+            let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+            let mut budget = font.work_budget_for(&"A".repeat(50));
+            for i in 0..50 {
+                let (x, y) = at(i);
+                assert!(
+                    canvas.draw_string_with_budget("A", x, y, &font, &Paint::new(), &mut budget),
+                    "{size} px: glyph {i} drawn"
+                );
+            }
+            drop(canvas);
+            assert!(
+                fills(&commands) >= on_canvas * 48,
+                "{size} px, shared budget: {} layers drawn",
+                fills(&commands)
+            );
+        }
+    }
+
+    #[test]
+    fn colr_color_filters_tint_only_the_glyph_rect() {
+        // A color filter that makes transparent black visible (adds half
+        // red and half alpha) applies to the glyph's image, as in Skia:
+        // its rect, not the whole canvas.
+        let font = layered_font(1, 20.0);
+        let mut matrix = [0.0; 20];
+        for i in [0, 6, 12, 18] {
+            matrix[i] = 1.0;
+        }
+        matrix[4] = 0.5;
+        matrix[19] = 0.5;
+        let mut paint = Paint::new();
+        paint.set_color_filter(Some(Arc::new(skia_rs_paint::ColorMatrixFilter::new(
+            matrix,
+        ))));
+        let mut buffer = PixelBuffer::new(200, 200);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut budget = font.work_budget_for("AAAAA");
+            assert!(canvas.draw_string_with_budget(
+                "AAAAA",
+                10.0,
+                30.0,
+                &font,
+                &paint,
+                &mut budget
+            ));
+        }
+        // The glyphs cover x 10..110, y 10..30.
+        assert!(rgba_at(&buffer, 20, 20).3 == 255, "the glyph is drawn");
+        let mut tinted = 0;
+        for y in 0..200 {
+            for x in 0..200 {
+                if buffer.get_pixel(x, y).unwrap().alpha() > 0 {
+                    tinted += 1;
+                    assert!(
+                        (9..=110).contains(&x) && (9..=30).contains(&y),
+                        "tinted outside the glyphs at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        assert!(tinted >= 100 * 20);
+    }
+
+    #[test]
+    fn colr_image_filters_reach_past_the_glyph_when_recorded() {
+        // An offset image filter moves the glyph 100 px right, out of its
+        // own bounds. Drawn directly or recorded and played back, the
+        // moved glyph is drawn: the glyph-bounds clip applies inside the
+        // filter, not to its output.
+        let font = layered_font(1, 20.0);
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+            100.0, 0.0, None,
+        ))));
+        let mut direct = PixelBuffer::new(200, 50);
+        Canvas::new_raster(&mut direct).draw_string("A", 10.0, 30.0, &font, &paint);
+        let mut commands = Vec::new();
+        Canvas::new_recording(&mut commands, 200, 50).draw_string("A", 10.0, 30.0, &font, &paint);
+        let mut played = PixelBuffer::new(200, 50);
+        crate::Picture::from_parts(commands, Rect::from_xywh(0.0, 0.0, 200.0, 50.0))
+            .playback(&mut Canvas::new_raster(&mut played));
+        // The glyph covers x 10..30, y 10..30; moved, x 110..130.
+        assert!(rgba_at(&direct, 120, 20).3 == 255, "drawn directly");
+        assert_eq!(rgba_at(&direct, 20, 20).3, 0, "moved off the glyph");
+        assert!(
+            direct.pixels == played.pixels,
+            "played back as drawn directly"
+        );
+    }
+
+    /// A [`square_colour_font`] with a bounding box at `size`: "A" is a
+    /// colour glyph of `layers` layers, "B" a plain square outline.
+    fn real_font(layers: u16, size: Scalar) -> Font {
+        let typeface = Typeface::from_data(square_colour_font(layers, true)).unwrap();
+        Font::new(Arc::new(typeface), size)
+    }
+
+    /// The ways text reaches the canvas: `draw_string`, `draw_glyphs`
+    /// (glyph ids from `font`) and `draw_text_blob`, `text` at `(x, y)`.
+    #[derive(Clone, Copy, Debug)]
+    enum TextDraw {
+        String,
+        Glyphs,
+        Blob,
+    }
+
+    fn draw_text(canvas: &mut Canvas<'_>, how: TextDraw, text: &str, font: &Font, paint: &Paint) {
+        let (x, y) = (10.0, 30.0);
+        match how {
+            TextDraw::String => canvas.draw_string(text, x, y, font, paint),
+            TextDraw::Glyphs => {
+                let glyphs = font.text_to_glyphs(text);
+                #[allow(clippy::cast_precision_loss, reason = "small glyph indices")]
+                let positions: Vec<Point> = (0..glyphs.len())
+                    .map(|i| Point::new(i as Scalar * font.size(), 0.0))
+                    .collect();
+                canvas.draw_glyphs(&glyphs, &positions, Point::new(x, y), font, paint);
+            }
+            TextDraw::Blob => {
+                let blob = skia_rs_text::TextBlob::from_text(text, font, Point::zero());
+                canvas.draw_text_blob(&blob, x, y, paint);
+            }
+        }
+    }
+
+    /// `text` drawn with `paint` over grey on a 200 x 60 canvas: directly,
+    /// and recorded and played back.
+    fn drawn_and_played(
+        how: TextDraw,
+        text: &str,
+        font: &Font,
+        paint: &Paint,
+    ) -> (PixelBuffer, PixelBuffer) {
+        let mut grey = Paint::new();
+        grey.set_color32(Color::from_argb(255, 128, 128, 128));
+        let mut direct = PixelBuffer::new(200, 60);
+        {
+            let mut canvas = Canvas::new_raster(&mut direct);
+            canvas.draw_paint(&grey);
+            draw_text(&mut canvas, how, text, font, paint);
+        }
+        let mut commands = Vec::new();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 200, 60);
+            canvas.draw_paint(&grey);
+            draw_text(&mut canvas, how, text, font, paint);
+            assert_eq!(canvas.save_count(), 1, "every save is restored");
+        }
+        let mut played = PixelBuffer::new(200, 60);
+        crate::Picture::from_parts(commands, Rect::from_xywh(0.0, 0.0, 200.0, 60.0))
+            .playback(&mut Canvas::new_raster(&mut played));
+        (direct, played)
+    }
+
+    #[test]
+    fn colr_text_with_image_filters_plays_back_as_drawn() {
+        // Colour glyphs (and plain ones next to them) drawn with an image
+        // filter, whatever the blend mode, alpha and color filter: the
+        // filter runs once over the whole text, in a layer bounded by it,
+        // recorded or not.
+        use skia_rs_paint::BlendMode;
+        let swap: skia_rs_paint::ColorFilterRef =
+            Arc::new(skia_rs_paint::ColorMatrixFilter::new([
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ]));
+        let offset: skia_rs_paint::ImageFilterRef =
+            Arc::new(skia_rs_paint::OffsetImageFilter::new(5.0, 3.0, None));
+        let blur: skia_rs_paint::ImageFilterRef = Arc::new(skia_rs_paint::BlurImageFilter::new(
+            1.5,
+            1.5,
+            skia_rs_paint::TileMode::Decal,
+        ));
+        let fonts = [(real_font(3, 20.0), true), (layered_font(3, 20.0), false)];
+        for (font, real) in &fonts {
+            let texts: &[&str] = if *real { &["AA", "ABA", "B"] } else { &["AA"] };
+            for &text in texts {
+                for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+                    for filter in [&offset, &blur] {
+                        for blend in [
+                            BlendMode::SrcOver,
+                            BlendMode::Src,
+                            BlendMode::DstIn,
+                            BlendMode::Multiply,
+                        ] {
+                            for alpha in [1.0, 0.5] {
+                                for color_filter in [None, Some(&swap)] {
+                                    let mut paint = Paint::new();
+                                    paint.set_color32(Color::from_argb(255, 255, 0, 0));
+                                    paint.set_image_filter(Some(filter.clone()));
+                                    paint.set_blend_mode(blend);
+                                    paint.set_alpha(alpha);
+                                    paint.set_color_filter(color_filter.cloned());
+                                    let (direct, played) =
+                                        drawn_and_played(how, text, font, &paint);
+                                    let case = format!(
+                                        "{how:?} {text:?} bbox {real} {blend:?} alpha {alpha} \
+                                         cf {}",
+                                        color_filter.is_some()
+                                    );
+                                    assert!(
+                                        direct.pixels == played.pixels,
+                                        "{case}: played back as drawn"
+                                    );
+                                    if *real {
+                                        // The text covers x 10..70 (at
+                                        // most), y 10..30: far from it
+                                        // the grey is left alone.
+                                        assert_eq!(
+                                            rgba_at(&direct, 150, 50),
+                                            (128, 128, 128, 255),
+                                            "{case}: the layer is bounded by the text"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A font whose "A" (glyph 1, advance one em) is a narrow triangle,
+    /// (186, 0), (500, 1000), (814, 0): its apex is sharp enough for a
+    /// miter join limited at 4 to reach about 3.3 half stroke widths past
+    /// it. With `real`, the `head` has the outline's bounding box; without,
+    /// it is empty.
+    fn spike_font(real: bool) -> Vec<u8> {
+        fn be16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn be32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut glyph = Vec::new();
+        for v in [1i16, 186, 0, 814, 1000, 2, 0] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        glyph.extend_from_slice(&[1, 1, 1]);
+        for v in [186i16, 314, 314, 0, 1000, -1000] {
+            glyph.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut loca = Vec::new();
+        for offset in [0, 0, glyph.len()] {
+            be32(&mut loca, u32::try_from(offset).unwrap());
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        if real {
+            // xMin, yMin, xMax, yMax.
+            head[36..38].copy_from_slice(&186u16.to_be_bytes());
+            head[40..42].copy_from_slice(&814u16.to_be_bytes());
+            head[42..44].copy_from_slice(&1000u16.to_be_bytes());
+        }
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let hmtx = vec![0x03, 0xE8, 0, 0];
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10] {
+            be16(&mut cmap, v);
+        }
+        be32(&mut cmap, 12);
+        be16(&mut cmap, 12);
+        be16(&mut cmap, 0);
+        for v in [28u32, 0, 1, 0x41, 0x41, 1] {
+            be32(&mut cmap, v);
+        }
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let mut font = Vec::new();
+        be32(&mut font, 0x0001_0000);
+        be16(&mut font, u16::try_from(tables.len()).unwrap());
+        font.extend_from_slice(&[0; 6]);
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            be32(&mut font, 0);
+            be32(&mut font, u32::try_from(offset).unwrap());
+            be32(&mut font, u32::try_from(data.len()).unwrap());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            font.extend_from_slice(data);
+            font.resize(font.len().next_multiple_of(4), 0);
+        }
+        font
+    }
+
+    #[test]
+    fn fake_bold_spikes_are_inside_the_image_filter_layer() {
+        // Fake bold strokes the outline with a miter join limited at 4
+        // (and a user stroke widens with the paint's own join), so a sharp
+        // apex reaches several half stroke widths past the outline. An
+        // identity image filter's layer, bounded by the text, must hold
+        // all of it: the text draws as it does without the filter, raster
+        // and recorded, with and without a `head` bounding box.
+        use skia_rs_paint::{StrokeJoin, Style};
+        let identity: skia_rs_paint::ImageFilterRef =
+            Arc::new(skia_rs_paint::OffsetImageFilter::new(0.0, 0.0, None));
+        let (w, h) = (260, 230);
+        let draw = |how: TextDraw, font: &Font, paint: &Paint, record: bool| {
+            let mut grey = Paint::new();
+            grey.set_color32(Color::from_argb(255, 128, 128, 128));
+            let (x, y) = (50.0, 190.0);
+            let go = |canvas: &mut Canvas<'_>| {
+                canvas.draw_paint(&grey);
+                match how {
+                    TextDraw::String => canvas.draw_string("A", x, y, font, paint),
+                    TextDraw::Glyphs => canvas.draw_glyphs(
+                        &font.text_to_glyphs("A"),
+                        &[Point::zero()],
+                        Point::new(x, y),
+                        font,
+                        paint,
+                    ),
+                    TextDraw::Blob => {
+                        let blob = skia_rs_text::TextBlob::from_text("A", font, Point::zero());
+                        canvas.draw_text_blob(&blob, x, y, paint);
+                    }
+                }
+            };
+            let mut out = PixelBuffer::new(w, h);
+            if record {
+                let mut commands = Vec::new();
+                go(&mut Canvas::new_recording(&mut commands, w, h));
+                #[allow(clippy::cast_precision_loss, reason = "small canvas")]
+                let cull = Rect::from_xywh(0.0, 0.0, w as Scalar, h as Scalar);
+                crate::Picture::from_parts(commands, cull)
+                    .playback(&mut Canvas::new_raster(&mut out));
+            } else {
+                go(&mut Canvas::new_raster(&mut out));
+            }
+            out
+        };
+        for real in [true, false] {
+            let typeface = Typeface::from_data(spike_font(real)).unwrap();
+            let mut font = Font::new(Arc::new(typeface), 150.0);
+            font.set_embolden(true);
+            for style in [Style::Fill, Style::Stroke, Style::StrokeAndFill] {
+                let mut plain = Paint::new();
+                plain.set_anti_alias(true);
+                plain.set_color32(Color::from_argb(255, 255, 0, 0));
+                plain
+                    .set_style(style)
+                    .set_stroke_width(4.0)
+                    .set_stroke_join(StrokeJoin::Miter)
+                    .set_stroke_miter(4.0);
+                let mut filtered = plain.clone();
+                filtered.set_image_filter(Some(identity.clone()));
+                for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+                    for record in [false, true] {
+                        let want = draw(how, &font, &plain, record);
+                        let got = draw(how, &font, &filtered, record);
+                        let case = format!("bbox {real} {style:?} {how:?} recorded {record}");
+                        // The outline's apex is at (125, 40); the miter
+                        // reaches over 7 px above it.
+                        assert!(
+                            rgba_at(&want, 125, 36).0 > 140,
+                            "{case}: the miter reaches past the apex"
+                        );
+                        // Compositing through the layer may round an
+                        // edge pixel differently by one; a clipped spike
+                        // loses whole pixels.
+                        let off = |a: u8, b: u8| a.abs_diff(b) > 1;
+                        for py in 0..h {
+                            for px in 0..w {
+                                let (a, b) = (rgba_at(&want, px, py), rgba_at(&got, px, py));
+                                assert!(
+                                    !(off(a.0, b.0) || off(a.1, b.1) || off(a.2, b.2)),
+                                    "{case}: ({px}, {py}) is {b:?} with the filter, {a:?} without"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colr_text_image_filters_open_one_layer_bounded_by_the_text() {
+        // 300 colour glyphs of 12 px with a blur, recorded on a large
+        // canvas: one filter layer for the whole call, as big as the
+        // text, and nothing else.
+        let font = real_font(3, 12.0);
+        let text = "A".repeat(300);
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::BlurImageFilter::new(
+            2.0,
+            2.0,
+            skia_rs_paint::TileMode::Decal,
+        ))));
+        for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+            let mut commands = Vec::new();
+            draw_text(
+                &mut Canvas::new_recording(&mut commands, 2000, 2000),
+                how,
+                &text,
+                &font,
+                &paint,
+            );
+            let layers: Vec<_> = commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::SaveLayer { bounds, paint, .. } => Some((bounds, paint)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(layers.len(), 1, "{how:?}: one layer");
+            let (bounds, layer_paint) = layers[0];
+            assert!(
+                layer_paint
+                    .as_ref()
+                    .is_some_and(|p| p.image_filter().is_some()),
+                "{how:?}: the layer runs the filter"
+            );
+            // The glyphs cover x 10..3610, y 18..30.
+            let b = bounds.expect("bounded by the text");
+            assert!(
+                b.left >= 9.0 && b.right <= 3611.0 && b.top >= 17.0 && b.bottom <= 31.0,
+                "{how:?}: layer bounds {b:?}"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        DrawCommand::DrawPath { paint, .. } => Some(paint),
+                        _ => None,
+                    })
+                    .all(|p| p.image_filter().is_none()),
+                "{how:?}: the glyphs are drawn without the filter"
+            );
+            assert_eq!(fills(&commands), 300 * 3, "{how:?}: every layer drawn");
+        }
+    }
+
+    /// The `SaveLayer` bounds recorded in `commands`.
+    fn layer_hints(commands: &[DrawCommand]) -> Vec<Option<Rect>> {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::SaveLayer { bounds, .. } => Some(*bounds),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn colr_text_image_filters_draw_a_grid_sharing_a_budget() {
+        // 50 emoji-like glyphs of 48 layers drawn one per call with a
+        // large blur, sharing a budget made for the 50 of them: all
+        // drawn, as without the filter and as in one call. The one
+        // filter layer of each call is not charged to the glyphs.
+        let blur: skia_rs_paint::ImageFilterRef = Arc::new(skia_rs_paint::BlurImageFilter::new(
+            20.0,
+            20.0,
+            skia_rs_paint::TileMode::Decal,
+        ));
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(blur));
+        for size in [32u8, 64, 128] {
+            let cell = i32::from(size);
+            let size = Scalar::from(size);
+            for font in [real_font(48, size), layered_font(48, size)] {
+                let mut commands = Vec::new();
+                let mut canvas = Canvas::new_recording(&mut commands, cell * 10, cell * 5);
+                let mut budget = font.work_budget_for(&"A".repeat(50));
+                for i in 0..50u8 {
+                    let (x, y) = (Scalar::from(i % 10) * size, Scalar::from(i / 10) * size);
+                    assert!(
+                        canvas.draw_string_with_budget(
+                            "A",
+                            x,
+                            y + size,
+                            &font,
+                            &paint,
+                            &mut budget
+                        ),
+                        "{size} px: glyph {i} drawn"
+                    );
+                }
+                drop(canvas);
+                assert_eq!(fills(&commands), 50 * 48, "{size} px");
+                assert_eq!(layer_hints(&commands).len(), 50, "{size} px");
+            }
+        }
+    }
+
+    #[test]
+    fn colr_text_image_filters_without_a_font_bbox_are_bounded_by_the_glyphs() {
+        // A font whose `head` has no bounding box: the filter layer is
+        // bounded by the glyphs' own outlines, as Skia's
+        // GlyphRun::sourceBounds falls back to, not by the clip, and the
+        // text is drawn on a canvas of any size.
+        let font = layered_font(3, 48.0);
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::BlurImageFilter::new(
+            3.0,
+            3.0,
+            skia_rs_paint::TileMode::Decal,
+        ))));
+        for how in [TextDraw::String, TextDraw::Glyphs, TextDraw::Blob] {
+            let mut commands = Vec::new();
+            draw_text(
+                &mut Canvas::new_recording(&mut commands, 7000, 7000),
+                how,
+                "AAAAA",
+                &font,
+                &paint,
+            );
+            assert_eq!(fills(&commands), 5 * 3, "{how:?}: every layer drawn");
+            let hints = layer_hints(&commands);
+            assert_eq!(hints.len(), 1, "{how:?}: one layer");
+            // The glyphs cover x 10..250, y -18..30.
+            let b = hints[0].expect("bounded by the glyphs");
+            assert!(
+                b.left >= 9.0 && b.right <= 251.0 && b.top >= -19.0 && b.bottom <= 31.0,
+                "{how:?}: layer bounds {b:?}"
+            );
+        }
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 7000, 7000);
+        assert!(
+            canvas.draw_color_glyph(2, Point::new(10.0, 30.0), &font, &paint),
+            "one glyph"
+        );
+        drop(canvas);
+        let b = layer_hints(&commands)[0].expect("bounded by the glyph");
+        assert!(
+            b.left >= 9.0 && b.right <= 59.0 && b.top >= -19.0 && b.bottom <= 31.0,
+            "draw_color_glyph: layer bounds {b:?}"
+        );
+
+        // A path effect leaves the layer covering the clip, as in Skia:
+        // drawn all the same.
+        paint.set_path_effect(Some(Arc::new(
+            skia_rs_path::DashEffect::new(vec![3.0, 1.0], 0.0).unwrap(),
+        )));
+        let mut commands = Vec::new();
+        let mut budget = font.work_budget_for("AAAAA");
+        assert!(
+            Canvas::new_recording(&mut commands, 7000, 7000).draw_string_with_budget(
+                "AAAAA",
+                10.0,
+                30.0,
+                &font,
+                &paint,
+                &mut budget
+            )
+        );
+        assert_eq!(fills(&commands), 5 * 3, "path effect: every layer drawn");
+    }
+
+    #[test]
+    fn colr_draw_color_glyph_with_an_image_filter_reports_what_it_drew() {
+        // A colour glyph without COLR layers this draws (here one of
+        // more layers than allowed; likewise SVG and bitmap glyphs) is
+        // left to the caller, with or without an image filter, and no
+        // filter layer is opened for it.
+        let font = layered_font(1025, 20.0);
+        assert!(font.glyph_is_color(2));
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+            0.0, 0.0, None,
+        ))));
+        for filtered in [false, true] {
+            let mut p = paint.clone();
+            if !filtered {
+                p.set_image_filter(None);
+            }
+            let mut commands = Vec::new();
+            let mut canvas = Canvas::new_recording(&mut commands, 200, 200);
+            assert!(
+                !canvas.draw_color_glyph(2, Point::new(10.0, 30.0), &font, &p),
+                "filter {filtered}: nothing drawn"
+            );
+            drop(canvas);
+            assert!(commands.is_empty(), "filter {filtered}: {commands:?}");
+            let mut buffer = PixelBuffer::new(200, 200);
+            assert!(!Canvas::new_raster(&mut buffer).draw_color_glyph(
+                2,
+                Point::new(10.0, 30.0),
+                &font,
+                &p
+            ));
+        }
+        // A COLR glyph is drawn and reported so.
+        let font = layered_font(1, 20.0);
+        let mut commands = Vec::new();
+        assert!(
+            Canvas::new_recording(&mut commands, 200, 200).draw_color_glyph(
+                2,
+                Point::new(10.0, 30.0),
+                &font,
+                &paint
+            )
+        );
+        assert_eq!(fills(&commands), 1);
+    }
+
+    #[test]
+    fn colr_text_image_filter_layers_are_not_charged() {
+        // Like any other draw call's filter layer, the one layer of a text
+        // call with an image filter is not charged to its glyph budget or
+        // pixel allowance: those bound the glyphs, it is bounded by them.
+        let font = real_font(1, 20.0);
+        let spent = |filtered: bool| {
+            let mut paint = Paint::new();
+            if filtered {
+                paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+                    0.0, 0.0, None,
+                ))));
+            }
+            let mut budget = font.work_budget_for("A");
+            let limit = budget.remaining();
+            let mut commands = Vec::new();
+            assert!(
+                Canvas::new_recording(&mut commands, 1000, 1000).draw_string_with_budget(
+                    "A",
+                    10.0,
+                    30.0,
+                    &font,
+                    &paint,
+                    &mut budget
+                )
+            );
+            let allowance = 1000 * 1000 * COLR_PIXEL_WORK_PER_CLIP_PIXEL;
+            (limit - budget.remaining()) + (allowance - budget.pixel_allowance_remaining())
+        };
+        // (The layer moves fills' edges by a pixel's worth at most.)
+        assert!(
+            spent(true) <= spent(false) + 20 * COLR_SOLID_FILL_PIXEL_WORK,
+            "{} vs {}",
+            spent(true),
+            spent(false)
+        );
+
+        // A budget that cannot cover the glyph draws nothing.
+        let mut paint = Paint::new();
+        paint.set_image_filter(Some(Arc::new(skia_rs_paint::OffsetImageFilter::new(
+            0.0, 0.0, None,
+        ))));
+        let mut budget = skia_rs_text::GlyphWorkBudget::with_limit(10);
+        let mut commands = Vec::new();
+        let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+        // Spend the allowance on an earlier call sharing the budget.
+        budget.grant_pixel_allowance(canvas.colr_pixel_allowance());
+        assert!(budget.charge_pixels(budget.pixel_allowance_remaining()));
+        assert!(!canvas.draw_string_with_budget("A", 10.0, 30.0, &font, &paint, &mut budget));
+        drop(canvas);
+        assert_eq!(fills(&commands), 0);
+    }
+
+    #[test]
+    fn colr_layer_charges_follow_the_w_plane() {
+        // Under a perspective whose w = 0 line crosses the layer, the fill
+        // reaches the device edge: it is charged for that, not for the
+        // flipped corners' sliver.
+        // The glyph spans x 101..208 and y 169..300; w = 0 at x = 166.7,
+        // and its y range is centred on the canvas, so near w = 0 it
+        // spreads over the whole height out to the right edge.
+        let mut persp = Matrix::IDENTITY;
+        persp.values[Matrix::PERSP_0] = -0.006;
+        let m = Matrix::translate(0.0, 500.0)
+            .concat(&persp)
+            .concat(&Matrix::translate(0.0, -235.0));
+        let one = layer(GlyphPaint::Solid(0xFF00_00FF), Matrix::IDENTITY);
+        let font = demo_font();
+        let mut buffer = PixelBuffer::new(1000, 1000);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.set_matrix(&m);
+            let mut budget = skia_rs_text::GlyphWorkBudget::unlimited();
+            canvas.draw_colr_layers(
+                std::slice::from_ref(&one),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
+        }
+        let filled = (0..1000)
+            .flat_map(|y| (0..1000).map(move |x| (x, y)))
+            .filter(|&(x, y)| buffer.get_pixel(x, y).unwrap().alpha() > 0)
+            .count() as u64;
+        let mut commands = Vec::new();
+        let mut budget = skia_rs_text::GlyphWorkBudget::unlimited();
+        {
+            let mut canvas = Canvas::new_recording(&mut commands, 1000, 1000);
+            canvas.set_matrix(&m);
+            canvas.draw_colr_layers(
+                std::slice::from_ref(&one),
+                ORIGIN,
+                &font,
+                &Paint::new(),
+                &mut budget,
+            );
+        }
+        let spent = u64::MAX - budget.remaining();
+        assert!(filled > 10_000, "{filled} pixels filled");
+        assert!(
+            spent >= filled * COLR_SOLID_FILL_PIXEL_WORK,
+            "charged {spent} for {filled} pixels"
+        );
+    }
+}
+
+#[cfg(test)]
+mod clip_round_rect_tests {
+    use super::*;
+
+    fn painted(clip: impl FnOnce(&mut Canvas<'_>)) -> usize {
+        let mut buffer = PixelBuffer::new(100, 100);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut m = Matrix::IDENTITY;
+            m.values[Matrix::PERSP_1] = 0.01;
+            canvas.concat(&m);
+            clip(&mut canvas);
+            canvas.draw_color(
+                Color::from_argb(255, 255, 0, 0),
+                skia_rs_paint::BlendMode::Src,
+            );
+        }
+        (0..100)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter(|&(x, y)| buffer.get_pixel(x, y).unwrap().alpha() > 0)
+            .count()
+    }
+
+    #[test]
+    fn round_rect_clips_are_cut_at_the_w_plane_like_path_clips() {
+        // Part of the rrect lies behind the camera (y < -100).
+        let rect = Rect::new(10.0, -300.0, 90.0, 90.0);
+        let round = painted(|c| c.clip_round_rect(&rect, 5.0, 5.0, ClipOp::Intersect, false));
+        let path = painted(|c| {
+            let mut b = skia_rs_path::PathBuilder::new();
+            b.add_round_rect(&rect, 5.0, 5.0);
+            c.clip_path(&b.build(), ClipOp::Intersect, false);
+        });
+        assert!(path > 2000, "the visible part is large: {path}");
+        assert_eq!(round, path);
+    }
+}
+
+#[cfg(test)]
+mod oval_tests {
+    use super::*;
+
+    #[test]
+    fn nearly_round_ovals_keep_their_shape_when_scaled() {
+        // Radii 0.1 and 0.1045 differ by less than 0.01 in local units, but
+        // by 4.5 pixels on the device.
+        let mut buffer = PixelBuffer::new(400, 400);
+        {
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.scale(1000.0, 1000.0);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            canvas.draw_oval(&Rect::new(0.1, 0.1, 0.3, 0.309), &paint);
+        }
+        // The ellipse reaches y = 309; a circle of radius 100 about the
+        // same center would stop at 304.5.
+        assert_eq!(buffer.get_pixel(200, 307).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(200, 101).unwrap().alpha(), 255);
+        assert_eq!(buffer.get_pixel(200, 99).unwrap().alpha(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pass4_tests {
+    use super::{Canvas, ClipOp, Paint, Rect};
+    use crate::PixelBuffer;
+
+    fn red() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(skia_rs_core::Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    fn blurred(sigma: f32) -> Paint {
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle};
+        let mut paint = red();
+        paint.set_anti_alias(true);
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            sigma,
+        ))));
+        paint
+    }
+
+    #[test]
+    fn wide_blurs_of_shapes_past_the_canvas_stay_opaque() {
+        // The mask used to stop at the target's size past the clip, and the
+        // (decal) blur then faded the shape's edge in from there: a rect far
+        // larger than the canvas came out faint.
+        for sigma in [50.0, 100.0, 200.0, 1000.0] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.draw_rect(
+                &Rect::new(-5000.0, -5000.0, 5000.0, 5000.0),
+                &blurred(sigma),
+            );
+            drop(canvas);
+            for (x, y) in [(0, 0), (50, 50), (99, 99)] {
+                let a = buffer.get_pixel(x, y).unwrap().alpha();
+                assert!(a >= 254, "sigma {sigma} ({x}, {y}): alpha {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn over_budget_masks_are_filtered_at_reduced_resolution() {
+        // A 2000 x 2000 target with a huge shape and a sigma-532 blur needs
+        // a ~5200^2 mask (past the 2^24 budget): it is drawn smaller and
+        // scaled up, matching the full-resolution profile (250 at 1.9
+        // sigma inside the edge, half at the edge) within a level or two.
+        let mut buffer = PixelBuffer::new(2000, 2000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.draw_rect(&Rect::new(-1e5, -1e5, 1000.0, 1e5), &blurred(532.0));
+        drop(canvas);
+        let alpha = |x| buffer.get_pixel(x, 1000).unwrap().alpha();
+        assert!((248..=252).contains(&alpha(0)), "{}", alpha(0));
+        assert!((125..=129).contains(&alpha(1000)), "{}", alpha(1000));
+        assert!(alpha(1999) <= 10, "{}", alpha(1999));
+        assert!(alpha(500) > alpha(1000) && alpha(1000) > alpha(1500));
+    }
+
+    #[test]
+    fn over_budget_masks_clamp_sigma_in_device_space() {
+        // SkBlurMaskFilterImpl clamps the device sigma to 532; the reduced-
+        // resolution path clamped the sigma after scaling it down to the
+        // mask, so past 532 the blur came out wider than Skia's.
+        let row = |sigma: f32| {
+            let mut buffer = PixelBuffer::new(2000, 2000);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.draw_rect(&Rect::new(-1e5, -1e5, 1000.0, 1e5), &blurred(sigma));
+            drop(canvas);
+            (0..2000)
+                .step_by(50)
+                .map(|x| buffer.get_pixel(x, 1000).unwrap().alpha())
+                .collect::<Vec<_>>()
+        };
+        let clamped = row(532.0);
+        for sigma in [2000.0, 1e6] {
+            let wide = row(sigma);
+            for (i, (a, b)) in clamped.iter().zip(&wide).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 2,
+                    "sigma {sigma}, x {}: {a} vs {b}",
+                    i * 50
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mask_filter_masks_cover_the_shape_not_the_clip() {
+        // SkDraw::ComputeMaskBounds: the shape's device bounds and the clip,
+        // each outset by the filter's reach. A small blurred dot on a large
+        // canvas built (and blurred) a canvas-sized mask per dot.
+        let mut buffer = PixelBuffer::new(1000, 1000);
+        let mut canvas = Canvas::new_raster(&mut buffer);
+        canvas.scale(2.0, 2.0);
+        let dot = Rect::new(250.0, 250.0, 251.0, 251.0);
+        // sigma 1 local = 2 device: 6 pixels of reach.
+        let area = canvas.mask_filter_area(Some(&dot), 6).unwrap();
+        assert!(
+            area.width() <= 2 + 2 * 8 && area.height() <= 2 + 2 * 8,
+            "{area:?}"
+        );
+        assert!(area.left <= 494 && area.top <= 494 && area.right >= 508 && area.bottom >= 508);
+        // Unknown bounds: the clip, outset.
+        let area = canvas.mask_filter_area(None, 6).unwrap();
+        assert_eq!(area, skia_rs_core::IRect::new(-6, -6, 1006, 1006));
+        // A shape too far outside to reach the clip makes no mask.
+        let far = Rect::new(-100.0, -100.0, -10.0, -10.0);
+        assert!(canvas.mask_filter_area(Some(&far), 6).is_none());
+
+        drop(canvas);
+
+        // The drawn result matches a mask covering more (a far-away move
+        // widens the path's bounds without adding coverage).
+        let draw = |far: bool| {
+            let mut buffer = PixelBuffer::new(1000, 1000);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.scale(2.0, 2.0);
+            let mut b = skia_rs_path::PathBuilder::new();
+            if far {
+                b.move_to(-400.0, -400.0);
+            }
+            b.add_rect(&dot);
+            canvas.draw_path(&b.build(), &blurred(1.0));
+            drop(canvas);
+            buffer
+        };
+        let (near, far) = (draw(false), draw(true));
+        assert!(near.get_pixel(501, 501).unwrap().alpha() > 0);
+        assert_eq!(near.pixels, far.pixels);
+    }
+
+    #[test]
+    fn image_filtered_draws_only_touch_their_bounds() {
+        // AutoLayerForImageFilter passes the draw's bounds to its layer:
+        // a destructive blend mode used to apply over the whole clip (the
+        // layer's transparent pixels cleared the canvas under DstIn).
+        use skia_rs_core::Color;
+        use skia_rs_paint::{BlendMode, BlurImageFilter, OffsetImageFilter, TileMode};
+        use std::sync::Arc;
+
+        let filtered = |filter: skia_rs_paint::ImageFilterRef, mode: BlendMode| {
+            let mut buffer = PixelBuffer::new(100, 100);
+            buffer.clear(Color::from_argb(255, 255, 0, 0));
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 0, 0, 255));
+            paint.set_image_filter(Some(filter));
+            paint.set_blend_mode(mode);
+            canvas.draw_rect(&Rect::new(0.0, 0.0, 10.0, 10.0), &paint);
+            drop(canvas);
+            buffer
+        };
+        let blur = || -> skia_rs_paint::ImageFilterRef {
+            Arc::new(BlurImageFilter::new(1.0, 1.0, TileMode::Decal))
+        };
+        for mode in [
+            BlendMode::DstIn,
+            BlendMode::Src,
+            BlendMode::Clear,
+            BlendMode::SrcIn,
+        ] {
+            let out = filtered(blur(), mode);
+            assert_eq!(
+                out.get_pixel(80, 80),
+                Some(Color::from_argb(255, 255, 0, 0)),
+                "{mode:?}"
+            );
+        }
+        // The blurred halo past the rect is still drawn...
+        let out = filtered(blur(), BlendMode::SrcOver);
+        assert!(out.get_pixel(11, 5).unwrap().blue() > 0);
+        // ... and so is output an offset moves away from the draw.
+        let out = filtered(
+            Arc::new(OffsetImageFilter::new(50.0, 50.0, None)),
+            BlendMode::SrcOver,
+        );
+        assert_eq!(
+            out.get_pixel(55, 55),
+            Some(Color::from_argb(255, 0, 0, 255))
+        );
+        assert_eq!(out.get_pixel(5, 5), Some(Color::from_argb(255, 255, 0, 0)));
+    }
+
+    #[test]
+    fn non_finite_clip_rects_are_ignored_and_rects_are_sorted() {
+        // SkCanvas::clipRect returns early for a non-finite rect and clips
+        // to rect.makeSorted() otherwise.
+        for aa in [false, true] {
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.clip_rect(&Rect::new(f32::NAN, 0.0, 50.0, 50.0), ClipOp::Intersect, aa);
+            canvas.clip_rect(
+                &Rect::new(0.0, 0.0, f32::INFINITY, 50.0),
+                ClipOp::Difference,
+                aa,
+            );
+            canvas.draw_paint(&red());
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(80, 80).unwrap().alpha(), 255, "aa {aa}");
+
+            let mut buffer = PixelBuffer::new(100, 100);
+            let mut canvas = Canvas::new_raster(&mut buffer);
+            canvas.rotate(0.0001);
+            canvas.clip_rect(&Rect::new(50.0, 50.0, 0.0, 0.0), ClipOp::Intersect, aa);
+            canvas.draw_paint(&red());
+            drop(canvas);
+            assert_eq!(buffer.get_pixel(25, 25).unwrap().alpha(), 255, "aa {aa}");
+            assert_eq!(buffer.get_pixel(80, 80).unwrap().alpha(), 0, "aa {aa}");
+        }
+    }
+
+    #[test]
+    fn non_finite_round_rect_and_path_clips_are_empty_shapes() {
+        // SkRRect::setRectXY makes an empty rrect from a non-finite rect,
+        // and SkRegion::setPath treats a non-finite path as empty: an
+        // intersect clips everything, a difference nothing.
+        for aa in [false, true] {
+            let mut path = skia_rs_path::PathBuilder::new();
+            path.move_to(0.0, 0.0)
+                .line_to(f32::NAN, 0.0)
+                .line_to(50.0, 50.0)
+                .close();
+            let path = path.build();
+            for op in [ClipOp::Intersect, ClipOp::Difference] {
+                let expected = if op == ClipOp::Intersect { 0 } else { 255 };
+                let mut buffer = PixelBuffer::new(100, 100);
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clip_round_rect(&Rect::new(f32::NAN, 0.0, 50.0, 50.0), 5.0, 5.0, op, aa);
+                canvas.draw_paint(&red());
+                drop(canvas);
+                for (x, y) in [(10, 10), (80, 80)] {
+                    let a = buffer.get_pixel(x, y).unwrap().alpha();
+                    assert_eq!(a, expected, "rrect {op:?} aa {aa} ({x}, {y})");
+                }
+
+                let mut buffer = PixelBuffer::new(100, 100);
+                let mut canvas = Canvas::new_raster(&mut buffer);
+                canvas.clip_path(&path, op, aa);
+                canvas.draw_paint(&red());
+                drop(canvas);
+                for (x, y) in [(10, 10), (80, 80)] {
+                    let a = buffer.get_pixel(x, y).unwrap().alpha();
+                    assert_eq!(a, expected, "path {op:?} aa {aa} ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+/// Images of every color type draw their own colors; alpha-only images take
+/// the paint's color (Skia's `SkImageShader` for alpha-only images).
+#[cfg(all(test, feature = "codec"))]
+mod image_color_type_tests {
+    use super::{Canvas, Paint, Rect};
+    use crate::PixelBuffer;
+    use skia_rs_core::{AlphaType, Color, ColorType};
+
+    fn red() -> Paint {
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(255, 255, 0, 0));
+        paint
+    }
+
+    fn image(color_type: ColorType, alpha_type: AlphaType, px: &[u8]) -> skia_rs_codec::Image {
+        let info = skia_rs_codec::ImageInfo::new(1, 1, color_type, alpha_type);
+        skia_rs_codec::Image::from_raster_data(&info, px, px.len()).unwrap()
+    }
+
+    /// Pixel (0, 0) after drawing `image` at the origin over white.
+    fn draw_over_white(image: &skia_rs_codec::Image, paint: Option<&Paint>) -> [u8; 4] {
+        let mut buffer = PixelBuffer::new(2, 2);
+        buffer.clear(Color::WHITE);
+        Canvas::new_raster(&mut buffer).draw_image(image, 0.0, 0.0, paint);
+        let p = buffer.get_pixel(0, 0).unwrap();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    }
+
+    fn assert_near(actual: [u8; 4], expected: [u8; 4], what: &str) {
+        let close = actual
+            .iter()
+            .zip(expected)
+            .all(|(&a, e)| a.abs_diff(e) <= 1);
+        assert!(close, "{what}: got {actual:?}, want {expected:?}");
+    }
+
+    #[test]
+    fn alpha8_image_takes_the_paint_color() {
+        let opaque = image(ColorType::Alpha8, AlphaType::Premul, &[255]);
+        assert_eq!(draw_over_white(&opaque, Some(&red())), [255, 0, 0, 255]);
+        let half = image(ColorType::Alpha8, AlphaType::Premul, &[128]);
+        assert_near(
+            draw_over_white(&half, Some(&red())),
+            [255, 127, 127, 255],
+            "a=128",
+        );
+        // Without a paint the default (opaque black) paint colors it.
+        assert_eq!(draw_over_white(&opaque, None), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn alpha8_image_scales_by_the_paint_alpha() {
+        let opaque = image(ColorType::Alpha8, AlphaType::Premul, &[255]);
+        let mut paint = Paint::new();
+        paint.set_color32(Color::from_argb(128, 255, 0, 0));
+        assert_near(
+            draw_over_white(&opaque, Some(&paint)),
+            [255, 127, 127, 255],
+            "paint alpha 128",
+        );
+    }
+
+    #[test]
+    fn every_color_type_draws_its_own_color() {
+        let cases: [(&str, ColorType, AlphaType, &[u8]); 4] = [
+            (
+                "RgbaF16",
+                ColorType::RgbaF16,
+                AlphaType::Premul,
+                &[0x00, 0x3C, 0, 0, 0, 0, 0x00, 0x3C],
+            ),
+            (
+                "Rgb565",
+                ColorType::Rgb565,
+                AlphaType::Opaque,
+                &[0x00, 0xF8],
+            ),
+            (
+                "Srgba8888",
+                ColorType::Srgba8888,
+                AlphaType::Premul,
+                &[255, 0, 0, 255],
+            ),
+            (
+                "Rgb888x",
+                ColorType::Rgb888x,
+                AlphaType::Opaque,
+                &[255, 0, 0, 0],
+            ),
+        ];
+        for (name, color_type, alpha_type, px) in cases {
+            let img = image(color_type, alpha_type, px);
+            // The paint color must not tint a color image.
+            let mut blue = Paint::new();
+            blue.set_color32(Color::from_argb(255, 0, 0, 255));
+            assert_eq!(draw_over_white(&img, None), [255, 0, 0, 255], "{name}");
+            assert_eq!(
+                draw_over_white(&img, Some(&blue)),
+                [255, 0, 0, 255],
+                "{name} with a blue paint"
+            );
+        }
+    }
+
+    #[test]
+    fn srgba_surface_snapshot_draws_onto_another_canvas() {
+        let info =
+            skia_rs_core::ImageInfo::new(2, 2, ColorType::Srgba8888, AlphaType::Premul).unwrap();
+        let mut surface = crate::Surface::new_raster(&info, None).unwrap();
+        surface.canvas().clear(Color::from_argb(255, 255, 0, 0));
+        let snapshot = surface.make_image_snapshot().unwrap();
+        assert_eq!(draw_over_white(&snapshot, None), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn alpha8_image_through_a_mask_filter_takes_the_paint_color() {
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle};
+        let info = skia_rs_codec::ImageInfo::new(4, 4, ColorType::Alpha8, AlphaType::Premul);
+        let a8 = skia_rs_codec::Image::from_raster_data(&info, &[255; 16], 4).unwrap();
+        let mut paint = red();
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            2.0,
+        ))));
+        let draw = |f: &dyn Fn(&mut Canvas<'_>)| {
+            let mut buffer = PixelBuffer::new(30, 30);
+            f(&mut Canvas::new_raster(&mut buffer));
+            buffer.pixels.clone()
+        };
+        let dst = Rect::from_xywh(10.0, 10.0, 8.0, 8.0);
+        let image = draw(&|c| c.draw_image_rect(&a8, None, &dst, Some(&paint)));
+        let rect = draw(&|c| c.draw_rect(&dst, &paint));
+        assert!(rect.iter().any(|&v| v > 0), "the rect draws");
+        let first_diff = image.iter().zip(&rect).position(|(a, b)| a != b);
+        assert_eq!(first_diff, None, "image and rect differ");
+    }
+
+    fn green_shader() -> std::sync::Arc<dyn skia_rs_paint::Shader> {
+        std::sync::Arc::new(skia_rs_paint::shader::ColorShader::new(
+            skia_rs_core::Color4f::new(0.0, 1.0, 0.0, 1.0),
+        ))
+    }
+
+    /// A horizontal red-to-blue gradient across x in [0, 8].
+    fn gradient_paint() -> Paint {
+        use skia_rs_paint::shader::{TileMode, shaders};
+        let mut paint = Paint::new();
+        paint.set_shader(Some(shaders::linear_gradient(
+            skia_rs_core::Point::new(0.0, 0.0),
+            skia_rs_core::Point::new(8.0, 0.0),
+            vec![
+                skia_rs_core::Color4f::new(1.0, 0.0, 0.0, 1.0),
+                skia_rs_core::Color4f::new(0.0, 0.0, 1.0, 1.0),
+            ],
+            None,
+            TileMode::Clamp,
+        )));
+        paint
+    }
+
+    fn a8(width: i32, height: i32, alpha: u8) -> skia_rs_codec::Image {
+        let info =
+            skia_rs_codec::ImageInfo::new(width, height, ColorType::Alpha8, AlphaType::Premul);
+        let len = usize::try_from(width * height).unwrap();
+        skia_rs_codec::Image::from_raster_data(
+            &info,
+            &vec![alpha; len],
+            len / usize::try_from(height).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The RGBA bytes of every pixel after `f` draws over white.
+    fn render(f: &dyn Fn(&mut Canvas<'_>)) -> Vec<[u8; 4]> {
+        let mut buffer = PixelBuffer::new(16, 16);
+        buffer.clear(Color::WHITE);
+        f(&mut Canvas::new_raster(&mut buffer));
+        buffer.pixels.as_chunks::<4>().0.to_vec()
+    }
+
+    fn assert_same(actual: &[[u8; 4]], expected: &[[u8; 4]], what: &str) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.iter().zip(e).all(|(&a, &e)| a.abs_diff(e) <= 1),
+                "{what}: pixel {i}: got {a:?}, want {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alpha8_image_takes_the_paint_shader_color() {
+        // SkMakeBitmapShaderForPaint: Blend(kDstIn, paint shader, image).
+        let mut paint = Paint::new();
+        paint.set_color32(Color::BLACK);
+        paint.set_shader(Some(green_shader()));
+        assert_eq!(
+            draw_over_white(&a8(1, 1, 255), Some(&paint)),
+            [0, 255, 0, 255]
+        );
+        assert_near(
+            draw_over_white(&a8(1, 1, 128), Some(&paint)),
+            [127, 255, 127, 255],
+            "a=128",
+        );
+        // The paint alpha still applies.
+        paint.set_alpha(0.5);
+        assert_near(
+            draw_over_white(&a8(1, 1, 255), Some(&paint)),
+            [127, 255, 127, 255],
+            "paint alpha 0.5",
+        );
+    }
+
+    #[test]
+    fn alpha8_image_samples_a_gradient_shader_in_local_space() {
+        let image = a8(4, 2, 255);
+        let half = a8(4, 2, 128);
+        let paint = gradient_paint();
+        let mut half_paint = gradient_paint();
+        half_paint.set_alpha(128.0 / 255.0);
+        let dst = Rect::from_xywh(0.0, 0.0, 8.0, 2.0);
+        for (name, m) in [
+            ("identity", skia_rs_core::Matrix::IDENTITY),
+            (
+                "scaled and translated",
+                skia_rs_core::Matrix::translate(3.0, 1.0)
+                    .concat(&skia_rs_core::Matrix::scale(1.5, 2.0)),
+            ),
+        ] {
+            let got = render(&|c| {
+                c.concat(&m);
+                c.draw_image_rect(&image, None, &dst, Some(&paint));
+            });
+            let want = render(&|c| {
+                c.concat(&m);
+                c.draw_rect(&dst, &paint);
+            });
+            assert_same(&got, &want, name);
+            let got = render(&|c| {
+                c.concat(&m);
+                c.draw_image_rect(&half, None, &dst, Some(&paint));
+            });
+            let want = render(&|c| {
+                c.concat(&m);
+                c.draw_rect(&dst, &half_paint);
+            });
+            assert_same(&got, &want, &format!("{name}, a=128"));
+        }
+    }
+
+    #[test]
+    fn alpha8_image_lattice_takes_the_paint_shader_color() {
+        let image = a8(4, 4, 255);
+        let paint = gradient_paint();
+        let dst = Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+        let lattice = super::ImageLattice::new(vec![1, 3], vec![1, 3]);
+        let got = render(&|c| {
+            c.draw_image_lattice(
+                &image,
+                &lattice,
+                &dst,
+                super::FilterMode::Nearest,
+                Some(&paint),
+            );
+        });
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "lattice");
+        let got = render(&|c| {
+            c.draw_image_nine(
+                &image,
+                &skia_rs_core::IRect::new(1, 1, 3, 3),
+                &dst,
+                Some(&paint),
+            );
+        });
+        assert_same(&got, &want, "nine");
+    }
+
+    #[test]
+    fn alpha8_image_through_a_mask_filter_takes_the_paint_shader_color() {
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle};
+        let image = a8(4, 4, 255);
+        let mut paint = gradient_paint();
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            1.0,
+        ))));
+        let dst = Rect::from_xywh(4.0, 4.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "mask filter");
+    }
+
+    #[test]
+    fn alpha8_image_with_an_alpha8_image_shader_takes_the_paint_color() {
+        // The paint's shader is itself an alpha-only image shader, which
+        // Skia colors with the paint color: the draw matches draw_rect.
+        use skia_rs_paint::shader::ImageShader;
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle, TileMode};
+        let info =
+            skia_rs_core::ImageInfo::new(1, 1, ColorType::Alpha8, AlphaType::Premul).unwrap();
+        let shader = ImageShader::with_pixels(
+            std::sync::Arc::new(vec![255u8]),
+            info,
+            TileMode::Repeat,
+            TileMode::Repeat,
+            skia_rs_paint::SamplingOptions::default(),
+        );
+        let mut paint = red();
+        paint.set_shader(Some(std::sync::Arc::new(shader)));
+        let image = a8(4, 4, 255);
+        let dst = Rect::from_xywh(2.0, 2.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "blit");
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            1.0,
+        ))));
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "mask filter");
+    }
+
+    #[test]
+    fn alpha8_image_with_a_nested_alpha8_image_shader_takes_the_paint_color() {
+        // An alpha-only image shader nested in the paint shader takes the
+        // paint color too (SkBlendShader passes its SkStageRec through).
+        use skia_rs_paint::shader::{BlendShader, ColorShader, ImageShader, LocalMatrixShader};
+        use skia_rs_paint::{BlurMaskFilter, BlurStyle, TileMode};
+        let info =
+            skia_rs_core::ImageInfo::new(1, 1, ColorType::Alpha8, AlphaType::Premul).unwrap();
+        let a8_shader = ImageShader::with_pixels(
+            std::sync::Arc::new(vec![255u8]),
+            info,
+            TileMode::Repeat,
+            TileMode::Repeat,
+            skia_rs_paint::SamplingOptions::default(),
+        );
+        let blend = BlendShader::new(
+            skia_rs_paint::BlendMode::SrcIn,
+            std::sync::Arc::new(ColorShader::new(skia_rs_core::Color4f::new(
+                1.0, 1.0, 1.0, 1.0,
+            ))),
+            std::sync::Arc::new(a8_shader),
+        );
+        let shader = LocalMatrixShader::new(
+            std::sync::Arc::new(blend),
+            skia_rs_core::Matrix::scale(2.0, 2.0),
+        );
+        let mut paint = red();
+        paint.set_shader(Some(std::sync::Arc::new(shader)));
+        let image = a8(4, 4, 255);
+        let dst = Rect::from_xywh(2.0, 2.0, 8.0, 8.0);
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        assert_eq!(got[5 * 16 + 5], [255, 0, 0, 255], "blit");
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_same(&got, &want, "blit matches draw_rect");
+        paint.set_mask_filter(Some(std::sync::Arc::new(BlurMaskFilter::new(
+            BlurStyle::Normal,
+            1.0,
+        ))));
+        let got = render(&|c| c.draw_image_rect(&image, None, &dst, Some(&paint)));
+        let want = render(&|c| c.draw_rect(&dst, &paint));
+        assert_eq!(got[5 * 16 + 5], [255, 0, 0, 255], "mask filter");
+        assert_same(&got, &want, "mask filter matches draw_rect");
+    }
+
+    #[test]
+    fn alpha8_atlas_ignores_the_paint_shader() {
+        // SkCanvas::onDrawAtlas2 replaces the paint's shader with the atlas
+        // image shader, so an alpha-only atlas takes the paint color.
+        let image = a8(2, 2, 255);
+        let mut paint = red();
+        paint.set_shader(Some(green_shader()));
+        let got = render(&|c| {
+            c.draw_atlas(
+                &image,
+                &[super::RSXform::from_scale_translate(1.0, 0.0, 0.0)],
+                &[Rect::from_xywh(0.0, 0.0, 2.0, 2.0)],
+                None,
+                skia_rs_paint::BlendMode::SrcOver,
+                super::FilterMode::Nearest,
+                Some(&paint),
+            );
+        });
+        assert_eq!(got[0], [255, 0, 0, 255]);
     }
 }

@@ -2,14 +2,16 @@ name: Fuzzing
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - develop
   schedule:
     # Run daily at 2 AM UTC
     - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       fuzz_time:
-        description: 'Fuzzing duration per target (seconds)'
+        description: 'Fuzzing duration per target (seconds, 1-3600)'
         required: false
         default: '60'
       targets:
@@ -17,34 +19,112 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ==========================================================================
+  # Work out which targets to run
+  # ==========================================================================
+  # The matrix is derived from fuzz/fuzz_targets/ so that a new target is
+  # fuzzed as soon as it is added, with no list here to fall out of sync.
+  targets:
+    name: Select targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      fuzz_time: ${{ steps.select.outputs.fuzz_time }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select fuzz targets
+        id: select
+        shell: bash
+        # Workflow-dispatch inputs are untrusted text: they are passed through
+        # the environment and validated, never interpolated into the script.
+        env:
+          REQUESTED_TARGETS: ${{ github.event.inputs.targets }}
+          REQUESTED_TIME: ${{ github.event.inputs.fuzz_time }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t available < <(
+            find fuzz/fuzz_targets -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort
+          )
+          if [[ ${#available[@]} -eq 0 ]]; then
+            echo "::error::no fuzz targets found in fuzz/fuzz_targets"
+            exit 1
+          fi
+
+          # Every target file must be registered as a [[bin]] in fuzz/Cargo.toml.
+          for target in "${available[@]}"; do
+            if ! grep -qx "name = \"${target}\"" fuzz/Cargo.toml; then
+              echo "::error::${target} has no [[bin]] entry in fuzz/Cargo.toml"
+              exit 1
+            fi
+          done
+
+          selected=()
+          if [[ -n "${REQUESTED_TARGETS// /}" ]]; then
+            IFS=',' read -r -a requested <<< "${REQUESTED_TARGETS// /}"
+            for target in "${requested[@]}"; do
+              if [[ -z "$target" ]]; then
+                continue
+              fi
+              found=0
+              for candidate in "${available[@]}"; do
+                if [[ "$candidate" == "$target" ]]; then
+                  found=1
+                  break
+                fi
+              done
+              if [[ $found -ne 1 ]]; then
+                echo "::error::unknown fuzz target requested: '${target}'"
+                echo "Available targets: ${available[*]}"
+                exit 1
+              fi
+              selected+=("$target")
+            done
+          else
+            selected=("${available[@]}")
+          fi
+
+          if [[ ${#selected[@]} -eq 0 ]]; then
+            echo "::error::no fuzz targets selected"
+            exit 1
+          fi
+
+          fuzz_time="${REQUESTED_TIME:-60}"
+          # Capped at one hour so a run always fits the fuzz job's timeout.
+          # (`10#` keeps a leading zero from being read as octal.)
+          if [[ ! "$fuzz_time" =~ ^[0-9]{1,4}$ ]] || (( 10#$fuzz_time < 1 || 10#$fuzz_time > 3600 )); then
+            echo "::error::fuzz_time must be a number of seconds between 1 and 3600, got '${fuzz_time}'"
+            exit 1
+          fi
+          fuzz_time=$((10#$fuzz_time))
+
+          matrix=$(printf '%s\n' "${selected[@]}" | jq -R . | jq -cs '{target: .}')
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "fuzz_time=${fuzz_time}" >> "$GITHUB_OUTPUT"
+          echo "Fuzzing ${#selected[@]} target(s) for ${fuzz_time}s each: ${selected[*]}"
+
+  # ==========================================================================
+  # Fuzz
+  # ==========================================================================
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    # Build (about 15 minutes cold) plus the longest accepted fuzz_time (one
+    # hour, enforced by the `targets` job).
+    timeout-minutes: 100
+    needs: targets
     strategy:
       fail-fast: false
-      matrix:
-        target:
-          - fuzz_point
-          - fuzz_rect
-          - fuzz_matrix
-          - fuzz_matrix44
-          - fuzz_color
-          - fuzz_region
-          - fuzz_path
-          - fuzz_path_builder
-          - fuzz_path_ops
-          - fuzz_svg_path
-          - fuzz_paint
-          - fuzz_canvas
-          - fuzz_codec_png
-          - fuzz_codec_jpeg
-          - fuzz_codec_gif
-          - fuzz_codec_webp
-          - fuzz_format_detect
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -60,84 +140,114 @@ jobs:
           workspaces: fuzz
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
 
-      - name: Download corpus
-        uses: actions/cache@v4
+      - name: Restore corpus
+        uses: actions/cache/restore@v4
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-${{ matrix.target }}-
 
+      # A crash, a failed assertion, a timeout or an out-of-memory makes
+      # libFuzzer exit non-zero. That must fail this job: it is the only
+      # signal the fuzzers produce.
+      #
+      # `-O`: without it cargo-fuzz turns debug assertions and overflow
+      # checks on for every crate, third-party dependencies included, and a
+      # wrapping subtraction inside e.g. rustybuzz aborts the run. With `-O`
+      # the `[profile.release]` tables in fuzz/Cargo.toml decide: checks stay
+      # on for the fuzz crate and all skia-rs crates, and dependencies are
+      # built the way a release build compiles them.
       - name: Run fuzzer
         working-directory: fuzz
+        shell: bash
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ needs.targets.outputs.fuzz_time }}
         run: |
-          FUZZ_TIME=${{ github.event.inputs.fuzz_time || '60' }}
-          cargo +nightly fuzz run ${{ matrix.target }} -- \
-            -max_total_time=$FUZZ_TIME \
+          set -euo pipefail
+          cargo +nightly fuzz run -O "$FUZZ_TARGET" -- \
+            -max_total_time="$FUZZ_TIME" \
             -max_len=65536 \
-            -jobs=2
-        continue-on-error: true
+            -timeout=30
 
       - name: Save corpus
         uses: actions/cache/save@v4
+        if: always()
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-        if: always()
 
+      # Always attempt the upload: the crashing input is what makes a failure
+      # reproducible, and it is gone once the runner is recycled.
       - name: Upload crashes
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: crashes-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
           retention-days: 30
-        if: failure()
 
   # ==========================================================================
-  # Coverage-guided fuzzing report
+  # Fuzzing report
   # ==========================================================================
   report:
     name: Fuzzing Report
     runs-on: ubuntu-latest
-    needs: fuzz
+    timeout-minutes: 10
+    needs: [targets, fuzz]
     if: always()
     steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-
       - name: Download all crash artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: crashes-*
           path: all-crashes/
-          merge-multiple: true
-        continue-on-error: true
 
       - name: Generate report
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          TARGETS_RESULT: ${{ needs.targets.result }}
         run: |
-          echo "# Fuzzing Report" > fuzz-report.md
-          echo "" >> fuzz-report.md
-          echo "Run: ${{ github.run_id }}" >> fuzz-report.md
-          echo "Date: $(date -u)" >> fuzz-report.md
-          echo "" >> fuzz-report.md
+          set -euo pipefail
 
-          crash_count=$(find all-crashes -type f 2>/dev/null | wc -l || echo "0")
-          echo "## Summary" >> fuzz-report.md
-          echo "- Crashes found: $crash_count" >> fuzz-report.md
-          echo "" >> fuzz-report.md
+          mkdir -p all-crashes
+          crash_count=$(find all-crashes -type f | wc -l)
 
-          if [ "$crash_count" -gt 0 ]; then
-            echo "## Crashes" >> fuzz-report.md
-            find all-crashes -type f -exec echo "- {}" \; >> fuzz-report.md
-          fi
+          {
+            echo "# Fuzzing Report"
+            echo ""
+            echo "Run: ${RUN_ID}"
+            echo "Date: $(date -u)"
+            echo ""
+            echo "## Summary"
+            echo "- Target selection: ${TARGETS_RESULT}"
+            echo "- Fuzz jobs: ${FUZZ_RESULT}"
+            echo "- Crash inputs collected: ${crash_count}"
+            if [[ "$crash_count" -gt 0 ]]; then
+              echo ""
+              echo "## Crashes"
+              find all-crashes -type f | sort | sed 's/^/- /'
+            fi
+          } > fuzz-report.md
 
           cat fuzz-report.md
+          cat fuzz-report.md >> "$GITHUB_STEP_SUMMARY"
+
+          # The report must agree with the jobs it summarises.
+          if [[ "$TARGETS_RESULT" != "success" || "$FUZZ_RESULT" != "success" || "$crash_count" -gt 0 ]]; then
+            echo "::error::fuzzing did not complete cleanly (targets: ${TARGETS_RESULT}, fuzz: ${FUZZ_RESULT}, crash inputs: ${crash_count})"
+            exit 1
+          fi
 
       - name: Upload report
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: fuzz-report
           path: fuzz-report.md

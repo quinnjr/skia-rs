@@ -14,25 +14,33 @@ Paint, shaders, and effects for [skia-rs](https://github.com/quinnjr/skia-rs), a
 ## Usage
 
 ```rust
-use skia_rs_paint::{Paint, Style, BlendMode, LinearGradient};
-use skia_rs_core::{Color, Point};
+use std::sync::Arc;
 
-// Create a paint with stroke style
-let mut paint = Paint::new();
-paint.set_color(Color::from_rgb(255, 107, 53));
-paint.set_style(Style::Stroke);
-paint.set_stroke_width(4.0);
-paint.set_anti_alias(true);
+use skia_rs_core::{Color, Color4f, Point};
+use skia_rs_paint::{BlendMode, LinearGradient, Paint, Style, TileMode};
 
-// Add a gradient shader
-let gradient = LinearGradient::new(
-    Point::new(0.0, 0.0),
-    Point::new(100.0, 0.0),
-    &[Color4f::RED, Color4f::BLUE],
-    None,
-    TileMode::Clamp,
-);
-paint.set_shader(gradient);
+fn main() {
+    // Create a paint with stroke style
+    let mut paint = Paint::new();
+    paint.set_color32(Color::from_rgb(255, 107, 53));
+    paint.set_style(Style::Stroke);
+    paint.set_stroke_width(4.0);
+    paint.set_anti_alias(true);
+    paint.set_blend_mode(BlendMode::SrcOver);
+
+    // Add a gradient shader
+    let gradient = LinearGradient::new(
+        Point::new(0.0, 0.0),
+        Point::new(100.0, 0.0),
+        vec![
+            Color4f::new(1.0, 0.0, 0.0, 1.0),
+            Color4f::new(0.0, 0.0, 1.0, 1.0),
+        ],
+        None,
+        TileMode::Clamp,
+    );
+    paint.set_shader(Some(Arc::new(gradient)));
+}
 ```
 
 ## License

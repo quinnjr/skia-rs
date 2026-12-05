@@ -81,6 +81,25 @@ impl Default for GradientTextureConfig {
     }
 }
 
+/// Cap on the capacity reserved up front for a generated texture. Larger
+/// textures still work; the buffer simply grows as texels are produced.
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Capacity hint for a `width` x `height` RGBA8 texture: its byte size,
+/// computed in saturating `usize` arithmetic (so `width * height * 4` cannot
+/// overflow, including on 32-bit targets) and capped at
+/// [`MAX_PREALLOC_BYTES`].
+const fn prealloc_bytes(width: u32, height: u32) -> usize {
+    let bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if bytes < MAX_PREALLOC_BYTES {
+        bytes
+    } else {
+        MAX_PREALLOC_BYTES
+    }
+}
+
 /// Encode a sampled gradient color into an RGBA8 texel.
 ///
 /// Order matters and follows Skia: the transfer function (sRGB) is applied
@@ -116,7 +135,7 @@ pub fn generate_gradient_texture_1d(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity(config.width as usize * 4);
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, 1));
 
     // Ensure stops are sorted
     let mut sorted_stops = stops.to_vec();
@@ -170,7 +189,7 @@ pub fn generate_radial_gradient_texture(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((config.width * config.height) as usize * 4);
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, config.height));
 
     // Ensure stops are sorted
     let mut sorted_stops = stops.to_vec();
@@ -208,7 +227,7 @@ pub fn generate_sweep_gradient_texture(
     tile_mode: GradientTileMode,
     config: &GradientTextureConfig,
 ) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((config.width * config.height) as usize * 4);
+    let mut pixels = Vec::with_capacity(prealloc_bytes(config.width, config.height));
 
     let mut sorted_stops = stops.to_vec();
     sorted_stops.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -265,6 +284,16 @@ fn apply_tile_mode(t: f32, mode: GradientTileMode) -> f32 {
 fn sample_gradient(stops: &[GradientStop], t: f32) -> Color4f {
     if t < 0.0 {
         return Color4f::transparent();
+    }
+    let Some(first) = stops.first() else {
+        return Color4f::transparent();
+    };
+    // Before the first stop the gradient holds the first stop's color. The
+    // interpolation below would otherwise run with a negative blend factor
+    // and extrapolate past it (the radial/sweep generators do not add an
+    // implicit stop at 0 the way the 1D generator does).
+    if t <= first.position {
+        return first.color;
     }
 
     // Find surrounding stops
@@ -349,6 +378,9 @@ impl GradientLUT {
     /// Sample the LUT at position t.
     #[must_use]
     pub fn sample(&self, t: f32) -> Color4f {
+        if self.width == 0 {
+            return Color4f::transparent();
+        }
         let t = t.clamp(0.0, 1.0);
         let x = usize_from_scalar_sat((t * scalar_from_u32(self.width - 1)).round());
         let idx = x * 4;
@@ -396,8 +428,9 @@ mod tests {
 
     #[test]
     fn test_gradient_sort_with_nan_position_does_not_panic() {
-        // GradientStop::new() clamps NaN to 0.0, so construct directly to
-        // bypass the constructor and exercise the sort with a NaN field.
+        // `GradientStop::new` leaves a NaN position as NaN (`f32::clamp`
+        // propagates NaN), and the fields are public anyway; exercise the
+        // sort and the generators with a NaN position.
         let stops = vec![
             GradientStop {
                 position: 0.5,
@@ -578,5 +611,87 @@ mod tests {
         let mid = lut.sample(0.5);
         assert!(mid.r > 0.3 && mid.r < 0.7);
         assert!(mid.b > 0.3 && mid.b < 0.7);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact literal values, no accumulated error"
+    )]
+    fn test_sample_gradient_clamps_before_first_stop() {
+        // Regression: with stops at 0.25 and 0.75, t = 0 used to extrapolate
+        // with blend = -0.5 (gray 0.5 -> 0.25) instead of holding the first
+        // stop's color.
+        let stops = [
+            GradientStop::new(0.25, Color4f::new(0.5, 0.5, 0.5, 1.0)),
+            GradientStop::new(0.75, Color4f::new(1.0, 1.0, 1.0, 1.0)),
+        ];
+        assert_eq!(sample_gradient(&stops, 0.0).r, 0.5);
+        assert_eq!(sample_gradient(&stops, 0.1).r, 0.5);
+        assert_eq!(sample_gradient(&stops, 0.25).r, 0.5);
+        assert!((sample_gradient(&stops, 0.5).r - 0.75).abs() < 1e-6);
+        assert_eq!(sample_gradient(&stops, 0.9).r, 1.0);
+        assert_eq!(sample_gradient(&[], 0.5).a, 0.0);
+    }
+
+    #[test]
+    fn test_radial_and_sweep_hold_first_stop_color() {
+        let stops = vec![
+            GradientStop::new(0.25, Color4f::new(0.5, 0.5, 0.5, 1.0)),
+            GradientStop::new(0.75, Color4f::new(1.0, 1.0, 1.0, 1.0)),
+        ];
+        let config = GradientTextureConfig {
+            width: 64,
+            height: 64,
+            srgb: false,
+            premultiply: false,
+            mipmaps: false,
+        };
+        // Radial: the centre texel is t = 0, before the first stop.
+        let radial = generate_radial_gradient_texture(&stops, GradientTileMode::Clamp, &config);
+        assert_eq!(radial.len(), 64 * 64 * 4);
+        let centre = (32 * 64 + 32) * 4;
+        assert_eq!(radial[centre], 128, "centre must be the first stop (0.5)");
+        // No texel anywhere may be darker than the darkest stop.
+        assert!(radial.chunks(4).all(|px| px[0] >= 128));
+
+        // Sweep: just clockwise of +x is t ~ 0, before the first stop.
+        let sweep = generate_sweep_gradient_texture(&stops, GradientTileMode::Clamp, &config);
+        let idx = (33 * 64 + 63) * 4;
+        assert_eq!(sweep[idx], 128);
+        assert!(sweep.chunks(4).all(|px| px[0] >= 128));
+    }
+
+    #[test]
+    fn test_zero_width_lut_samples_transparent() {
+        // Regression: `width - 1` underflowed for an empty LUT.
+        let lut = GradientLUT::from_stops(&[], 0, GradientTileMode::Clamp);
+        assert_eq!(lut.data.len(), 0);
+        let c = lut.sample(0.5);
+        assert!(c.a.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_prealloc_bytes_is_capped_and_cannot_overflow() {
+        // Regression: the 1D generator reserved `width * 4` bytes unchecked
+        // (16 GiB for `u32::MAX`, and an overflow on 32-bit targets).
+        assert_eq!(prealloc_bytes(256, 1), 1024);
+        assert_eq!(prealloc_bytes(64, 64), 64 * 64 * 4);
+        assert_eq!(prealloc_bytes(0, 1), 0);
+        assert_eq!(prealloc_bytes(u32::MAX, 1), MAX_PREALLOC_BYTES);
+        assert_eq!(prealloc_bytes(u32::MAX, u32::MAX), MAX_PREALLOC_BYTES);
+        // The generated texture is exactly `width * 4` bytes whatever the
+        // capacity hint was.
+        let config = GradientTextureConfig {
+            width: 3,
+            ..Default::default()
+        };
+        let px = generate_gradient_texture_1d(&[], GradientTileMode::Clamp, &config);
+        assert_eq!(px.len(), 12);
+        assert!(
+            GradientStop::new(f32::NAN, Color4f::black())
+                .position
+                .is_nan()
+        );
     }
 }

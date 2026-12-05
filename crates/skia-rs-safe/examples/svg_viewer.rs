@@ -8,6 +8,10 @@
 //! Usage:
 //!   cargo run --example `svg_viewer`
 //!   cargo run --example `svg_viewer` -- path/to/file.svg
+//!   cargo run --example `svg_viewer` -- path/to/file.svg output.png
+//!
+//! The rendering is written to `target/svg_viewer_output.png` unless an output
+//! path is given as the second argument.
 
 use skia_rs_canvas::Surface;
 use skia_rs_codec::{ImageEncoder, ImageInfo, PngEncoder};
@@ -118,8 +122,18 @@ fn main() {
             let pixels = surface.pixels();
             let row_bytes = usize::try_from(width).unwrap() * 4;
 
-            let output_path = "svg_viewer_output.png";
-            let file = File::create(output_path).expect("Failed to create output file");
+            // Written to `target/` (git-ignored) unless a path is given as the
+            // second command-line argument.
+            let output_path = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "target/svg_viewer_output.png".to_string());
+            if let Some(dir) = std::path::Path::new(&output_path)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(dir).expect("Failed to create output directory");
+            }
+            let file = File::create(&output_path).expect("Failed to create output file");
             let writer = &mut BufWriter::new(file);
 
             let img_info = ImageInfo::new(width, height, ColorType::Rgba8888, AlphaType::Premul);

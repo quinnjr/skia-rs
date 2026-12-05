@@ -47,29 +47,31 @@ default-members = [
 exclude = ["fuzz"]  # Fuzz crate uses different edition for libfuzzer compatibility
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/skia-rs"
 authors = ["Joseph R. Quinn"]
-rust-version = "1.94"
+rust-version = "1.100"
 keywords = ["graphics", "2d", "skia", "rendering", "canvas"]
 categories = ["graphics", "rendering::graphics-api", "multimedia::images"]
 
 [workspace.dependencies]
 # Internal crates - version is required for crates.io, path is for local dev
-skia-rs-core = { version = "0.5.1", path = "crates/skia-rs-core" }
-skia-rs-path = { version = "0.5.1", path = "crates/skia-rs-path" }
-skia-rs-paint = { version = "0.5.1", path = "crates/skia-rs-paint" }
-skia-rs-canvas = { version = "0.5.1", path = "crates/skia-rs-canvas" }
-skia-rs-text = { version = "0.5.1", path = "crates/skia-rs-text", default-features = false }
-skia-rs-gpu = { version = "0.5.1", path = "crates/skia-rs-gpu" }
-skia-rs-codec = { version = "0.5.1", path = "crates/skia-rs-codec", default-features = false }
-skia-rs-svg = { version = "0.5.1", path = "crates/skia-rs-svg" }
-skia-rs-pdf = { version = "0.5.1", path = "crates/skia-rs-pdf" }
-skia-rs-ffi = { version = "0.5.1", path = "crates/skia-rs-ffi" }
-skia-rs-safe = { version = "0.5.1", path = "crates/skia-rs-safe" }
-skia-rs-skottie = { version = "0.5.1", path = "crates/skia-rs-skottie" }
+skia-rs-core = { version = "0.6.0", path = "crates/skia-rs-core" }
+skia-rs-path = { version = "0.6.0", path = "crates/skia-rs-path" }
+skia-rs-paint = { version = "0.6.0", path = "crates/skia-rs-paint" }
+skia-rs-canvas = { version = "0.6.0", path = "crates/skia-rs-canvas" }
+skia-rs-text = { version = "0.6.0", path = "crates/skia-rs-text", default-features = false }
+skia-rs-gpu = { version = "0.6.0", path = "crates/skia-rs-gpu" }
+skia-rs-codec = { version = "0.6.0", path = "crates/skia-rs-codec", default-features = false }
+skia-rs-svg = { version = "0.6.0", path = "crates/skia-rs-svg" }
+skia-rs-pdf = { version = "0.6.0", path = "crates/skia-rs-pdf" }
+skia-rs-ffi = { version = "0.6.0", path = "crates/skia-rs-ffi" }
+# default-features off: the `skia-rs` facade (its only consumer) forwards every
+# skia-rs-safe feature explicitly, so its own `default-features = false` works.
+skia-rs-safe = { version = "0.6.0", path = "crates/skia-rs-safe", default-features = false }
+skia-rs-skottie = { version = "0.6.0", path = "crates/skia-rs-skottie" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -122,7 +124,6 @@ base64 = "0.22"
 
 # WASM support
 wasm-bindgen = "0.2"
-js-sys = "0.3"
 web-sys = "0.3"
 getrandom = "0.2"
 
@@ -135,10 +136,12 @@ rand_xorshift = "0.3"
 # Git hooks
 cargo-husky = { version = "1.5", default-features = false, features = ["user-hooks"] }
 
+# NOTE: do not set `panic = "abort"` here. skia-rs-ffi (and the Node/Python
+# bindings) rely on unwinding so a Rust panic is caught at the language
+# boundary and reported as an error instead of killing the host process.
 [profile.release]
 lto = true
 codegen-units = 1
-panic = "abort"
 
 [profile.dev]
 opt-level = 1
@@ -166,6 +169,24 @@ lto = "thin"
 # attributes at item/module scope override this where a lint is a false
 # positive for a faithful Skia port. Each member crate opts in via
 # `[lints] workspace = true`.
+# `cfg(coverage)` is set by cargo-llvm-cov for every crate it builds (the CI
+# Coverage job; `--no-cfg-coverage` turns it off), and `cfg(coverage_nightly)`
+# additionally on a nightly compiler. Declaring them here lets tests adapt to
+# an instrumented build (`#[cfg(coverage)]`, `cfg!(coverage)`) without
+# tripping the `unexpected_cfgs` lint, which `-D warnings` makes an error.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+
+# Unoptimized build of everything, as a downstream crate's default `dev`
+# profile compiles skia-rs: recursion that fits the stack at opt-level 1
+# may not at opt-level 0. CI runs the stack-depth tests under it.
+[profile.dev-o0]
+inherits = "dev"
+opt-level = 0
+
+[profile.dev-o0.package."*"]
+opt-level = 0

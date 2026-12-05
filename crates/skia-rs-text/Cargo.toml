@@ -16,7 +16,7 @@ readme = "README.md"
 default = ["shaping", "system-fonts"]
 # Complex text shaping (ligatures, kerning, bidi reordering) through rustybuzz.
 # Without it `Shaper` maps each character to its glyph.
-shaping = ["dep:rustybuzz"]
+shaping = ["dep:rustybuzz", "dep:unicode-bidi-mirroring"]
 # `Shaper::with_font_db`, for fallback through a fontdb database.
 system-fonts = ["dep:fontdb"]
 
@@ -26,6 +26,12 @@ skia-rs-path = { workspace = true }
 rustybuzz = { workspace = true, optional = true }
 fontdb = { workspace = true, optional = true }
 ttf-parser = { workspace = true }
+self_cell = "1.2"
+unicode-bidi-mirroring = { version = "0.3", optional = true }
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
+unicode-segmentation = "1"
+unicode-bidi = "0.3"
 thiserror = { workspace = true }
 
 [dev-dependencies]

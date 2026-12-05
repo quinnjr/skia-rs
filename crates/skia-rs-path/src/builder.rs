@@ -169,22 +169,56 @@ impl PathBuilder {
     /// Uses four quarter-circle conics of weight √2/2 (upstream
     /// `gFourQuarterCircleConics`), CW starting at the 3-o'clock point.
     pub fn add_oval(&mut self, rect: &Rect) -> &mut Self {
+        self.add_oval_from(rect, false, 1)
+    }
+
+    /// Add an oval like Skia's `SkPathBuilder::addOval(oval, dir, startIndex)`.
+    ///
+    /// `start_index` selects the starting point: 0 = top-centre, 1 = right-
+    /// centre, 2 = bottom-centre, 3 = left-centre. The contour is clockwise
+    /// unless `ccw` is set.
+    fn add_oval_from(&mut self, rect: &Rect, ccw: bool, start_index: usize) -> &mut Self {
         let cx = f32::midpoint(rect.left, rect.right);
         let cy = f32::midpoint(rect.top, rect.bottom);
         let rx = rect.width() / 2.0;
         let ry = rect.height() / 2.0;
-        let w = OVAL_CONIC_WEIGHT;
+        // Upstream's OvalPointIterator / RectPointIterator orderings.
+        let on_curve = [
+            Point::new(cx, cy - ry),
+            Point::new(cx + rx, cy),
+            Point::new(cx, cy + ry),
+            Point::new(cx - rx, cy),
+        ];
+        let corners = [
+            Point::new(cx - rx, cy - ry),
+            Point::new(cx + rx, cy - ry),
+            Point::new(cx + rx, cy + ry),
+            Point::new(cx - rx, cy + ry),
+        ];
+        // Advancing by 3 (mod 4) steps backwards for the CCW direction.
+        let step = if ccw { 3 } else { 1 };
+        let mut oval_i = start_index % 4;
+        let mut rect_i = (start_index + usize::from(ccw)) % 4;
 
-        self.move_to(cx + rx, cy)
-            .conic_to(cx + rx, cy + ry, cx, cy + ry, w)
-            .conic_to(cx - rx, cy + ry, cx - rx, cy, w)
-            .conic_to(cx - rx, cy - ry, cx, cy - ry, w)
-            .conic_to(cx + rx, cy - ry, cx + rx, cy, w)
-            .close()
+        let start = on_curve[oval_i];
+        self.move_to(start.x, start.y);
+        for _ in 0..4 {
+            rect_i = (rect_i + step) % 4;
+            oval_i = (oval_i + step) % 4;
+            let (c, p) = (corners[rect_i], on_curve[oval_i]);
+            self.conic_to(c.x, c.y, p.x, p.y, OVAL_CONIC_WEIGHT);
+        }
+        self.close()
     }
 
     /// Add a circle.
+    ///
+    /// Like `SkPathBuilder::addCircle`, a negative (or NaN) radius adds
+    /// nothing.
     pub fn add_circle(&mut self, cx: Scalar, cy: Scalar, radius: Scalar) -> &mut Self {
+        if radius.is_nan() || radius < 0.0 {
+            return self;
+        }
         self.add_oval(&Rect::new(
             cx - radius,
             cy - radius,
@@ -290,16 +324,35 @@ impl PathBuilder {
         if oval.is_empty() || sweep_angle == 0.0 {
             return self;
         }
+        // A non-finite angle has no geometric meaning; emitting it would
+        // produce NaN points (and an unbounded segment count).
+        if !start_angle.is_finite() || !sweep_angle.is_finite() {
+            return self;
+        }
+        // An arc never covers more than one full turn (upstream
+        // `SkPath::arcTo` collapses larger sweeps to a single circle). This
+        // also bounds the number of emitted segments.
+        let sweep_angle = sweep_angle.clamp(-360.0, 360.0);
 
         // For a full sweep we can use the oval shortcut only when the start
-        // angle is a multiple of 90 degrees (upstream SkPathBuilder::addArc).
-        // Otherwise we honor the start angle by drawing the actual arc. The oval
-        // helper only emits CW geometry, so the shortcut is limited to sweep > 0.
+        // angle is a multiple of 90 degrees (upstream SkPathBuilder::addArc:
+        // `addOval(oval, dir, (startOver90I + 1) % 4)`, since oval index 1 is
+        // at angle 0). Otherwise we honor the start angle by drawing the
+        // actual arc.
         if sweep_angle >= 360.0 || sweep_angle <= -360.0 {
             let start_over_90 = start_angle / 90.0;
             let start_over_90i = start_over_90.round();
-            if (start_over_90 - start_over_90i).abs() < 1e-4 && sweep_angle > 0.0 {
-                return self.add_oval(oval);
+            // SkScalarNearlyEqual's default tolerance, SK_ScalarNearlyZero.
+            if (start_over_90 - start_over_90i).abs() <= 1.0 / 4096.0 {
+                let start_index = (start_over_90i + 1.0).rem_euclid(4.0);
+                // `start_index` is an integral value in [0, 4).
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "rem_euclid(4.0) of an integral value is an exact index in 0..4"
+                )]
+                let start_index = start_index as usize;
+                return self.add_oval_from(oval, sweep_angle < 0.0, start_index);
             }
         }
 
@@ -313,8 +366,8 @@ impl PathBuilder {
         let sweep_rad = sweep_angle.to_radians();
 
         // Starting point honors the start angle; direction follows the sweep sign.
-        let start_x = cx + rx * start_rad.cos();
-        let start_y = cy + ry * start_rad.sin();
+        let start_x = rx.mul_add(start_rad.cos(), cx);
+        let start_y = ry.mul_add(start_rad.sin(), cy);
         self.move_to(start_x, start_y);
 
         // Add arc segments (approximate with cubics), no x-axis rotation.
@@ -352,8 +405,12 @@ impl PathBuilder {
             return self;
         }
 
-        // Handle degenerate cases
+        // Handle degenerate cases. Non-finite radii/rotation cannot describe
+        // an ellipse, so they degrade to a straight line like zero radii.
         if rx == 0.0 || ry == 0.0 {
+            return self.line_to(x, y);
+        }
+        if !(rx.is_finite() && ry.is_finite() && x_axis_rotate.is_finite()) {
             return self.line_to(x, y);
         }
 
@@ -521,6 +578,11 @@ impl PathBuilder {
         sweep_angle: Scalar,
         rot: Option<&skia_rs_core::Matrix>,
     ) {
+        // A non-finite angle would yield NaN geometry, and `ceil_to_i32(NaN)`
+        // saturates to `i32::MAX` segments.
+        if !start_angle.is_finite() || !sweep_angle.is_finite() {
+            return;
+        }
         // Break arc into segments of at most 90 degrees
         let num_segments = ceil_to_i32(sweep_angle.abs() / std::f32::consts::FRAC_PI_2).max(1);
         let segment_angle = sweep_angle / scalar_from_i32(num_segments);
@@ -598,8 +660,8 @@ impl PathBuilder {
         &mut self,
         x1: Scalar,
         y1: Scalar,
-        mut rx: Scalar,
-        mut ry: Scalar,
+        rx: Scalar,
+        ry: Scalar,
         phi: Scalar,
         large_arc: bool,
         sweep: bool,
@@ -617,6 +679,17 @@ impl PathBuilder {
             rotation.values[skia_rs_core::Matrix::SCALE_X],
         );
 
+        // Steps 1-4 run in f64: with radii beyond ~1e19 the squared and
+        // fourth-power terms overflow f32, turning the centre computation into
+        // inf * 0 = NaN (silently clamped to zero by `max`), which centred a
+        // huge arc on the chord midpoint. (SkPath::arcTo sidesteps this by
+        // working on the unit circle.) f32 inputs cubed or squared twice stay
+        // well inside f64 range.
+        let (end_x, end_y) = (x2, y2);
+        let (sin_phi, cos_phi) = (f64::from(sin_phi), f64::from(cos_phi));
+        let (x1, y1, x2, y2) = (f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2));
+        let (mut rx, mut ry) = (f64::from(rx), f64::from(ry));
+
         // Step 1: Compute (x1', y1')
         let dx = (x1 - x2) / 2.0;
         let dy = (y1 - y2) / 2.0;
@@ -629,6 +702,15 @@ impl PathBuilder {
             let sqrt_lambda = lambda.sqrt();
             rx *= sqrt_lambda;
             ry *= sqrt_lambda;
+        }
+
+        // A minor arc whose chord is below f32 resolution relative to its
+        // radii deviates from that chord by less than the f32 rounding of
+        // points computed from its (far away) centre; emitting it as curves
+        // would only add that rounding error. Draw the chord instead.
+        if !large_arc && lambda < f64::from(f32::EPSILON) * f64::from(f32::EPSILON) {
+            self.line_to(end_x, end_y);
+            return;
         }
 
         // Step 2: Compute (cx', cy')
@@ -649,8 +731,8 @@ impl PathBuilder {
         let cyp = -sq * ry * x1p / rx;
 
         // Step 3: Compute (cx, cy)
-        let cx = cos_phi.mul_add(cxp, -(sin_phi * cyp)) + f32::midpoint(x1, x2);
-        let cy = sin_phi.mul_add(cxp, cos_phi * cyp) + f32::midpoint(y1, y2);
+        let cx = cos_phi.mul_add(cxp, -(sin_phi * cyp)) + f64::midpoint(x1, x2);
+        let cy = sin_phi.mul_add(cxp, cos_phi * cyp) + f64::midpoint(y1, y2);
 
         // Step 4: Compute angles
         let theta1 = angle_between(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
@@ -662,9 +744,35 @@ impl PathBuilder {
         );
 
         if !sweep && dtheta > 0.0 {
-            dtheta -= std::f32::consts::TAU;
+            dtheta -= std::f64::consts::TAU;
         } else if sweep && dtheta < 0.0 {
-            dtheta += std::f32::consts::TAU;
+            dtheta += std::f64::consts::TAU;
+        }
+
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the arc is emitted in f32; out-of-range values become infinite and take the line fallback below"
+        )]
+        let (cx, cy, rx, ry, theta1, dtheta) = (
+            cx as Scalar,
+            cy as Scalar,
+            rx as Scalar,
+            ry as Scalar,
+            theta1 as Scalar,
+            dtheta as Scalar,
+        );
+        // Overflowing intermediates (huge radii or endpoints) leave the center
+        // parameterization non-finite; fall back to a straight line rather
+        // than emitting NaN geometry.
+        if !(cx.is_finite()
+            && cy.is_finite()
+            && rx.is_finite()
+            && ry.is_finite()
+            && theta1.is_finite()
+            && dtheta.is_finite())
+        {
+            self.line_to(end_x, end_y);
+            return;
         }
 
         // The center parameterization above is computed in the ellipse-aligned
@@ -676,8 +784,8 @@ impl PathBuilder {
     }
 }
 
-/// Compute angle between two vectors.
-fn angle_between(ux: Scalar, uy: Scalar, vx: Scalar, vy: Scalar) -> Scalar {
+/// Compute the signed angle between two vectors.
+fn angle_between(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
     let n = ux.hypot(uy) * vx.hypot(vy);
     if n == 0.0 {
         return 0.0;
@@ -847,6 +955,41 @@ mod tests {
     }
 
     #[test]
+    fn test_conic_to_sanitizes_weight() {
+        // Ported from SkPathBuilder::conicTo.
+        let build = |w: Scalar| {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 0.0).conic_to(10.0, 0.0, 10.0, 10.0, w);
+            b.build()
+        };
+        let ctrl = Point::new(10.0, 0.0);
+        let end = Point::new(10.0, 10.0);
+
+        for w in [0.0, -1.0, Scalar::NAN, Scalar::NEG_INFINITY] {
+            let path = build(w);
+            assert_eq!(path.verbs(), &[Verb::Move, Verb::Line], "w = {w}");
+            assert_eq!(path.points()[1], end);
+            assert!(path.conic_weights.is_empty());
+        }
+
+        let path = build(Scalar::INFINITY);
+        assert_eq!(path.verbs(), &[Verb::Move, Verb::Line, Verb::Line]);
+        assert_eq!(&path.points()[1..], &[ctrl, end]);
+        assert!(path.conic_weights.is_empty());
+
+        let path = build(1.0);
+        assert_eq!(path.verbs(), &[Verb::Move, Verb::Quad]);
+        assert_eq!(&path.points()[1..], &[ctrl, end]);
+        assert!(path.conic_weights.is_empty());
+
+        for w in [0.5, 2.0, 1.0e38] {
+            let path = build(w);
+            assert_eq!(path.verbs(), &[Verb::Move, Verb::Conic], "w = {w}");
+            assert_eq!(path.conic_weights.as_slice(), &[w]);
+        }
+    }
+
+    #[test]
     fn test_line_after_close_injects_move() {
         // After close(), a line_to must start a new contour at the last move point.
         let mut b = PathBuilder::new();
@@ -933,6 +1076,218 @@ mod tests {
     }
 
     #[test]
+    fn test_add_arc_non_finite_angles_emit_nothing() {
+        let oval = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (start, sweep) in [
+            (Scalar::NAN, 90.0),
+            (0.0, Scalar::NAN),
+            (Scalar::INFINITY, 90.0),
+            (45.0, Scalar::INFINITY),
+            (45.0, Scalar::NEG_INFINITY),
+        ] {
+            let mut b = PathBuilder::new();
+            b.add_arc(&oval, start, sweep);
+            assert_eq!(
+                b.build().verb_count(),
+                0,
+                "add_arc({start}, {sweep}) must be a no-op"
+            );
+        }
+    }
+
+    #[test]
+    fn test_add_arc_sweep_is_capped_to_one_turn() {
+        let oval = Rect::new(0.0, 0.0, 100.0, 100.0);
+        // A huge sweep must not allocate one cubic per quarter turn.
+        let mut b = PathBuilder::new();
+        b.add_arc(&oval, 45.0, 1e12);
+        let verbs = b.build().verb_count();
+        assert!(
+            (5..=6).contains(&verbs),
+            "one turn is Move + 4 (or 5, on rounding) cubics, got {verbs}"
+        );
+
+        // Two turns collapse to one, in the requested direction.
+        let mut b = PathBuilder::new();
+        b.add_arc(&oval, 45.0, -720.0);
+        let path = b.build();
+        assert!((5..=6).contains(&path.verb_count()));
+        let last = path.last_point().unwrap();
+        let first = path.points()[0];
+        assert!(
+            (last.x - first.x).abs() < 0.01 && (last.y - first.y).abs() < 0.01,
+            "a full turn ends where it started: {first:?} vs {last:?}"
+        );
+    }
+
+    #[test]
+    fn test_arc_to_non_finite_input_degrades_to_line() {
+        // Non-finite radii or rotation must not spin up billions of segments.
+        for (rx, ry, rot) in [
+            (Scalar::INFINITY, 1.0, 0.0),
+            (1.0, Scalar::NAN, 0.0),
+            (10.0, 10.0, Scalar::NAN),
+        ] {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 0.0);
+            b.arc_to(rx, ry, rot, false, true, 5.0, 5.0);
+            let path = b.build();
+            assert_eq!(path.verbs(), &[Verb::Move, Verb::Line]);
+            assert_eq!(path.last_point(), Some(Point::new(5.0, 5.0)));
+        }
+    }
+
+    #[test]
+    fn test_arc_to_overflowing_geometry_degrades_to_line() {
+        // Finite inputs whose intermediates overflow f32 must stay bounded.
+        let mut b = PathBuilder::new();
+        b.move_to(-3e38, 0.0);
+        b.arc_to(1.0, 1.0, 0.0, false, true, 3e38, 0.0);
+        let path = b.build();
+        assert!(
+            path.verb_count() <= 6,
+            "bounded output, got {} verbs",
+            path.verb_count()
+        );
+    }
+
+    #[test]
+    fn test_add_round_rect_scales_radii_uniformly() {
+        // 10x100 rect with 50x50 radii: both radii scale by 0.1 to 5x5
+        // (a stadium), not rx=5 / ry=50 (a lens).
+        let mut b = PathBuilder::new();
+        b.add_round_rect(&Rect::new(0.0, 0.0, 10.0, 100.0), 50.0, 50.0);
+        let path = b.build();
+        let pts = path.points();
+        // The contour follows `SkPath::addRRect` (it starts on the left
+        // edge), so look the corner tangent points up rather than index them.
+        for expected in [
+            Point::new(5.0, 0.0),
+            Point::new(10.0, 5.0),
+            Point::new(10.0, 95.0),
+            Point::new(5.0, 100.0),
+            Point::new(0.0, 95.0),
+            Point::new(0.0, 5.0),
+        ] {
+            assert!(pts.contains(&expected), "{expected:?} missing from {pts:?}");
+        }
+        // No tangent point of the unscaled (lens) form.
+        assert!(!pts.contains(&Point::new(10.0, 50.0)));
+    }
+
+    #[test]
+    fn test_add_round_rect_degenerate_falls_back_to_rect() {
+        // Non-finite radii emit a plain rect instead of non-finite curves.
+        // (An unsorted rect is sorted first, like `SkRRect::setRectXY`.)
+        let mut b = PathBuilder::new();
+        b.add_round_rect(&Rect::new(10.0, 0.0, 0.0, 10.0), 2.0, 2.0);
+        let mut sorted = PathBuilder::new();
+        sorted.add_round_rect(&Rect::new(0.0, 0.0, 10.0, 10.0), 2.0, 2.0);
+        assert_eq!(b.build().points(), sorted.build().points());
+        for (rect, rx, ry) in [
+            (Rect::new(0.0, 0.0, 10.0, 10.0), Scalar::NAN, 2.0),
+            (Rect::new(0.0, 0.0, 10.0, 10.0), Scalar::INFINITY, 2.0),
+        ] {
+            let mut b = PathBuilder::new();
+            b.add_round_rect(&rect, rx, ry);
+            assert_eq!(
+                b.build().verbs(),
+                &[Verb::Move, Verb::Line, Verb::Line, Verb::Line, Verb::Close]
+            );
+        }
+    }
+
+    #[test]
+    fn test_add_circle_negative_radius_is_noop() {
+        // SkPathBuilder::addCircle only adds the oval when r >= 0; a negative
+        // radius must not emit a reversed circle that cancels a CW one.
+        let mut b = PathBuilder::new();
+        b.add_circle(50.0, 50.0, -10.0);
+        assert!(b.build().is_empty());
+        let mut b = PathBuilder::new();
+        b.add_circle(50.0, 50.0, Scalar::NAN);
+        assert!(b.build().is_empty());
+        let mut b = PathBuilder::new();
+        b.add_circle(50.0, 50.0, 0.0);
+        assert!(
+            !b.build().is_empty(),
+            "r == 0 still adds a (degenerate) oval"
+        );
+    }
+
+    #[test]
+    fn test_add_arc_full_sweep_starts_at_start_angle_oval_point() {
+        // SkPathBuilder::addArc turns a full sweep at a multiple of 90deg
+        // into addOval(oval, dir, (startOver90I + 1) % 4).
+        let oval = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let cases = [
+            (
+                0.0,
+                360.0,
+                Point::new(100.0, 50.0),
+                Point::new(100.0, 100.0),
+            ),
+            (90.0, 360.0, Point::new(50.0, 100.0), Point::new(0.0, 100.0)),
+            (180.0, 360.0, Point::new(0.0, 50.0), Point::new(0.0, 0.0)),
+            (-90.0, 360.0, Point::new(50.0, 0.0), Point::new(100.0, 0.0)),
+            (
+                450.0,
+                720.0,
+                Point::new(50.0, 100.0),
+                Point::new(0.0, 100.0),
+            ),
+            // Negative sweep: counter-clockwise oval.
+            (
+                90.0,
+                -360.0,
+                Point::new(50.0, 100.0),
+                Point::new(100.0, 100.0),
+            ),
+        ];
+        for (start, sweep, first, ctrl) in cases {
+            let mut b = PathBuilder::new();
+            b.add_arc(&oval, start, sweep);
+            let path = b.build();
+            let pts = path.points();
+            assert_eq!(pts[0], first, "add_arc({start}, {sweep}) start");
+            assert_eq!(pts[1], ctrl, "add_arc({start}, {sweep}) first control");
+            assert_eq!(pts.len(), 9, "four conics: {pts:?}");
+            assert_eq!(*pts.last().unwrap(), first);
+        }
+    }
+
+    #[test]
+    fn test_svg_arc_with_huge_radii_is_nearly_flat() {
+        // rx^2 overflows f32 for r > ~1.8e19; the arc between two points 10
+        // apart on a circle of radius 1e20 is indistinguishable from the chord.
+        for r in ["1e19", "1e20", "1e30", "3e38"] {
+            let p = crate::parse_svg_path(&format!("M0 0 A {r} {r} 0 0 1 10 0")).unwrap();
+            let bounds = p.bounds();
+            assert!(
+                bounds.top > -1.0
+                    && bounds.bottom < 1.0
+                    && bounds.left > -1.0
+                    && bounds.right < 11.0,
+                "r = {r}: bounds {bounds:?}"
+            );
+            let last = *p.points().last().unwrap();
+            assert!(
+                (last.x - 10.0).abs() < 1e-3 && last.y.abs() < 1e-3,
+                "r = {r}: ends at {last:?}"
+            );
+        }
+        // The large-arc variant goes all the way round the huge circle, but
+        // must still be finite and actually leave the chord.
+        let p = crate::parse_svg_path("M0 0 A 1e20 1e20 0 1 1 10 0").unwrap();
+        assert!(p.points().iter().all(Point::is_finite));
+        assert!(
+            p.bounds().height() > 1e19,
+            "large arc bounds {:?}",
+            p.bounds()
+        );
+    }
+
+    #[test]
     fn test_add_arc_full_circle_honors_start_angle() {
         // Full circle starting at 45 degrees: start point must honor startAngle,
         // not snap to the 3-o'clock oval start.
@@ -942,10 +1297,10 @@ mod tests {
         let path = b.build();
         let start = path.points()[0];
         let (cx, cy) = (50.0, 50.0);
-        let r = 50.0;
+        let r: Scalar = 50.0;
         let expected = Point::new(
-            cx + r * 45.0_f32.to_radians().cos(),
-            cy + r * 45.0_f32.to_radians().sin(),
+            r.mul_add(45.0_f32.to_radians().cos(), cx),
+            r.mul_add(45.0_f32.to_radians().sin(), cy),
         );
         assert!(
             (start.x - expected.x).abs() < 0.5 && (start.y - expected.y).abs() < 0.5,

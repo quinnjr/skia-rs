@@ -1,0 +1,16 @@
+#!/bin/sh
+#
+# Git LFS post-commit hook for skia-rs.
+#
+# `core.hooksPath` (set by scripts/install-hooks.sh) makes git look for hooks
+# only in this directory, so the hooks `git lfs install` puts in .git/hooks
+# no longer run. This one hands the event to git-lfs, as the stock LFS hook
+# does. (pre-push chains `git lfs pre-push` itself, after its checks.)
+#
+
+if ! command -v git-lfs >/dev/null 2>&1; then
+    echo "warning: this repository uses Git LFS but 'git-lfs' was not found on your PATH (post-commit hook skipped)" >&2
+    exit 0
+fi
+
+git lfs post-commit "$@"

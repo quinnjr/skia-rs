@@ -12,16 +12,25 @@ SVG parsing and rendering for [skia-rs](https://github.com/quinnjr/skia-rs), a p
 ## Usage
 
 ```rust
-use skia_rs_svg::SvgDom;
+use skia_rs_canvas::Surface;
+use skia_rs_svg::{parse_svg, render_svg_to_surface};
 
-// Parse an SVG file
-let svg = SvgDom::from_file("icon.svg")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Parse an SVG document
+    let source = std::fs::read_to_string("icon.svg")?;
+    let dom = parse_svg(&source)?;
 
-// Get the size
-let (width, height) = svg.size();
+    // Get the view box
+    let view_box = dom.get_view_box();
+    println!("View box: {}x{}", view_box.width(), view_box.height());
 
-// Render to canvas
-svg.render(canvas);
+    // Render it, scaled to fit, into a raster surface
+    let mut surface =
+        Surface::new_raster_n32_premul(256, 256).ok_or("failed to create surface")?;
+    render_svg_to_surface(&dom, &mut surface);
+
+    Ok(())
+}
 ```
 
 ## License
