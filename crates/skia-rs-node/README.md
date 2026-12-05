@@ -4,20 +4,23 @@ Node.js bindings for skia-rs, a 100% Rust implementation of Google's Skia 2D gra
 
 ## Installation
 
-### From npm (when published)
+### From the npm registry (when published)
 
 ```bash
-npm install @skia-rs/node
+pnpm add @skia-rs/node
 ```
 
 ### From Source
 
 ```bash
 # Install dependencies
-npm install
+pnpm install
 
-# Build native module
-npm run build
+# Build native module (generates index.js, index.d.ts and the .node binary)
+pnpm build
+
+# Run the smoke tests against the built module
+pnpm test
 ```
 
 ## Quick Start

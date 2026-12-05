@@ -3,7 +3,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use skia_rs_core::Scalar;
-use skia_rs_path::{FillType, Path, PathBuilder};
+use skia_rs_path::{FillType, PathBuilder};
 
 #[derive(Debug, Arbitrary)]
 enum PathCommand {

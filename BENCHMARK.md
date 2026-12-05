@@ -17,6 +17,7 @@ cargo bench -p skia-rs-bench --bench matrix_benchmarks
 cargo bench -p skia-rs-bench --bench canvas_benchmarks
 cargo bench -p skia-rs-bench --bench paint_benchmarks
 cargo bench -p skia-rs-bench --bench text_benchmarks
+cargo bench -p skia-rs-bench --bench memory_benchmarks
 
 # Run specific benchmark by name
 cargo bench -p skia-rs-bench -- "Point/new"
@@ -151,6 +152,11 @@ cargo bench -p skia-rs-bench -- --test
 
 ### Canvas Operations
 
+> These rows time state bookkeeping (save/restore, matrix, clip) on a
+> `Canvas::new` null canvas, which performs no rasterization; that is what
+> they are meant to measure. Drawing costs are in the Rasterization section
+> above and in the `Canvas/drawing` group, which draws into a raster surface.
+
 #### State Management
 | Operation | Time |
 |-----------|------|
@@ -207,6 +213,14 @@ cargo bench -p skia-rs-bench -- --test
 
 ### Text Operations
 
+> **Stale figures.** The glyph-lookup, measurement and TextBlob numbers below
+> were recorded when the text benchmarks used `Typeface::default_typeface()`,
+> which carries no font data, so they time the no-font fallback rather than
+> real font work. The benchmarks now load a real font
+> (`crates/skia-rs-text/tests/fixtures/demo.ttf`) and call the shaper; these
+> rows have not been re-measured since. Run
+> `cargo bench -p skia-rs-bench --bench text_benchmarks` for current numbers.
+
 #### Font Operations
 | Operation | Time |
 |-----------|------|
@@ -249,6 +263,9 @@ perf report
 ### Memory Profiling
 
 ```bash
+# Allocation counts and peak usage per operation (tracking allocator)
+cargo run --example memory_profile -p skia-rs-bench --release
+
 # Using Valgrind
 valgrind --tool=massif cargo test --release -p skia-rs-bench
 

@@ -7,6 +7,1129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **core**: `ColorType::is_alpha_only` (Skia's `SkColorTypeIsAlphaOnly`).
+- `skia-rs-svg`: `<mask>` (luminance and `mask-type="alpha"`), `<pattern>`
+  fills and strokes, `<filter>` with `feGaussianBlur`, `feOffset` and
+  `feDropShadow`, nested `<svg>` viewports, and `<symbol>` instantiated by
+  `<use>`.
+- `skia-rs-paint`: `RuntimeEffect::uniform_layout`, `RuntimeEffect::pack_uniforms`,
+  `UniformLayout` and `TargetUniform`: the layout of the WGSL / SPIR-V / MSL
+  `Uniforms` struct and the uniform data repacked into it.
+- `skia-rs-svg`: `SvgFontProvider`, `SvgFontQuery`, `SvgRenderOptions` and
+  `render_svg_with_options`, so an embedder can supply the typefaces
+  `<text>` is drawn with.
+- `skia-rs-paint`: a `spirv` feature for `RuntimeEffect::compile_to_spirv`.
+- `skia-rs-text`: `shaping` and `system-fonts` features (both on by default)
+  for the `rustybuzz` and `fontdb` dependencies. Without `shaping`,
+  `Shaper` maps each character to its glyph.
+- `skia-rs-codec`: `jpeg-decode` and `jpeg-encode` features; `jpeg` enables
+  both.
+- `skia-rs-text`: `Typeface::from_data_with_index` and
+  `Typeface::face_index`, for a face other than the first in a font
+  collection (`.ttc`/`.otc`).
+- `skia-rs-text`: `Typeface::from_shared_data` and `FontBytes`, for a
+  typeface that reads font data shared with its supplier (a memory map, an
+  embedder's font cache) instead of a copy.
+- `skia-rs-canvas`: `Surface::into_pixels`, which returns the pixel buffer
+  without copying it.
+
+### Changed
+
+- `skia-rs-svg`: `MAX_RENDER_DASHES` is deprecated and unused; see
+  `MAX_DASH_COUNT`. Dash patterns are no longer refused for being fine
+  relative to the shape's extent, only for exceeding `MAX_DASH_COUNT`.
+
+- `skia-rs-paint`: `RuntimeEffect::compile_to` for GLSL and MSL emits the
+  effect's `main` as `sk_main` (and calls it so): both targets reserve
+  `main`, so the output never compiled on its target. The host's stage
+  entry point calls `sk_main`. WGSL is unchanged.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` for GLSL and MSL emits every
+  user name the host never sees (locals, parameters, top-level constants,
+  functions other than `main`) as `sk_u_<name>` (`sk_v_<rest>` for
+  `_<rest>`), so it can no longer collide with a keyword, type or library
+  function of the target, nor with a function the generated code calls
+  (`atan`, `fabs`, `sign`, `rsqrt`, `atan2`, `all`, `any`,
+  `discard_fragment`). Names that were refused there (`device`, `matrix`,
+  `sample`, `uvec2`, `gl_x`, ...) are accepted for these; only `sk_` names,
+  names with `__` and (GLSL) names too long once prefixed are refused.
+  Uniforms keep their names and the target's rules.
+- The minimum supported Rust version is now 1.100 (was 1.94), and CI's
+  pinned lint toolchain is 1.100.1. This is a minor-version change under
+  `VERSIONING.md`.
+- `skia-rs-text`: `ColorGlyphLayer::clip_box` is replaced by `clip_boxes`
+  (every active `ClipList` box as a `ColorClipBox` with its transform), and
+  `ColorGlyphLayer` gains `groups` (the `PaintComposite` groups the layer is
+  drawn into, as `ColorLayerGroup`s).
+- `skia-rs-skottie`: when the frame cannot afford the offscreen layers a
+  layer's masks take as coverage, the layer is drawn through an
+  approximating chain of clips, and skipped only when it cannot afford even
+  that. On a canvas without offscreen layers (`Canvas::supports_layers` is
+  `false`) translucent or expanded masks, and opaque masks too large to
+  combine within their bound, are approximated by clips the same way: an
+  Add merges its outline into the region while that is a single outline,
+  and an Add or Difference that cannot be expressed as a clip is ignored.
+- **Breaking**: `skia-rs-paint` no longer depends on `naga` by default.
+  `RuntimeEffect::compile_to_spirv` (and `ShaderTarget::SpirV`) returns an
+  error unless the new `spirv` feature is on; `skia-rs-gpu` turns it on.
+- **Breaking**: `parse_svg` sizes a document as browsers size an SVG image.
+  `SvgDom::width`/`height` come from an absolute `width`/`height`, else the
+  `viewBox` (keeping its aspect ratio when one dimension is given), else
+  300×150. They were 100 when missing, and a percentage was read as a
+  fraction of a pixel.
+- `skia-rs-svg`: elements without a typed node (`SvgNodeKind::Unknown`) keep
+  all their attributes, and the content of `<mask>`, `<pattern>`,
+  `<filter>`, `<symbol>`, `<marker>`, `<title>`, `<desc>`, `<metadata>` and
+  `<script>` is no longer drawn where the element appears.
+- `skia-rs-svg`: `font-weight="bold"` is read as 700.
+- `skia-rs-svg`: an explicit `width="0"` or `height="0"` gives a zero
+  natural size instead of being treated as missing, and a size derived from
+  an extreme `viewBox` ratio is never infinite.
+- `skia-rs-svg`: a mask or pattern used inside its own content is a
+  reference cycle, and the element using it is not drawn. Rendering one
+  document does at most `SvgRenderOptions::max_pixel_work` pixels of work
+  (by default 2^28: each shape's bounds within the clip, each decoded image
+  and pattern tile, and the layers and filter passes inside mask and pattern
+  content) and skips what no longer fits. `SvgRenderOptions::deadline` stops
+  rendering at a given time; set it when rendering untrusted documents. A
+  `<filter>` with more than 16 primitives is ignored, and an `<image>` drawn
+  many times through `<use>` is decoded once. An `<image>` is only decoded
+  when its header declares at most 2^25 pixels, and one document's images
+  may decode to 2^26 pixels in all. Layers nested
+  inside one another may together cost a quarter of the pixel work, or
+  eight times the canvas if that is more; a translucent group past that is
+  not drawn. An element with `opacity="0"` is skipped. The deadline is
+  checked as elements start, so the layers still open when it passes can
+  take a further time that grows with the canvas (about 1.5 s for a release
+  build at 5000x5000). Separately, each draw is charged an estimated
+  rasterising cost against `SvgRenderOptions::draw_cost_budget` (by default
+  `MAX_RENDER_DRAW_COST`); once that is spent the render stops.
+  `render_svg_with_options` and `render_svg_to_surface_with_options` return
+  an `SvgRenderOutcome` whose `budget_exceeded` reports any of these limits
+  being hit. `SvgRenderOptions` now borrows its font provider and is no
+  longer `Copy`.
+- `skia-rs-svg`: a stylesheet keeps at most 10,000 rules, a selector with
+  more than 32 parts is ignored, and applying a stylesheet stops after 20
+  million selector-matching steps.
+- `skia-rs-svg`: `parse_svg` rejects documents whose elements nest more
+  than 256 deep, and rendering stops following references past 320 nested
+  nodes, eight nested masks or pattern tiles, or one million rendered
+  nodes.
+- **Breaking**: `skia-rs-canvas`'s `text` feature and `skia-rs-svg` no
+  longer turn on text shaping or `fontdb`, and `skia-rs-svg` no longer pulls
+  in the JPEG encoder. Depend on `skia-rs-text` or `skia-rs-codec` with the
+  features you need (the `skia-rs` and `skia-rs-safe` crates still enable
+  them).
+- Dependencies: `roxmltree` 0.21, `png` 0.18, `gif` 0.14, `ttf-parser` 0.25,
+  `rustybuzz` 0.20 and `fontdb` 0.23.
+- The workspace `[profile.release]` no longer sets `panic = "abort"`:
+  `skia-rs-ffi` and the Node/Python bindings rely on unwinding to turn a
+  Rust panic into an error at the language boundary instead of killing the
+  host process. This affects builds of this workspace (the released C
+  library archives and the binding modules), not crates used as
+  dependencies.
+- The examples write their output under `target/` by default (a path given
+  as the first argument overrides it) instead of into the repository root.
+  The repository-root examples are attached to `skia-rs-bench`
+  (`cargo run --example animation`, `--example basic_drawing_crates`); the
+  duplicate root `conformance_gen` is gone in favour of
+  `cargo run -p skia-rs-safe --example conformance_gen`.
+- CI: an `all-features` job lints and tests every optional feature, a
+  `wasm` job checks and lints `skia-rs-safe` for `wasm32-unknown-unknown`,
+  rustfmt and clippy run on a pinned toolchain, the MSRV job is blocking and
+  uses `--locked`, the dependency audit moved to its own scheduled workflow,
+  and the placeholder `conformance.yml` workflow was removed (the
+  `Conformance` jobs in `ci.yml` remain).
+- Fuzzing: 23 targets with committed seed corpora, built with
+  `cargo fuzz run -O` so that debug assertions and overflow checks apply to
+  the skia-rs crates only.
+- CI: the `test` job also tests `skia-rs-ffi`, `skia-rs-safe`, `skia-rs`
+  and the Python and Node bindings each on their own, so a missing
+  dependency feature is not hidden by workspace feature unification. The
+  GPU legs of the `Conformance` job are named for what they do (build the
+  backend and run the raster conformance test); the unused
+  `SKIA_RS_BACKEND` variable was removed. The Node binding's `test.js` now
+  runs in CI (Linux).
+
+### Fixed
+
+- **codec**: an 8-bit BMP whose `biClrUsed` exceeds 256 reads a 256-color
+  palette, as Skia does, instead of rejecting a valid file (or, on 32-bit
+  targets such as wasm32, overflowing the palette size and panicking).
+
+- **paint**, **canvas**: an alpha-only image shader takes the paint's color
+  wherever it is nested in the paint's shader (blend, compose and
+  local-matrix shaders, runtime-effect children), as in Skia; nested ones
+  drew black. `ImageShader::sample` now colors alpha-only images with the
+  paint color in context, set per draw through the new
+  `shader::enter_paint_color` (black when none is set).
+- **canvas**: an alpha-only image drawn with a paint whose shader is itself
+  an alpha-only image shader takes the paint color again (it drew black
+  since the paint shader started coloring alpha-only images).
+
+- **canvas**: an alpha-only image drawn with a paint that has a shader
+  (`draw_image`, `draw_image_rect`, nine-patch, lattice and mask-filter
+  draws) takes the shader's color scaled by the image alpha, as Skia's
+  `SkMakeBitmapShaderForPaint` does, instead of ignoring the shader;
+  `draw_atlas` ignores the paint's shader, as Skia does.
+- **canvas**: a paint whose shader is an image shader over an alpha-only
+  image (`Alpha8`, `A16Unorm`, `A16Float`) fills with the paint's color
+  scaled by the image alpha, as Skia's `SkImageShader` does, instead of
+  black.
+- **canvas**: `draw_image`/`draw_image_rect` (and the nine-patch, lattice
+  and atlas draws built on them) color an alpha-only image (`Alpha8`,
+  `A16Unorm`, `A16Float`) with the paint's color, as Skia does, instead
+  of drawing it black, and draw images of every color type: `RgbaF16`,
+  `Rgb565`, `Srgba8888` (so `Srgba8888` surface snapshots), `Rgb888x`
+  and the rest used to draw nothing.
+- **codec**: `Image::read_pixel` decodes every color type instead of
+  returning `None` for all but `Rgba8888`, `Bgra8888`, `Alpha8` and
+  `Gray8`.
+- **paint**: image shaders sample every color type instead of reading
+  transparent for all but the 8-bit RGB(A), `Alpha8` and `Gray8` ones.
+- **core**: `convert_pixels` loads every source color type (to `Rgba8888`,
+  `Bgra8888` and the float formats) instead of failing with
+  `UnsupportedColorType`; `Srgba8888` bytes convert unchanged.
+- **core**: converting `RgbaF16Norm` to `RgbaF16Norm` with an alpha
+  change clamps to [0, 1] too, as the conversions from other formats do.
+
+- **paint**: WGSL output renames a user function or constant named like a
+  word WGSL or naga reserves (`handle`, `sampler`, `filter`, ...) or like
+  a child's `<child>_eval` to `_skm_<name>` instead of refusing the
+  effect; uniforms, which the host binds by name, are still refused.
+- **core**: float conversions into `RgbaF16Norm` clamp to [0, 1] (NaN to
+  0), as Skia's SkConvertPixels does for normalized destinations.
+
+- **svg**: a filter over a whole page (a drop shadow on an A4 page at
+  300 dpi, a wide blur over a 4K frame) is drawn again: its layer counted
+  every pass of the filter against the layers open at once, which on a
+  canvas over 8.4 megapixels refused any page-size drop shadow. A filter
+  layer may now take the layers open at once eight canvases past their
+  cap. Its passes still count there, since they run as the layer closes:
+  the filtering that can run after `SvgRenderOptions::deadline` stays
+  bounded (about a second on a 1000 x 1000 canvas) instead of up to the
+  whole remaining pixel work.
+- **svg**: what a page-size filter holds is drawn again: a translucent
+  group, a translucent shape with both a fill and a stroke, a mask or a
+  nested filter inside a drop shadow on an A4 page at 300 dpi or a
+  4096 x 4096 canvas was refused, since only filter layers had an
+  allowance past the cap on the layers open at once. The layers open at
+  once are now bounded, whatever their kind, by two caps: the memory they
+  hold (eight canvases, or a quarter of the pixel work) and the work they
+  leave for when they close (that plus twelve canvases), which is what can
+  run after `SvgRenderOptions::deadline` (still about a second on a
+  1000 x 1000 canvas).
+- **svg**: inside a filter layer that extends past the canvas (an offset
+  or blur over a huge filter region reads up to 3 x 3 canvases), mask and
+  group-opacity layers and the shapes drawn there are charged the area the
+  canvas really allocates and draws, not just their part on the canvas:
+  ten nested masks in such a filter held 18 M pixels each while charged
+  2 M, ran 6.6 s (20 s three times over) uncut and 3-5 s past the
+  deadline; they are now refused within a second.
+- **svg**: filling a path with many edges crossing one another (a zigzag of
+  a million random legs) is charged for the sorting the rasterizer does
+  on every scanline, up to about twice as much per crossing, instead of
+  rendering for up to 1.6 times its draw-cost budget.
+- **paint**: WGSL output never uses a name naga (wgpu's WGSL compiler)
+  reserves: such locals are renamed and such uniforms, functions and
+  constants are refused, so `compile_to_spirv` and wgpu accept every WGSL
+  `compile_to` returns (`f32`, `array`, `bitcast`, `texture_2d`, ...).
+
+- **core**: `convert_pixels` from a float format (`RgbaF16`, `RgbaF16Norm`,
+  `RgbaF32`) now premultiplies or unpremultiplies in f32 before quantizing,
+  as `SkConvertPixels` does, so low-alpha colours survive the conversion to
+  8888 (a premul F16 pixel with straight colour 0.5 and alpha 1.4/255 gave
+  255, now 128). Conversions to F16 with an alpha change also round once.
+- **pdf**: The PDF/A validator no longer reports `FontMissingCmap` for
+  level B (A-1b, A-2b, A-3b); a `ToUnicode` CMap is required only for
+  levels A and U.
+- **paint**: WGSL output refuses a user function or constant named like a
+  child's `<child>_eval` and renames such locals and parameters, so they
+  cannot collide with the function the host defines; and WGSL accepts
+  uniforms named like predeclared functions (`length`, `step`, ...),
+  which are fields of `Uniforms` and never hide them, as GLSL and MSL do.
+- **svg**: each draw's fixed draw cost no longer grows with the canvas
+  height (the rasterizer's set-up does not), and a filled path point costs
+  8 units instead of 24, as measured: a dense A4 page at 300 dpi (400 000
+  small glyphs, or 300 000 small shapes), which renders in under a second,
+  is no longer cut short by the default budget.
+
+- **svg**: a filtered element's layer is charged the area the canvas
+  actually allocates and blurs for it (the clipped filter region plus what
+  the filter reads around it, up to nine times the canvas) instead of the
+  clipped region alone, so a huge blur over a huge filter region can no
+  longer run nine times past the draw-cost budget.
+
+- **svg**: a gradient's shader is built once per gradient (and object
+  bounding box) instead of on every draw, and building it is charged to the
+  draw-cost budget per stop, so a gradient with hundreds of thousands of
+  stops filled many times no longer renders for seconds uncharged.
+
+- **svg**: a dashed text stroke is dashed and charged glyph by glyph from
+  the glyph outlines, like Skia: its dashes count against the draw-cost
+  budget, a glyph that would produce more than `MAX_DASH_COUNT` dashes is
+  stroked solid, and ordinary dashed prose is no longer drawn solid and
+  reported as cut short.
+
+- **svg**: shaping text is charged to the draw-cost budget per character
+  and glyph each time it is rendered (in masks and patterns, once per
+  application), glyphs without an outline included.
+
+- **paint**: a uniform hides a function of its name in constant initializers
+  too, so calling it there is rejected as Skia does; GLSL refuses a uniform
+  named like the function another call is emitted as even when a local of
+  that name shadows the uniform; and GLSL/MSL check each child's
+  `<child>_eval` name like a name the host binds (`gl_`/`sk_` prefixes,
+  `__`, reserved words), so it cannot be illegal or collide with a
+  generated name.
+- **canvas**: Emboldened text drawn with an image filter no longer loses
+  the tips of sharp glyph corners: the filter layer now grows by the fake
+  bold stroke's miter reach (`SkStrokeRec::GetInflationRadius`, miter limit
+  4), and by the paint's own join and caps when fake bold widens a stroke.
+
+- **paint**: GLSL output refuses a uniform named `<child>_eval` for a child
+  of the effect, which would clash with the function the host supplies to
+  evaluate that child.
+
+- `skia-rs-paint`: SkSL calls of a name that a variable in scope (local,
+  parameter, uniform, child or constant) hides, like
+  `float floor = 1; floor(x)`, are rejected as in Skia ("not a function")
+  instead of being accepted and emitted as GLSL and MSL that does not
+  compile.
+- `skia-rs-paint`: `compile_to` for GLSL and MSL no longer emits code that
+  does not compile when a local or parameter hides a function the generated
+  code calls (`float all = 1; ... c == c`, a local `atan` with `atan2`) or a
+  constant or function is named like a Metal library function (`fabs`,
+  `sin`, `saturate`); a GLSL uniform that would hide one is refused.
+- `skia-rs-paint`: `compile_to` for GLSL refuses a uniform named
+  `sampler3DRect` (reserved in GLSL ES 3.00 and 4.50) or `main` (the
+  host's stage entry point), and identifiers longer than 1024 characters.
+- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and constants of those names are emitted under a prefix since; see Changed).
+- `skia-rs-svg`: attribute text re-read every time an element was rendered
+  or a resource applied (a `clip-path`, `mask` or `filter` reference, a
+  dash array, a resource's units or template `href`, an inherited paint
+  reference) was charged nothing outside `<use>`, so `<use>` fan-out or a
+  mask or pattern applied 100 000 times to content with megabyte-long
+  attributes rendered for over a minute. Every element visit and resource
+  application is now charged draw cost by the size of the element's
+  attributes; such documents stop within a fraction of a second and report
+  `budget_exceeded`.
+- `skia-rs-svg`: dashed strokes beyond 50 000 dashes per document were
+  silently drawn solid (graph paper of 400 dashed lines lost its last
+  lines). Dashing is now bounded per stroke like Skia (`MAX_DASH_COUNT`,
+  one million dashes) and each dash is charged draw cost; a stroke drawn
+  solid for exceeding it sets `budget_exceeded`.
+- **paint**: `compile_to` no longer refuses ordinary names that start like a type: GLSL treats only the real opaque-type spellings (`sampler2D`, `uimageCubeArray`, ...) as type names, so `textureCoord` or `imageSize` are accepted, and MSL accepts locals, parameters and uniforms named `vec`, `matrix` or `array`, which only shadow the `metal` templates (functions and globals of those names are still refused).
+
+- `skia-rs-canvas`: text drawn with an image filter (`draw_string`,
+  `draw_glyphs`, `draw_text_blob`, `draw_color_glyph`) on a recording
+  canvas opened an unbounded, uncharged filter layer per colour glyph and
+  filtered plain glyphs one by one, so playback was slow (one clip-sized
+  blur per glyph) and differed from drawing directly under `Src`, `DstIn`
+  and other destructive blend modes. Every text call now runs the filter
+  once, in one layer around the whole text bounded by its font bounding
+  boxes (as Skia's `AutoLayerForImageFilter` around `drawTextBlob`),
+  recorded or not; the layer's pixels are charged to the call's glyph
+  work budget.
+- `skia-rs-canvas`: that one filter layer is no longer charged to the
+  call's glyph work budget (like the filter layer of any other draw call),
+  so colour glyphs drawn one per call with a large blur under a shared
+  budget are all drawn, as without the filter. A font without a bounding
+  box bounds the layer by the glyphs' own outlines (as Skia's
+  `GlyphRun::sourceBounds`) instead of the clip, and `draw_color_glyph`
+  with an image filter returns `false` (drawing nothing) for a colour
+  glyph without COLR layers it can draw, so callers fall back.
+- `skia-rs-svg`: an inherited `stroke-dasharray` or `url()` fill or stroke
+  was copied into the presentation state of every element rendered below
+  it, so a megabyte-long value on the root over thousands of (`<use>`-
+  instantiated) elements took a minute to render. Inherited values are now
+  shared; an element's own dash pattern and keyword attributes are charged
+  to the node budget when it is instantiated through `<use>` or as a mask
+  or pattern, a dashed stroke is charged the entries of its pattern, and a
+  `url()` longer than every id is not looked up.
+- `skia-rs-svg`: `MAX_COPIED_STYLE_BYTES` charged a copied declaration only
+  its property and value bytes, about a thirtieth of the memory it takes
+  for short declarations (`*{x:1;y:1;...}` over a million elements grew
+  the heap by about 1.7 GB). Each copied declaration (and inherited font
+  family) is now also charged its allocations and map slot.
+- `skia-rs-paint`: SkSL `break` and `continue` outside a loop were
+  accepted (the interpreter returned nothing and the GLSL, MSL and WGSL did
+  not compile). They are now rejected, as in Skia ("break statement must be
+  inside a loop").
+- `skia-rs-paint`: `RuntimeEffect::compile_to(Msl)` accepted identifiers
+  that MSL reserves (Metal address spaces such as `device` and
+  `threadgroup`, C++ keywords and alternative tokens such as `and` and
+  `requires`, Metal type names such as `bool2` and `float2x3`) and emitted
+  code that did not compile; GLSL likewise accepted `uvec2`, `mat2x3`,
+  `isampler2D`, `invariant`, `sample` and similar. They are now refused
+  with a "reserved" error.
+- `skia-rs-paint` tests: the MSL syntax check passed thousands of file
+  names on one `clang++` command line, over Windows' 32,767-character
+  limit; runs are now sized to fit and a `clang++` that cannot be started
+  skips the check.
+- `skia-rs-svg`: the bytes of style declarations copied onto elements by
+  `apply_stylesheet` (and of an inherited `font-family` copied into `<text>`)
+  are capped by the new `MAX_COPIED_STYLE_BYTES` (64 MiB); a megabyte-long
+  value in a `*` rule over a thousand elements used to copy (and, for
+  `transform`, re-parse) a gigabyte.
+- `skia-rs-codec`: RAW decoding accepts linear DNGs (three samples per pixel,
+  such as ProRAW): their RGB samples are scaled by the black and white levels
+  instead of being rejected as a mismatched mosaic.
+- `skia-rs-svg`: CSS tag-name tests were charged one step whatever the
+  name's length, and element names come from the document, so selectors
+  against very long tag names compared megabytes per step (a 36 MB document
+  styled for 22 s). Tag tests are now charged per 64 bytes of name, like
+  ids and classes.
+- `skia-rs-paint`: the SkSL validator rejects a call of a function that is
+  defined further down (as SkSL does); the GLSL and MSL generated for it
+  called an undeclared function.
+- `skia-rs-canvas`: a line of large colour emoji is drawn whole again: the
+  pixels COLR glyphs draw are charged first to a per-call allowance that
+  grows with the clip area (capped), then to the text budget, which grows
+  only with the number of characters, so it no longer stops after one
+  emoji at 256 px; glyphs of thousands of layers stay bounded.
+- `skia-rs-canvas`: a COLR glyph drawn with a color filter that affects
+  transparent black tints only the glyph's rect, not the whole clip.
+- `skia-rs-canvas`: a COLR glyph drawn with an image filter on a recording
+  canvas is no longer cut to the glyph's bounds on playback: the filter
+  runs in a layer of its own outside the glyph-bounds clip, as when drawn
+  directly, so an offset, shadow or blur may reach past the glyph.
+- `skia-rs-text`, `skia-rs-canvas`: the COLR pixel allowance now belongs to
+  the `GlyphWorkBudget` (`GlyphWorkBudget::grant_pixel_allowance`,
+  `charge_pixels`, `pixel_allowance_remaining`): text-drawing calls that
+  share one budget share one allowance (the largest any of them granted)
+  instead of each getting its own, so a shared budget bounds their total
+  work, pixels included. A grid of colour emoji drawn one per call under a
+  budget made for all of them is still drawn whole.
+- `skia-rs-canvas`: under a perspective matrix, a COLR layer, clip box or
+  clip glyph that crosses the w = 0 plane is charged for the device area it
+  actually covers.
+- `skia-rs-svg`: CSS selector matching could run for seconds despite the
+  `MAX_SELECTOR_EVALUATIONS` budget, which charged one step per compound
+  selector however many classes it required or the element had: a rule
+  `.a.a.a...` with 300,000 classes, or thousands of class rules against
+  elements with thousands of classes, cost up to `10^11` comparisons per
+  render. A compound selector now has at most
+  `MAX_COMPOUND_SIMPLE_SELECTORS` (32) simple selectors (longer ones are
+  dropped), and a class test is charged by the length of the element's
+  class list.
+- `skia-rs-codec`: `Image::make_scaled_with` with `Mitchell`, `CatmullRom` or
+  `Lanczos3` left premultiplied pixels whose color exceeded their alpha
+  where color changes across an edge of constant alpha (the kernels'
+  negative lobes overshoot). Color is now clamped to alpha after filtering,
+  as Skia's raster pipeline does.
+- `skia-rs-paint`: generated MSL compiles where an `out` / `inout` argument is
+  a vector component or element (`f(v.zw, v.x)`, `d.x = map(p, d.y)`,
+  `g(m[0][1])`, `g(v[i])`): Metal references cannot bind to those, so the call
+  goes through a generated helper that copies the argument in and back, in
+  argument order. `out` / `inout` parameters are now `thread` references and
+  the uniforms parameter is `constant Uniforms& uniforms` (was
+  `const Uniforms&`, which a `constant` buffer cannot bind to), as Metal
+  requires an address space on every reference.
+- `skia-rs-canvas`: a COLR v1 glyph's `PaintComposite` group layers are
+  the glyph's size rather than the device's, their pixels are charged to
+  the text call's `GlyphWorkBudget`, and the group layers one glyph keeps
+  open at once are capped, so a few kilobytes of `COLR` can no longer
+  take minutes or gigabytes to draw.
+- `skia-rs-canvas`: a COLR v1 glyph's `ClipList` boxes are applied once
+  per run of layers sharing them (as a single rect clip when they stay
+  axis-aligned), not once per box per layer, and their masks are charged
+  to the text call's budget.
+- `skia-rs-canvas`: the pixels every COLR layer fills, and the masks of
+  its clip glyphs, are charged to the text call's `GlyphWorkBudget`, and
+  composite groups and clip masks are charged what they were measured to
+  cost (about ten times more than before), so a glyph of tens of thousands
+  of full-size layers can no longer take seconds to draw.
+- `skia-rs-canvas`: a COLR glyph drawn with a translucent paint, a blend
+  mode or a color filter applies it to the composed glyph as a whole, as
+  Skia does, instead of replacing every solid layer's alpha and every
+  layer's blend mode (composite groups faded twice, `Dst` or `Clear` drew
+  the glyph opaque). The foreground color takes the paint's alpha once.
+- `skia-rs-canvas`: COLR glyph layers are always filled: a stroke, path
+  effect or mask filter on the text paint grew plain layers but was cut
+  off at the bounds of composite groups.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `PaintComposite` whose source
+  draws nothing now still erases its backdrop with `Clear`, `Source`,
+  `SourceIn`, `DestinationIn`, `SourceOut` and `DestinationAtop`:
+  `Font::glyph_color_layers` records the empty group with a transparent
+  layer (`GlyphPaint::is_transparent`), which the canvas composites
+  without drawing.
+- `skia-rs-svg`: every statement at-rule in a `<style>` sheet (`@import x;`)
+  scanned the rest of the sheet for a `{`, so a run of them took quadratic
+  time: under 600 KB of `@x;` took 1.5 s to parse and a few MB took
+  minutes. The prelude scan now stops at the first `{` or `;`.
+- `skia-rs-core`: `Matrix::invert` computed the bottom row of an affine
+  matrix's inverse from rounded products, so it could come out as
+  `0.99999994` and the inverse of a rotation read as perspective
+  (`has_perspective`, `is_similarity`, `max_scale`, lattice culling in
+  `Path2DEffect`). The row is now written as exactly `0, 0, 1`, as
+  `SkMatrix::invert` does.
+- `skia-rs-gpu`: `VertexFormat::Unorm8x4.size()` returned 16 bytes for the
+  4-byte packed RGBA8 format, so strides and offsets computed from it were
+  wrong.
+- `skia-rs-canvas`: a blur mask filter drawn over a mask too large for full
+  resolution clamps its sigma to 532 in device space, as Skia does, before
+  scaling it to the reduced mask; sigmas past 532 came out about 30% wider.
+- `skia-rs-svg`: the opacity or mask layer of an element holding text
+  reached a fixed 10^7 user units along the baseline, so in large user units
+  (CAD or GIS exports, or a far `text-anchor="end"`) a long line was cut at
+  the layer's edge. The reach now covers the longest advance any shaping of
+  the line could produce (as wide as the clip in practice); bounds the
+  canvas matrix cannot map to a finite rectangle fall back to a clip-sized
+  layer.
+- `skia-rs-canvas`: COLR v1 `PaintComposite` is drawn into isolated
+  layers, as in Skia: the backdrop into a group, the source into a nested
+  group composited onto it with the composite mode. The source was blended
+  straight onto the canvas, so `SourceIn` filled the whole source glyph and
+  `Clear` / `Source` / `DestinationOut` / `Xor` erased page content.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `ClipList` box reached through
+  a `PaintColrGlyph` under a `PaintTransform` moves with the glyph instead of
+  staying put and clipping its layers away, and the base glyph's box still
+  clips layers inside a nested glyph with a box of its own.
+- `skia-rs-core`: `Color::from_css` (and so SVG color attributes) follows
+  CSS Color 4 for `rgb()` / `rgba()` / `hsl()` / `hsla()`: percentage
+  channels (`rgb(100%, 0%, 0%)`), fractional channels, the space syntax with
+  `/ alpha`, percentage alpha and case-insensitive function names are
+  accepted; out-of-range channels clamp (`rgb(300, 0, 0)` is red, where it
+  was `None`); hue takes `deg` / `grad` / `rad` / `turn`; and `hsl()`
+  saturation / lightness and `hwb()` whiteness / blackness clamp to
+  `[0%, 100%]` (`hsl(0, 200%, 25%)` was `#bf0000`, now `#800000`). The
+  legacy comma syntax still rejects mixed numbers and percentages.
+- `skia-rs-core`: CSS Color 4 percentages in `oklab()` / `oklch()` (a, b,
+  C: 100% = 0.4), `lab()` (a, b: 100% = 125) and `lch()` (C: 100% = 150)
+  used the wrong reference (`oklch(70% 50% 30)` parsed as pure red), and a
+  malformed `/ alpha` in a Level 4 color function gave an opaque color
+  instead of `None`. Non-finite components (`inf`, `NaN`) are rejected.
+- `skia-rs-path`: boolean ops and `Path::contains` on a very small path
+  (extent below ~1e-16) split every curve into 4096 segments: the
+  size-relative flattening tolerance squared underflowed `f32` to zero, so
+  no curve, not even a straight one, was ever flat enough. The squared
+  tolerance is now floored at the smallest normal `f32`.
+- `skia-rs-gpu`: `ShaderCompiler::validate_detailed` cached every source it
+  ever saw, keyed by a 64-bit hash, so memory grew without bound and a hash
+  collision returned another shader's verdict. The cache is now keyed by the
+  source text and bounded (256 entries, 4 MiB of source).
+- `skia-rs-gpu`: `ShaderCompiler::preprocess` substituted defines one after
+  another in `HashMap` order, so a define whose value contained `${...}` was
+  expanded or not depending on iteration order. Substitution is now a single
+  pass that inserts values verbatim.
+- `skia-rs-gpu`: an inverse fill prepared by `prepare_stencil_cover` with
+  explicit `clip_bounds` padded its cover quad (and stencil clipping) by one
+  unit, painting a one-unit ring outside the clip. The cover quad is now
+  exactly the clip.
+- `skia-rs-gpu`: `WgpuExecutor::execute` rejected any scissor reaching past
+  the surface, so a rounded-out fractional clip such as `(0.5, 0)-(100.5, 100)`
+  on a 100x100 target failed the whole command buffer and drew nothing. As in
+  Skia, the scissor is now intersected with the surface; only a box whose far
+  edge overflows `u32` is an error.
+- `skia-rs-gpu`: a contour with a zero-area spike that doubles back on
+  itself (e.g. `M0,15 L0,0 L10,0 L10,10 L0,10 L0,5 Z`) was judged convex,
+  because the spike's two reversal turns cancelled, and was fanned from the
+  spike tip, painting outside the fill. A direction reversal now makes the
+  contour non-convex, as in Skia, so it goes through stencil-then-cover.
+- `skia-rs-paint`: `TileImageFilter` clamped its source rect to the layer
+  before tiling, so a source rect reaching past the layer (or moved there
+  by a translating CTM) tiled with a shorter period and a shifted anchor,
+  and fractional edges were truncated. As in `SkTileImageFilter`, both
+  rects are now rounded out, the source is tiled as given, and source
+  pixels outside the layer are transparent.
+- `skia-rs-paint`: a degenerate Repeat / Mirror gradient with
+  `INTERPOLATE_PREMUL` averaged the premultiplied colors; like Skia's
+  `MakeDegenerateGradient` it now averages the colors as given, whatever
+  the interpolation flags (`[opaque red, transparent]` is
+  `(0.5, 0, 0, 0.5)` unpremultiplied, not premultiplied).
+- `skia-rs-paint`: WGSL float literals are now `f32` (`2.5f`) instead of
+  abstract floats, which naga refused to convert to integers: `int(2.5)`
+  failed `compile_to_spirv` with "abstract floating-point values cannot be
+  automatically converted to integers".
+- `skia-rs-paint`: the WGSL emitter evaluated an assignment target twice
+  when the assignment's value was used (`y = (v[f(i)] = 3.0)`), when a
+  compound assignment or increment had to be spelled out, and when an
+  `inout` argument was copied back, so side effects in an index ran twice
+  and the value was read from a different element. The target is now
+  evaluated once, with computed indices held in temporaries.
+- `skia-rs-paint`: the GLSL and MSL generators refused an assignment whose
+  value calls a function with an `out`/`inout` argument writing the
+  assignment's own variable (`d.x = map(p, d.y);`, `x = g(x);`), although
+  the argument is written back before the store on every target. Only the
+  target's indices, other writes to the target (`x = x++`) and compound
+  assignments (`x += g(x)`) are still refused.
+- `skia-rs-paint`: `SkSL` comment stripping rescanned the current line at
+  every block comment, so one long line of comments took seconds within the
+  source size limit; it is now linear.
+- `skia-rs-paint`: side effects inside an expression now happen in the same
+  order on every target, the interpreter's: operands and arguments left to
+  right; an indexed variable is read after its index (the interpreter read
+  a vector or matrix before an index with side effects, an array after);
+  an assignment evaluates its value before its target's indices, a compound
+  assignment reads its target before the value. The WGSL emitter hoisted a
+  side effect ahead of the operands to its left (`x + (x = 2.0)` was 4, not
+  3; `vec2(x, x++)` read its first `x` after the increment) and, since the
+  previous fix, computed `v[i] = float(++i)`'s index before the value; it
+  now holds such operands in `let` temporaries. GLSL and MSL, which print the
+  expression as it is (C++ leaves the order unspecified), now refuse an
+  expression that both changes a variable and uses it elsewhere, or passes
+  overlapping `out`/`inout` arguments, with "split the expression into
+  statements".
+- `skia-rs-canvas`: a mask filter's coverage mask covers the shape's device
+  bounds within the clip, each outset by the filter's full reach, as
+  Skia's `SkDraw::ComputeMaskBounds`. It used to cover the whole clip (a
+  blurred point, glyph or line segment on a large canvas built and blurred
+  a canvas-sized mask each) and capped the reach at the canvas size, so a
+  wide blur of a shape larger than the canvas came out faint. A mask past
+  2^24 pixels (or four times the target's) is filtered at reduced
+  resolution and scaled up instead of cut short.
+- `skia-rs-canvas`: a draw with an image filter passes its bounds (with the
+  stroke and mask-filter blur) to its implicit layer, as Skia's
+  `AutoLayerForImageFilter` does, so a destructive blend mode (`DstIn`,
+  `Src`, `Clear`, ...) no longer clears the canvas outside the draw, and a
+  small filtered draw no longer filters a clip-sized layer. Text and atlas
+  draws still use a clip-sized layer. Non-finite rects, ovals, circles,
+  arcs and round rects are rejected before the layer.
+- `skia-rs-canvas`: `Canvas::clip_rect` ignores a non-finite rect (a NaN
+  edge clipped everything away) and sorts the rect first, as
+  `SkCanvas::clipRect` does.
+- `skia-rs-canvas`: the clip stack's budget for the anti-aliased masks its
+  saved states hold now grows with the device (eight device-sized masks,
+  at most 2^29 pixels), so one saved device-sized mask no longer turns
+  every later anti-aliased clip under it aliased; and the held total is
+  kept per save level instead of recounted on every clip, which made deeply
+  nested anti-aliased clips quadratic.
+- `skia-rs-svg`: the opacity (and mask) layer of an element whose content
+  is an instantiated `<symbol>`, a nested `<svg>`, text or a filtered
+  element was sized to the whole clip, so a few dozen translucent icons on
+  a large canvas exhausted `MAX_LAYER_PIXELS` and the rest were not drawn.
+  Such layers are now bounded by the clipping viewport, the filter region
+  or a band a few ems high along the line of text. An SVG-in-OpenType
+  glyph is clipped to a margin of one em around its cell (two above), so
+  its render no longer opens page-sized layers.
+- `skia-rs-svg`: pretty-printed export indented every element by its full
+  depth, so a deeply nested document grew with the square of its depth
+  (a 4 MB input produced 510 MB). Indentation is now capped at 32 levels.
+- `skia-rs-svg`: exporting an element without a typed node (`<pattern>`,
+  `<mask>`, `<filter>` primitives, `<a>`, `<foreignObject>`) dropped its
+  `x`/`y`/`width`/`height`/`href` (a re-imported pattern lost its tile and
+  painted nothing), and wrote `xlink:` attributes without declaring the
+  namespace, so the output could not be parsed back. Only the attributes
+  the exporter writes for that element kind are now left to it, and
+  `xlink:` attributes are written under their SVG 2 local name.
+- `skia-rs-pdf`: `PdfImage::try_from_jpeg` and PDF/A validation accepted
+  any JPEG frame header, so lossless (SOF3), hierarchical, arithmetic-coded
+  (SOF9 to SOF15) and 12-bit JPEGs were passed through as `/DCTDecode` with 8
+  bits per component, which readers cannot decode. As Skia's
+  `SkGetJpegInfo`, only 8-bit SOF0, SOF1 and SOF2 frames are accepted now.
+- `skia-rs-skottie`: opaque masks that add or take a difference were drawn
+  as coverage (one offscreen layer per mask, plus three), so a few hundred
+  layers with two opaque Add masks each exhausted the frame and about half
+  of them were not drawn; on a canvas without layers they were approximated,
+  so an Add of outlines wound in opposite directions left a hole where they
+  overlap and a later Add or Difference could be lost. As upstream
+  `AttachMask` does, they are now combined exactly into one clip with path
+  boolean operations, each flattened first and charged before it runs by
+  its segment count times the pairs of segments that touch (a crossing costs
+  the sweep up to about the segment count, so a self-intersecting star
+  polygon costs about the cube of its size), and refused past 512 segments
+  or when it would cost more than the coverage it replaces. A layer of 30
+  self-intersecting 511-point star masks took about 30 s for one frame when
+  the operations were charged by the square of their size; the worst frame
+  now stays under about a second.
+- `skia-rs-skottie`: masks in Lighten or Darken mode, or in a mode that is
+  not recognised, took part in rendering (an unknown mode read as Add): they
+  seeded the mask region and counted towards the per-layer mask cap. As in
+  upstream Skottie, which supports only Add, Subtract, Intersect and
+  Difference, they are now ignored, and `MaskMode::from` maps an unknown
+  mode to `MaskMode::None`.
+- `skia-rs-skottie`: evaluating an animated property scanned every one of
+  its keyframes on every frame, so a property with a million keyframes in a
+  precomp instanced thousands of times took over a minute per frame. The
+  keyframes bracketing a frame are now found by binary search.
+- `skia-rs-canvas`: `draw_image` / `draw_image_rect` ignored the paint's mask
+  filter. As in Skia's `SkBitmapDevice::drawImageRect`, the destination
+  rect is now drawn through the mask filter with a clamped image shader
+  mapping `src` onto `dst`, so a blurred image fades out like a blurred
+  rect. Nine-patch, lattice and atlas draws ignore the mask filter, as
+  `SkCanvas` does (rather than blurring each cell on its own).
+- `skia-rs-svg`: the layers of translucent, masked and filtered elements
+  are charged to the work budget (`max_pixel_work` and the draw cost)
+  wherever they are, not only inside mask and pattern content, and mask
+  and filter layers are bounded by the mask or filter region and the
+  element instead of covering the whole clip. A thousand 1x1 masked or
+  blurred rects reached through `<use>` on a 1000x1000 canvas took a
+  minute with no budget reporting it; a group's opacity layer is now also
+  sized to content reached through `<use>`.
+- `skia-rs-svg`: `render_svg_in_container_with_options` and
+  `render_svg_element_in_container_with_options` take render options and
+  report the outcome; `draw_glyph_svg` renders a glyph with a work budget
+  sized to the glyph.
+- `skia-rs-svg`: filters honour their filter region (the blur of a shape is
+  cropped to its bounding box plus 10% by default, as in browsers),
+  `filterUnits` and `primitiveUnits="objectBoundingBox"`. A primitive that
+  reads anything but the previous result (`in="SourceAlpha"`, an earlier
+  `result`) leaves the element unfiltered, like an unsupported primitive,
+  instead of being applied to the wrong input. Filter graphs remain
+  unsupported (see the crate's `GAPS.md`).
+- `skia-rs-svg`: a translucent group whose layer does not fit
+  `MAX_LAYER_PIXELS`, or that is nested in 16 other translucent groups, is
+  not drawn and sets `SvgRenderOutcome::budget_exceeded`; it was drawn at
+  full opacity.
+- `skia-rs-svg`: percentages in the `x`/`y`/`width`/`height` of a
+  `userSpaceOnUse` mask or pattern resolve against the viewport; they were
+  read as fractions of a user unit, so the default mask region was
+  1.2 units wide and hid the masked element.
+- `skia-rs-svg`: the object bounding box of a group (for masks, clip paths
+  and filters in `objectBoundingBox` units) includes its descendants'
+  transforms and the content of its `<use>` elements.
+- `skia-rs-svg`: `clipPathUnits="objectBoundingBox"` is honoured: the clip
+  geometry is mapped onto each clipped element's bounding box.
+- `skia-rs-svg`: a `<pattern>` inherits the attributes and content it does
+  not specify from the pattern its `href` (or `xlink:href`) names, as
+  Inkscape writes them; such patterns painted nothing.
+- `skia-rs-svg`: a `<symbol>` without a `viewBox` instantiated by `<use>`
+  establishes a viewport and clips to it.
+- `skia-rs-svg`: applying a stylesheet charges each matching rule's
+  declarations to `MAX_SELECTOR_EVALUATIONS`, and CSS properties that are
+  not SVG presentation properties are no longer stored in
+  `SvgNode::attributes`. A 47 KB document with one universal rule of
+  thousands of made-up properties took seconds and gigabytes of memory to
+  style, whatever deadline the render had.
+- `skia-rs-path`: `PathBuilder::add_circle` with a negative radius added a
+  reversed circle; like `SkPathBuilder::addCircle` it now adds nothing.
+- `skia-rs-path`: `PathBuilder::add_arc` with a full sweep at a multiple of
+  90 degrees always started at 3 o'clock (and drew negative sweeps as real
+  arcs); it now starts at the start angle's oval point and follows the
+  sweep direction, like `SkPathBuilder::addArc`.
+- `skia-rs-path`: SVG arcs with radii above ~1e19 overflowed while finding
+  the ellipse centre and drew an arc of the full radius instead of a
+  near-flat one. The centre is now computed in f64, and a minor arc too
+  flat to resolve in f32 is drawn as its chord.
+- `skia-rs-path`: boolean ops (`op`, `simplify`) flattened curves with a
+  fixed 0.5-unit tolerance, turning small operands such as unit circles into
+  diamonds. The tolerance now scales with each operand's size.
+- `skia-rs-core`: a tabulated ICC `curv` tag was reported as sRGB for
+  nearly every table, including the linear identity table and gamma 1.8
+  tables. Only tables that track the sRGB curve are sRGB now; others become
+  a pure power curve estimated from the table (identity is `Linear`).
+- `skia-rs-gpu`: `PathTessellator::classify_fill` and
+  `tessellate_fill_convex` routed a convex path with an inverse fill type
+  (`InverseWinding` / `InverseEvenOdd`) to direct triangulation, which
+  filled the inside instead of the outside. Inverse fills now always go
+  through stencil-then-cover.
+- `skia-rs-gpu`: filling a convex contour ear-clipped it in quadratic time
+  (a 100k-point circle took about 20 s). Convex contours are now fanned in
+  linear time.
+- `skia-rs-gpu`: `paint_to_pipeline` ignored a paint's color filter, mask
+  filter, image filter and path effect and reported a supported plan that
+  drew without them. Such paints now plan as `BuiltinShader::Unsupported`.
+- `skia-rs-gpu`: `ScissorRect::from_rect` truncated the origin and the
+  size separately, so a fractional rect could lose a pixel it covers
+  (`[0.6, 2.4]` kept only pixel 0). It now rounds out to every touched
+  pixel, like `SkRect::roundOut`.
+- `skia-rs-gpu` (`vulkan`): `VulkanContext::wait_idle` (and
+  `GpuContext::submit_and_wait`) could run `vkDeviceWaitIdle` on two
+  threads at once, which Vulkan forbids (queue access must be externally
+  synchronized). Calls are now serialized; the new
+  `VulkanContext::lock_queues` lets callers using the raw queue handles
+  take the same lock.
+- `skia-rs-gpu`: `tiling::generate_tiles` stretched the source over the
+  whole destination on a `Clamp` or `Decal` axis (a 64px image over 200px
+  was drawn 3x too large). Like `SkImageShader`, the source is now drawn at
+  its native size from the destination origin; `Decal` leaves the rest
+  empty and `Clamp` adds edge strips that sample only the edge texel.
+- `skia-rs-text`: `FontMgr::make_from_data` and `make_from_file` ignored
+  the collection index and always returned the first face. Glyph lookup,
+  outlines, metrics and shaping now read a typeface's own face.
+- `skia-rs-svg`: a CSS selector with thousands of parts overflowed the
+  stack while parsing, and a `<filter>` with tens of thousands of
+  primitives overflowed it while rendering, and masks or patterns that refer to themselves, or
+  chain through one another, took exponential time.
+- `skia-rs-paint`: `BlurMaskFilter` did not clamp its sigma, so a huge
+  sigma made blurring take time proportional to it.
+- `skia-rs-svg`: documents with a `<!DOCTYPE>` (including internal entity
+  declarations) failed to parse.
+- `skia-rs-svg`: a deeply nested document overflowed the stack while
+  parsing or rendering (from a few hundred elements deep in an unoptimized
+  build; the parser now also fits the deepest accepted document at
+  opt-level 0, as a dependent crate's default `dev` profile builds it,
+  where 180 nested elements used to abort the process), and `<use>` chains could overflow it or take exponential time
+  while rendering.
+- `skia-rs-canvas`: anti-aliased path clips with sloped or curved edges were
+  misshapen, because the clip mask stepped its edges a full scanline for
+  each quarter-scanline sample.
+- `skia-rs-paint`: `BlurImageFilter`, `BlurMaskFilter` and
+  `DropShadowImageFilter` blurred about 1.7 times wider than their sigma
+  (the drop shadow with a box instead of a Gaussian profile).
+- `skia-rs-text`: `Typeface::from_shared_data` read the shared bytes again
+  for the shaping face and `font_data`, so an `AsRef` that returned
+  different bytes later bypassed the admission checks and layout budget.
+  The bytes are now read once; the shaping face refuses any other slice.
+- `skia-rs-text`: oblique fonts, and upright fonts with a nonzero
+  `post.italicAngle`, reported `FontSlant::Italic`. The slant now comes
+  from `OS/2.fsSelection` (oblique, then italic) or `head.macStyle`, as in
+  Skia.
+- `skia-rs-ffi`: a hard-edged rectangle intersection clip that followed a
+  difference or anti-aliased rectangle clip in the same save replaced it
+  instead of intersecting with it, so `sk_canvas_clip_rect` with
+  `Difference` was lost.
+- `skia-rs-python`: built on its own (outside the workspace), the `png`
+  feature compiled skia-rs-codec without its PNG encoder, so
+  `Surface.save_png` and `encode_png` always failed.
+- `skia-rs-safe` / `skia-rs`: the `svg` feature (on by default) rendered
+  SVG `<text>` without shaping or system font fallback, because only the
+  `text` feature turned on `skia-rs-text`'s `shaping` and `system-fonts`
+  features. `svg` now turns them on too.
+- `skia-rs-node`: passing an object of the wrong class (a `Point` where a
+  `Paint` is expected, a `Point` to `Matrix.concat`) or reading a getter
+  of one class on an object of another (also after
+  `Object.setPrototypeOf`) read memory of the wrong type and could crash
+  Node. Every class now carries a type tag that is checked before its
+  data is read; a mismatch throws `Expected a <Class> object`.
+- `skia-rs-node`: two copies of the addon loaded in one process (two
+  installed versions, or one file loaded from two paths) accepted each
+  other's objects, and an object wrapped by another native addon had 8
+  bytes read behind its native pointer before the class check. Objects are
+  now marked with a Node-API type tag (`napi_type_tag_object`) unique to
+  the class and to the loaded copy, checked with
+  `napi_check_object_type_tag` before anything behind the wrapped pointer
+  is read, for class arguments and for the `this` of every method, getter
+  and setter. Constructors called as functions on an existing object
+  (`Point.call(paint)`) now throw. `Rect.fromXywh`/`fromWh` and the
+  `Matrix` factories are static methods returning tagged instances (same
+  JavaScript API).
+- `skia-rs-paint`: gradients now follow Skia's stop search at hard stops
+  (positions `[0, 1, 1]` clamped past the end, or `[0, 0.5, 0.5, 1]` at
+  0.5, take the later color), a single-color gradient is that color
+  everywhere (no Decal transparency, nothing outside a conical cone), a
+  linear gradient whose ends coincide, a sweep with equal angles and a
+  two-point conical gradient with the same circle twice are degenerate as
+  in `SkGradientShader` (Clamp: last color, or the first color inside the
+  circle / up to the angle; Repeat and Mirror: the average; Decal:
+  nothing), and a sweep with a start after its end or non-finite angles
+  draws nothing, like the null shader `MakeSweep` returns.
+- `skia-rs-paint`: `TileImageFilter` kept the input outside its destination
+  rect (and everything when a rect was empty); like `SkTileImageFilter`,
+  its output is now transparent outside the destination rect.
+- `skia-rs-paint`: `BlurMaskFilter::apply_mask` extended the mask's edge
+  pixels outward, so a mask filling its buffer did not fall off at the
+  edges; outside the mask is now empty, as in `SkBlurMask`. A non-finite
+  or non-positive sigma (for which `SkMaskFilter::MakeBlur` makes no
+  filter) leaves the mask unchanged instead of erasing it for `Outer`.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` emitted WGSL and MSL
+  `Uniforms` structs whose members sat at other offsets than the tightly
+  packed uniform data (`uniform float a; uniform vec4 b;`, `mat3`, arrays
+  of `vec3`), so a shader bound with that data read the wrong bytes, and
+  refused WGSL uniform arrays of `float`, `vec2` and `int`. The structs now
+  follow each target's own layout rules (WGSL wraps the elements of those
+  arrays in a 16-byte struct), and the new
+  `RuntimeEffect::uniform_layout(target)` and
+  `RuntimeEffect::pack_uniforms(target, data)` give the struct's offsets
+  and repack the tightly packed uniform data into it for binding, as
+  Skia's GPU backends do. `uniforms()` and `UniformData` keep Skia's
+  tightly packed layout.
+- `skia-rs-gpu`: gradient plans now draw what the CPU shaders do: at a
+  hard stop (two equal positions) the later color, as Skia's stop search
+  does; a one-color gradient as a solid color (no tiling, no conical cone);
+  a linear gradient whose ends are within 1/32768 (or not finite), a sweep
+  with equal angles and a conical gradient with the same circle twice as
+  `MakeDegenerateGradient` resolves them (with `MakeSweep` /
+  `MakeTwoPointConical`'s Clamp cases); and a sweep with reversed or
+  non-finite angles as nothing.
+- `skia-rs-paint`: GLSL ES output declares `precision highp int;`, so
+  integers are 32-bit like the interpreter's instead of defaulting to
+  mediump.
+- `skia-rs-paint`: `RuntimeEffect::compile_to` output disagreed with the
+  interpreter on integer edge cases: WGSL divided by zero to the dividend
+  (the interpreter yields 0), GLSL and MSL left division by zero, shifts
+  by 32 or more and negative shift counts undefined, and `2147483647 + 1`
+  (also on `int` constants) produced WGSL that fails to compile. Constant
+  integer arithmetic is now folded with wrapping, integer `/` and `%` go
+  through helpers (`sk_idiv` / `sk_imod` in GLSL and MSL, `select` in
+  WGSL), and shift counts are masked to 0..32 on every target. GLSL now
+  also refuses user identifiers starting with `sk_`.
+
+- `skia-rs-canvas`: ordinary draws (shapes, paths, text, images, vertices)
+  ignored the paint's color, mask and image filters; only layers applied
+  them. As in Skia, the color filter now runs on the paint's source color,
+  the mask filter on the shape's coverage (before the clip), and an image
+  filter on the whole draw through an implicit layer.
+  `MaskFilter::map_params` (default: no change) maps a mask filter by the
+  CTM: a blur's sigma follows the matrix.
+- `skia-rs-canvas`: COLR v1 gradients were placed in canvas space instead of
+  the glyph's: they did not move with the glyph's origin or a
+  `PaintTransform`. Colour glyph layers' `ClipList` boxes are now applied.
+- `skia-rs-canvas`: `Canvas::draw_text_blob` drew colour (COLR) glyphs as
+  their plain outlines; it now draws their colour layers like `draw_string`
+  and `draw_glyphs`.
+- `skia-rs-canvas`: `Canvas::clip_round_rect` did not cut the shape at the
+  w plane under perspective (as `clip_path` does), and sized its mask to
+  the device instead of the shape and the current layer.
+- `skia-rs-canvas`: an oval whose radii differed by less than 0.01 local
+  units was drawn as a circle, which a scaling matrix could make pixels
+  wrong.
+- `skia-rs-canvas`: every saved level of nested anti-aliased clips kept its
+  own coverage mask (60 nested circle clips on a 2000 x 2000 canvas held
+  about 240 MB). The saved clips' masks now share a 64 Mi-pixel budget past
+  which new clips are aliased, masks shrink to the area they cover, and
+  aliased clips on top of a mask no longer copy it.
+- `skia-rs-canvas`: anti-aliased path fills cleared and scanned the whole
+  clip width on every row they crossed, so small shapes on a wide canvas
+  were up to 25 times slower; they now visit only the columns they touch.
+- `skia-rs-codec`: `WebpEncoder` panicked on an image wider or taller than
+  16383 pixels (the WebP maximum); it now returns an encoding error, as it
+  does for any other libwebp failure.
+- `skia-rs-codec`: GIFs with a frame over 50 MB of RGBA (e.g. 4000x4000)
+  failed to decode with "Out of Memory"; GIF frames are now held to the
+  same 256 MiB budget as every other format.
+- `skia-rs-skottie`: resolving a gradient's stop table searched it from the
+  start for every stop, so a gradient with a few hundred thousand stops
+  took seconds per frame; the table is now merged in one pass.
+- `skia-rs-skottie`: geometry work was not charged to the frame's work
+  budget, so a small document could make each frame take tens of seconds
+  by dashing a stroke into a million pieces many times over, running
+  thousands of trims for every paint, or building huge paths (and mask
+  paths) in many precomp instances that draw nothing. Building,
+  transforming, merging, trimming and dashing paths, combining masks and
+  resolving gradient stops are now charged before they are done; once the
+  frame cannot afford a piece of it, the frame resolves no more geometry
+  (shape layers draw nothing more and masked layers are skipped).
+- `skia-rs-skottie`: loading copied each group's contents once for every
+  group enclosing it, so a large path nested in a few dozen groups took
+  several times as long to load (up to about a minute for the largest
+  documents accepted). Shape item lists are now read as they stream in.
+- `skia-rs-skottie`: a layer's masks were combined with path boolean
+  operations, whose cost grows with how many of their edges cross and so
+  could not be charged before they ran: eight large star masks on one layer
+  took over a minute per frame. Masks are now drawn as coverage, one
+  offscreen layer per mask composited with the blend mode of its mode, as
+  upstream `sksg::MaskEffect` does (opaque masks that only intersect and
+  subtract become a chain of clips instead), and each mask draw is charged
+  by its verbs, area and edge rows before it is done.
+- `skia-rs-text`: `FontMetrics::underline_position` added half the `post`
+  underline thickness to the table's position. FreeType already subtracts
+  that half-thickness before Skia adds it back, so Skia reports
+  `-post.underlinePosition / upem`; underlines now sit where Skia draws them.
+- `skia-rs-text`: `Font::glyph_image` reported the bitmap's bottom edge as
+  `top` for `sbix`, `CBDT` and `EBDT` glyphs, so emoji bitmaps were placed
+  a full image height too low. `top` is now the image's top edge.
+- `skia-rs-text`: `ParagraphStyle::default()` aligned text to the left,
+  so right-to-left paragraphs started at the wrong edge. It now uses
+  `TextAlign::Start`, Skia's default, which is also `TextAlign`'s `Default`.
+- `skia-rs-text`: `ParagraphStyle::ellipsis` was never used: text cut off
+  by `max_lines` ended without one. As in Skia, the last line now gives up
+  grapheme clusters from its end until the ellipsis fits behind it (no
+  ellipsis after a hard break or at a non-finite width), and an ellipsis
+  with unlimited `max_lines` keeps the paragraph to one line.
+  `height_override` and `strut_enabled` are still ignored, and now say so.
+- `skia-rs-text`, `skia-rs-canvas`: a COLR v1 `PaintTransform` inside a
+  `PaintGlyph` (a rotated or scaled gradient in a glyph) transformed the
+  glyph's outline and clip as well as its paint. `ColorGlyphLayer` now has
+  `paint_transform` (the paint's geometry) and `clip_transform` (the
+  `clip_glyph` outline) beside `transform` (the outline's), each the
+  transform active where Skia applies it, and the canvas draws each part
+  with its own. Code that builds a `ColorGlyphLayer` literal must set the
+  two new fields.
+
+## [0.5.1] - 2026-11-25
+
+### Added
+
+- `Canvas::clip_round_rect`, `ClipStack::clip_round_rect` and
+  `RecordingCanvas::clip_round_rect` / `clip_round_rect_op`: round-rect
+  clips are recorded as `DrawCommand::ClipRoundRect` and survive picture
+  playback (#23).
+- Benchmarks for aliased and anti-aliased path clips (#23).
+
+### Changed
+
+- Anti-aliased path clipping builds its coverage mask with the same edge
+  table as anti-aliased path fills, which is much faster for repeated
+  clips, and `ClipStack::clip_path` takes a fast path for empty paths (#23).
+
+### Fixed
+
+- The release workflow validates on `ubuntu-24.04`: the newer
+  `ubuntu-latest` image's nasm failed libaom's assembler check in the
+  `--all-features` build.
+
+## [0.5.0] - 2026-11-24
+
+### Changed
+
+- **Breaking**: the minimum supported Rust version is now **1.94** (was
+  1.85; `geo` 0.33 and `napi-build` 2.3 already required 1.88, so 1.85 no
+  longer built). Per `VERSIONING.md` an MSRV bump is a minor version
+  change, so the next release is **0.5.0**. The workspace now uses the
+  MSRV-aware `resolver = "3"`.
+- `Typeface::system_default()` looks for a system font once per process,
+  like Skia's default typeface, and also remembers a miss: if no font was
+  found on the first call, later calls return `None` without re-probing,
+  even if fonts are installed afterwards. A font that loads is always kept
+  (so every call returns the same typeface); a miss after a clearly
+  transient read error (too many open files, an interrupted, timed-out or
+  busy read, or a Windows sharing or lock violation) is not, and the next
+  call tries again.
+- `StrokeRec::set_stroke_style` maps a NaN or infinite width to `Fill`
+  (Skia keeps an infinite width as a stroke), so a `Stroke` width is
+  always finite and positive.
+- `Canvas::draw_round_rect` with a radius <= 0 (or NaN) draws, and
+  records, a plain rect, like `SkCanvas::drawRoundRect`; a round rect that
+  is really a rect or an oval draws as `draw_rect` / `draw_oval`.
+  `RecordingCanvas::draw_round_rect` (picture recording) likewise records
+  `DrawCommand::DrawRect` for such radii instead of `DrawRoundRect`.
+- `RecordingCanvas::restore` drops a restore with no matching save, like
+  `SkRecorder`, so it no longer appears in the commands or
+  `approximate_op_count`.
+- **Breaking**: `DisplacementMapImageFilter` keeps a signed scale per
+  device axis, so it maps exactly under non-uniform scales, mirrors,
+  quarter turns and axis swaps (ties round as Skia's: in device space for
+  scale-translate matrices, and as in its rotated layer otherwise; see
+  `ImageFilter::map_params`). Its serialized form (inside
+  `Paint::serialize`) now has two scales (x and y) and a flip byte instead
+  of one scale, and `Paint::deserialize` reads displacement maps back when
+  their inputs are kinds it reads (blur, drop shadow, morphology, offset,
+  compose, merge, displacement); others are still dropped. A non-finite
+  scale displaces nothing. The filter's `Debug` output shows `axis_scale`
+  and `axis_flips` instead of `scale`. `Paint::deserialize` drops an image
+  filter or shader chain longer than 64 levels (the rest of the paint
+  still loads; crafted input could overflow the stack), and checks lengths
+  without overflow.
+- `MergeImageFilter`, `BlendImageFilter` and `ArithmeticImageFilter` now
+  apply (they were no-ops): each input runs on the source and the results
+  are merged (src-over), blended with the mode, or combined arithmetically,
+  as in Skia.
+- `TrimEffect::new` (and the C API's trim constructor) pins `start` and
+  `end` to [0, 1] like `SkTrimPathEffect::Make`; only non-finite values
+  give `None` (out-of-range values used to).
+- Image shaders premultiply an `Unpremul` image's samples (after linear
+  filtering mixes the stored texels, as `SkImageShader`; `Shader::sample`
+  returns premultiplied color, and they were returned as stored), decode `Rgb888` and read it back from
+  `Paint::deserialize`, and read huge or mismatched dimensions as
+  transparent instead of overflowing. Rows must be tightly packed (now
+  documented). Image shaders, and paint or filter sections, too large for
+  the serialized form's u32 length are written as absent or not at all
+  (their lengths used to saturate, misaligning everything after them).
+- Image filters' `apply` filters only the `width` x `height` image at
+  the start of the buffer (any other length used to panic: now a
+  shorter buffer is left alone and a longer one's tail is kept), and huge
+  offsets no longer overflow.
+- `DisplacementMapImageFilter`'s `filter_bounds` and `input_bounds` round
+  the rect out to whole pixels and outset by `ceil(|scale| / 2)`, as
+  Skia's `outsetByMaxDisplacement` does in layer space (they outset by
+  `|scale| / 2` exactly, which could clip a displaced pixel at a
+  fractional edge); bounds are now pixel-aligned even for scale 0.
+- Deserialization rejects a present/absent flag other than 0 or 1 in
+  paint sections, image-filter inputs and shaders (such a flag used to
+  read as absent, or as present, and misalign what followed).
+- `PerlinNoiseShader::is_opaque` is always false, as Skia's (it was true
+  unconditionally).
+- Perlin noise shaders use at most 255 octaves (`SkPerlinNoiseShader`'s
+  `kMaxOctaves`), and with 0 draw as Skia does: fractal noise as
+  transparent gray, turbulence as transparent (a negative count draws the
+  same; Skia gives no shader). The constructors and `Paint::deserialize`
+  keep the octave count to 0..=255, so a shader reads back as built
+  (Skia's factory gives no shader outside that range). Many octaves no
+  longer overflow the noise lattice.
+- **Breaking**: the C API's `sk_canvas_save_layer` returns `int32_t`
+  (was `uint32_t`), the same type and value as `sk_canvas_save`.
+- **Breaking**: the C API's `sk_surface_lock_canvas` now holds a reference
+  on the surface until `sk_canvas_release`, so the surface outlives its
+  locked canvas. While locked, `sk_surface_get_refcnt` reports one more
+  and `sk_surface_is_unique` returns false.
+- The C API's `sk_canvas_save_layer` now makes a real offscreen layer
+  (it was a plain save): later draws go into it, and `sk_canvas_restore`
+  (or `sk_canvas_release`, which like `~SkCanvas` unwinds open saves)
+  composites it through the outer clip with the paint's alpha, blend mode,
+  color filter and image filter. C API clips now keep the matrix they were
+  set under, as in Skia; a later transform no longer moves them.
+- Layers implement `SaveLayerFlags::INIT_WITH_PREVIOUS` and apply the
+  layer paint's image filter on restore. Like Skia, a filtered layer is
+  sized from what the filter reads (new `ImageFilter::input_bounds`: a
+  blur's margin, an offset's or shadow's source, a tile's source rect), up
+  to 9x the device area (Skia downsamples larger layers; past that the
+  layer is cut to the device outset by its size).
+  As in Skia, the filter's parameters are mapped from local space into the
+  layer (sigmas, offsets and radii scale and rotate with the matrix) via
+  the new `ImageFilter::map_params` / `map_image_filter`. Filters run on
+  device-space layer pixels; Skia's decomposition of the matrix
+  (`decomposeCTM`) is not implemented. `ImageFilter::map_params` lists the
+  cases that match Skia exactly: most filters under scale/translate and
+  quarter turns; displacement maps also under non-uniform scales and
+  mirrors; matrix convolution under quarter turns and mirrors at unit
+  scale only; lighting under translate, scale and quarter turns. Blur and
+  drop-shadow sigmas are clamped to 532, like `SkBlurImageFilter`'s
+  `kMaxSigma`. New `Canvas::layer_bounds`, `layer_bounds_within`,
+  `layer_paint` and `composite_layer_pixels`.
+- **Breaking**: `DrawCommand::SaveLayer` has a `flags` field, so recorded
+  layers keep `INIT_WITH_PREVIOUS` on playback.
+- **Breaking**: new `DrawCommand::DrawVertices` variant, so recorded
+  `draw_vertices` calls are kept (they were dropped).
+- **Breaking**: new `DrawCommand::DrawRegion` variant. Recorded regions
+  stay regions, so playback draws them rect by rect or as one outline
+  depending on its own matrix and paint.
+- The `serde` feature (core, path, paint, and `skia-rs-safe`/`skia-rs`)
+  now does something: it derives `Serialize`/`Deserialize` for the plain
+  value types (points, sizes, rects, `RRect`, `Matrix`, `Matrix44`,
+  colors, `ImageInfo`/`ColorSpace`, surface props, and the enums such as
+  `BlendMode`, `FillType`, `Verb`, `TileMode`, stroke caps/joins). Types with
+  internal invariants (`Path`, `Region`) or shared handles (`Paint`,
+  shaders, filters) are not serializable yet.
+- **Breaking**: `DashEffect::new` (and the C API's dash constructor)
+  returns `None` for an odd number of intervals, like
+  `SkDashPathEffect::Make`, instead of repeating the pattern. The SVG
+  renderer still repeats an odd `stroke-dasharray`, as SVG specifies.
+- `PathBuilder::conic_to` degrades unusable weights like
+  `SkPath::conicTo`: a non-positive or NaN weight adds a line, an infinite
+  one two lines, and a weight of exactly 1 a quad, so the verbs built may
+  differ from the calls made.
+- **Breaking**: `skia-rs-core`'s `libm` feature is a deprecated no-op
+  (it only forwarded to the unused, now removed, `glam` dependency).
+- Unused dependencies were removed across the workspace; `skia-rs-gpu`
+  pulls in `skia-rs-codec` only with `wgpu-backend`.
+- `PathBuilder::add_round_rect` is now an exact port of
+  `SkPath::addRoundRect` (`SkRRect::setRectXY` + `addRRect`): conic
+  corners, uniform radius scaling, Skia's contour start point, oval/rect
+  degenerate cases, negative radii add nothing, non-finite input is
+  sanitized.
+- Path effects now run through `PathEffect::filter_path` with a
+  `StrokeRec`, matching `SkPathEffect::filterPath` (dash refuses filled
+  geometry, `Path1DEffect` fills its stamps, `Line2DEffect` strokes at its
+  own width, compose/sum share the record); several effects return an
+  empty path where Skia draws nothing.
+- `Path1DEffect::new` cleans up `phase` like `SkPath1DPathEffect` (a
+  positive phase starts stamps at `advance - phase mod advance`, a negative
+  one at `-phase mod advance`), rejects non-finite `advance`/`phase`, and
+  stamps restart at every contour. Callers that relied on the raw phase as
+  a start distance will see stamps move.
+- Path effects bound their output like Skia: dashes give up past
+  `kMaxDashCount` (summed over contours), `Path1DEffect` past 100,000 stamps
+  per contour, and the 1D/2D effects past a point budget.
+
+### Added
+
+- `Typeface::system_default()` loads the platform's default sans-serif
+  font (the text example now renders real text).
+- `Matrix::has_perspective`, `Matrix::is_similarity`, `Matrix::max_scale`.
+- `conformance_gen` example, raster reference images, and a `conformance`
+  test (the references are skia-rs self-renders, see `conformance/README.md`).
+
+### Fixed
+
+- Windows: `cargo test` no longer prints ~150 napi-sys symbol-load errors.
+- macOS: `skia-rs-python` links (extension-module link args); the Metal
+  backend builds against metal 0.29, detects Mac GPU families correctly,
+  and probes OS-version-dependent `MTLDevice` selectors instead of aborting
+  on older systems or iOS.
+- Rendering: conics honor their weight and every curve is flattened to a
+  0.25 device-px error under any CTM, including perspective; `draw_line`
+  honors stroke width and path effects; shapes (rect, oval, circle, round
+  rect, arc) apply path effects; fake bold (`Font::set_embolden`) renders;
+  hairlines use Skia's pixel centers; open contours fill as implicitly
+  closed; picture playback restores canvas state and ignores unbalanced
+  restores; text decoration intercepts no longer open false gaps.
+- C API: recording canvases record transforms instead of baking them into
+  geometry.
+- GPU: wgpu readback validates buffer sizes and avoids `u32` overflow.
+
 ## [0.4.0] - 2026-08-19
 
 ### Changed
@@ -1124,5 +2247,7 @@ The first public release of skia-rs, a pure Rust implementation of the Skia 2D g
 [0.1.0]: https://github.com/quinnjr/skia-rs/releases/tag/v0.1.0
 [0.3.0]: https://github.com/quinnjr/skia-rs/compare/v0.2.7...v0.3.0
 [0.4.0]: https://github.com/quinnjr/skia-rs/compare/v0.3.0...v0.4.0
-[Unreleased]: https://github.com/quinnjr/skia-rs/compare/v0.4.0...HEAD
+[0.5.0]: https://github.com/quinnjr/skia-rs/compare/v0.4.0...v0.5.0
+[0.5.1]: https://github.com/quinnjr/skia-rs/compare/v0.5.0...v0.5.1
+[Unreleased]: https://github.com/quinnjr/skia-rs/compare/v0.5.1...HEAD
 

@@ -1,9 +1,15 @@
 //! Blend modes for compositing.
 
+#![allow(
+    clippy::suboptimal_flops,
+    reason = "faithful port of Skia's fma-free reference arithmetic; mul_add's fused rounding diverges from Skia"
+)]
+
 use skia_rs_core::Color4f;
 
 /// Porter-Duff and other blend modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum BlendMode {
     // Porter-Duff modes
@@ -353,7 +359,7 @@ fn soft_light_channel(s: f32, d: f32, sa: f32, da: f32) -> f32 {
     let m4 = 4.0 * m;
 
     let dark_src = d * (s2 - sa).mul_add(1.0 - m, sa);
-    let dark_dst = (m4 * m4 + m4).mul_add(m - 1.0, 7.0 * m);
+    let dark_dst = m4.mul_add(m4, m4).mul_add(m - 1.0, 7.0 * m);
     let lite_dst = m.sqrt() - m;
     let lite_src = d.mul_add(
         sa,

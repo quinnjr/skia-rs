@@ -5,26 +5,45 @@
 #
 
 COMMIT_MSG_FILE=$1
-COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
 
-# Conventional commit pattern
-# type(scope): description
-# or
-# type: description
-PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_-]+\))?: .{1,72}'
+# Only the subject (the first line) is checked. The body is free text: a body
+# line such as "Merge the two loops" must not exempt a malformed subject.
+SUBJECT=$(head -n 1 "$COMMIT_MSG_FILE")
 
-# Allow merge commits
-if echo "$COMMIT_MSG" | grep -qE '^Merge '; then
+# Conventional commit pattern, anchored at both ends:
+#   type(scope): description
+#   type: description
+# A scope may name several areas (`fix(svg,pdf): ...`). A `!` before the colon
+# marks a breaking change: feat!: ... / feat(scope)!: ...
+PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_,/-]+\))?!?: .+$'
+
+# Longest subject accepted, and the length above which a warning is printed.
+MAX_SUBJECT_LENGTH=100
+RECOMMENDED_SUBJECT_LENGTH=72
+
+# The type is exactly one of the words above. A comma-separated list of types
+# (`test,ci: ...`) is not Conventional Commits and is rejected: pick the type
+# of the main change and name the areas in the scope (`test(ci): ...`).
+
+# Subjects git writes itself: merge commits and `git revert`. Only the forms
+# git (or the GitHub/Bitbucket merge button) generates are exempt - a
+# hand-written subject that merely starts with "Merge" ("Merge the two
+# loops") is checked like any other.
+MERGE_PATTERN="^Merge (branch|branches|remote-tracking branch|remote-tracking branches|tag|tags|commit|commits) '|^Merge (pull|merge) request #[0-9]+|^Merged in [^ ]+ \\(pull request #[0-9]+\\)"
+if printf '%s\n' "$SUBJECT" | grep -qE "$MERGE_PATTERN"; then
+    exit 0
+fi
+if printf '%s\n' "$SUBJECT" | grep -qE '^Revert "'; then
     exit 0
 fi
 
-# Allow revert commits
-if echo "$COMMIT_MSG" | grep -qE '^Revert '; then
-    exit 0
-fi
+# `git commit --fixup/--squash` (and `--fixup=amend:`) prefix the subject of
+# the commit they will be folded into by `git rebase --autosquash`; check
+# what follows the prefix.
+CHECKED_SUBJECT=$(printf '%s\n' "$SUBJECT" | sed -E 's/^((fixup|squash|amend)! )+//')
 
 # Check if the commit message matches the pattern
-if ! echo "$COMMIT_MSG" | head -1 | grep -qE "$PATTERN"; then
+if ! printf '%s\n' "$CHECKED_SUBJECT" | grep -qE "$PATTERN"; then
     echo ""
     echo "❌ Invalid commit message format!"
     echo ""
@@ -39,18 +58,26 @@ if ! echo "$COMMIT_MSG" | head -1 | grep -qE "$PATTERN"; then
     echo "  docs: update API documentation"
     echo "  refactor(canvas): simplify save/restore stack"
     echo "  test(paint): add property tests for color conversion"
+    echo "  feat(core)!: change Matrix::rotate to take degrees"
     echo ""
-    echo "Your message: $COMMIT_MSG"
+    echo "Your subject: $SUBJECT"
     echo ""
     exit 1
 fi
 
-# Check description length (should be <= 72 chars for first line)
-FIRST_LINE=$(echo "$COMMIT_MSG" | head -1)
-if [ ${#FIRST_LINE} -gt 72 ]; then
+SUBJECT_LENGTH=${#CHECKED_SUBJECT}
+if [ "$SUBJECT_LENGTH" -gt "$MAX_SUBJECT_LENGTH" ]; then
     echo ""
-    echo "⚠️  First line of commit message is too long (${#FIRST_LINE} > 72 chars)"
-    echo "   Consider shortening: $FIRST_LINE"
+    echo "❌ Commit subject is too long ($SUBJECT_LENGTH > $MAX_SUBJECT_LENGTH chars)"
+    echo "   Shorten it and move the detail into the body: $SUBJECT"
+    echo ""
+    exit 1
+fi
+
+if [ "$SUBJECT_LENGTH" -gt "$RECOMMENDED_SUBJECT_LENGTH" ]; then
+    echo ""
+    echo "⚠️  Commit subject is long ($SUBJECT_LENGTH > $RECOMMENDED_SUBJECT_LENGTH chars)"
+    echo "   Consider shortening: $SUBJECT"
     echo ""
     # Warning only, don't block
 fi

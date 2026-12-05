@@ -119,19 +119,26 @@ impl MsaaConfig {
     }
 
     /// Calculate memory usage estimate.
+    ///
+    /// The arithmetic saturates: a configuration whose size does not fit in
+    /// `u64` (only possible for dimensions no device supports) reports
+    /// `u64::MAX` instead of overflowing.
     #[must_use]
     pub fn memory_estimate(&self) -> u64 {
         let color_bytes = u64::from(self.color_format.bytes_per_pixel());
         let samples = u64::from(self.sample_count.count());
+        // `u32::MAX * u32::MAX` still fits in `u64`.
         let pixels = u64::from(self.width) * u64::from(self.height);
 
-        let color_size = pixels * color_bytes * samples;
+        let color_size = pixels.saturating_mul(color_bytes).saturating_mul(samples);
 
-        let depth_size = self
-            .depth_stencil_format
-            .map_or(0, |fmt| pixels * u64::from(fmt.bytes_per_pixel()) * samples);
+        let depth_size = self.depth_stencil_format.map_or(0, |fmt| {
+            pixels
+                .saturating_mul(u64::from(fmt.bytes_per_pixel()))
+                .saturating_mul(samples)
+        });
 
-        color_size + depth_size
+        color_size.saturating_add(depth_size)
     }
 }
 
@@ -283,9 +290,12 @@ impl CoverageMask {
     }
 
     /// Check if a specific sample is covered.
+    ///
+    /// Sample indices beyond the 32-bit mask are never covered.
     #[must_use]
     pub const fn is_covered(&self, sample: u32) -> bool {
-        (self.0 & (1 << sample)) != 0
+        // `1 << sample` overflows (panics in debug builds) for sample >= 32.
+        sample < u32::BITS && (self.0 & (1 << sample)) != 0
     }
 
     /// Count covered samples.
@@ -378,6 +388,16 @@ mod tests {
     }
 
     #[test]
+    fn test_coverage_mask_out_of_range_sample() {
+        // Regression: `1 << 32` overflowed.
+        let mask = CoverageMask(u32::MAX);
+        assert!(mask.is_covered(31));
+        assert!(!mask.is_covered(32));
+        assert!(!mask.is_covered(u32::MAX));
+        assert_eq!(CoverageMask::all(SampleCount::S16).0, 0xFFFF);
+    }
+
+    #[test]
     fn test_coverage_mask_ops() {
         let a = CoverageMask(0b1010);
         let b = CoverageMask(0b1100);
@@ -396,5 +416,22 @@ mod tests {
             assert!(*x >= 0.0 && *x <= 1.0);
             assert!(*y >= 0.0 && *y <= 1.0);
         }
+    }
+
+    #[test]
+    fn test_memory_estimate_saturates_instead_of_overflowing() {
+        let huge = MsaaConfig::new(
+            SampleCount::S16,
+            TextureFormat::Rgba32Float,
+            u32::MAX,
+            u32::MAX,
+        )
+        .with_depth_stencil(TextureFormat::Depth24Stencil8);
+        assert_eq!(huge.memory_estimate(), u64::MAX);
+
+        // Ordinary sizes are exact.
+        let config = MsaaConfig::new(SampleCount::S4, TextureFormat::Rgba8Unorm, 1920, 1080)
+            .with_depth_stencil(TextureFormat::Depth24Stencil8);
+        assert_eq!(config.memory_estimate(), 1920 * 1080 * 4 * 4 * 2);
     }
 }

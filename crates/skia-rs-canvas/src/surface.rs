@@ -54,7 +54,9 @@ impl Surface {
             return None;
         }
 
-        let buffer = PixelBuffer::new(info.width(), info.height());
+        // Fails cleanly (None) when the byte size overflows or the
+        // allocation cannot be satisfied, instead of aborting.
+        let buffer = PixelBuffer::try_new(info.width(), info.height())?;
 
         Some(Self {
             info: info.clone(),
@@ -132,6 +134,15 @@ impl Surface {
         &mut self.buffer.pixels
     }
 
+    /// Consume the surface and return its pixel data without copying it.
+    ///
+    /// Physical RGBA byte order with [`row_bytes`](Self::row_bytes) bytes per
+    /// row; see [`pixels`](Self::pixels).
+    #[must_use]
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.buffer.pixels
+    }
+
     /// Get the row bytes.
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
@@ -191,7 +202,8 @@ impl Surface {
     #[must_use]
     pub fn make_image_snapshot_subset(&self, subset: &IRect) -> Option<Image> {
         // Validate subset bounds
-        if subset.left < 0
+        if subset.is_empty()
+            || subset.left < 0
             || subset.top < 0
             || subset.right > self.width()
             || subset.bottom > self.height()
@@ -199,26 +211,24 @@ impl Surface {
             return None;
         }
 
+        // The subset lies inside the surface, so every quantity below is
+        // non-negative and bounded by the (already allocated) surface size;
+        // all index math is done in `usize`.
         let width = subset.width();
         let height = subset.height();
-        let width_usize = usize::try_from(width).unwrap_or(0);
-        let height_usize = usize::try_from(height).unwrap_or(0);
-        let row_bytes = width_usize * 4;
-        let mut pixels = vec![0u8; height_usize * row_bytes];
+        let width_usize = usize::try_from(width).ok()?;
+        let height_usize = usize::try_from(height).ok()?;
+        let left = usize::try_from(subset.left).ok()?;
+        let top = usize::try_from(subset.top).ok()?;
+        let row_bytes = width_usize.checked_mul(4)?;
+        let mut pixels = vec![0u8; height_usize.checked_mul(row_bytes)?];
 
-        // Copy subset pixels (premultiplied, RGBA order).
-        for y in 0..height {
-            for x in 0..width {
-                let src_x = subset.left + x;
-                let src_y = subset.top + y;
-
-                if let Some(color) = self.buffer.get_pixel(src_x, src_y) {
-                    let dst_offset = usize::try_from((y * width + x) * 4).unwrap_or(0);
-                    pixels[dst_offset] = color.red();
-                    pixels[dst_offset + 1] = color.green();
-                    pixels[dst_offset + 2] = color.blue();
-                    pixels[dst_offset + 3] = color.alpha();
-                }
+        // Copy subset rows (premultiplied, RGBA order).
+        if row_bytes > 0 {
+            for (y, dst_row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+                let src_start = (top + y) * self.buffer.stride + left * 4;
+                let src_row = self.buffer.pixels.get(src_start..src_start + row_bytes)?;
+                dst_row.copy_from_slice(src_row);
             }
         }
 
@@ -366,6 +376,16 @@ mod tests {
     }
 
     #[test]
+    fn test_into_pixels_returns_the_drawn_buffer() {
+        let mut surface = Surface::new_raster_n32_premul(3, 2).unwrap();
+        surface.pixels_mut()[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        let expected = surface.pixels().to_vec();
+        let pixels = surface.into_pixels();
+        assert_eq!(pixels.len(), 3 * 2 * 4);
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
     fn test_new_raster_rejects_unsupported_color_type() {
         // The RGBA-ordered PixelBuffer can only represent RGBA-order 8888.
         // Unsupported color types must be rejected explicitly (not silently
@@ -391,6 +411,49 @@ mod tests {
             .unwrap();
         assert_eq!(sub.info().color_type, ColorType::Rgba8888);
         assert_eq!(sub.info().alpha_type, AlphaType::Unpremul);
+    }
+
+    #[test]
+    fn test_huge_surface_fails_cleanly() {
+        // i32::MAX x i32::MAX cannot be allocated: both constructors must
+        // report failure instead of panicking or aborting the process.
+        assert!(PixelBuffer::try_new(i32::MAX, i32::MAX).is_none());
+        assert!(Surface::new_raster_n32_premul(i32::MAX, i32::MAX).is_none());
+        // The infallible constructor degrades to an empty buffer.
+        let empty = PixelBuffer::new(i32::MAX, i32::MAX);
+        assert_eq!((empty.width, empty.height), (0, 0));
+        assert_eq!(empty.pixels.len(), 0);
+        assert!(empty.get_pixel(0, 0).is_none());
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn test_snapshot_subset_copies_the_right_pixels() {
+        let mut surface = Surface::new_raster_n32_premul(8, 8).unwrap();
+        {
+            let mut canvas = surface.canvas();
+            canvas.clear(Color::from_argb(255, 0, 0, 0));
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 10, 20, 30));
+            canvas.draw_rect(&Rect::from_xywh(4.0, 2.0, 2.0, 2.0), &paint);
+        }
+        let sub = surface
+            .make_image_snapshot_subset(&IRect::new(4, 2, 7, 5))
+            .unwrap();
+        let px = sub.peek_pixels().unwrap();
+        assert_eq!(px.len(), 3 * 3 * 4);
+        // (0, 0) of the subset is surface (4, 2): inside the rect.
+        assert_eq!(&px[0..4], &[10, 20, 30, 255]);
+        // (2, 0) of the subset is surface (6, 2): outside the rect (black).
+        assert_eq!(&px[8..12], &[0, 0, 0, 255]);
+        // (1, 2) of the subset is surface (5, 4): below the rect.
+        assert_eq!(&px[(2 * 3 + 1) * 4..(2 * 3 + 1) * 4 + 4], &[0, 0, 0, 255]);
+        // Empty / inverted subsets are rejected.
+        assert!(
+            surface
+                .make_image_snapshot_subset(&IRect::new(5, 5, 2, 2))
+                .is_none()
+        );
     }
 
     #[test]
@@ -613,7 +676,16 @@ mod tests {
                 ClipOp::Intersect,
                 true,
             );
+            // Both clips must actually take effect through the alias:
+            // only [2, 5) x [2, 5) remains drawable.
+            let mut paint = Paint::new();
+            paint.set_color32(Color::from_argb(255, 255, 0, 0));
+            canvas.draw_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0), &paint);
         }
-        // If this compiles and runs without error, the signature is correct
+        let buffer = surface.pixel_buffer();
+        assert_eq!(buffer.get_pixel(3, 3).unwrap().red(), 255);
+        assert_eq!(buffer.get_pixel(1, 1).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(6, 3).unwrap().alpha(), 0);
+        assert_eq!(buffer.get_pixel(3, 6).unwrap().alpha(), 0);
     }
 }

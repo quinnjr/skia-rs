@@ -38,6 +38,14 @@ pub enum GeneratorError {
     IoError(String),
 }
 
+/// Allocate the next process-wide unique generator ID from a monotonic
+/// atomic counter. Never returns 0, and never reuses a value, so IDs cannot
+/// collide the way recycled pointer addresses can.
+pub fn next_generator_id() -> u32 {
+    static ID_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A generator for image data.
 ///
 /// `ImageGenerator` provides a way to generate image pixels on demand.
@@ -78,14 +86,6 @@ pub enum GeneratorError {
 /// }
 /// ```
 ///
-/// Allocate the next process-wide unique generator ID from a monotonic
-/// atomic counter. Never returns 0, and never reuses a value, so IDs cannot
-/// collide the way recycled pointer addresses can.
-pub fn next_generator_id() -> u32 {
-    static ID_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Corresponds to Skia's `SkImageGenerator`.
 pub trait ImageGenerator: Send + Sync {
     /// Get the image info describing the output.
@@ -147,7 +147,8 @@ pub trait ImageGenerator: Send + Sync {
     /// `Ok(())` on success, `Err` on failure.
     ///
     /// # Errors
-    /// Returns [`GeneratorError::GenerateFailed`] if `pixels` is too small
+    /// Returns [`GeneratorError::GenerateFailed`] if `row_bytes` is
+    /// smaller than one row of `info`, if `pixels` is too small
     /// for `info`, or if the requested `info` is not directly generatable
     /// and not reachable via [`ImageGenerator::query_supports_info`]'s
     /// conversion path.
@@ -157,6 +158,16 @@ pub trait ImageGenerator: Send + Sync {
         pixels: &mut [u8],
         row_bytes: usize,
     ) -> GeneratorResult<()> {
+        // A stride narrower than one row would make rows overlap (and a
+        // zero stride would write every row over the first).
+        if row_bytes < info.min_row_bytes() {
+            return Err(GeneratorError::GenerateFailed(format!(
+                "Row stride too small: {} < {}",
+                row_bytes,
+                info.min_row_bytes()
+            )));
+        }
+
         // Validate buffer size
         let required_size = info.compute_byte_size(row_bytes);
         if pixels.len() < required_size {
@@ -498,6 +509,28 @@ mod tests {
     }
 
     #[test]
+    fn test_get_pixels_rejects_row_bytes_below_one_row() {
+        // Regression: a stride of 0 (or anything under width * 4) passed
+        // the size check and every row was written over its neighbours.
+        let generator = SolidColorGenerator::new(4, 4, [9, 8, 7, 255]);
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for row_bytes in [0usize, 1, 15] {
+            let err = generator
+                .get_pixels(generator.info(), &mut pixels, row_bytes)
+                .unwrap_err();
+            assert!(
+                matches!(err, GeneratorError::GenerateFailed(ref m) if m.contains("stride")),
+                "row_bytes {row_bytes}: {err}"
+            );
+        }
+        assert!(pixels.iter().all(|&b| b == 0), "nothing written");
+        generator
+            .get_pixels(generator.info(), &mut pixels, 16)
+            .unwrap();
+        assert_eq!(&pixels[60..64], &[9, 8, 7, 255]);
+    }
+
+    #[test]
     fn test_convert_rgba_to_bgra() {
         let src_info = ImageInfo::new(2, 2, ColorType::Rgba8888, AlphaType::Premul);
         let dst_info = ImageInfo::new(2, 2, ColorType::Bgra8888, AlphaType::Premul);
@@ -578,14 +611,14 @@ mod tests {
 
     #[cfg(feature = "png")]
     #[test]
-    fn test_encoded_generator_caches_decoded_image() {
-        // Decoding is driven by from_shared, so calling get_pixels N times
-        // should not re-decode. We verify by inspecting that repeated
-        // reads from the generator all produce the exact same bytes even
-        // after we drop and recreate the destination buffer.
+    fn test_encoded_generator_serves_decoded_pixels() {
+        // The generator decodes once at construction and serves every
+        // `get_pixels` call from that image. PNG is lossless, so both the
+        // cached image and every read-out must equal the source pixels
+        // exactly — including into a destination with a padded stride.
         let info = ImageInfo::new(4, 4, ColorType::Rgba8888, AlphaType::Unpremul);
         let src_pixels: Vec<u8> = (0..(4 * 4 * 4))
-            .map(|i| u8::try_from(i % 256).unwrap())
+            .map(|i| u8::try_from((i * 7 + 3) % 256).unwrap())
             .collect();
         let src_image =
             crate::Image::from_raster_data(&info, &src_pixels, 16).expect("raster image");
@@ -593,15 +626,13 @@ mod tests {
             .encode_bytes(&src_image)
             .expect("encode PNG");
 
-        let generator = EncodedImageGenerator::new(encoded).expect("build generator");
+        let generator = EncodedImageGenerator::new(encoded.clone()).expect("build generator");
+        assert_eq!(
+            generator.decoded_image().peek_pixels().unwrap(),
+            &src_pixels[..]
+        );
+        assert_eq!(generator.ref_encoded_data().unwrap().as_ref(), &encoded[..]);
 
-        // The decoded image handle should be stable across calls — same
-        // underlying Arc means we are serving from cache, not re-decoding.
-        let img1_ptr = generator.decoded_image().unique_id();
-        let img2_ptr = generator.decoded_image().unique_id();
-        assert_eq!(img1_ptr, img2_ptr);
-
-        // Two calls produce identical bytes.
         let row_bytes = generator.info().min_row_bytes();
         let size = generator.info().compute_byte_size(row_bytes);
         let mut buf1 = vec![0u8; size];
@@ -612,7 +643,33 @@ mod tests {
         generator
             .get_pixels(generator.info(), &mut buf2, row_bytes)
             .unwrap();
-        assert_eq!(buf1, buf2);
+        assert_eq!(buf1, src_pixels);
+        assert_eq!(buf2, src_pixels);
+
+        // Padded destination stride: each row lands at its own offset and
+        // the padding is left untouched.
+        let padded_row_bytes = row_bytes + 4;
+        let mut padded = vec![0xAAu8; generator.info().compute_byte_size(padded_row_bytes)];
+        generator
+            .get_pixels(generator.info(), &mut padded, padded_row_bytes)
+            .unwrap();
+        for y in 0..4 {
+            let dst = &padded[y * padded_row_bytes..y * padded_row_bytes + row_bytes];
+            assert_eq!(
+                dst,
+                &src_pixels[y * row_bytes..(y + 1) * row_bytes],
+                "row {y}"
+            );
+        }
+        assert_eq!(&padded[row_bytes..padded_row_bytes], &[0xAA; 4]);
+
+        // A destination too small for the image is an error, not a panic.
+        let mut small = vec![0u8; size - 1];
+        assert!(
+            generator
+                .get_pixels(generator.info(), &mut small, row_bytes)
+                .is_err()
+        );
     }
 
     #[cfg(feature = "png")]

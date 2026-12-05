@@ -4,7 +4,19 @@ use crate::flatten::{flatten_conic_adaptive, flatten_cubic_adaptive, flatten_qua
 use crate::{Path, PathElement};
 use skia_rs_core::{Matrix, Point, Scalar};
 
-/// Tolerance used when flattening curves for length measurement.
+/// `a + (b - a) * t`, unfused like Skia's interpolation (`mul_add` rounds
+/// once and differs from Skia in the last bit).
+#[inline]
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "unfused like Skia; mul_add rounds differently"
+)]
+pub(crate) fn lerp(a: Scalar, b: Scalar, t: Scalar) -> Scalar {
+    (b - a) * t + a
+}
+
+/// Tolerance used when flattening curves for length measurement, at
+/// resolution scale 1.
 const FLATTEN_TOLERANCE: Scalar = 0.25;
 
 /// A line segment with cumulative length up to its endpoint.
@@ -33,13 +45,36 @@ pub struct PathMeasure {
 
 impl PathMeasure {
     /// Create a new path measure.
+    ///
+    /// Curves are measured along a polyline within a quarter of a unit of
+    /// them; see [`Self::with_res_scale`] for a path that is drawn
+    /// magnified.
+    #[must_use]
     pub fn new(path: &Path) -> Self {
+        Self::with_res_scale(path, 1.0)
+    }
+
+    /// Create a path measure for a path drawn at `res_scale` (the `resScale`
+    /// argument of `SkContourMeasureIter`): curves are followed to within a
+    /// quarter of a unit *divided by `res_scale`*, so positions, tangents
+    /// and extracted segments stay accurate to a fraction of a device pixel
+    /// under magnification. `res_scale` is clamped to `1/1024..=1e5`; a
+    /// value that is not a positive finite number counts as `1.0`. Each
+    /// curve is split into at most a few thousand segments whatever the
+    /// scale.
+    #[must_use]
+    pub fn with_res_scale(path: &Path, res_scale: Scalar) -> Self {
+        let res_scale = if res_scale.is_finite() && res_scale > 0.0 {
+            res_scale.clamp(1.0 / 1024.0, 1e5)
+        } else {
+            1.0
+        };
         let mut measure = Self {
             contours: Vec::new(),
             contour_lengths: Vec::new(),
             total_length: 0.0,
         };
-        measure.compute_lengths(path);
+        measure.compute_lengths(path, FLATTEN_TOLERANCE / res_scale);
         measure
     }
 
@@ -53,7 +88,7 @@ impl PathMeasure {
     /// Get the number of contours.
     #[inline]
     #[must_use]
-    pub fn contour_count(&self) -> usize {
+    pub const fn contour_count(&self) -> usize {
         self.contour_lengths.len()
     }
 
@@ -82,9 +117,60 @@ impl PathMeasure {
             0.0
         };
         Some(Point::new(
-            (seg.end.x - seg.start.x).mul_add(t, seg.start.x),
-            (seg.end.y - seg.start.y).mul_add(t, seg.start.y),
+            lerp(seg.start.x, seg.end.x, t),
+            lerp(seg.start.y, seg.end.y, t),
         ))
+    }
+
+    /// Position and unit tangent at `distance` along contour `index` alone
+    /// (pinned to `[0, contour length]`), like `SkContourMeasure::getPosTan`
+    /// on that contour. `None` for a NaN distance or a missing contour.
+    ///
+    /// # Examples
+    /// ```
+    /// use skia_rs_path::{PathBuilder, PathMeasure};
+    ///
+    /// let mut b = PathBuilder::new();
+    /// b.move_to(0.0, 0.0).line_to(10.0, 0.0); // contour 0
+    /// b.move_to(0.0, 5.0).line_to(0.0, 25.0); // contour 1
+    /// let measure = PathMeasure::new(&b.build());
+    ///
+    /// // Distances are measured within the contour, from its start.
+    /// let (pos, tangent) = measure.get_pos_tan_in_contour(1, 5.0).unwrap();
+    /// assert_eq!((pos.x, pos.y), (0.0, 10.0));
+    /// assert_eq!((tangent.x, tangent.y), (0.0, 1.0));
+    ///
+    /// // Past the end is pinned to it; a missing contour is `None`.
+    /// let (end, _) = measure.get_pos_tan_in_contour(0, 99.0).unwrap();
+    /// assert_eq!((end.x, end.y), (10.0, 0.0));
+    /// assert!(measure.get_pos_tan_in_contour(2, 0.0).is_none());
+    /// ```
+    #[must_use]
+    pub fn get_pos_tan_in_contour(&self, index: usize, distance: Scalar) -> Option<(Point, Point)> {
+        let contour = self.contours.get(index)?;
+        if distance.is_nan() || contour.length <= 0.0 {
+            return None;
+        }
+        let offset = distance.clamp(0.0, contour.length);
+        let seg = Self::segment_at(contour, offset);
+        let seg_start_cum = seg.cumulative - seg.length;
+        let t = if seg.length > 0.0 {
+            ((offset - seg_start_cum) / seg.length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (dx, dy) = (seg.end.x - seg.start.x, seg.end.y - seg.start.y);
+        let pos = Point::new(
+            lerp(seg.start.x, seg.end.x, t),
+            lerp(seg.start.y, seg.end.y, t),
+        );
+        let len = dx.hypot(dy);
+        let tangent = if len > 0.0 {
+            Point::new(dx / len, dy / len)
+        } else {
+            Point::new(1.0, 0.0)
+        };
+        Some((pos, tangent))
     }
 
     /// Get the tangent (unit direction vector) at a distance along the path.
@@ -136,6 +222,11 @@ impl PathMeasure {
         // Pin start/stop into the legal range like SkContourMeasure::getSegment:
         // clamp start up to 0 and stop down to length; reject only NaN or an
         // inverted (start > stop) range.
+        // `f32::max`/`f32::min` discard a NaN operand, so NaN must be rejected
+        // before pinning or it would silently become 0 / the full length.
+        if start.is_nan() || end.is_nan() {
+            return None;
+        }
         let start = start.max(0.0);
         let end = end.min(self.total_length);
         // Reject NaN or an inverted (start >= end) range. `partial_cmp` is used
@@ -183,8 +274,8 @@ impl PathMeasure {
                     1.0
                 };
                 let p = Point::new(
-                    (seg.end.x - seg.start.x).mul_add(t1, seg.start.x),
-                    (seg.end.y - seg.start.y).mul_add(t1, seg.start.y),
+                    lerp(seg.start.x, seg.end.x, t1),
+                    lerp(seg.start.y, seg.end.y, t1),
                 );
                 builder.line_to(p.x, p.y);
             }
@@ -227,7 +318,7 @@ impl PathMeasure {
         clippy::too_many_lines,
         reason = "faithful port of SkContourMeasureIter's per-verb contour length/segment accumulation"
     )]
-    fn compute_lengths(&mut self, path: &Path) {
+    fn compute_lengths(&mut self, path: &Path, tolerance: Scalar) {
         let mut current_contour: Option<Contour> = None;
         let mut current_pt = Point::new(0.0, 0.0);
         let mut contour_start = Point::new(0.0, 0.0);
@@ -251,12 +342,12 @@ impl PathMeasure {
         for elem in path {
             match elem {
                 PathElement::Move(p) => {
-                    if let Some(c) = current_contour.take() {
-                        if c.length > 0.0 {
-                            self.contour_lengths.push(c.length);
-                            self.total_length += c.length;
-                            self.contours.push(c);
-                        }
+                    if let Some(c) = current_contour.take()
+                        && c.length > 0.0
+                    {
+                        self.contour_lengths.push(c.length);
+                        self.total_length += c.length;
+                        self.contours.push(c);
                     }
                     current_contour = Some(Contour {
                         segments: Vec::new(),
@@ -274,13 +365,7 @@ impl PathMeasure {
                 PathElement::Quad(ctrl, end) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_quad_adaptive(
-                            &mut points,
-                            current_pt,
-                            ctrl,
-                            end,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_quad_adaptive(&mut points, current_pt, ctrl, end, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);
@@ -292,14 +377,7 @@ impl PathMeasure {
                 PathElement::Cubic(c1, c2, end) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_cubic_adaptive(
-                            &mut points,
-                            current_pt,
-                            c1,
-                            c2,
-                            end,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_cubic_adaptive(&mut points, current_pt, c1, c2, end, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);
@@ -311,14 +389,7 @@ impl PathMeasure {
                 PathElement::Conic(ctrl, end, w) => {
                     if let Some(c) = current_contour.as_mut() {
                         points.clear();
-                        flatten_conic_adaptive(
-                            &mut points,
-                            current_pt,
-                            ctrl,
-                            end,
-                            w,
-                            FLATTEN_TOLERANCE,
-                        );
+                        flatten_conic_adaptive(&mut points, current_pt, ctrl, end, w, tolerance);
                         let mut prev = current_pt;
                         for p in &points {
                             push_segment(c, prev, *p);
@@ -328,22 +399,22 @@ impl PathMeasure {
                     current_pt = end;
                 }
                 PathElement::Close => {
-                    if let Some(c) = current_contour.as_mut() {
-                        if current_pt != contour_start {
-                            push_segment(c, current_pt, contour_start);
-                        }
+                    if let Some(c) = current_contour.as_mut()
+                        && current_pt != contour_start
+                    {
+                        push_segment(c, current_pt, contour_start);
                     }
                     current_pt = contour_start;
                 }
             }
         }
 
-        if let Some(c) = current_contour.take() {
-            if c.length > 0.0 {
-                self.contour_lengths.push(c.length);
-                self.total_length += c.length;
-                self.contours.push(c);
-            }
+        if let Some(c) = current_contour.take()
+            && c.length > 0.0
+        {
+            self.contour_lengths.push(c.length);
+            self.total_length += c.length;
+            self.contours.push(c);
         }
     }
 }
@@ -357,8 +428,8 @@ fn interpolate_at(contour: &Contour, offset: Scalar) -> Point {
         0.0
     };
     Point::new(
-        (seg.end.x - seg.start.x).mul_add(t, seg.start.x),
-        (seg.end.y - seg.start.y).mul_add(t, seg.start.y),
+        lerp(seg.start.x, seg.end.x, t),
+        lerp(seg.start.y, seg.end.y, t),
     )
 }
 
@@ -624,6 +695,35 @@ mod tests {
         // Out-of-range endpoints are pinned like SkContourMeasure::getSegment.
         assert!(measure.get_segment(-1.0, 50.0).is_some());
         assert!(measure.get_segment(50.0, 200.0).is_some());
+    }
+
+    #[test]
+    fn test_get_segment_rejects_nan() {
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.line_to(100.0, 0.0);
+        let path = builder.build();
+        let measure = PathMeasure::new(&path);
+
+        assert!(measure.get_segment(Scalar::NAN, 50.0).is_none());
+        assert!(measure.get_segment(10.0, Scalar::NAN).is_none());
+        assert!(measure.get_segment(Scalar::NAN, Scalar::NAN).is_none());
+    }
+
+    #[test]
+    fn test_length_of_collinear_overshooting_cubic() {
+        // The curve travels out to x ~ -20.6, back past x = 60 and returns to
+        // 10, so its arc length is far more than the 10-unit chord.
+        let mut builder = PathBuilder::new();
+        builder.move_to(0.0, 0.0);
+        builder.cubic_to(-100.0, 0.0, 200.0, 0.0, 10.0, 0.0);
+        let path = builder.build();
+        let measure = PathMeasure::new(&path);
+        assert!(
+            measure.length() > 100.0,
+            "expected the full back-and-forth length, got {}",
+            measure.length()
+        );
     }
 
     #[test]

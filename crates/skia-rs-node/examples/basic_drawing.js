@@ -19,7 +19,7 @@ try {
     PNG = require('pngjs').PNG;
 } catch (e) {
     console.log('Note: pngjs not installed. Cannot save PNG.');
-    console.log('Run: npm install pngjs');
+    console.log('Run: pnpm add pngjs');
 }
 
 function main() {

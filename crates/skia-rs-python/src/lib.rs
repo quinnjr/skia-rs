@@ -27,7 +27,7 @@
 //! surface.clear(0xFFFFFFFF)  # White
 //! surface.draw_circle(400, 300, 100, paint)
 //!
-//! # Save to file
+//! # Save to file (requires the default `png` feature)
 //! surface.save_png("output.png")
 //! ```
 
@@ -39,12 +39,72 @@ use skia_rs_core::{Color, Matrix as RsMatrix, Point as RsPoint, Rect as RsRect};
 use skia_rs_paint::{Paint as RsPaint, Style as RsStyle};
 use skia_rs_path::{Path as RsPath, PathBuilder as RsPathBuilder};
 
+/// Largest raster surface, in bytes, this binding will allocate.
+///
+/// Same bound as Skia's `SkSurfaceValidateRasterInfo` (`kMaxTotalSize =
+/// SK_MaxS32`). Requests above it raise `ValueError` up front instead of
+/// reaching the allocator, where a failed multi-gigabyte allocation aborts
+/// the whole interpreter.
+const MAX_SURFACE_BYTES: u64 = 0x7FFF_FFFF;
+
+/// Validate Python-supplied dimensions for an RGBA8888 raster surface.
+///
+/// Returns the dimensions unchanged, or `None` if either is not positive or
+/// `width * height * 4` (computed in `u64`, so it cannot wrap) exceeds
+/// [`MAX_SURFACE_BYTES`].
+fn checked_surface_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
+    let w = u64::try_from(width).ok().filter(|&w| w > 0)?;
+    let h = u64::try_from(height).ok().filter(|&h| h > 0)?;
+    let bytes = w.checked_mul(h)?.checked_mul(4)?;
+    (bytes <= MAX_SURFACE_BYTES).then_some((width, height))
+}
+
+/// Encode a surface's pixels as a PNG file in memory.
+///
+/// The surface holds premultiplied RGBA; the encoder writes straight-alpha
+/// RGBA as PNG requires.
+#[cfg(feature = "png")]
+fn encode_png(surface: &RsSurface) -> Result<Vec<u8>, String> {
+    use skia_rs_codec::{Image, ImageEncoder, ImageInfo, PngEncoder};
+    use skia_rs_core::{AlphaType, ColorType};
+
+    let info = ImageInfo::new(
+        surface.width(),
+        surface.height(),
+        ColorType::Rgba8888,
+        AlphaType::Premul,
+    );
+    let image = Image::from_raster_data(&info, surface.pixels(), surface.row_bytes())
+        .ok_or_else(|| "surface pixels do not form a valid image".to_string())?;
+    PngEncoder::new()
+        .encode_bytes(&image)
+        .map_err(|e| e.to_string())
+}
+
+/// Why [`save_png_file`] failed.
+#[cfg(feature = "png")]
+#[derive(Debug)]
+enum SavePngError {
+    /// The pixels could not be encoded (raised as `ValueError`).
+    Encode(String),
+    /// The file could not be written (raised as the matching `OSError`
+    /// subclass, with the original `errno`).
+    Io(std::io::Error),
+}
+
+/// Encode `surface` as PNG and write it to `path`.
+#[cfg(feature = "png")]
+fn save_png_file(surface: &RsSurface, path: &std::path::Path) -> Result<(), SavePngError> {
+    let data = encode_png(surface).map_err(SavePngError::Encode)?;
+    std::fs::write(path, data).map_err(SavePngError::Io)
+}
+
 // =============================================================================
 // Point
 // =============================================================================
 
 /// A 2D point with x and y coordinates.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Copy)]
 pub struct Point {
     inner: RsPoint,
@@ -157,7 +217,7 @@ impl Point {
 // =============================================================================
 
 /// A rectangle defined by left, top, right, bottom edges.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Copy)]
 pub struct Rect {
     inner: RsRect,
@@ -230,7 +290,7 @@ impl Rect {
     }
 
     /// Get the center of the rectangle.
-    fn center(&self) -> Point {
+    const fn center(&self) -> Point {
         let c = self.inner.center();
         Point { inner: c }
     }
@@ -260,7 +320,7 @@ impl Rect {
 // =============================================================================
 
 /// A 3x3 transformation matrix.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Matrix {
     inner: RsMatrix,
@@ -566,7 +626,7 @@ impl PathBuilder {
 // =============================================================================
 
 /// An immutable path containing geometry.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Path {
     inner: RsPath,
@@ -621,8 +681,17 @@ pub struct Surface {
 #[pymethods]
 impl Surface {
     /// Create a new raster surface.
+    ///
+    /// Raises `ValueError` if either dimension is not positive or the
+    /// surface would need more than `i32::MAX` bytes of pixels
+    /// (`width * height * 4`).
     #[new]
     fn new(width: i32, height: i32) -> PyResult<Self> {
+        let (width, height) = checked_surface_dimensions(width, height).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Invalid surface dimensions {width}x{height}: width and height must be positive and width * height * 4 must not exceed {MAX_SURFACE_BYTES} bytes"
+            ))
+        })?;
         RsSurface::new_raster_n32_premul(width, height)
             .map(|s| Self { inner: s })
             .ok_or_else(|| PyValueError::new_err("Failed to create surface"))
@@ -689,11 +758,27 @@ impl Surface {
         pixels
     }
 
-    /// Save to PNG file.
+    /// Save the surface to a PNG file.
+    ///
+    /// `path` may be a `str` or any `os.PathLike` (e.g. `pathlib.Path`).
+    ///
+    /// Raises `ValueError` if the pixels cannot be encoded and `OSError`
+    /// (the subclass matching the failure, e.g. `FileNotFoundError`, with
+    /// its `errno`) if the file cannot be written.
     #[cfg(feature = "png")]
-    fn save_png(&self, path: &str) -> PyResult<()> {
-        // Would need codec integration
-        Err(PyValueError::new_err("PNG saving not yet implemented"))
+    // pyo3 extracts `str`/`os.PathLike` arguments into an owned `PathBuf`;
+    // there is no borrowed `&Path` extraction.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "pyo3 argument extraction yields an owned PathBuf"
+    )]
+    fn save_png(&self, path: std::path::PathBuf) -> PyResult<()> {
+        save_png_file(&self.inner, &path).map_err(|e| match e {
+            SavePngError::Encode(message) => PyValueError::new_err(message),
+            // `From<io::Error> for PyErr` keeps the OS error code and picks
+            // the matching `OSError` subclass.
+            SavePngError::Io(error) => PyErr::from(error),
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -802,6 +887,84 @@ mod tests {
         assert_f32_eq(joined.inner.top, 0.0);
         assert_f32_eq(joined.inner.right, 10.0);
         assert_f32_eq(joined.inner.bottom, 10.0);
+    }
+
+    #[test]
+    fn surface_dimensions_accepts_ordinary_sizes() {
+        assert_eq!(checked_surface_dimensions(800, 600), Some((800, 600)));
+        assert_eq!(checked_surface_dimensions(1, 1), Some((1, 1)));
+        assert_eq!(
+            checked_surface_dimensions(16384, 16384),
+            Some((16384, 16384))
+        );
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_non_positive() {
+        assert_eq!(checked_surface_dimensions(0, 10), None);
+        assert_eq!(checked_surface_dimensions(10, 0), None);
+        assert_eq!(checked_surface_dimensions(-1, 10), None);
+        assert_eq!(checked_surface_dimensions(10, i32::MIN), None);
+    }
+
+    #[test]
+    fn surface_dimensions_rejects_allocations_over_the_cap() {
+        // Previously reached `vec![0u8; n]`: a capacity-overflow panic
+        // (PanicException) or a 40 GB allocation attempt (abort).
+        assert_eq!(checked_surface_dimensions(i32::MAX, i32::MAX), None);
+        assert_eq!(checked_surface_dimensions(100_000, 100_000), None);
+        assert_eq!(checked_surface_dimensions(32768, 32768), None);
+        // 2^29 pixels * 4 = 2^31 bytes, one past the cap.
+        assert_eq!(checked_surface_dimensions(1 << 29, 1), None);
+        assert!(checked_surface_dimensions((1 << 29) - 1, 1).is_some());
+    }
+
+    #[cfg(feature = "png")]
+    #[test]
+    fn encode_png_produces_a_png_with_the_surface_dimensions() {
+        let mut surface = RsSurface::new_raster_n32_premul(3, 2).unwrap();
+        surface.raster_canvas().clear(Color(0xFF11_2233));
+
+        let png = encode_png(&surface).expect("encoding a valid surface succeeds");
+
+        // PNG signature, then the IHDR chunk: length, "IHDR", width, height.
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[16..20], &3u32.to_be_bytes());
+        assert_eq!(&png[20..24], &2u32.to_be_bytes());
+        // Bit depth 8, color type 6 (RGBA).
+        assert_eq!(png[24], 8);
+        assert_eq!(png[25], 6);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[cfg(feature = "png")]
+    #[test]
+    fn save_png_file_writes_the_file_and_preserves_os_errors() {
+        let mut surface = RsSurface::new_raster_n32_premul(3, 2).unwrap();
+        surface.raster_canvas().clear(Color(0xFF11_2233));
+
+        let dir = std::env::temp_dir().join(format!("skia-rs-python-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `PathBuf` (what a `str` or `pathlib.Path` argument extracts to).
+        let file = dir.join("out.png");
+        save_png_file(&surface, &file).expect("writing into an existing directory succeeds");
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(written, encode_png(&surface).unwrap());
+        assert_eq!(&written[..8], b"\x89PNG\r\n\x1a\n");
+
+        // The OS error survives intact rather than being flattened to text.
+        let missing = dir.join("no-such-dir").join("out.png");
+        match save_png_file(&surface, &missing) {
+            Err(SavePngError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                assert!(error.raw_os_error().is_some());
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Alpha bridge: Paint::alpha()/set_alpha() convert between a 0-255 u8

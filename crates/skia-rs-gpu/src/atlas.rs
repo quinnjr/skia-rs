@@ -47,6 +47,9 @@ impl AtlasRegion {
     /// sampling never reaches into a neighbouring entry's texels (the classic
     /// atlas-bleed artifact). This matches Skia's convention of sampling at
     /// texel centers for atlased content.
+    ///
+    /// This is the right rect for content that is *scaled* when drawn. For a
+    /// quad drawn at exactly the region's size use [`Self::uv_rect_exact`].
     #[must_use]
     pub fn uv_rect(&self, atlas_width: u32, atlas_height: u32) -> [f32; 4] {
         let half_w = 0.5 / scalar_from_u32(atlas_width);
@@ -56,6 +59,25 @@ impl AtlasRegion {
             scalar_from_u32(self.y) / scalar_from_u32(atlas_height) + half_h,
             scalar_from_u32(self.x + self.width) / scalar_from_u32(atlas_width) - half_w,
             scalar_from_u32(self.y + self.height) / scalar_from_u32(atlas_height) - half_h,
+        ]
+    }
+
+    /// Get the UV coordinates of this region's *texel edges* (no inset).
+    ///
+    /// Use this for a quad drawn at the region's own size (one texel per
+    /// pixel, as glyphs are): every pixel center then lands exactly on a
+    /// texel center. Pairing such a full-size quad with the inset
+    /// [`Self::uv_rect`] instead stretches `width - 1` texels over `width`
+    /// pixels, so the outer columns/rows blend two neighbouring texels.
+    /// Bleed from adjacent entries is prevented by the atlas padding, not by
+    /// the UVs.
+    #[must_use]
+    pub fn uv_rect_exact(&self, atlas_width: u32, atlas_height: u32) -> [f32; 4] {
+        [
+            scalar_from_u32(self.x) / scalar_from_u32(atlas_width),
+            scalar_from_u32(self.y) / scalar_from_u32(atlas_height),
+            scalar_from_u32(self.x + self.width) / scalar_from_u32(atlas_width),
+            scalar_from_u32(self.y + self.height) / scalar_from_u32(atlas_height),
         ]
     }
 
@@ -82,7 +104,13 @@ pub struct AtlasConfig {
     pub max_layers: u32,
     /// Padding between entries.
     pub padding: u32,
-    /// Allow resizing when full.
+    /// Reserved: growing the atlas when it is full is **not implemented**.
+    ///
+    /// The field is kept for API compatibility and is ignored. An atlas
+    /// never changes its `width` / `height`; when every layer (up to
+    /// `max_layers`) is full, [`TextureAtlas::allocate`] returns
+    /// [`AtlasAllocResult::Full`] whatever this is set to, and the caller
+    /// frees entries and calls [`TextureAtlas::compact`], or resets.
     pub allow_resize: bool,
 }
 
@@ -108,6 +136,14 @@ pub enum AtlasAllocResult {
     Full,
     /// Request too large for atlas (even with padding, in an empty atlas).
     TooLarge,
+}
+
+/// `extent + 2 * padding`, or `None` if that does not fit in `u32`.
+const fn padded_extent(extent: u32, padding: u32) -> Option<u32> {
+    match padding.checked_mul(2) {
+        Some(both_sides) => extent.checked_add(both_sides),
+        None => None,
+    }
 }
 
 /// A single atlas layer using shelf-based allocation.
@@ -136,12 +172,21 @@ impl AtlasLayer {
     }
 
     fn allocate(&mut self, width: u32, height: u32, padding: u32) -> Option<(u32, u32)> {
-        let padded_width = width + padding * 2;
-        let padded_height = height + padding * 2;
+        // All sums are checked: a padded size or a shelf position that does
+        // not fit in `u32` cannot fit in the layer either.
+        let padded_width = padded_extent(width, padding)?;
+        let padded_height = padded_extent(height, padding)?;
+        let fits = |start: u32, extent: u32, limit: u32| {
+            start.checked_add(extent).is_some_and(|end| end <= limit)
+        };
 
         // Check if it fits in current shelf
-        if self.current_x + padded_width <= self.width
-            && self.current_y + padded_height.max(self.current_shelf_height) <= self.height
+        if fits(self.current_x, padded_width, self.width)
+            && fits(
+                self.current_y,
+                padded_height.max(self.current_shelf_height),
+                self.height,
+            )
         {
             let x = self.current_x + padding;
             let y = self.current_y + padding;
@@ -153,19 +198,13 @@ impl AtlasLayer {
         }
 
         // Try next shelf
-        if self.current_y + self.current_shelf_height + padded_height <= self.height {
-            self.current_y += self.current_shelf_height;
-            self.current_x = 0;
+        let next_y = self.current_y.checked_add(self.current_shelf_height)?;
+        if padded_width <= self.width && fits(next_y, padded_height, self.height) {
+            self.current_y = next_y;
+            self.current_x = padded_width;
             self.current_shelf_height = padded_height;
 
-            if self.current_x + padded_width <= self.width {
-                let x = self.current_x + padding;
-                let y = self.current_y + padding;
-
-                self.current_x += padded_width;
-
-                return Some((x, y));
-            }
+            return Some((padding, next_y + padding));
         }
 
         None
@@ -197,11 +236,18 @@ pub struct TextureAtlas {
     generation: u64,
 }
 
+/// Layer slots reserved when an atlas is created; more are allocated as
+/// layers are actually added.
+const INITIAL_LAYER_CAPACITY: u32 = 4;
+
 impl TextureAtlas {
     /// Create a new texture atlas.
     #[must_use]
     pub fn new(config: AtlasConfig) -> Self {
-        let mut layers = Vec::with_capacity(config.max_layers as usize);
+        // Layers are added on demand; `max_layers` is only a limit. Reserving
+        // it up front asked the allocator for tens of gigabytes when a
+        // caller passed "no limit" (`u32::MAX`).
+        let mut layers = Vec::with_capacity(config.max_layers.min(INITIAL_LAYER_CAPACITY) as usize);
         layers.push(AtlasLayer::new(config.width, config.height));
 
         Self {
@@ -251,9 +297,13 @@ impl TextureAtlas {
         // request that can never fit even in a fresh, empty atlas is
         // `TooLarge` (retrying/evicting would loop forever), distinct from
         // `Full` (would fit in an empty atlas but not right now).
-        let pad = self.config.padding.saturating_mul(2);
-        if width.saturating_add(pad) > self.config.width
-            || height.saturating_add(pad) > self.config.height
+        // A padded size that overflows `u32` can never fit either; it must
+        // be `TooLarge`, not `Full`, or evict-and-retry callers never stop.
+        let fits_empty_atlas = |extent: u32, limit: u32| {
+            padded_extent(extent, self.config.padding).is_some_and(|padded| padded <= limit)
+        };
+        if !fits_empty_atlas(width, self.config.width)
+            || !fits_empty_atlas(height, self.config.height)
         {
             return AtlasAllocResult::TooLarge;
         }
@@ -550,6 +600,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_unlimited_layers_do_not_reserve_up_front() {
+        // Regression: `max_layers` was used as the initial capacity, so
+        // "no limit" reserved `u32::MAX` layer records.
+        let atlas = TextureAtlas::new(AtlasConfig {
+            width: 64,
+            height: 64,
+            max_layers: u32::MAX,
+            padding: 0,
+            allow_resize: false,
+        });
+        assert_eq!(atlas.layer_count(), 1);
+        assert!(atlas.layers.capacity() <= 64);
+    }
+
+    #[test]
     fn test_atlas_region_uv() {
         let region = AtlasRegion {
             x: 100,
@@ -837,7 +902,7 @@ mod tests {
         let before_b = *atlas.lookup(id_b).unwrap();
 
         let result = atlas.compact();
-        assert!(result.removed.is_empty());
+        assert_eq!(result.removed, []);
 
         // Both entries still resolve (possibly with the same regions,
         // possibly remapped).
@@ -845,5 +910,83 @@ mod tests {
         let after_b = *atlas.lookup(id_b).unwrap();
         assert_eq!(before_a.width, after_a.width);
         assert_eq!(before_b.width, after_b.width);
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact binary fractions, no accumulated error"
+    )]
+    fn test_atlas_region_uv_exact_addresses_texel_edges() {
+        let region = AtlasRegion {
+            x: 64,
+            y: 128,
+            width: 16,
+            height: 32,
+            layer: 0,
+        };
+        assert_eq!(
+            region.uv_rect_exact(1024, 512),
+            [0.0625, 0.25, 0.078_125, 0.3125]
+        );
+    }
+
+    #[test]
+    fn test_padding_overflow_is_too_large_not_a_panic() {
+        // `padding * 2` used to overflow `u32` (a panic in debug builds)
+        // once the too-large check let the request through.
+        for padding in [1u32 << 31, u32::MAX] {
+            let mut atlas = TextureAtlas::new(AtlasConfig {
+                width: u32::MAX,
+                height: u32::MAX,
+                max_layers: 1,
+                padding,
+                allow_resize: false,
+            });
+            assert!(
+                matches!(atlas.allocate(1, 1), AtlasAllocResult::TooLarge),
+                "padding {padding}"
+            );
+            assert!(matches!(
+                atlas.allocate(u32::MAX, u32::MAX),
+                AtlasAllocResult::TooLarge
+            ));
+            assert_eq!(atlas.entry_count(), 0);
+        }
+
+        // Positions near `u32::MAX` do not overflow either: the second
+        // entry cannot follow the first on the shelf, nor start a new one.
+        let mut atlas = TextureAtlas::new(AtlasConfig {
+            width: u32::MAX,
+            height: u32::MAX,
+            max_layers: 1,
+            padding: 0,
+            allow_resize: false,
+        });
+        assert!(matches!(
+            atlas.allocate(u32::MAX - 1, u32::MAX - 1),
+            AtlasAllocResult::Success(..)
+        ));
+        assert!(matches!(atlas.allocate(8, 8), AtlasAllocResult::Full));
+    }
+
+    #[test]
+    fn test_allow_resize_is_ignored() {
+        // The flag is reserved: a full atlas reports `Full` either way.
+        for allow_resize in [false, true] {
+            let mut atlas = TextureAtlas::new(AtlasConfig {
+                width: 8,
+                height: 8,
+                max_layers: 1,
+                padding: 0,
+                allow_resize,
+            });
+            assert!(matches!(
+                atlas.allocate(8, 8),
+                AtlasAllocResult::Success(..)
+            ));
+            assert!(matches!(atlas.allocate(1, 1), AtlasAllocResult::Full));
+            assert_eq!((atlas.config().width, atlas.config().height), (8, 8));
+        }
     }
 }

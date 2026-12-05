@@ -5,6 +5,12 @@
 //! - Drawing shapes (rectangles, circles, paths)
 //! - Using colors and paint styles
 //! - Saving to a file
+//!
+//! This version uses the individual crates (`skia-rs-canvas`, `skia-rs-core`,
+//! ...) directly; `crates/skia-rs-safe/examples/basic_drawing.rs` is the same
+//! idea through the `skia-rs-safe` facade.
+//!
+//! Run with: `cargo run --example basic_drawing_crates`
 
 use skia_rs_canvas::Surface;
 use skia_rs_codec::{ImageEncoder, PngEncoder};
@@ -23,7 +29,7 @@ fn main() {
 
     // Get a canvas to draw on
     {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
 
         // Clear with a dark background
         canvas.clear(Color::from_rgb(30, 30, 45));
@@ -89,7 +95,17 @@ fn main() {
     }
 
     // Save to PNG
-    let output_path = "basic_drawing_output.png";
+    // Written to `target/` (git-ignored) unless a path is given as the
+    // first command-line argument.
+    let output_path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "target/basic_drawing_output.png".to_string());
+    if let Some(dir) = std::path::Path::new(&output_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).expect("Failed to create output directory");
+    }
 
     // Get pixel data from surface
     let pixels = surface.pixels();
@@ -104,19 +120,19 @@ fn main() {
         skia_rs_core::AlphaType::Premul,
     );
 
-    if let Some(image) =
-        skia_rs_codec::Image::from_raster_data(&img_info, pixels, width as usize * 4)
-    {
+    let row_bytes = usize::try_from(width).expect("surface width is positive") * 4;
+
+    if let Some(image) = skia_rs_codec::Image::from_raster_data(&img_info, pixels, row_bytes) {
         let encoder = PngEncoder::new();
         match encoder.encode_bytes(&image) {
             Ok(png_data) => {
-                if let Err(e) = std::fs::write(output_path, &png_data) {
-                    eprintln!("Failed to write file: {}", e);
+                if let Err(e) = std::fs::write(&output_path, &png_data) {
+                    eprintln!("Failed to write file: {e}");
                 } else {
-                    println!("\nSaved output to: {}", output_path);
+                    println!("\nSaved output to: {output_path}");
                 }
             }
-            Err(e) => eprintln!("Failed to encode PNG: {}", e),
+            Err(e) => eprintln!("Failed to encode PNG: {e}"),
         }
     }
 

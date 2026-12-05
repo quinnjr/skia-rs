@@ -8,6 +8,13 @@ tests). Default-feature test count grew from 77 → 104; with
 `wgpu-backend` feature from 78 → 111. Workspace-wide `cargo test --lib`
 695 → 716 passing, 0 failing.
 
+**Update (2026-12):** the entries below were re-checked against the code.
+T-1/T-2 are resolved for wgpu (device tests exist and CI provides a software
+adapter), and the C-5 notes describe the current `paint_bridge` (stops read
+through `Shader::as_any`, dedicated sweep / two-point conical / image
+shaders). The counts in the Summary are those of the original audit; the
+crate now has about 270 unit tests.
+
 ## Summary
 
 - Total public functions reviewed: ~300 (large crate; surveyed by module)
@@ -230,10 +237,13 @@ Tests added: `test_shader_validation_rejects_malformed_wgsl`,
   (Overlay/Multiply/Darken/HSL) fall back to SrcOver and return
   `BlendClass::Advanced` so callers know to route through a custom
   blend shader rather than the fixed-function blender.
-* `BuiltinShader` enum selecting which WGSL source to compile (solid,
-  linear, radial, sweep as linear, image, unsupported).
+* `BuiltinShader` enum selecting which WGSL source to compile
+  (`SolidColor`, `LinearGradient`, `RadialGradient`, `SweepGradient`,
+  `TwoPointConicalGradient`, `Image`, `Unsupported`).
 * `PaintUniforms` flat byte buffer matching each built-in's uniform
-  struct layout (16 bytes for solid colour, 48 bytes for gradient).
+  struct layout: 16 bytes for solid colour, `GRADIENT_UNIFORM_SIZE` (224
+  bytes, up to `MAX_GRADIENT_STOPS` = 8 colour stops) for the gradients
+  and `IMAGE_UNIFORM_SIZE` (64 bytes) for the image shader.
 * `build_pipeline_descriptor[_with_target]` constructs a
   `RenderPipelineDescriptor` ready for `PipelineKey::from_descriptor`
   and the wgpu pipeline cache.
@@ -243,21 +253,19 @@ GPU rendering.
 
 **Known limitations** (documented in-module):
 
-* Concrete-type downcasting via `Any` is not yet available on the
-  `Shader` trait. The bridge reads gradient parameters through public
-  getters on the concrete types via a `None`-returning stub today; the
-  sampling fallback (sample at known probe points) is what actually
-  carries gradient data through. Correct two-stop gradient rendering
-  works; multi-stop gradients collapse to their first/last stops until
-  `Shader: Any` lands.
-* Sweep gradient currently reuses the linear-gradient WGSL (pending a
-  dedicated sweep shader in `shader::builtin`).
+* The bridge reads the concrete shader through `Shader::as_any` (and
+  unwraps `LocalMatrixShader`), so gradients carry their real stops; a
+  gradient with more than `MAX_GRADIENT_STOPS` (8) stops is not
+  representable in the uniform block.
+* Sweep and two-point conical gradients and the image shader have their
+  own WGSL in `shader::builtin` (`SWEEP_GRADIENT_FS`,
+  `TWO_POINT_CONICAL_GRADIENT_FS`, `IMAGE_SHADER_FS`).
 * Runtime (SkSL) and Perlin-noise shaders return `BuiltinShader::Unsupported`
   and fall back to solid colour.
 
-Tests (11): round-trip mapping for solid/linear/radial, blend-mode
-classification, pipeline-key stability, pipeline-key differentiation
-between paints, descriptor layout, alpha folding, style preservation.
+Tests: `paint_bridge.rs` has 28 unit tests (mapping per shader kind,
+blend-mode classification, pipeline-key stability and differentiation,
+descriptor layout, alpha folding, style preservation, uniform sizes).
 
 **File:** cross-crate (`skia-rs-paint::Shader` ↔ this crate's pipeline)
 **Severity:** Critical
@@ -370,26 +378,41 @@ that was previously `Full` succeeds after free+compact),
 ## Test Coverage Gaps
 
 ### T-1: No backend test actually creates a GPU device
-**Status:** DEFERRED
+**Status:** RESOLVED for wgpu; OpenGL/Vulkan/Metal still have no device test
 
-**Rationale:** Setting up headless GPU CI (lavapipe, llvmpipe, or
-SwiftShader), wiring it into `cargo test`, and keeping it stable across
-the Linux/macOS/Windows runners is out of scope for this phase.
-Workaround: the new unit tests exercise every conversion function
-(format, vertex format, topology, blend factor, write mask, stencil
-ops) and verify `PipelineKey::from_descriptor` round-trips. A regression
-in the wgpu translation layer would light up those tests even without a
-real GPU.
+**Resolution:** `wgpu_backend.rs` has device tests built on the
+`test_context()` helper (`WgpuContext::new_blocking()`): buffer upload
+errors, surface validation, `test_execute_clear_and_read_back`,
+`test_begin_render_pass_linearizes_srgb_clear`,
+`test_execute_draws_with_registered_bind_group`, pipeline/shader error
+reporting, the image backend round trip and a gradient draw. They need the
+`wgpu-backend` feature and an adapter; without an adapter the helper prints
+a note and the test returns early. CI's all-features job installs Mesa's
+software Vulkan/GL adapter (`mesa-vulkan-drivers`) and sets
+`SKIA_RS_REQUIRE_GPU=1`; with that variable set (non-empty and not `0`) a
+missing adapter or device panics with a message naming the variable instead
+of skipping. This covers `test_context()`, the wgpu-over-Vulkan and
+wgpu-over-OpenGL executor tests and the native `VulkanContext` creation
+tests (all through `device_test::skip` in `lib.rs`). The device tests also
+hold `device_test::lock()`, so they run one at a time. That is a second
+line of defence: the crash it guarded against (the Vulkan loader faulting
+when one thread names an object while another creates or drops an instance)
+is closed for library users by `WgpuContext` no longer enabling
+`InstanceFlags::DEBUG` unless `WgpuContextOptions::debug_labels` asks for
+it. The native OpenGL
+and Metal backends are still only tested without a device.
 
 **Description:** `wgpu_backend.rs` has 1 test (`test_format_conversion`) that only exercises an enum match. OpenGL/Vulkan/Metal backend tests similarly avoid real device creation with comments like "GPU tests require a GPU and are typically run manually." No CI-gated or feature-gated real-GPU test exists. All 95 tests exercise CPU-side data structures only.
 **Effort:** Medium (CI setup for headless GPU — lavapipe / llvmpipe / SwiftShader).
 
 ### T-2: No test renders a triangle end-to-end
-**Status:** PARTIALLY RESOLVED / DEFERRED
+**Status:** RESOLVED for wgpu (see T-1)
 
-**Resolution:** Without a real GPU in CI we cannot assert pixel output
-(blocked on T-1). We do assert the pieces that an end-to-end triangle
-test would exercise:
+**Resolution:** The wgpu device tests listed under T-1 submit draws and
+assert on the pixels read back
+(`test_execute_draws_with_registered_bind_group`,
+`test_execute_clear_and_read_back`). The CPU-side pieces are covered
+separately:
 
 * `test_command_buffer_drive_pipeline_cache` verifies the pipeline key
   derivation used to map paint → pipeline → cache slot.
@@ -400,7 +423,6 @@ test would exercise:
   the vertex-buffer stride and color-target layout that a triangle
   would use.
 
-The missing piece is purely the GPU submission + readback assertion.
 
 **Description:** The canonical GPU smoke test ("does it draw a triangle?") is absent. Without this test, regressions in pipeline creation, shader compilation, vertex buffer upload, and draw command execution are invisible.
 **Effort:** Medium-High, blocked on C-1.
@@ -454,7 +476,7 @@ All four backends (wgpu, OpenGL via glow, Vulkan via ash, Metal via metal-rs) ha
 `tessellation.rs` (except C-2's fan triangulator), `atlas.rs`, `glyph_cache.rs`, `gradient.rs`, `sdf.rs`, `tiling.rs`, `msaa.rs`, `stencil_cover.rs` — these are all real, nontrivial CPU code with reasonable test coverage. They are re-usable in software rasterization too. The `gradient.rs` gradient-LUT generator and the `atlas.rs` rectangle packing are the highest-quality pieces in the crate.
 
 ### Built-in shader library is minimal
-`shader.rs::builtin` includes WGSL for: solid-color, textured quad, linear gradient, radial gradient, blur (compute), blit, path fill + path stencil + path cover. Each is ~15-25 lines of WGSL. Not enough for a real skia-class renderer which needs shaders for: sweep gradient, two-point conical, image with 9 tile modes × 2 filter modes, text (both alpha mask and color), various blend modes, color filters. However, the library is structured correctly and extending it is additive.
+`shader.rs::builtin` includes WGSL for: solid-color, textured quad, linear, radial, sweep and two-point conical gradients (up to 8 stops), an image shader, blur (compute), blit, path fill + path stencil + path cover. Still missing for a skia-class renderer: text (both alpha mask and color), the non-separable blend modes and color filters. The library is structured so that extending it is additive.
 
 ### Debug module is surprisingly useful
 `debug.rs` has `ShaderDebugger` and `ShaderProfiler` that track shader IDs, registration, validation results, and compile/execution timing. This is good infrastructure for debugging GPU rendering once the real rendering works.
@@ -483,4 +505,4 @@ Medium-high effort, large user-visible value. Needs to happen at roughly the sam
 Can be interleaved with the above work. ~2-3 days total.
 
 ### Priority 7: Test infrastructure for real GPU (T-1 through T-4)
-Set up CI with lavapipe + SwiftShader + a feature-gated GPU test suite. Gate behind a `gpu-tests` feature to keep default `cargo test` fast. ~1 week for CI setup + ~1 week writing tests.
+Done for wgpu: the device tests run under the `wgpu-backend` feature and CI's all-features job provides a lavapipe adapter (see T-1). Remaining: device tests for the native OpenGL, Vulkan and Metal backends.

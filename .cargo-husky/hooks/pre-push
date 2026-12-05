@@ -6,7 +6,62 @@
 
 set -e
 
+# This repository stores fixtures in Git LFS. Git allows only one pre-push
+# hook, so the LFS upload that `git lfs install` would normally put in
+# .git/hooks/pre-push has to be chained from here. Git passes the pushed refs
+# on stdin; capture them so they can be handed to git-lfs after the checks.
+PUSH_REFS=$(cat)
+
+# Checked first: finding out that git-lfs is missing only after the whole
+# test suite has run wastes the run.
+if ! command -v git-lfs >/dev/null 2>&1; then
+    echo ""
+    echo "❌ This repository uses Git LFS but 'git-lfs' was not found on your PATH."
+    echo "   Install git-lfs so LFS objects are uploaded with the push."
+    exit 2
+fi
+
+run_lfs_pre_push() {
+    echo ""
+    echo "📦 Uploading Git LFS objects..."
+    printf '%s\n' "$PUSH_REFS" | git lfs pre-push "$@"
+}
+
+# Each stdin line is "<local ref> <local sha> <remote ref> <remote sha>".
+# The code checks only matter when a branch is pushed: deleting a ref pushes
+# no code (its local sha is all zeros), and a tag names a commit that was
+# checked when its branch was pushed.
+NEEDS_CHECKS=0
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+    if [ -z "$local_ref" ]; then
+        continue
+    fi
+    case "$local_sha" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+    case "$local_ref" in
+        refs/tags/*) continue ;;
+    esac
+    NEEDS_CHECKS=1
+done <<PUSH_REFS_EOF
+$PUSH_REFS
+PUSH_REFS_EOF
+
+if [ "$NEEDS_CHECKS" -eq 0 ]; then
+    echo "✅ No branch updates in this push (tags or deletions only), skipping checks"
+    run_lfs_pre_push "$@"
+    exit 0
+fi
+
 echo "🚀 Running pre-push checks..."
+
+# CI lints with a pinned toolchain (LINT_TOOLCHAIN in
+# .github/workflows/ci.yml); clippy's pedantic and nursery groups gain lints
+# with every release, so a different local toolchain can disagree with CI.
+REPO_ROOT=$(git rev-parse --show-toplevel)
+CI_TOOLCHAIN=$(sed -n 's/^ *LINT_TOOLCHAIN: *//p' "$REPO_ROOT/.github/workflows/ci.yml" | head -n 1)
+echo "🧰 Toolchain: $(rustc --version) (CI lints with ${CI_TOOLCHAIN:-an unknown version})"
 
 echo ""
 echo "📝 Verifying code formatting..."
@@ -24,6 +79,7 @@ if ! cargo clippy --workspace --all-targets -- -D warnings -D clippy::all; then
     echo ""
     echo "❌ Clippy found issues!"
     echo "   Fix the warnings above before pushing"
+    echo "   (if CI disagrees, re-run with: cargo +${CI_TOOLCHAIN:-<ci-toolchain>} clippy ...)"
     exit 1
 fi
 echo "✅ Clippy OK"
@@ -38,13 +94,25 @@ if ! cargo test --workspace; then
 fi
 echo "✅ Tests OK"
 
+# A documentation build that fails is an error (CI's Documentation job would
+# fail too); warnings are reported but do not block the push.
 echo ""
 echo "📚 Checking documentation..."
-if ! cargo doc --workspace --no-deps 2>&1 | grep -q "warning:"; then
-    echo "✅ Documentation OK"
-else
-    echo "⚠️  Documentation has warnings (non-blocking)"
+DOC_STATUS=0
+DOC_OUTPUT=$(cargo doc --workspace --no-deps 2>&1) || DOC_STATUS=$?
+if [ "$DOC_STATUS" -ne 0 ]; then
+    printf '%s\n' "$DOC_OUTPUT"
+    echo ""
+    echo "❌ Documentation build failed!"
+    exit 1
 fi
+if printf '%s\n' "$DOC_OUTPUT" | grep -q "^warning"; then
+    echo "⚠️  Documentation has warnings (non-blocking)"
+else
+    echo "✅ Documentation OK"
+fi
+
+run_lfs_pre_push "$@"
 
 echo ""
 echo "✨ All pre-push checks passed! Pushing..."

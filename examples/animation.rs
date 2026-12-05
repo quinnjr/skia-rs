@@ -8,9 +8,19 @@
 //! - Particle systems
 //!
 //! Run with: `cargo run --example animation --release`
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "demo drawing code converts small, non-negative loop indices and colour channels in 0..=255 between integer and float types; the values are far inside every type's exact range"
+)]
+#![allow(
+    clippy::suboptimal_flops,
+    reason = "demo geometry is written as plain `a + b * c` so the formulas read like the maths they illustrate; fused multiply-add precision is irrelevant here"
+)]
 
 use skia_rs_canvas::Surface;
-use skia_rs_core::{Color, Color4f, Point, Rect};
+use skia_rs_core::{Color, Point, Rect};
 use skia_rs_paint::{Paint, Style};
 use skia_rs_path::PathBuilder;
 
@@ -20,8 +30,11 @@ use std::f32::consts::{PI, TAU};
 // Easing Functions
 // =============================================================================
 
+/// An easing curve: maps linear progress in `[0, 1]` to eased progress.
+type Easing = fn(f32) -> f32;
+
 /// Linear interpolation (no easing).
-fn linear(t: f32) -> f32 {
+const fn linear(t: f32) -> f32 {
     t
 }
 
@@ -65,12 +78,12 @@ fn ease_in_out_cubic(t: f32) -> f32 {
 
 /// Elastic ease out (bouncy).
 fn ease_out_elastic(t: f32) -> f32 {
-    if t == 0.0 {
+    if t <= 0.0 {
         0.0
-    } else if t == 1.0 {
+    } else if t >= 1.0 {
         1.0
     } else {
-        2.0_f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * TAU / 3.0).sin() + 1.0
+        (-10.0 * t).exp2() * ((t * 10.0 - 0.75) * TAU / 3.0).sin() + 1.0
     }
 }
 
@@ -89,7 +102,7 @@ fn ease_out_bounce(t: f32) -> f32 {
         N1 * t * t + 0.9375
     } else {
         let t = t - 2.625 / D1;
-        N1 * t * t + 0.984375
+        N1 * t * t + 0.984_375
     }
 }
 
@@ -102,34 +115,22 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Interpolate between two colors.
-fn lerp_color(a: Color4f, b: Color4f, t: f32) -> Color4f {
-    Color4f::new(
-        lerp(a.r, b.r, t),
-        lerp(a.g, b.g, t),
-        lerp(a.b, b.b, t),
-        lerp(a.a, b.a, t),
-    )
-}
-
-/// Interpolate between two points.
-fn lerp_point(a: Point, b: Point, t: f32) -> Point {
-    Point::new(lerp(a.x, b.x, t), lerp(a.y, b.y, t))
-}
-
 // =============================================================================
 // Demo Scenes
 // =============================================================================
 
 /// Draw the easing functions comparison.
-fn draw_easing_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, total_frames: usize) {
+fn draw_easing_demo(canvas: &mut skia_rs_canvas::Canvas<'_>, frame: usize, total_frames: usize) {
     let t = (frame % total_frames) as f32 / total_frames as f32;
 
-    let easings: &[(&str, fn(f32) -> f32)] = &[
+    let easings: &[(&str, Easing)] = &[
         ("Linear", linear),
         ("Ease In", ease_in_quad),
         ("Ease Out", ease_out_quad),
-        ("Ease In-Out", ease_in_out_cubic),
+        ("Ease In-Out", ease_in_out_quad),
+        ("Cubic In", ease_in_cubic),
+        ("Cubic Out", ease_out_cubic),
+        ("Cubic In-Out", ease_in_out_cubic),
         ("Elastic", ease_out_elastic),
         ("Bounce", ease_out_bounce),
     ];
@@ -137,12 +138,12 @@ fn draw_easing_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, tot
     let mut paint = Paint::new();
     paint.set_anti_alias(true);
 
-    let row_height = 80.0;
+    let row_height = 60.0;
     let start_x = 100.0;
     let end_x = 700.0;
     let ball_radius = 15.0;
 
-    for (i, (name, easing)) in easings.iter().enumerate() {
+    for (i, (_name, easing)) in easings.iter().enumerate() {
         let y = 60.0 + i as f32 * row_height;
         let eased_t = easing(t);
         let x = lerp(start_x, end_x, eased_t);
@@ -156,11 +157,7 @@ fn draw_easing_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, tot
         paint.set_style(Style::Stroke);
         paint.set_stroke_width(2.0);
         paint.set_color32(Color::from_rgb(200, 200, 200));
-        canvas.draw_line(
-            Point::new(start_x, y),
-            Point::new(end_x, y),
-            &paint,
-        );
+        canvas.draw_line(Point::new(start_x, y), Point::new(end_x, y), &paint);
 
         // Ball
         paint.set_style(Style::Fill);
@@ -181,7 +178,7 @@ fn draw_easing_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, tot
 }
 
 /// Draw rotating shapes.
-fn draw_rotation_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, total_frames: usize) {
+fn draw_rotation_demo(canvas: &mut skia_rs_canvas::Canvas<'_>, frame: usize, total_frames: usize) {
     let t = frame as f32 / total_frames as f32;
     let angle = t * TAU;
 
@@ -217,7 +214,7 @@ fn draw_rotation_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, t
 }
 
 /// Draw a morphing shape.
-fn draw_morph_demo(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, total_frames: usize) {
+fn draw_morph_demo(canvas: &mut skia_rs_canvas::Canvas<'_>, frame: usize, total_frames: usize) {
     let t = (frame % total_frames) as f32 / total_frames as f32;
     let eased = ease_in_out_cubic(t);
 
@@ -337,7 +334,7 @@ impl Particle {
         self.life > 0.0
     }
 
-    fn draw(&self, canvas: &mut skia_rs_canvas::RasterCanvas, paint: &mut Paint) {
+    fn draw(&self, canvas: &mut skia_rs_canvas::Canvas<'_>, paint: &mut Paint) {
         let alpha = (self.life / self.max_life * 255.0) as u8;
         let size = self.size * (self.life / self.max_life);
 
@@ -347,14 +344,14 @@ impl Particle {
 }
 
 fn draw_particles_demo(
-    canvas: &mut skia_rs_canvas::RasterCanvas,
+    canvas: &mut skia_rs_canvas::Canvas<'_>,
     particles: &mut Vec<Particle>,
     frame: usize,
 ) {
     let dt = 1.0 / 60.0;
 
     // Spawn new particles
-    if frame % 2 == 0 {
+    if frame.is_multiple_of(2) {
         let angle = (frame as f32 * 0.1).sin() * PI / 4.0 - PI / 2.0;
         let spread = 0.3;
 
@@ -363,15 +360,7 @@ fn draw_particles_demo(
             let speed = 200.0 + (i as f32) * 20.0;
             let hue = (frame as f32 * 2.0 + i as f32 * 30.0) % 360.0;
 
-            particles.push(Particle::new(
-                400.0,
-                550.0,
-                a,
-                speed,
-                1.5,
-                8.0,
-                hue,
-            ));
+            particles.push(Particle::new(400.0, 550.0, a, speed, 1.5, 8.0, hue));
         }
     }
 
@@ -381,7 +370,7 @@ fn draw_particles_demo(
     }
 
     // Remove dead particles
-    particles.retain(|p| p.is_alive());
+    particles.retain(Particle::is_alive);
 
     // Draw particles
     let mut paint = Paint::new();
@@ -393,7 +382,7 @@ fn draw_particles_demo(
 }
 
 /// Draw a loading spinner.
-fn draw_spinner(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, total_frames: usize) {
+fn draw_spinner(canvas: &mut skia_rs_canvas::Canvas<'_>, frame: usize, total_frames: usize) {
     let t = frame as f32 / total_frames as f32;
     let center = Point::new(400.0, 300.0);
     let radius = 80.0;
@@ -410,16 +399,12 @@ fn draw_spinner(canvas: &mut skia_rs_canvas::RasterCanvas, frame: usize, total_f
 
         // Fade based on position relative to "current" position
         let current_pos = t * dot_count as f32;
-        let distance = ((i as f32 - current_pos + dot_count as f32) % dot_count as f32) / dot_count as f32;
+        let distance =
+            ((i as f32 - current_pos + dot_count as f32) % dot_count as f32) / dot_count as f32;
         let alpha = (1.0 - distance).powi(2);
         let size = dot_radius * (0.5 + alpha * 0.5);
 
-        paint.set_color32(Color::from_argb(
-            (alpha * 255.0) as u8,
-            100,
-            150,
-            255,
-        ));
+        paint.set_color32(Color::from_argb((alpha * 255.0) as u8, 100, 150, 255));
         canvas.draw_circle(Point::new(x, y), size, &paint);
     }
 }
@@ -432,6 +417,10 @@ fn hsl_to_color(h: f32, s: f32, l: f32) -> Color {
     hsl_to_color_alpha(h, s, l, 255)
 }
 
+#[allow(
+    clippy::many_single_char_names,
+    reason = "h, s, l, c, x, m, r, g, b are the standard names in the HSL-to-RGB conversion formula"
+)]
 fn hsl_to_color_alpha(h: f32, s: f32, l: f32, a: u8) -> Color {
     let h = h % 360.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
@@ -472,8 +461,8 @@ fn main() {
     let height = 600;
     let total_frames = 120;
 
-    let mut surface = Surface::new_raster_n32_premul(width, height)
-        .expect("Failed to create surface");
+    let mut surface =
+        Surface::new_raster_n32_premul(width, height).expect("Failed to create surface");
 
     // Particle system state
     let mut particles: Vec<Particle> = Vec::new();
@@ -483,7 +472,7 @@ fn main() {
     // Demo 1: Easing functions
     println!("1. Easing Functions Demo");
     for frame in 0..total_frames {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
         canvas.clear(Color::WHITE);
         draw_easing_demo(&mut canvas, frame, total_frames);
 
@@ -496,7 +485,7 @@ fn main() {
     // Demo 2: Rotation
     println!("2. Rotation Demo");
     for frame in 0..total_frames {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
         canvas.clear(Color::from_rgb(20, 20, 40));
         draw_rotation_demo(&mut canvas, frame, total_frames);
 
@@ -509,7 +498,7 @@ fn main() {
     // Demo 3: Shape morphing
     println!("3. Shape Morph Demo");
     for frame in 0..(total_frames * 3) {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
         canvas.clear(Color::from_rgb(240, 240, 245));
         draw_morph_demo(&mut canvas, frame, total_frames);
 
@@ -523,7 +512,7 @@ fn main() {
     println!("4. Particle System Demo");
     particles.clear();
     for frame in 0..total_frames {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
         canvas.clear(Color::from_rgb(10, 10, 20));
         draw_particles_demo(&mut canvas, &mut particles, frame);
 
@@ -536,7 +525,7 @@ fn main() {
     // Demo 5: Loading spinner
     println!("5. Loading Spinner Demo");
     for frame in 0..total_frames {
-        let mut canvas = surface.raster_canvas();
+        let mut canvas = surface.canvas();
         canvas.clear(Color::WHITE);
         draw_spinner(&mut canvas, frame, total_frames);
 

@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/skia-rs"
 authors.workspace = true
 rust-version.workspace = true
@@ -16,7 +15,8 @@ readme = "../../README.md"
 [features]
 default = ["std", "codec", "svg"]
 
-# Standard library support
+# Standard library support. skia-rs is not `no_std`: this only forwards to
+# the sub-crates' default-on `std` features.
 std = [
     "skia-rs-core/std",
     "skia-rs-path/std",
@@ -86,11 +86,13 @@ skia-rs-core = { workspace = true }
 skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true }
+# The workspace declares skia-rs-safe with default features off; every
+# skia-rs-safe feature is forwarded explicitly from `[features]` above.
 skia-rs-safe = { workspace = true }
 
 # Optional crates
-skia-rs-text = { workspace = true, optional = true }
-skia-rs-codec = { workspace = true, optional = true }
+skia-rs-text = { workspace = true, optional = true, features = ["shaping", "system-fonts"] }
+skia-rs-codec = { workspace = true, optional = true, features = ["png", "jpeg", "gif"] }
 skia-rs-svg = { workspace = true, optional = true }
 skia-rs-pdf = { workspace = true, optional = true }
 skia-rs-gpu = { workspace = true, optional = true }

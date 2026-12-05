@@ -25,7 +25,29 @@ use crate::{
 };
 
 #[cfg(feature = "metal")]
-use metal::{Device, DeviceRef, MTLPixelFormat, MTLSize};
+use metal::foreign_types::ForeignType;
+// `msg_send!` expands to `sel!`, which expands to `sel_impl!`; objc 0.2.7
+// names both unqualified, so all three must be in scope here.
+#[cfg(feature = "metal")]
+use metal::objc::{msg_send, sel, sel_impl};
+#[cfg(feature = "metal")]
+use metal::{Device, DeviceRef, MTLPixelFormat};
+
+/// Buffer length assumed when a device predates `-[MTLDevice maxBufferLength]`
+/// (macOS 10.14 / iOS 12): 256 MiB, the documented limit of those systems.
+#[cfg(feature = "metal")]
+const LEGACY_MAX_BUFFER_LENGTH: u64 = 256 * 1024 * 1024;
+
+/// `-[MTLDevice maxBufferLength]`, or [`LEGACY_MAX_BUFFER_LENGTH`] on systems
+/// that predate the property.
+#[cfg(feature = "metal")]
+fn device_max_buffer_length(device: &DeviceRef) -> u64 {
+    if device_responds_to(device, "maxBufferLength") {
+        device.max_buffer_length()
+    } else {
+        LEGACY_MAX_BUFFER_LENGTH
+    }
+}
 
 /// Metal feature set levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -125,6 +147,10 @@ pub struct MetalContextConfig {
 
 /// Metal capabilities and limits.
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors an independent MTLDevice capability query; keeping them as named fields preserves the 1:1 mapping to Metal"
+)]
 pub struct MetalCaps {
     /// Base GPU capabilities.
     pub base: GpuCaps,
@@ -193,12 +219,13 @@ pub struct MetalPixelFormatInfo {
     pub renderable: bool,
 }
 
-/// Convert TextureFormat to Metal pixel format (nominal mapping).
+/// Convert `TextureFormat` to Metal pixel format (nominal mapping).
 ///
 /// Note: `Depth24Stencil8` maps to `Depth24Unorm_Stencil8`, which is **not**
 /// supported on all Metal devices (Apple-silicon GPUs do not support it).
 #[cfg(feature = "metal")]
-pub fn texture_format_to_metal(format: TextureFormat) -> MTLPixelFormat {
+#[must_use]
+pub const fn texture_format_to_metal(format: TextureFormat) -> MTLPixelFormat {
     match format {
         TextureFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
         TextureFormat::Rgba8UnormSrgb => MTLPixelFormat::RGBA8Unorm_sRGB,
@@ -213,9 +240,10 @@ pub fn texture_format_to_metal(format: TextureFormat) -> MTLPixelFormat {
     }
 }
 
-/// Convert Metal pixel format to TextureFormat.
+/// Convert Metal pixel format to `TextureFormat`.
 #[cfg(feature = "metal")]
-pub fn metal_to_texture_format(format: MTLPixelFormat) -> Option<TextureFormat> {
+#[must_use]
+pub const fn metal_to_texture_format(format: MTLPixelFormat) -> Option<TextureFormat> {
     match format {
         MTLPixelFormat::RGBA8Unorm => Some(TextureFormat::Rgba8Unorm),
         MTLPixelFormat::RGBA8Unorm_sRGB => Some(TextureFormat::Rgba8UnormSrgb),
@@ -464,24 +492,87 @@ pub struct MetalContext {
     caps: MetalCaps,
 }
 
+/// Whether `device` implements the Objective-C `selector`
+/// (`-respondsToSelector:`).
+///
+/// Newer `MTLDevice` queries (e.g. `supportsFamily:` on macOS 10.15 /
+/// iOS 13, `supportsRaytracing` on macOS 11 / iOS 14) raise an
+/// unrecognized-selector exception, aborting the process, when sent to a
+/// device on an older OS, so they must be probed first.
+#[cfg(feature = "metal")]
+fn device_responds_to(device: &DeviceRef, selector: &str) -> bool {
+    // Sent via `Message::send_message` with runtime-registered selectors:
+    // objc 0.2's `msg_send!`/`sel!` macros expand to a `cfg(feature =
+    // "cargo-clippy")` check that trips `unexpected_cfgs` in this crate.
+    use metal::objc::Message;
+    use metal::objc::runtime::{BOOL, NO, Sel};
+
+    let responds_to_selector = Sel::register("respondsToSelector:");
+    let selector = Sel::register(selector);
+    // SAFETY: `device` is a valid MTLDevice (an NSObject), and
+    // `respondsToSelector:` is implemented by every NSObject with the
+    // signature `- (BOOL)respondsToSelector:(SEL)aSelector`.
+    let responds: BOOL =
+        unsafe { device.send_message(responds_to_selector, (selector,)) }.unwrap_or(NO);
+    responds != NO
+}
+
+/// Send the argument-less `BOOL` query `selector` to `device`, or `false`
+/// when the device does not implement it.
+#[cfg(feature = "metal")]
+fn device_bool_query(device: &DeviceRef, selector: &str) -> bool {
+    use metal::objc::Message;
+    use metal::objc::runtime::{BOOL, NO, Sel};
+
+    if !device_responds_to(device, selector) {
+        return false;
+    }
+    // SAFETY: `device` is a valid MTLDevice that implements `selector`,
+    // which callers pass only for `- (BOOL)selector` getters.
+    let value: BOOL = unsafe { device.send_message(Sel::register(selector), ()) }.unwrap_or(NO);
+    value != NO
+}
+
+/// [`DeviceRef::supports_family`], or `false` on systems that predate the
+/// `supportsFamily:` query.
+#[cfg(feature = "metal")]
+fn supports_family(device: &DeviceRef, family: metal::MTLGPUFamily) -> bool {
+    device_responds_to(device, "supportsFamily:") && device.supports_family(family)
+}
+
 #[cfg(feature = "metal")]
 impl MetalContext {
     /// Create a new Metal context using the system default device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::DeviceCreation`] if the system has no Metal device.
     pub fn new() -> GpuResult<Self> {
         Self::with_config(MetalContextConfig::default())
     }
 
     /// Create a new Metal context with configuration.
+    ///
+    /// Falls back to the system default device when no device matches the
+    /// low-power / headless preference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::DeviceCreation`] if the system has no Metal device.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public constructor takes the config by value (builder-style, like Skia's GrContextOptions); changing to a reference would break callers"
+    )]
     pub fn with_config(config: MetalContextConfig) -> GpuResult<Self> {
         let device = if config.prefer_low_power {
             Device::all()
                 .into_iter()
-                .find(|d| d.is_low_power())
+                .find(|d| device_responds_to(d, "isLowPower") && d.is_low_power())
                 .or_else(Device::system_default)
         } else if config.prefer_headless {
             Device::all()
                 .into_iter()
-                .find(|d| d.is_headless())
+                .find(|d| device_responds_to(d, "isHeadless") && d.is_headless())
                 .or_else(Device::system_default)
         } else {
             Device::system_default()
@@ -494,6 +585,12 @@ impl MetalContext {
     }
 
     /// Create a new Metal context from an existing device.
+    ///
+    /// # Errors
+    ///
+    /// Currently never fails: creating the command queue and querying
+    /// capabilities are infallible in Metal. The `Result` keeps the signature
+    /// aligned with the other backends' constructors.
     pub fn from_device(device: Device) -> GpuResult<Self> {
         let command_queue = device.new_command_queue();
 
@@ -512,17 +609,50 @@ impl MetalContext {
     fn query_caps(device: &DeviceRef) -> MetalCaps {
         let is_apple_silicon = device.name().contains("Apple");
 
-        // Query limits
-        let max_buffer_length = device.max_buffer_length();
+        // Every query newer than the oldest supported OS (macOS 10.12 is
+        // Rust's x86_64 baseline) is probed first; sending an unknown
+        // selector raises an exception that aborts the process. Fallbacks
+        // are Metal's guaranteed minimums.
+        let has = |selector: &str| device_responds_to(device, selector);
+
+        // macOS 10.14 / iOS 12. Every Metal device supports >= 256 MiB.
+        let max_buffer_length = device_max_buffer_length(device);
         let max_threads = device.max_threads_per_threadgroup();
-        let max_threadgroup_memory = device.max_threadgroup_memory_length();
+        // macOS 10.13 / iOS 11. Every Metal device supports >= 16 KiB.
+        let max_threadgroup_memory = if has("maxThreadgroupMemoryLength") {
+            device.max_threadgroup_memory_length()
+        } else {
+            16 * 1024
+        };
+        // macOS 10.13 / iOS 11.
+        let argument_buffer_tier = if has("argumentBuffersSupport") {
+            match device.argument_buffers_support() {
+                metal::MTLArgumentBuffersTier::Tier1 => 1,
+                metal::MTLArgumentBuffersTier::Tier2 => 2,
+            }
+        } else {
+            0
+        };
+        // macOS 10.13 / iOS 11.
+        let read_write_texture_tier = if has("readWriteTextureSupport") {
+            match device.read_write_texture_support() {
+                metal::MTLReadWriteTextureTier::TierNone => 0,
+                metal::MTLReadWriteTextureTier::Tier1 => 1,
+                metal::MTLReadWriteTextureTier::Tier2 => 2,
+            }
+        } else {
+            0
+        };
+        // isLowPower / isHeadless are macOS-only (absent on iOS).
+        let is_low_power = has("isLowPower") && device.is_low_power();
+        let is_headless = has("isHeadless") && device.is_headless();
 
         // Detect highest feature set
         let feature_set = Self::detect_feature_set(device);
 
         // Query texture limits based on feature set
         let (max_texture_size, max_3d_size, max_cube_size, max_array_layers) =
-            Self::get_texture_limits(&feature_set);
+            Self::get_texture_limits(feature_set);
 
         MetalCaps {
             base: GpuCaps {
@@ -534,8 +664,8 @@ impl MetalContext {
                 instancing_support: true,
             },
             feature_set: Some(feature_set),
-            is_low_power: device.is_low_power(),
-            is_headless: device.is_headless(),
+            is_low_power,
+            is_headless,
             is_apple_silicon,
             max_buffer_length,
             max_threads_per_threadgroup: max_threads.width * max_threads.height * max_threads.depth,
@@ -548,33 +678,37 @@ impl MetalContext {
             max_textures_per_stage: 128,
             max_buffers_per_stage: 31,
             // Both Tier1 and Tier2 support argument buffers; only the tier
-            // differs. The previous `!= Tier1` reported Tier1 devices as
-            // lacking argument buffers entirely, which is wrong.
-            argument_buffers: matches!(
-                device.argument_buffers_support(),
-                metal::MTLArgumentBuffersTier::Tier1 | metal::MTLArgumentBuffersTier::Tier2
-            ),
-            raster_order_groups: device.are_raster_order_groups_supported(),
+            // differs (0 means the query is unavailable on this OS).
+            argument_buffers: argument_buffer_tier > 0,
+            // macOS 10.13 / iOS 11.
+            // The property's getter is `areRasterOrderGroupsSupported`;
+            // metal-rs 0.29 sends the unimplemented plain property name.
+            raster_order_groups: device_bool_query(device, "areRasterOrderGroupsSupported"),
             float32_filtering: true, // Most Metal devices support this
             msaa_depth_resolve: true,
-            sparse_textures: device.supports_sparse_textures(),
-            function_pointers: device.supports_function_pointers(),
-            ray_tracing: device.supports_raytracing(),
+            // metal-rs exposes no sparse-texture query; sparse textures require the
+            // Apple6 GPU family (A13 / Apple silicon) or newer.
+            sparse_textures: supports_family(device, metal::MTLGPUFamily::Apple6),
+            // macOS 11 / iOS 14 queries: absent (false) on older systems.
+            function_pointers: device_responds_to(device, "supportsFunctionPointers")
+                && device.supports_function_pointers(),
+            ray_tracing: device_responds_to(device, "supportsRaytracing")
+                && device.supports_raytracing(),
             mesh_shaders: false, // Requires checking specific feature set
-            argument_buffer_tier: match device.argument_buffers_support() {
-                metal::MTLArgumentBuffersTier::Tier1 => 1,
-                metal::MTLArgumentBuffersTier::Tier2 => 2,
-            },
-            read_write_texture_tier: match device.read_write_texture_support() {
-                metal::MTLReadWriteTextureTier::TierNone => 0,
-                metal::MTLReadWriteTextureTier::Tier1 => 1,
-                metal::MTLReadWriteTextureTier::Tier2 => 2,
-            },
+            argument_buffer_tier,
+            read_write_texture_tier,
         }
     }
 
     /// Detect the highest supported feature set.
     fn detect_feature_set(device: &DeviceRef) -> MetalFeatureSet {
+        // `supportsFamily:` needs macOS 10.15 / iOS 13; older systems get
+        // the platform's baseline feature set instead of an
+        // unrecognized-selector exception.
+        if !device_responds_to(device, "supportsFamily:") {
+            return Self::legacy_feature_set();
+        }
+
         // Check from highest to lowest
         // Apple Silicon families (newest first)
         if device.supports_family(metal::MTLGPUFamily::Apple9) {
@@ -605,6 +739,15 @@ impl MetalContext {
             return MetalFeatureSet::AppleFamily1;
         }
 
+        // macOS families before the Common ones: every Mac GPU also reports
+        // Common3, which would otherwise hide its (larger) Mac limits.
+        if device.supports_family(metal::MTLGPUFamily::Mac2) {
+            return MetalFeatureSet::MacosGpuFamily2V1;
+        }
+        if device.supports_family(metal::MTLGPUFamily::Mac1) {
+            return MetalFeatureSet::MacosGpuFamily1V4;
+        }
+
         // Common families
         if device.supports_family(metal::MTLGPUFamily::Common3) {
             return MetalFeatureSet::CommonFamily3;
@@ -616,41 +759,53 @@ impl MetalContext {
             return MetalFeatureSet::CommonFamily1;
         }
 
-        // macOS families (legacy)
-        if device.supports_family(metal::MTLGPUFamily::Mac2) {
-            return MetalFeatureSet::MacosGpuFamily2V1;
-        }
-        if device.supports_family(metal::MTLGPUFamily::Mac1) {
-            return MetalFeatureSet::MacosGpuFamily1V4;
-        }
+        Self::legacy_feature_set()
+    }
 
-        // Default to lowest common
-        MetalFeatureSet::CommonFamily1
+    /// Feature set assumed when `MTLGPUFamily` queries are unavailable or
+    /// match nothing: every Metal-capable Mac is at least macOS GPU family
+    /// 1 (16384-texel textures); on iOS the conservative lowest family
+    /// applies.
+    const fn legacy_feature_set() -> MetalFeatureSet {
+        if cfg!(target_os = "macos") {
+            MetalFeatureSet::MacosGpuFamily1V1
+        } else {
+            MetalFeatureSet::CommonFamily1
+        }
     }
 
     /// Get texture limits for a feature set.
-    fn get_texture_limits(feature_set: &MetalFeatureSet) -> (u32, u32, u32, u32) {
+    ///
+    /// Apple3+ GPUs (including the legacy iOS GPU family 3+ feature sets)
+    /// and every macOS family support 16384-texel 2D/cube textures; older
+    /// iOS families (A7/A8) are limited to 8192.
+    const fn get_texture_limits(feature_set: MetalFeatureSet) -> (u32, u32, u32, u32) {
         match feature_set {
-            MetalFeatureSet::AppleFamily7
+            MetalFeatureSet::IosGpuFamily3V1
+            | MetalFeatureSet::IosGpuFamily3V2
+            | MetalFeatureSet::IosGpuFamily4V1
+            | MetalFeatureSet::IosGpuFamily5V1
+            | MetalFeatureSet::MacosGpuFamily1V1
+            | MetalFeatureSet::MacosGpuFamily1V2
+            | MetalFeatureSet::MacosGpuFamily1V3
+            | MetalFeatureSet::AppleFamily3
+            | MetalFeatureSet::AppleFamily4
+            | MetalFeatureSet::AppleFamily5
+            | MetalFeatureSet::AppleFamily6
+            | MetalFeatureSet::AppleFamily7
             | MetalFeatureSet::AppleFamily8
             | MetalFeatureSet::AppleFamily9
+            | MetalFeatureSet::MacosGpuFamily1V4
             | MetalFeatureSet::MacosGpuFamily2V1 => (16384, 2048, 16384, 2048),
-            MetalFeatureSet::AppleFamily5
-            | MetalFeatureSet::AppleFamily6
-            | MetalFeatureSet::MacosGpuFamily1V4 => (16384, 2048, 16384, 2048),
-            MetalFeatureSet::AppleFamily3 | MetalFeatureSet::AppleFamily4 => {
-                (16384, 2048, 16384, 2048)
-            }
             _ => (8192, 2048, 8192, 2048),
         }
     }
 
     /// Build adapter info from device.
     fn build_adapter_info(device: &DeviceRef, caps: &MetalCaps) -> GpuAdapterInfo {
-        let device_type = if device.is_low_power() {
+        // Apple Silicon GPUs are integrated even when not flagged low-power.
+        let device_type = if caps.is_low_power || caps.is_apple_silicon {
             GpuDeviceType::Integrated
-        } else if caps.is_apple_silicon {
-            GpuDeviceType::Integrated // Apple Silicon is technically integrated
         } else {
             GpuDeviceType::Discrete
         };
@@ -664,64 +819,211 @@ impl MetalContext {
     }
 
     /// Get the Metal device.
+    #[must_use]
     pub fn device(&self) -> &DeviceRef {
         &self.device
     }
 
     /// Get the command queue.
+    #[must_use]
     pub fn command_queue(&self) -> &metal::CommandQueueRef {
         &self.command_queue
     }
 
     /// Get Metal capabilities.
-    pub fn metal_caps(&self) -> &MetalCaps {
+    #[must_use]
+    pub const fn metal_caps(&self) -> &MetalCaps {
         &self.caps
     }
 
     /// Create a new command buffer.
+    #[must_use]
     pub fn new_command_buffer(&self) -> metal::CommandBuffer {
         self.command_queue.new_command_buffer().to_owned()
     }
 
     /// Create a new render pass descriptor.
+    #[must_use]
     pub fn new_render_pass_descriptor() -> metal::RenderPassDescriptor {
         metal::RenderPassDescriptor::new().to_owned()
     }
 
     /// Create a new texture descriptor.
+    #[must_use]
     pub fn new_texture_descriptor() -> metal::TextureDescriptor {
         metal::TextureDescriptor::new()
     }
 
     /// Create a new buffer with data.
+    ///
+    /// Metal cannot create a zero-length buffer (`newBufferWithBytes:` with
+    /// length 0 returns `nil`). An empty `data` therefore yields a 1-byte
+    /// zeroed buffer rather than an invalid handle. Use
+    /// [`Self::try_new_buffer_with_data`] to have that case reported
+    /// instead.
+    ///
+    /// # Panics
+    /// Panics if `data` is longer than the device's maximum buffer length or
+    /// if Metal fails to allocate the buffer (out of memory).
+    #[must_use]
     pub fn new_buffer_with_data(&self, data: &[u8]) -> metal::Buffer {
-        self.device.new_buffer_with_data(
-            data.as_ptr() as *const _,
-            data.len() as u64,
-            metal::MTLResourceOptions::StorageModeShared,
-        )
+        if data.is_empty() {
+            return self.new_buffer(1);
+        }
+        let limit = device_max_buffer_length(&self.device);
+        assert!(
+            data.len() as u64 <= limit,
+            "buffer of {} bytes exceeds the Metal device limit of {limit} bytes",
+            data.len()
+        );
+        self.raw_new_buffer_with_data(data)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {}-byte buffer", data.len()))
     }
 
     /// Create a new buffer with size.
+    ///
+    /// A `size` of 0 is rounded up to 1 byte: Metal returns `nil` for a
+    /// zero-length buffer. Use [`Self::try_new_buffer`] to have that case
+    /// reported instead.
+    ///
+    /// # Panics
+    /// Panics if `size` exceeds the device's maximum buffer length or if
+    /// Metal fails to allocate the buffer (out of memory).
+    #[must_use]
     pub fn new_buffer(&self, size: u64) -> metal::Buffer {
-        self.device
-            .new_buffer(size, metal::MTLResourceOptions::StorageModeShared)
+        let size = size.max(1);
+        let limit = device_max_buffer_length(&self.device);
+        assert!(
+            size <= limit,
+            "buffer of {size} bytes exceeds the Metal device limit of {limit} bytes"
+        );
+        self.raw_new_buffer(size)
+            .unwrap_or_else(|| panic!("Metal failed to allocate a {size}-byte buffer"))
+    }
+
+    /// Fallible buffer creation: returns `None` for an empty `data`, for a
+    /// length above the device limit, or if Metal fails to allocate.
+    #[must_use]
+    pub fn try_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
+        if data.is_empty() || data.len() as u64 > device_max_buffer_length(&self.device) {
+            return None;
+        }
+        self.raw_new_buffer_with_data(data)
+    }
+
+    /// Fallible buffer creation: returns `None` for `size == 0`, for a size
+    /// above the device limit, or if Metal fails to allocate.
+    #[must_use]
+    pub fn try_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
+        if size == 0 || size > device_max_buffer_length(&self.device) {
+            return None;
+        }
+        self.raw_new_buffer(size)
+    }
+
+    // The three `raw_*` constructors below send the creation message
+    // themselves instead of calling `DeviceRef::new_buffer` /
+    // `new_buffer_with_data` / `new_texture`. metal-rs 0.29 returns the
+    // owned wrapper straight from `msg_send!`, and the wrapper is a
+    // `NonNull`: a `nil` result (allocation failure, invalid descriptor) is
+    // then an invalid value from the moment it exists, and a later
+    // `as_ptr().is_null()` check on it may legitimately be optimised to
+    // `false`. Receiving the raw pointer and testing it *before*
+    // `from_ptr` is the only sound order. Selectors and argument types are
+    // exactly those of the metal-rs 0.29 methods they replace.
+
+    /// `-[MTLDevice newBufferWithLength:options:]`, `None` on `nil`.
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    fn raw_new_buffer(&self, size: u64) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: `device` is a live `id<MTLDevice>`; the message returns a
+        // +1 retained `id<MTLBuffer>` or `nil`, and ownership of a non-nil
+        // result passes to the `Buffer` (released on drop).
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithLength:size
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
+        }
+    }
+
+    /// `-[MTLDevice newBufferWithBytes:length:options:]`, `None` on `nil`.
+    /// `data` must not be empty.
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    fn raw_new_buffer_with_data(&self, data: &[u8]) -> Option<metal::Buffer> {
+        let device: &DeviceRef = &self.device;
+        let bytes: *const std::ffi::c_void = data.as_ptr().cast();
+        let length = data.len() as u64;
+        let options = metal::MTLResourceOptions::StorageModeShared;
+        // SAFETY: as in `raw_new_buffer`; Metal copies `length` bytes from
+        // `bytes`, which is exactly the extent of `data`.
+        unsafe {
+            let ptr: *mut metal::MTLBuffer = msg_send![device, newBufferWithBytes:bytes
+                                                               length:length
+                                                               options:options];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Buffer::from_ptr(ptr))
+            }
+        }
     }
 
     /// Create a new texture.
+    ///
+    /// Use [`Self::try_new_texture`] to have a rejected descriptor reported
+    /// instead.
+    ///
+    /// # Panics
+    /// Panics if Metal returns `nil`: the descriptor is not valid for this
+    /// device (zero or oversized dimensions, an unsupported pixel format)
+    /// or the allocation failed.
+    #[must_use]
     pub fn new_texture(&self, descriptor: &metal::TextureDescriptorRef) -> metal::Texture {
-        self.device.new_texture(descriptor)
+        self.try_new_texture(descriptor)
+            .unwrap_or_else(|| panic!("Metal failed to create a texture for {descriptor:?}"))
+    }
+
+    /// Fallible texture creation: returns `None` if Metal returns `nil` for
+    /// the descriptor (invalid for this device, or out of memory).
+    #[allow(unexpected_cfgs)] // objc 0.2.7's `sel!` expands to a `cfg(feature = "cargo-clippy")`
+    #[must_use]
+    pub fn try_new_texture(
+        &self,
+        descriptor: &metal::TextureDescriptorRef,
+    ) -> Option<metal::Texture> {
+        let device: &DeviceRef = &self.device;
+        // SAFETY: `device` is a live `id<MTLDevice>` and `descriptor` a live
+        // `MTLTextureDescriptor`; the message returns a +1 retained
+        // `id<MTLTexture>` or `nil`.
+        unsafe {
+            let ptr: *mut metal::MTLTexture =
+                msg_send![device, newTextureWithDescriptor: descriptor];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(metal::Texture::from_ptr(ptr))
+            }
+        }
     }
 
     /// Create a new sampler state.
+    #[must_use]
     pub fn new_sampler_state(
         &self,
         descriptor: &metal::SamplerDescriptorRef,
     ) -> metal::SamplerState {
-        self.device.new_sampler_state(descriptor)
+        // metal-rs 0.29: `DeviceRef::new_sampler`
+        // (`-[MTLDevice newSamplerStateWithDescriptor:]`).
+        self.device.new_sampler(descriptor)
     }
 
     /// Create a new depth stencil state.
+    #[must_use]
     pub fn new_depth_stencil_state(
         &self,
         descriptor: &metal::DepthStencilDescriptorRef,
@@ -730,31 +1032,39 @@ impl MetalContext {
     }
 
     /// Compile a shader library from source.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Metal compiler's error message if `source` fails to compile.
     pub fn new_library_with_source(&self, source: &str) -> Result<metal::Library, String> {
         let options = metal::CompileOptions::new();
-        self.device
-            .new_library_with_source(source, &options)
-            .map_err(|e| e.to_string())
+        self.device.new_library_with_source(source, &options)
     }
 
     /// Create a render pipeline state.
+    ///
+    /// # Errors
+    ///
+    /// Returns Metal's error message if the descriptor is invalid (e.g.
+    /// missing functions or incompatible attachment formats).
     pub fn new_render_pipeline_state(
         &self,
         descriptor: &metal::RenderPipelineDescriptorRef,
     ) -> Result<metal::RenderPipelineState, String> {
-        self.device
-            .new_render_pipeline_state(descriptor)
-            .map_err(|e| e.to_string())
+        self.device.new_render_pipeline_state(descriptor)
     }
 
     /// Create a compute pipeline state.
+    ///
+    /// # Errors
+    ///
+    /// Returns Metal's error message if `function` is not a valid kernel.
     pub fn new_compute_pipeline_state(
         &self,
         function: &metal::FunctionRef,
     ) -> Result<metal::ComputePipelineState, String> {
         self.device
             .new_compute_pipeline_state_with_function(function)
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -874,23 +1184,44 @@ mod tests {
         assert_eq!(filter, MetalSamplerMinMagFilter::Linear);
     }
 
-    /// Smoke test for the wgpu-routed Metal executor. On non-Apple hosts
-    /// (which is where CI usually runs) this returns Err cleanly; on
-    /// macOS/iOS with Metal support it produces a real Metal-backed
-    /// executor. Either outcome is a pass — the regression guard is
-    /// against panics or silent fallback to a different backend.
+    /// The wgpu-routed Metal executor, end to end.
+    ///
+    /// If wgpu cannot enumerate a Metal adapter on this host the test skips
+    /// (constructor must then fail cleanly with `DeviceCreation`). If an
+    /// adapter *is* present, device creation must succeed -- it used to fail
+    /// on adapters that cannot satisfy the full WebGPU default limits, and
+    /// the old test accepted that failure -- report the right backend, and
+    /// actually render: clear a surface through the executor and read the
+    /// pixels back.
     #[cfg(feature = "wgpu-backend")]
     #[test]
-    fn test_metal_wgpu_executor_construction_does_not_panic() {
-        match new_metal_wgpu_context() {
-            Ok(ctx) => {
-                assert_eq!(ctx.backend_type(), GpuBackendType::Metal);
-                let _executor = crate::wgpu_backend::WgpuExecutor::new(&ctx);
-            }
-            Err(GpuError::DeviceCreation(_)) => {
-                // Expected on non-Apple platforms.
-            }
-            Err(other) => panic!("unexpected error kind: {:?}", other),
+    fn test_metal_wgpu_executor_renders_when_adapter_present() {
+        use crate::wgpu_backend::{WgpuContext, WgpuExecutor};
+        use crate::{CommandBuffer, GpuSurface, GpuSurfaceProps};
+
+        if !WgpuContext::adapter_available(wgpu::Backends::METAL) {
+            eprintln!("no Metal adapter for wgpu on this host; skipping");
+            assert!(matches!(
+                new_metal_wgpu_context(),
+                Err(GpuError::DeviceCreation(_))
+            ));
+            return;
         }
+        let ctx =
+            new_metal_wgpu_context().expect("Metal adapter present, device creation must succeed");
+        assert_eq!(ctx.backend_type(), GpuBackendType::Metal);
+
+        let surface = ctx
+            .create_surface(&GpuSurfaceProps::new(4, 4))
+            .expect("offscreen surface");
+        let executor = WgpuExecutor::new(&ctx);
+        let mut commands = CommandBuffer::new();
+        commands.clear(skia_rs_core::Color::from_argb(255, 0, 0, 255));
+        let stats = executor.execute(&surface, &commands).expect("execute");
+        assert_eq!(stats.clears, 1);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        assert!(surface.read_pixels(&mut pixels, 16));
+        assert!(pixels.chunks(4).all(|px| px == [0, 0, 255, 255]));
     }
 }

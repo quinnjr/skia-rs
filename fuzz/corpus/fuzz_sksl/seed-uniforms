@@ -1,0 +1,6 @@
+uniform float2 iResolution;
+uniform half4 tint;
+half4 main(float2 coord) {
+    float2 uv = coord / iResolution;
+    return half4(uv.x, uv.y, 0.5, 1.0) * tint;
+}
