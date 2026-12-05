@@ -838,7 +838,7 @@ checksum = "e320a6c5ad31d271ad523dcf3ad13e2767ad8b1cb8f047f75a8aeaf8da139da2"
 
 [[package]]
 name = "skia-rs-canvas"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "skia-rs-codec",
  "skia-rs-core",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-codec"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gif",
  "jpeg-decoder",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-paint"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bitflags",
  "skia-rs-core",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-path"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "geo",
  "skia-rs-core",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-pdf"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "skia-rs-core",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-skottie"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-svg"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64",
  "flate2",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "skia-rs-text"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fontdb",
  "rustybuzz",
