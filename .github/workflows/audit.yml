@@ -1,0 +1,69 @@
+name: Security Audit
+
+# RustSec advisories are published independently of commits, so the audit
+# runs on a schedule and whenever the dependency set changes. A finding makes
+# this workflow fail (and notifies the maintainers) instead of being
+# swallowed, without turning unrelated pull requests red.
+on:
+  schedule:
+    # Mondays at 06:00 UTC
+    - cron: '0 6 * * 1'
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/audit.yml'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit (${{ matrix.lockfile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The fuzz crate is outside the workspace and has its own lockfile.
+        lockfile:
+          - Cargo.lock
+          - fuzz/Cargo.lock
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      # `cargo audit` fails on vulnerabilities. "unmaintained", "unsound" and
+      # "yanked" notices are informational: they are printed as warnings and
+      # do not fail the job. The set changes with the advisory database; run
+      # `cargo audit` for the current one (in December 2026: anyhow,
+      # heapless, memmap2, paste, rand, rustix, rustybuzz and ttf-parser in
+      # Cargo.lock; heapless, rustybuzz, ttf-parser and a yanked
+      # pin-project-lite in fuzz/Cargo.lock).
+      #
+      # Ignored vulnerability:
+      #   RUSTSEC-2022-0040 (owning_ref, no fixed release exists) - only in
+      #   the dependency graph through avif-decode 1.x, i.e. only when
+      #   skia-rs-codec's optional, off-by-default `avif` feature is enabled.
+      #   avif-decode 3.x no longer depends on owning_ref; remove this ignore
+      #   when skia-rs-codec moves to it.
+      - name: Run security audit
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: cargo audit --file "$LOCKFILE" --ignore RUSTSEC-2022-0040

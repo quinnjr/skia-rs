@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Path fill type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum FillType {
     /// Non-zero winding rule.
@@ -43,6 +44,7 @@ impl FillType {
 
 /// Path verb (command type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum Verb {
     /// Move to a point.
@@ -75,6 +77,7 @@ impl Verb {
 
 /// Path direction (clockwise or counter-clockwise).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum PathDirection {
     /// Clockwise direction.
@@ -86,6 +89,7 @@ pub enum PathDirection {
 
 /// Path convexity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum PathConvexity {
     /// Unknown convexity.
@@ -245,15 +249,21 @@ impl Path {
         let mut min_y = self.points[0].y;
         let mut max_x = min_x;
         let mut max_y = min_y;
+        // `f32::min`/`f32::max` silently discard a NaN operand, so the min/max
+        // accumulators alone cannot see NaN coordinates. Track finiteness
+        // explicitly (upstream folds every coordinate into an accumulator that
+        // goes NaN when any input is non-finite).
+        let mut all_finite = self.points[0].is_finite();
 
         for p in &self.points[1..] {
+            all_finite &= p.is_finite();
             min_x = min_x.min(p.x);
             min_y = min_y.min(p.y);
             max_x = max_x.max(p.x);
             max_y = max_y.max(p.y);
         }
 
-        if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        if !all_finite {
             return Rect::EMPTY;
         }
 
@@ -267,6 +277,9 @@ impl Path {
         self.points.clear();
         self.conic_weights.clear();
         self.bounds = None;
+        // An empty path is convex; drop any verdict cached for the old geometry.
+        self.convexity
+            .store(PathConvexity::Unknown as u8, Ordering::Relaxed);
     }
 
     /// Iterate over the path elements.
@@ -366,8 +379,7 @@ impl Path {
         }
 
         let bounds = self.bounds();
-        let cx = (bounds.left + bounds.right) * 0.5;
-        let cy = (bounds.top + bounds.bottom) * 0.5;
+        let Point { x: cx, y: cy } = bounds.center();
         if bounds.right - bounds.left <= 0.0 || bounds.bottom - bounds.top <= 0.0 {
             return false;
         }
@@ -720,8 +732,6 @@ impl Path {
         use crate::flatten::{
             flatten_conic_adaptive, flatten_cubic_adaptive, flatten_quad_adaptive,
         };
-        const TOL: Scalar = 0.1;
-
         let is_inverse = self.fill_type.is_inverse();
         if self.is_empty() {
             return is_inverse;
@@ -731,6 +741,8 @@ impl Path {
         if bounds == Rect::EMPTY || !contains_inclusive(&bounds, point) {
             return is_inverse;
         }
+
+        let tol = contains_flatten_tolerance(&bounds);
 
         let x = point.x;
         let y = point.y;
@@ -759,7 +771,7 @@ impl Path {
                 }
                 PathElement::Quad(ctrl, end) => {
                     pts.clear();
-                    flatten_quad_adaptive(&mut pts, current, ctrl, end, TOL);
+                    flatten_quad_adaptive(&mut pts, current, ctrl, end, tol);
                     let mut prev = current;
                     for pt in &pts {
                         w += winding_line(prev, *pt, x, y, &mut on_curve_count);
@@ -770,7 +782,7 @@ impl Path {
                 }
                 PathElement::Conic(ctrl, end, weight) => {
                     pts.clear();
-                    flatten_conic_adaptive(&mut pts, current, ctrl, end, weight, TOL);
+                    flatten_conic_adaptive(&mut pts, current, ctrl, end, weight, tol);
                     let mut prev = current;
                     for pt in &pts {
                         w += winding_line(prev, *pt, x, y, &mut on_curve_count);
@@ -781,7 +793,7 @@ impl Path {
                 }
                 PathElement::Cubic(c1, c2, end) => {
                     pts.clear();
-                    flatten_cubic_adaptive(&mut pts, current, c1, c2, end, TOL);
+                    flatten_cubic_adaptive(&mut pts, current, c1, c2, end, tol);
                     let mut prev = current;
                     for pt in &pts {
                         w += winding_line(prev, *pt, x, y, &mut on_curve_count);
@@ -1028,6 +1040,26 @@ impl Path {
         }
 
         total
+    }
+}
+
+/// Curve-flattening tolerance used by [`Path::contains`] for a path with the
+/// given bounds.
+///
+/// The tolerance scales with the path's size: a fixed tolerance in path units
+/// collapses the curves of small-coordinate paths (e.g. a unit circle) into
+/// their chords and misreports points near the boundary.
+fn contains_flatten_tolerance(bounds: &Rect) -> Scalar {
+    /// Upper bound on the flattening tolerance, in path units.
+    const MAX_TOL: Scalar = 0.1;
+    /// Flattening tolerance as a fraction of the path's larger extent.
+    const RELATIVE_TOL: Scalar = 1e-3;
+
+    let extent = bounds.width().max(bounds.height());
+    if extent > 0.0 {
+        (extent * RELATIVE_TOL).min(MAX_TOL)
+    } else {
+        MAX_TOL
     }
 }
 
@@ -1568,6 +1600,7 @@ mod convex {
 
 /// A path element from iteration.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PathElement {
     /// Move to point.
     Move(Point),
@@ -1681,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn test_path_convexity_returns_consistent_result() {
+    fn test_path_convexity_is_cached_and_correct() {
         let mut builder = PathBuilder::new();
         builder.move_to(0.0, 0.0);
         builder.line_to(10.0, 0.0);
@@ -1690,9 +1723,69 @@ mod tests {
         builder.close();
         let path = builder.build();
 
-        let c1 = path.convexity();
-        let c2 = path.convexity();
-        assert_eq!(c1, c2);
+        // First call computes, second call reads the cache; both must report
+        // the true convexity of a square.
+        assert_eq!(path.convexity(), PathConvexity::Convex);
+        assert_eq!(path.convexity(), PathConvexity::Convex);
+        assert!(path.is_convex());
+        // A clone carries the cached verdict with it.
+        let copy = path.clone();
+        assert_eq!(copy.convexity(), PathConvexity::Convex);
+        assert_eq!(copy, path);
+    }
+
+    #[test]
+    fn test_reset_clears_cached_convexity() {
+        // An L-shape is concave; after reset the (now empty) path is convex.
+        let mut b = PathBuilder::new();
+        b.move_to(0.0, 0.0);
+        b.line_to(20.0, 0.0);
+        b.line_to(20.0, 10.0);
+        b.line_to(10.0, 10.0);
+        b.line_to(10.0, 20.0);
+        b.line_to(0.0, 20.0);
+        b.close();
+        let mut path = b.build();
+        assert_eq!(path.convexity(), PathConvexity::Concave);
+
+        path.reset();
+        assert_eq!(path.verb_count(), 0);
+        assert_eq!(
+            path.convexity(),
+            PathConvexity::Convex,
+            "reset must not keep the stale Concave verdict"
+        );
+    }
+
+    #[test]
+    fn test_bounds_nan_is_empty() {
+        // f32::min/max ignore NaN, so NaN must be detected explicitly.
+        for bad in [Point::new(Scalar::NAN, 10.0), Point::new(10.0, Scalar::NAN)] {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 0.0);
+            b.line_to(bad.x, bad.y);
+            b.line_to(5.0, 5.0);
+            assert_eq!(b.build().bounds(), Rect::EMPTY, "NaN point {bad:?}");
+        }
+        // NaN in the very first point as well.
+        let mut b = PathBuilder::new();
+        b.move_to(Scalar::NAN, 0.0);
+        b.line_to(5.0, 5.0);
+        assert_eq!(b.build().bounds(), Rect::EMPTY);
+    }
+
+    #[test]
+    fn test_contains_small_circle_uses_relative_tolerance() {
+        // Radius 0.3: each quarter arc deviates only 0.088 from its chord, so
+        // an absolute 0.1 tolerance would hit-test the circle as a diamond.
+        let mut b = PathBuilder::new();
+        b.add_circle(0.0, 0.0, 0.3);
+        let path = b.build();
+        // r = 0.2915 < 0.3: inside the circle, outside the inscribed diamond.
+        assert!(path.contains(Point::new(0.25, 0.15)));
+        assert!(path.contains(Point::new(-0.2, -0.2)));
+        // r = 0.3041 > 0.3: outside the circle.
+        assert!(!path.contains(Point::new(0.25, 0.1732)));
     }
 
     #[test]

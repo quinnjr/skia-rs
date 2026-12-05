@@ -41,10 +41,10 @@ impl VertexFormat {
     #[must_use]
     pub const fn size(&self) -> u32 {
         match self {
-            Self::Float32 | Self::Sint32 | Self::Uint32 => 4,
+            Self::Float32 | Self::Sint32 | Self::Uint32 | Self::Unorm8x4 => 4,
             Self::Float32x2 | Self::Sint32x2 | Self::Uint32x2 => 8,
             Self::Float32x3 | Self::Sint32x3 | Self::Uint32x3 => 12,
-            Self::Float32x4 | Self::Sint32x4 | Self::Uint32x4 | Self::Unorm8x4 => 16,
+            Self::Float32x4 | Self::Sint32x4 | Self::Uint32x4 => 16,
         }
     }
 }
@@ -746,6 +746,9 @@ mod tests {
         assert_eq!(VertexFormat::Float32x2.size(), 8);
         assert_eq!(VertexFormat::Float32x3.size(), 12);
         assert_eq!(VertexFormat::Float32x4.size(), 16);
+        // Four 8-bit channels packed into one 32-bit word, as wgpu's
+        // `Unorm8x4`.
+        assert_eq!(VertexFormat::Unorm8x4.size(), 4);
     }
 
     #[test]

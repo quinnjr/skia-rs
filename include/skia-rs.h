@@ -16,6 +16,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// Largest pixel-buffer byte size (`width * height * 4`) the FFI will ask
+// the raster backend to allocate.
+//
+// The limit is `i32::MAX` bytes (just under 2 GiB), mirroring the 32-bit
+// byte-size limit upstream Skia applies to raster allocations. Requests
+// above it return null instead of attempting an allocation whose failure
+// would abort the host process.
+#define SK_MAX_PIXEL_BYTES 2147483647
+
 // ABI-stable verb codes emitted by [`sk_path_iter_next`].
 #define SK_PATH_VERB_MOVE 0
 
@@ -37,6 +46,15 @@
 // Sentinel verb code returned once the iterator is exhausted.
 #define SK_PATH_VERB_DONE 6
 
+// Maximum number of clip entries a canvas keeps at once (4,096).
+//
+// Clips are popped by [`sk_canvas_restore`], and consecutive hard-edged
+// rectangle intersections are merged, so only clips that cannot be merged
+// and are never restored count towards it. Past the limit
+// [`sk_canvas_clip_rect`] and [`sk_canvas_clip_path`] return false and
+// leave the clip unchanged.
+#define SK_MAX_CLIP_ENTRIES 4096
+
 // ABI version major number
 #define SK_ABI_VERSION_MAJOR 1
 
@@ -46,87 +64,14 @@
 // ABI version patch number
 #define SK_ABI_VERSION_PATCH 0
 
-// Index constants for matrix elements.
-#define Matrix_SCALE_X 0
-
-// Skew X index.
-#define Matrix_SKEW_X 1
-
-// Translate X index.
-#define Matrix_TRANS_X 2
-
-// Skew Y index.
-#define Matrix_SKEW_Y 3
-
-// Scale Y index.
-#define Matrix_SCALE_Y 4
-
-// Translate Y index.
-#define Matrix_TRANS_Y 5
-
-// Perspective 0 index.
-#define Matrix_PERSP_0 6
-
-// Perspective 1 index.
-#define Matrix_PERSP_1 7
-
-// Perspective 2 index.
-#define Matrix_PERSP_2 8
-
-// Mipmap mode for image sampling.
-enum MipmapMode
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
-    // No mipmapping.
-    MipmapMode_None = 0,
-    // Nearest mipmap level.
-    MipmapMode_Nearest,
-    // Linear interpolation between mipmap levels.
-    MipmapMode_Linear,
-};
-#ifndef __cplusplus
-typedef uint8_t MipmapMode;
-#endif // __cplusplus
-
-// Filter mode for image sampling.
-enum FilterMode
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
-    // Nearest neighbor sampling.
-    FilterMode_Nearest = 0,
-    // Bilinear interpolation.
-    FilterMode_Linear,
-};
-#ifndef __cplusplus
-typedef uint8_t FilterMode;
-#endif // __cplusplus
-
-// Describes the color space for interpreting colors.
-//
-// Equivalent to Skia's `SkColorSpace`.
-typedef struct ColorSpace ColorSpace;
-
-// A boxed path effect.
-typedef struct PathEffectRef PathEffectRef;
-
-// A region composed of rectangles.
-//
-// Represents a complex area that can be the result of multiple boolean
-// operations on rectangles. Used for efficient clipping operations.
-//
-// Corresponds to Skia's `SkRegion`.
-typedef struct Region Region;
-
 // Opaque canvas handle.
 //
 // A canvas is an explicit raster drawing context borrowed from a surface.
 // Call [`sk_surface_lock_canvas`] to acquire one, issue draw/transform/clip
 // calls, then release with [`sk_canvas_release`]. The canvas retains
-// exclusive mutable access to the backing pixel buffer while locked.
+// exclusive mutable access to the backing pixel buffer while locked, and
+// holds its own reference on the surface so the buffer cannot be freed
+// underneath it.
 typedef struct sk_canvas_t sk_canvas_t;
 
 // Stateful iterator over a path's verbs.
@@ -272,22 +217,22 @@ typedef struct sk_matrix44_t {
 } sk_matrix44_t;
 
 // Reference counted [`ColorSpace`].
-typedef struct RefCounted_ColorSpace sk_colorspace_t;
+typedef struct sk_colorspace_t sk_colorspace_t;
 
 // Reference counted [`TextBlob`].
-typedef struct RefCounted_TextBlob sk_textblob_t;
+typedef struct sk_textblob_t sk_textblob_t;
 
 // Reference counted [`Picture`](skia_rs_canvas::Picture).
-typedef struct RefCounted_PictureRef sk_picture_t;
+typedef struct sk_picture_t sk_picture_t;
 
 // Reference counted [`Region`].
-typedef struct RefCounted_Region sk_region_t;
+typedef struct sk_region_t sk_region_t;
 
 // C ABI type for [`SkRegionOp`]; see `decode_region_op`.
 typedef uint32_t sk_region_op_t;
 
 // Reference counted [`PathEffectRef`].
-typedef struct RefCounted_PathEffectRef sk_patheffect_t;
+typedef struct sk_patheffect_t sk_patheffect_t;
 
 // C ABI type for [`SkTrimMode`]; see `decode_trim_mode`.
 typedef uint32_t sk_trim_mode_t;
@@ -320,88 +265,20 @@ typedef struct SkMatrixABI {
     float values[9];
 } SkMatrixABI;
 
-// Binary-compatible 4x4 matrix (matches SkMatrix44/SkM44 exactly)
+// Binary-compatible 4x4 matrix: 16 floats in **column-major** order
+// (`values[col * 4 + row]`), the same storage order as upstream `SkM44`
+// and as [`sk_matrix44_t`](crate::sk_matrix44_t).
 typedef struct SkMatrix44ABI {
-    // Row-major 4x4 matrix values.
+    // Column-major 4x4 matrix values.
     float values[16];
 } SkMatrix44ABI;
-
-// A 32-bit ARGB color.
-//
-// Equivalent to Skia's `SkColor`. Format is 0xAARRGGBB.
-typedef uint32_t Color;
-// Transparent black.
-#define Color_TRANSPARENT 0
-// Opaque black.
-#define Color_BLACK 4278190080
-// Dark gray.
-#define Color_DKGRAY 4282664004
-// Gray.
-#define Color_GRAY 4287137928
-// Light gray.
-#define Color_LTGRAY 4291611852
-// Opaque white.
-#define Color_WHITE 4294967295
-// Opaque red.
-#define Color_RED 4294901760
-// Opaque green.
-#define Color_GREEN 4278255360
-// Opaque blue.
-#define Color_BLUE 4278190335
-// Opaque yellow.
-#define Color_YELLOW 4294967040
-// Opaque cyan.
-#define Color_CYAN 4278255615
-// Opaque magenta.
-#define Color_MAGENTA 4294902015
-
-// Transparent black.
-#define COLOR_TRANSPARENT Color_TRANSPARENT
-
-// Opaque black.
-#define COLOR_BLACK Color_BLACK
-
-// Dark gray.
-#define COLOR_DKGRAY Color_DKGRAY
-
-// Gray.
-#define COLOR_GRAY Color_GRAY
-
-// Light gray.
-#define COLOR_LTGRAY Color_LTGRAY
-
-// Opaque white.
-#define COLOR_WHITE Color_WHITE
-
-// Opaque red.
-#define COLOR_RED Color_RED
-
-// Opaque green.
-#define COLOR_GREEN Color_GREEN
-
-// Opaque blue.
-#define COLOR_BLUE Color_BLUE
-
-// Opaque yellow.
-#define COLOR_YELLOW Color_YELLOW
-
-// Opaque cyan.
-#define COLOR_CYAN Color_CYAN
-
-// Opaque magenta.
-#define COLOR_MAGENTA Color_MAGENTA
-
-
-
-
-
-
 
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
 
-// Check if the last FFI call panicked.
+// Check if an FFI call made **on the calling thread** panicked since the
+// last time this function was called on that thread.
 //
 // Returns true if a panic occurred, false otherwise.
 // Reading this flag clears it.
@@ -434,13 +311,18 @@ bool sk_is_initialized(void);
 
 // Create a new raster surface.
 //
-// Returns a surface with refcount of 1, or null on failure.
+// Returns a surface with refcount of 1, or null on failure. Fails (returns
+// null) if either dimension is not strictly positive or if
+// `width * height * 4` exceeds [`SK_MAX_PIXEL_BYTES`].
 sk_surface_t *sk_surface_new_raster(int32_t width,
                                     int32_t height);
 
 // Create a raster surface with specific image info.
 //
-// Returns a surface with refcount of 1, or null on failure.
+// Returns a surface with refcount of 1, or null on failure. Fails (returns
+// null) if `info` is null, the color/alpha type is unknown or unsupported,
+// either dimension is not strictly positive, or `width * height * 4`
+// exceeds [`SK_MAX_PIXEL_BYTES`].
 sk_surface_t *sk_surface_new_raster_with_info(const struct sk_imageinfo_t *info);
 
 // Increment the reference count of a surface.
@@ -448,18 +330,22 @@ void sk_surface_ref(sk_surface_t *surface);
 
 // Decrement the reference count of a surface.
 //
-// Frees the surface when the count reaches 0.
-//
-// # Panics
-// Panics (caught by `catch_panic_void`, see the crate-level docs) if the
-// internal locked-surfaces mutex is poisoned by another thread panicking
-// while holding it.
+// Frees the surface when the count reaches 0. A canvas acquired via
+// [`sk_surface_lock_canvas`] holds its own reference on the surface, so
+// unref'ing the surface while a canvas is still outstanding is safe: the
+// surface stays alive until that canvas is released.
 void sk_surface_unref(sk_surface_t *surface);
 
 // Get the reference count of a surface.
+//
+// A canvas locked with [`sk_surface_lock_canvas`] holds one reference
+// until [`sk_canvas_release`].
 uint32_t sk_surface_get_refcnt(const sk_surface_t *surface);
 
 // Check if the surface has only one reference.
+//
+// A locked canvas holds a reference, so this is false while one is
+// locked.
 bool sk_surface_is_unique(const sk_surface_t *surface);
 
 // Get the width of a surface.
@@ -470,19 +356,23 @@ int32_t sk_surface_get_height(const sk_surface_t *surface);
 
 // Get the pixel data from a surface (unsynchronized borrow).
 //
-// The bytes are always **premultiplied**, regardless of the surface's
-// declared alpha type — the underlying buffer physically stores premul
-// pixels, and a borrowed pointer cannot be converted in place without
-// mutating the surface's own storage. Surfaces created with
-// `alpha_type = Unpremul` are rejected (returns `false`); use
-// [`sk_surface_read_pixels`] instead, which copies out and unpremultiplies
-// as needed.
+// The underlying buffer physically stores **premultiplied** pixels in
+// **RGBA byte order**, regardless of the surface's declared alpha/color
+// type, and a borrowed pointer cannot be converted in place without
+// mutating the surface's own storage. Surfaces whose declared format does
+// not match that physical layout — `alpha_type = Unpremul` or
+// `color_type = BGRA_8888` — are therefore rejected (returns `false`); use
+// [`sk_surface_read_pixels`] instead, which copies out and converts as
+// needed.
 //
 // **Lifetime:** the pointer returned via `out_pixels` is only valid for as
 // long as `surface` remains allocated AND is not mutated. Any subsequent
 // drawing call on this surface (e.g. [`sk_surface_draw_rect`]) may move
 // or resize the underlying buffer, invalidating the pointer. Callers that
 // need a stable snapshot should copy out via [`sk_surface_read_pixels`].
+//
+// May be called while the surface is locked by [`sk_surface_lock_canvas`];
+// the pointer must then not be read during a draw on that canvas.
 bool sk_surface_peek_pixels(const sk_surface_t *surface,
                             const uint8_t **out_pixels,
                             uintptr_t *out_row_bytes);
@@ -492,13 +382,19 @@ bool sk_surface_peek_pixels(const sk_surface_t *surface,
 // Safer than [`sk_surface_peek_pixels`] — the caller owns the destination
 // buffer and does not need to track the surface's lifetime.
 //
-// The bytes are converted to match the surface's declared alpha type: for
+// The bytes are converted to match the surface's declared format: for
 // surfaces created with `alpha_type = Unpremul`, the copied pixels are
-// unpremultiplied before being written to `dst`; otherwise the raw
-// premultiplied bytes are copied as-is.
+// unpremultiplied, and for surfaces created with `color_type = BGRA_8888`
+// the red and blue channels are swapped into BGRA byte order, before being
+// written to `dst`; otherwise the raw premultiplied RGBA bytes are copied
+// as-is.
 //
 // Returns the number of bytes written, or 0 on failure (null surface,
 // null/undersized destination buffer).
+//
+// May be called while the surface is locked by [`sk_surface_lock_canvas`]:
+// it then copies what the canvas has drawn into the surface so far
+// (content of layers still open is not in the surface yet).
 uintptr_t sk_surface_read_pixels(const sk_surface_t *surface,
                                  uint8_t *dst,
                                  uintptr_t dst_len);
@@ -536,6 +432,10 @@ void sk_paint_set_color4f(sk_paint_t *paint,
 struct sk_color4f_t sk_paint_get_color4f(const sk_paint_t *paint);
 
 // Set the paint style.
+//
+// `style` follows upstream `SkPaint::Style`: 0 = `Fill`, 1 = `Stroke`,
+// 2 = `StrokeAndFill`. An out-of-range value is rejected: the paint's style
+// is left unchanged (it is never silently coerced to `Fill`).
 void sk_paint_set_style(sk_paint_t *paint,
                         uint32_t style);
 
@@ -614,6 +514,11 @@ bool sk_path_is_empty(const sk_path_t *path);
 uint32_t sk_path_get_filltype(const sk_path_t *path);
 
 // Set the fill type.
+//
+// `fill_type` follows upstream `SkPathFillType`: 0 = `Winding`,
+// 1 = `EvenOdd`, 2 = `InverseWinding`, 3 = `InverseEvenOdd`. An out-of-range
+// value is rejected: the path's fill type is left unchanged (it is never
+// silently coerced to `Winding`).
 void sk_path_set_filltype(sk_path_t *path,
                           uint32_t fill_type);
 
@@ -630,9 +535,24 @@ void sk_path_iter_delete(struct sk_path_iter_t *iter);
 
 // Advance the iterator.
 //
-// Fills up to four points in `out_points` (caller provides at least 4
-// slots) and the conic weight (if applicable) in `out_weight`. Returns the
-// verb code; `SK_PATH_VERB_DONE` indicates exhaustion.
+// Writes the verb's **own** points to `out_points` and returns the verb
+// code; `SK_PATH_VERB_DONE` indicates exhaustion. Unlike upstream
+// `SkPath::Iter::next`, the segment's start point (the previous verb's
+// last point) is **not** repeated in `out_points[0]` — callers that need
+// it must track the current point themselves:
+//
+// | verb  | points written                              |
+// |-------|---------------------------------------------|
+// | MOVE  | 1: the new contour start                    |
+// | LINE  | 1: the end point                            |
+// | QUAD  | 2: control point, end point                 |
+// | CONIC | 2: control point, end point (+ `out_weight`) |
+// | CUBIC | 3: control 1, control 2, end point          |
+// | CLOSE | 0                                           |
+//
+// At most 3 points are ever written; `out_points` must be null (nothing
+// is written) or have room for at least 3 (4 slots is conventional).
+// `out_weight` may be null; it is only written for CONIC verbs.
 uint32_t sk_path_iter_next(struct sk_path_iter_t *iter,
                            struct sk_point_t *out_points,
                            float *out_weight);
@@ -797,26 +717,47 @@ void sk_surface_draw_line(sk_surface_t *surface,
 
 // Acquire a canvas borrowed from the given surface.
 //
-// The returned canvas is valid until [`sk_canvas_release`] is called and
-// must not outlive `surface`. Only one canvas may be held per surface at
-// a time — attempting to lock twice returns null. While a surface is
-// locked, the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers
-// (which bypass the locked canvas and draw directly on the surface) are
-// rejected (no-op) to avoid two independent mutable views of the same
-// pixel buffer.
+// The returned canvas is valid until [`sk_canvas_release`] is called. It
+// holds its own reference on `surface`, so the caller may unref the
+// surface before releasing the canvas (in any order) — the surface and its
+// pixels stay alive until the canvas is released. Only one canvas may be
+// held per surface at a time — attempting to lock twice returns null.
 //
-// # Panics
-// Panics (caught by `catch_panic`, see the crate-level docs) if the
-// internal locked-surfaces mutex is poisoned by another thread panicking
-// while holding it.
+// While a surface is locked, the canvas is the only writer of its pixels:
+//
+// - the `sk_surface_draw_*`/`sk_surface_clear` convenience helpers (which
+//   bypass the locked canvas and draw directly on the surface) are
+//   rejected (no-op);
+// - [`sk_surface_get_width`], [`sk_surface_get_height`],
+//   [`sk_surface_read_pixels`] and [`sk_surface_peek_pixels`] keep
+//   working and see what the canvas has drawn so far (not the content of
+//   layers that are still open);
+// - [`sk_surface_ref`], [`sk_surface_unref`], [`sk_surface_get_refcnt`]
+//   and [`sk_surface_is_unique`] keep working.
+//
+// As with every handle of this API, calls on a surface and on its canvas
+// must not run concurrently on different threads.
+//
+// # Safety
+// `surface` must be null or a live surface handle. The returned canvas must
+// be released exactly once with [`sk_canvas_release`] and not used after.
 struct sk_canvas_t *sk_surface_lock_canvas(sk_surface_t *surface);
 
 // Release a canvas acquired via [`sk_surface_lock_canvas`].
 //
-// # Panics
-// Panics (caught by `catch_panic_void`, see the crate-level docs) if the
-// internal locked-surfaces mutex is poisoned by another thread panicking
-// while holding it.
+// Any saves still open are restored first, so layers opened with
+// [`sk_canvas_save_layer`] and never restored are composited onto the
+// surface rather than discarded (as when an `SkCanvas` is destroyed). Then
+// the surface is unlocked and the canvas's reference on it is dropped
+// (freeing the surface if the caller already dropped theirs).
+//
+// The unlock and the unref happen even if flushing the open layers panics
+// (the panic is caught, see the crate-level docs): the canvas handle is
+// always consumed and the surface is never left locked.
+//
+// # Safety
+// `canvas` must be null or a handle returned by [`sk_surface_lock_canvas`]
+// that has not been released yet; it must not be used after this call.
 void sk_canvas_release(struct sk_canvas_t *canvas);
 
 // Get the width of the canvas.
@@ -826,27 +767,78 @@ int32_t sk_canvas_get_width(const struct sk_canvas_t *canvas);
 int32_t sk_canvas_get_height(const struct sk_canvas_t *canvas);
 
 // Save the current transformation matrix and clip stack.
+//
+// Returns the save count **before** the save, exactly like upstream
+// `SkCanvas::save` (1 for the first save on a fresh canvas): passing the
+// returned value to [`sk_canvas_restore_to_count`] undoes this save and
+// everything saved after it. Returns 0 if `canvas` is null.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
 int32_t sk_canvas_save(struct sk_canvas_t *canvas);
 
-// Save a layer — pushes a save frame that records the layer bounds and
-// paint for composition on restore.
+// Save a layer, like `SkCanvas::saveLayer`.
 //
-// Both `bounds` and `paint` are optional (null is acceptable). The layer
-// is allocated lazily (at the next draw) because draws go through the
-// transient [`Canvas`](skia_rs_canvas::Canvas) layer machinery already. Returns the new save count,
-// or 0 on failure (null canvas).
+// Later draws go into an offscreen layer until the matching
+// [`sk_canvas_restore`] (or [`sk_canvas_release`]), which composites it
+// through the clip in effect here using `paint`'s alpha, blend mode, color
+// filter and image filter. `bounds` (local coordinates), if given, clips
+// what is drawn into the layer, as in Skia; the image filter's result may
+// still spread past it, up to the clip. Both may be null. Inside the layer
+// only clips set after this call (and `bounds`) apply, as in Skia.
 //
-// **Pragmatic note:** because the FFI canvas reconstructs its underlying
-// [`Canvas`](skia_rs_canvas::Canvas) between calls, the `layer_paint` / `layer_bounds` are tracked but
-// composition is delegated to the transient canvas at the next draw — the
-// effective behavior matches the recording-only semantics in
-// [`skia_rs_canvas::Canvas::save_layer`].
-uint32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
-                              const struct sk_rect_t *_bounds,
-                              const sk_paint_t *_paint);
+// Returns the same value as `SkCanvas::saveLayer()` (and
+// [`sk_canvas_save`]): the save count *before* this call in Skia's
+// 1-based counting (1 for the first save, 2 for a nested one, ...).
+// Returns 0 if `canvas` is null.
+//
+// # Safety
+// `canvas` must be null or a live locked canvas; `bounds` must be null or
+// point to a valid `sk_rect_t`; `paint` must be null or a live paint
+// handle. The paint is copied, so it may be released afterwards.
+int32_t sk_canvas_save_layer(struct sk_canvas_t *canvas,
+                             const struct sk_rect_t *bounds,
+                             const sk_paint_t *paint);
 
-// Restore the most recently saved matrix and clip.
+// Restore the most recently saved matrix and clip, like `SkCanvas::restore`.
+//
+// If that save was a [`sk_canvas_save_layer`], its
+// offscreen layer is composited into the layer or surface below, through
+// the outer clip, with the layer paint's alpha, blend mode, color filter
+// and image filter. Does nothing when there is no save to restore.
+//
+// # Safety
+// `canvas` must be null or a canvas from [`sk_surface_lock_canvas`] that
+// has not been released.
 void sk_canvas_restore(struct sk_canvas_t *canvas);
+
+// Get the canvas's save count, exactly like upstream `SkCanvas::getSaveCount`.
+//
+// It is 1 for a freshly locked canvas, plus one for every save
+// ([`sk_canvas_save`] / [`sk_canvas_save_layer`]) that has not been
+// restored yet. Returns 0 if `canvas` is null.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
+int32_t sk_canvas_get_save_count(const struct sk_canvas_t *canvas);
+
+// Restore until the save count is back to `save_count`, exactly like
+// upstream `SkCanvas::restoreToCount`.
+//
+// `save_count` is a value previously returned by [`sk_canvas_save`],
+// [`sk_canvas_save_layer`] or [`sk_canvas_get_save_count`]; the save that
+// returned it and every save made after it are undone, and afterwards
+// [`sk_canvas_get_save_count`] is `save_count`. In particular
+// `sk_canvas_restore_to_count(c, sk_canvas_get_save_count(c))` is a no-op.
+// Layers opened in between are composited in order, innermost first,
+// exactly as individual [`sk_canvas_restore`] calls would. Values of 1 or
+// less restore everything; a value greater than the current save count is
+// a no-op.
+//
+// # Safety
+// `canvas` must be null or a live handle from [`sk_surface_lock_canvas`].
+void sk_canvas_restore_to_count(struct sk_canvas_t *canvas,
+                                int32_t save_count);
 
 // Concatenate a matrix onto the canvas's current transform.
 void sk_canvas_concat(struct sk_canvas_t *canvas,
@@ -884,9 +876,16 @@ void sk_canvas_draw_path(struct sk_canvas_t *canvas,
 
 // Intersect or subtract a rectangle from the clip.
 //
+// `rect` is interpreted in the canvas's **current** coordinate system; the
+// resulting clip is fixed in device space and is unaffected by later
+// transform changes (matching upstream `SkCanvas::clipRect`).
+//
 // `op` follows upstream `SkClipOp`: 0 = Difference, 1 = Intersect (see
-// `decode_clip_op`). Returns false if the canvas handle is null or `op`
-// is out of range; otherwise true.
+// `decode_clip_op`). Returns false if the canvas handle or `rect` is null,
+// `op` is out of range, or the canvas already holds
+// [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then unchanged); otherwise
+// true. Consecutive hard-edged (`anti_alias` false) intersections under a
+// scale/translate transform are merged and count as one.
 bool sk_canvas_clip_rect(struct sk_canvas_t *canvas,
                          const struct sk_rect_t *rect,
                          sk_clip_op_t op,
@@ -894,8 +893,14 @@ bool sk_canvas_clip_rect(struct sk_canvas_t *canvas,
 
 // Intersect or subtract a path from the clip.
 //
+// `path` is interpreted in the canvas's **current** coordinate system; the
+// resulting clip is fixed in device space and is unaffected by later
+// transform changes (matching upstream `SkCanvas::clipPath`).
+//
 // `op` follows upstream `SkClipOp`; see `decode_clip_op`. Returns false
-// if `op` is out of range.
+// if the canvas handle or `path` is null, `op` is out of range, or the
+// canvas already holds [`SK_MAX_CLIP_ENTRIES`] clips (the clip is then
+// unchanged).
 bool sk_canvas_clip_path(struct sk_canvas_t *canvas,
                          const sk_path_t *path,
                          sk_clip_op_t op,
@@ -903,8 +908,14 @@ bool sk_canvas_clip_path(struct sk_canvas_t *canvas,
 
 // Fill `out` with the device-space integer clip bounds of this canvas.
 //
-// Returns true on success. If the clip is empty or the canvas has no clips,
-// `out` is filled with `[0, 0, width, height]`.
+// Returns true on success. With no clips `out` is the device bounds
+// `[0, 0, width, height]` (inside a layer, the layer's content bounds:
+// its `bounds` hint, if one was given); an empty clip gives
+// `[0, 0, 0, 0]`, as `SkCanvas::getDeviceClipBounds`.
+//
+// # Safety
+// `canvas` must be null or a live canvas handle, and `out` must be null or
+// point to writable memory for one `sk_irect_t`.
 bool sk_canvas_get_clip_ibounds(struct sk_canvas_t *canvas,
                                 struct sk_irect_t *out);
 
@@ -913,6 +924,9 @@ sk_image_t *sk_image_from_encoded(const uint8_t *data,
                                   uintptr_t len);
 
 // Create an image filled with a single color.
+//
+// Returns null if either dimension is not strictly positive or if
+// `width * height * 4` exceeds [`SK_MAX_PIXEL_BYTES`].
 sk_image_t *sk_image_from_color(int32_t width,
                                 int32_t height,
                                 sk_color_t color);
@@ -975,9 +989,13 @@ void sk_font_unref(sk_font_t *font);
 // Get font size.
 float sk_font_get_size(const sk_font_t *font);
 
-// Measure a UTF-8 text string at the font's current size. Returns the
-// advance width in pixels; negative return indicates an invalid font or
-// invalid UTF-8.
+// Measure a UTF-8 text string at the font's current size.
+//
+// `text` points to `text_len` bytes of UTF-8; it does not need to be
+// NUL-terminated (the terminator, if any, must not be counted in
+// `text_len`). Returns the advance width in pixels; a negative return
+// indicates a null/invalid font, a null `text`, an impossible `text_len`
+// or invalid UTF-8.
 float sk_font_measure_text(const sk_font_t *font,
                            const char *text,
                            uintptr_t text_len);
@@ -993,8 +1011,11 @@ uint32_t sk_shader_get_refcnt(const sk_shader_t *shader);
 
 // Create a linear gradient shader.
 //
-// `colors_len` must equal `positions_len` (or `positions` may be null).
+// `colors` must point to `count` entries. `positions` is either null
+// (stops are evenly spaced) or points to `count` entries, one per color.
 // `tile_mode` maps to [`TileMode`]: 0=Clamp, 1=Repeat, 2=Mirror, 3=Decal.
+// Returns null if `colors` is null, `count` is 0 or `tile_mode` is out of
+// range.
 sk_shader_t *sk_shader_new_linear_gradient(struct sk_point_t start,
                                            struct sk_point_t end,
                                            const struct sk_color4f_t *colors,
@@ -1003,6 +1024,9 @@ sk_shader_t *sk_shader_new_linear_gradient(struct sk_point_t start,
                                            uint32_t tile_mode);
 
 // Create a radial gradient shader.
+//
+// `colors`, `positions`, `count` and `tile_mode` follow the same contract
+// as [`sk_shader_new_linear_gradient`].
 sk_shader_t *sk_shader_new_radial_gradient(struct sk_point_t center,
                                            float radius,
                                            const struct sk_color4f_t *colors,
@@ -1010,7 +1034,10 @@ sk_shader_t *sk_shader_new_radial_gradient(struct sk_point_t center,
                                            uintptr_t count,
                                            uint32_t tile_mode);
 
-// Create a sweep gradient shader.
+// Create a sweep gradient shader (always clamped).
+//
+// `colors`, `positions` and `count` follow the same contract as
+// [`sk_shader_new_linear_gradient`].
 sk_shader_t *sk_shader_new_sweep_gradient(struct sk_point_t center,
                                           float start_angle,
                                           float end_angle,
@@ -1031,6 +1058,9 @@ sk_colorfilter_t *sk_colorfilter_new_identity(void);
 sk_colorfilter_t *sk_colorfilter_new_saturation(float amount);
 
 // Create a color-matrix filter from 20 floats (row-major 4x5).
+//
+// `values` must point to 20 readable floats. Returns null if `values` is
+// null or not aligned for `float`.
 sk_colorfilter_t *sk_colorfilter_new_matrix(const float *values);
 
 // Increment mask filter refcount.
@@ -1042,6 +1072,8 @@ void sk_maskfilter_unref(sk_maskfilter_t *f);
 // Create a blur mask filter with the given sigma (pixels).
 //
 // `style` follows [`BlurStyle`]: 0=Normal, 1=Solid, 2=Outer, 3=Inner.
+// Returns null if `style` is out of range (it is never silently coerced to
+// Normal).
 sk_maskfilter_t *sk_maskfilter_new_blur(uint32_t style,
                                         float sigma);
 
@@ -1060,6 +1092,9 @@ sk_imagefilter_t *sk_imagefilter_new_blur(float sigma_x,
 struct sk_matrix44_t sk_matrix44_new(void);
 
 // Construct a [`sk_matrix44_t`] from 16 column-major floats.
+//
+// `values` must point to 16 readable floats. Returns the identity matrix
+// if `values` is null or not aligned for `float`.
 struct sk_matrix44_t sk_matrix44_from_array(const float *values);
 
 // Map a 2D point through a 4x4 matrix (projects through W).
@@ -1121,8 +1156,11 @@ void sk_colorspace_ref(sk_colorspace_t *cs);
 // Decrement color space refcount.
 void sk_colorspace_unref(sk_colorspace_t *cs);
 
-// Build a text blob from a NUL-terminated UTF-8 string. `text` and `font`
-// must be valid, non-null pointers; returns null otherwise.
+// Build a text blob from `text_len` bytes of UTF-8 at `text`.
+//
+// The string does not need to be NUL-terminated (the terminator, if any,
+// must not be counted in `text_len`). Returns null if `text` or `font` is
+// null, `text_len` is impossible, or the bytes are not valid UTF-8.
 sk_textblob_t *sk_textblob_make_from_text(const char *text,
                                           uintptr_t text_len,
                                           const sk_font_t *font);
@@ -1175,6 +1213,18 @@ void sk_recording_canvas_release(struct sk_recording_canvas_t *canvas);
 sk_picture_t *sk_picture_recorder_finish_recording(struct sk_picture_recorder_t *r);
 
 // Push a save onto the recording canvas's state.
+//
+// Returns the same value as `SkCanvas::save()`: the save count *before*
+// this call in Skia's 1-based counting (1 for the first save). Returns 0
+// if the handle is null or its recorder was deleted.
+//
+// Like `SkPicture`, the recording stores the save and later transform ops
+// as commands and keeps geometry in local coordinates, so playback composes
+// with the target canvas's own matrix and path effects see local geometry.
+//
+// # Safety
+// `canvas` must be null or a recording canvas handle from
+// `sk_picture_recorder_begin_recording`.
 int32_t sk_recording_canvas_save(struct sk_recording_canvas_t *canvas);
 
 // Pop a save on the recording canvas's state.
@@ -1185,9 +1235,9 @@ void sk_recording_canvas_translate(struct sk_recording_canvas_t *canvas,
                                    float dx,
                                    float dy);
 
-// Draw a rect into the recording canvas. The rect is captured in the
-// caller-space coordinates (post-transform) so playback can place it on
-// any target canvas.
+// Draw a rect into the recording canvas. The rect is recorded in local
+// coordinates; the transform ops recorded before it are replayed on top of
+// the playback canvas's matrix, as with `SkPicture`.
 void sk_recording_canvas_draw_rect(struct sk_recording_canvas_t *canvas,
                                    const struct sk_rect_t *rect,
                                    const sk_paint_t *paint);
@@ -1251,8 +1301,9 @@ void sk_region_unref(sk_region_t *region);
 
 // Create a dash path effect.
 //
-// `intervals` must be non-null with `count` positive entries; the pattern
-// is duplicated internally if `count` is odd, matching Skia's semantics.
+// `intervals` must be non-null with an even `count` of at least 2
+// non-negative entries; like `SkDashPathEffect::Make`, an odd `count`
+// returns null.
 // `phase` shifts where the pattern starts. Returns null if the intervals
 // are invalid (empty, negative, or sum to 0).
 sk_patheffect_t *sk_patheffect_new_dash(const float *intervals,
@@ -1309,7 +1360,9 @@ uintptr_t sk_sizeof_rect(void);
 // Get size of `SkMatrixABI` (for runtime verification)
 uintptr_t sk_sizeof_matrix(void);
 
-// Get size of `SkImageInfoABI` (for runtime verification)
+// Get size of `sk_imageinfo_t` — the image-info struct the C API actually
+// takes (e.g. in `sk_surface_new_raster_with_info`) — for runtime
+// verification against the client's `sizeof(sk_imageinfo_t)`.
 uintptr_t sk_sizeof_imageinfo(void);
 
 // Get size of `SkColor4fABI` (for runtime verification)

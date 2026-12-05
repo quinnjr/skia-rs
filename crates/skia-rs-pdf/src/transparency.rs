@@ -6,6 +6,7 @@
 //! - Soft masks
 //! - Blend modes
 
+use crate::syntax::{escape_pdf_name, fmt_scalar};
 use skia_rs_core::Scalar;
 use skia_rs_core::cast::saturate_to_i32;
 use skia_rs_paint::BlendMode;
@@ -21,7 +22,12 @@ pub struct ExtGraphicsState {
     pub fill_alpha: Option<Scalar>,
     /// Blend mode (BM).
     pub blend_mode: Option<PdfBlendMode>,
-    /// Soft mask dictionary reference.
+    /// Soft mask reference: the *index* of a [`SoftMask`] registered with
+    /// the document's [`TransparencyManager`] (as returned by
+    /// [`TransparencyManager::add_soft_mask`]).
+    /// [`crate::PdfDocument::write_to`] translates it to the mask's object
+    /// id; an index that names no (valid) soft mask is dropped rather than
+    /// written as a dangling reference.
     pub soft_mask: Option<u32>,
     /// Alpha is shape (AIS).
     pub alpha_is_shape: Option<bool>,
@@ -73,24 +79,31 @@ impl ExtGraphicsState {
         self
     }
 
-    /// Set soft mask reference.
+    /// Set the soft mask reference — the index returned by
+    /// [`TransparencyManager::add_soft_mask`] (see
+    /// [`soft_mask`](Self::soft_mask)).
     pub const fn set_soft_mask(&mut self, mask_id: u32) -> &mut Self {
         self.soft_mask = Some(mask_id);
         self
     }
 
     /// Generate the `ExtGState` PDF dictionary.
+    ///
+    /// Alpha values are clamped to `[0, 1]` (a non-finite alpha is written
+    /// as fully opaque). [`soft_mask`](Self::soft_mask) is written verbatim
+    /// as an object number, so callers serialising a state by hand must
+    /// have resolved it to a real object id first.
     #[must_use]
     pub fn to_pdf_dict(&self, id: u32) -> String {
         let mut dict = format!("{id} 0 obj\n<<\n");
         dict.push_str("/Type /ExtGState\n");
 
         if let Some(alpha) = self.stroke_alpha {
-            let _ = writeln!(dict, "/CA {alpha:.3}");
+            let _ = writeln!(dict, "/CA {:.3}", sanitize_alpha(alpha));
         }
 
         if let Some(alpha) = self.fill_alpha {
-            let _ = writeln!(dict, "/ca {alpha:.3}");
+            let _ = writeln!(dict, "/ca {:.3}", sanitize_alpha(alpha));
         }
 
         if let Some(mode) = &self.blend_mode {
@@ -132,8 +145,12 @@ impl ExtGraphicsState {
     #[must_use]
     pub fn cache_key(&self) -> ExtGStateKey {
         ExtGStateKey {
-            stroke_alpha: self.stroke_alpha.map(|a| saturate_to_i32(a * 1000.0)),
-            fill_alpha: self.fill_alpha.map(|a| saturate_to_i32(a * 1000.0)),
+            stroke_alpha: self
+                .stroke_alpha
+                .map(|a| saturate_to_i32(sanitize_alpha(a) * 1000.0)),
+            fill_alpha: self
+                .fill_alpha
+                .map(|a| saturate_to_i32(sanitize_alpha(a) * 1000.0)),
             blend_mode: self.blend_mode,
             soft_mask: self.soft_mask,
             alpha_is_shape: self.alpha_is_shape,
@@ -141,6 +158,15 @@ impl ExtGraphicsState {
             stroke_overprint: self.stroke_overprint,
             fill_overprint: self.fill_overprint,
         }
+    }
+}
+
+/// Clamp an alpha to `[0, 1]`, mapping non-finite values to opaque.
+const fn sanitize_alpha(alpha: Scalar) -> Scalar {
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
@@ -256,11 +282,21 @@ impl PdfBlendMode {
 pub struct SoftMask {
     /// Subtype (Alpha or Luminosity).
     pub subtype: SoftMaskSubtype,
-    /// Transparency group `XObject` reference.
+    /// Transparency group reference: the *index* of a
+    /// [`TransparencyGroup`] registered with the document's
+    /// [`TransparencyManager`] (as returned by
+    /// [`TransparencyManager::add_group`]).
+    /// [`crate::PdfDocument::write_to`] translates it to the group's object
+    /// id; a soft mask whose group index is out of range is not written.
     pub group_ref: u32,
     /// Backdrop color (optional).
     pub backdrop: Option<Vec<Scalar>>,
-    /// Transfer function (optional).
+    /// Transfer function object reference (optional).
+    ///
+    /// The document writer has no function objects to point this at, so
+    /// [`crate::PdfDocument::write_to`] omits `/TR`; the field is only
+    /// honoured when serialising by hand with
+    /// [`to_pdf_dict`](Self::to_pdf_dict).
     pub transfer: Option<u32>,
 }
 
@@ -312,6 +348,7 @@ impl SoftMask {
         if let Some(ref backdrop) = self.backdrop {
             dict.push_str("/BC [");
             for val in backdrop {
+                let val = if val.is_finite() { *val } else { 0.0 };
                 let _ = write!(dict, "{val:.3} ");
             }
             dict.push_str("]\n");
@@ -395,7 +432,10 @@ impl TransparencyGroup {
         writeln!(
             output,
             "/BBox [{} {} {} {}]",
-            self.bbox[0], self.bbox[1], self.bbox[2], self.bbox[3]
+            fmt_scalar(self.bbox[0]),
+            fmt_scalar(self.bbox[1]),
+            fmt_scalar(self.bbox[2]),
+            fmt_scalar(self.bbox[3])
         )
         .unwrap();
 
@@ -405,7 +445,7 @@ impl TransparencyGroup {
         writeln!(output, "/S /Transparency").unwrap();
 
         if let Some(ref cs) = self.color_space {
-            writeln!(output, "/CS /{cs}").unwrap();
+            writeln!(output, "/CS /{}", escape_pdf_name(cs)).unwrap();
         }
 
         if self.isolated {
@@ -544,6 +584,26 @@ mod tests {
 
         assert!(dict.contains("/CA 0.500"));
         assert!(dict.contains("/ca 0.500"));
+    }
+
+    #[test]
+    fn ext_gstate_never_writes_non_finite_or_out_of_range_alpha() {
+        let state = ExtGraphicsState::with_alpha(Scalar::NAN);
+        let dict = state.to_pdf_dict(5);
+        assert!(!dict.contains("NaN"), "{dict}");
+        assert!(dict.contains("/CA 1.000"), "{dict}");
+
+        let state = ExtGraphicsState::with_alpha(7.0);
+        assert!(state.to_pdf_dict(5).contains("/ca 1.000"));
+    }
+
+    #[test]
+    fn group_xobject_escapes_color_space_and_bbox() {
+        let mut group = TransparencyGroup::new([0.0, Scalar::NAN, Scalar::INFINITY, 10.0]);
+        group.set_color_space("Device RGB/x");
+        let s = String::from_utf8_lossy(&group.to_pdf_xobject(2)).into_owned();
+        assert!(s.contains("/BBox [0 0 0 10]"), "{s}");
+        assert!(s.contains("/CS /Device#20RGB#2Fx"), "{s}");
     }
 
     #[test]

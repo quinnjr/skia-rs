@@ -12,7 +12,7 @@
 - Nice-to-have gaps resolved: 12/12 ✅
 - Test coverage gaps resolved: 7/7 ✅
 
-Test count grew from 17 → 145 tests (all passing).
+Test count grew from 17 → 145 tests during that phase (the crate has more than 300 now).
 
 ## Files Reviewed
 - [x] lib.rs (26 lines)
@@ -250,47 +250,46 @@ Test count grew from 17 → 145 tests (all passing).
 
 ## Implementation Notes
 
+The gap list above is a historical record: every entry is resolved, and the
+descriptions say what was missing at the time, not what is missing now. The
+notes below describe the crate as it stands.
+
 ### Architecture
-The crate follows a clean trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. This is good for extensibility but makes serialization harder (C-2).
+The crate follows a trait-based design: `Shader`, `ColorFilter`, `MaskFilter`, `ImageFilter` are trait objects behind `Arc`. Built-in shaders and filters serialize; runtime (SkSL) shaders do not, and neither does anything nested deeper than the reader accepts (a chain of 64 shaders or filters).
 
-### Pattern: Data containers without operations
-Many types (especially in `filter.rs`) are well-structured data containers with correct field definitions but lack the operational methods to actually perform their function. The `filter_bounds()` implementations are correct and non-trivial, showing good understanding of each filter's spatial behavior. The gap is in pixel-level application.
+### Shaders and filters
+Every built-in shader samples (solid color, the four gradients, image, Perlin noise, blend, compose, local matrix) and every blend mode is implemented. Image and mask filters apply to pixel buffers. Known simplifications:
 
-### SkSL pipeline quality
-The SkSL lexer and parser are genuinely functional -- they correctly tokenize and parse real SkSL programs with uniforms, functions, expressions, and control flow. The GLSL code generation backend is complete and produces valid output. The WGSL and MSL backends are partial.
+- `MergeImageFilter`, `BlendImageFilter` and `ArithmeticImageFilter` combine their inputs' images, each computed from the one source buffer (`None` is the source itself).
+- `LightingImageFilter` modulates by the light color and surface scale; it does not derive normals from the alpha channel.
+- `PerlinNoiseShader` produces grayscale noise and ignores its tile size (no stitching).
+- `MatrixConvolutionImageFilter` applies kernels of at most 256 taps; larger (and otherwise invalid) kernels are a no-op.
 
-### Shader sampling
-The gradient shaders (Linear, Radial, Sweep) have correct, non-trivial sample() implementations that properly handle tile modes and color interpolation. The helper functions `apply_tile_mode()` and `interpolate_gradient_color()` are correct. The gap is in the remaining shader types (Conical, Blend, Noise, Compose, LocalMatrix, Image).
+### SkSL pipeline
+Source goes through a comment-aware preprocessor (object-like `#define` with rescanning, `#ifdef` / `#ifndef` / `#else` / `#endif`), the parser, and a validator that also makes SkSL's integer-literal coercions explicit. The software interpreter evaluates everything the validator accepts, within a step budget and a depth limit per sample. Not supported, and rejected with an error: structs, function overloads, non-constant globals, function-like macros, `#if` / `#elif` expressions, the comma operator, `colorFilter` / `blender` children, and built-ins the interpreter does not implement.
 
-### Compiler warnings
-15 compiler warnings are emitted, all in `filter.rs` and `runtime_effect.rs`. Predominantly dead-code warnings for fields that exist but are only used for construction, not computation.
+One rule holds across the validator, the interpreter and the code generators: a program is either rejected with an error that names the construct, or it means the same thing on every target. Where the targets disagree, the validator is the strict one:
 
-## Recommendations
+- `%` is the integer remainder only; use `mod` for floats.
+- `int` values do not convert to `float` implicitly: `int < float`, `int * vec2` and the like need a `float(...)`. Integer *literals* do coerce, also through `?:` (`c.x > 1 ? 1 : 0`) and in built-in arguments (`max(0.5, 1)`); the result of an integer built-in (`clamp(5, 0, 1)`) is an `int` like any other.
+- A name cannot be declared twice in one scope. Parameters share the scope of the function body and a `for` variable that of the loop body; shadowing in a nested block (including shadowing a uniform) is fine.
+- `const` locals need an initializer and cannot be assigned, incremented or passed as `out`.
+- A variable hides every function of its name in its scope: `float floor = 1; floor(x)` (also with a uniform, child or constant named `floor`) is an error, as in SkSL ("not a function").
+- A function can only be called after its definition (there are no prototypes): a call of a function defined further down is an undeclared identifier, as in SkSL.
+- A float literal that overflows (`1e999`) is a parse error.
+- The order in which the operands of one operator are evaluated is unspecified when they have side effects on each other (`i++ + i`, `f(x) + (x = 1)`), as in GLSL. `&&`, `||` and `?:` do evaluate only what they must on every target.
 
-### Priority 1: Make the Paint usable (C-1, C-6)
-1. Add `mask_filter`, `color_filter`, `image_filter` fields to `Paint` with getters/setters (C-1)
-2. Implement `BlendMode::apply(src, dst) -> Color4f` for all 29 modes (C-6)
+Code generation (`compile_to`, `compile_to_spirv`) covers every statement and expression kind the validator accepts, and returns `CompileError` for what a target cannot express:
 
-These two changes unlock the rest of the system. Estimated effort: 1-2 days.
+- Identifiers the target reserves. Names the host never sees (locals, parameters, top-level constants, functions other than `main`) are emitted in GLSL and MSL as `sk_u_<name>` (`sk_v_<rest>` for `_<rest>`), so they cannot collide with a keyword, type or library function of the target, with a uniform, or with a function the generated code calls under a name SkSL does not have (`atan` for `atan2` in GLSL; `fabs`, `sign`, `rsqrt`, `atan2`, `all`, `any`, `discard_fragment` in MSL); only `sk_*` names (the generated code's), names containing `__` (reserved by GLSL and C++) and, in GLSL, names longer than 1019 characters (1024 once prefixed) are refused for them. In WGSL only reserved locals and parameters are renamed (`mod`, `filter`, `target`, ...). Uniforms keep their names on every target (the host binds them by name) and are refused if reserved there (WGSL keywords and the names the generated code uses, `_sk*`; GLSL keywords, type names, `main`, `gl_*`, `sk_*` and names over 1024 characters; C++/Metal keywords, type names and `sk_*`); a GLSL uniform named like a function the generated code calls under another name (`atan`, with `atan2`) is refused where that call is made. WGSL functions and constants keep their names and follow the uniforms' rules. GLSL and MSL also refuse a user function named like a built-in (SkSL does not let one hide it).
+- A constant whose value is not finite (WGSL only; it has no literal).
+- WGSL: `reflect` / `refract` of scalars, `++` / `--` on a matrix, assignment through a computed index of a swizzle. MSL: `reflect` / `refract` of scalars.
+- SPIR-V: effects with child shaders (no texture or sampler bindings are generated). The other targets emit `child.eval(p)` as a call of `<child>_eval(p)` for the host to supply.
 
-### Priority 2: Complete shader sample() implementations (C-3, C-4, C-5, C-7, C-8)
-1. `TwoPointConicalGradient::sample()` -- medium math (C-3)
-2. `LocalMatrixShader::sample()` -- small, needs matrix inverse (C-7)
-3. `BlendShader::sample()` -- small once C-6 is done (C-4)
-4. `ComposeShader::sample()` -- small once C-6 is done (C-7)
-5. `PerlinNoiseShader::sample()` -- high, standalone algorithm (C-5)
-6. `ImageShader` -- high, needs pixel data type (C-8)
+Conventions of the generated code: GLSL and MSL emit the effect's `main` as `sk_main` (with the same signature; MSL adds the leading `uniforms` parameter like every other function), because both targets reserve `main` (GLSL for the stage's `void main()`, C++/Metal for a function returning `int`); the host writes the stage entry point (`void main()` in GLSL, a `fragment` function in MSL) that calls `sk_main`. WGSL keeps `fn main`. WGSL reads uniforms as `uniforms.<name>` from `var<uniform> uniforms: Uniforms` at group 0, binding 0 (arrays are `@align(16)`; the elements of arrays of `float`, `float2` and `int` are wrapped in a 16-byte struct and read as `uniforms.<name>[i].v`), maps `half` types to `f32` (no `f16` extension needed), passes `out` / `inout` parameters as pointers with copy-in/copy-out at the call, and turns side effects inside expressions into statements. MSL passes `constant Uniforms& uniforms` as the first parameter of every function when the effect has uniforms (the entry point binds the buffer in the `constant` address space), passes `out` / `inout` parameters as `thread` references (an argument that is a vector component or element, which a reference cannot bind to, goes through a generated `sk_out<n>_<function>` helper that copies it in and out), and declares small `sk_mod` / `sk_radians` / `sk_degrees` helpers. The WGSL (and SPIR-V) and MSL `Uniforms` structs follow the target's alignment rules, not the tightly packed layout of `uniforms()` / `UniformData` (Skia's): `uniform_layout(target)` gives the member offsets and `pack_uniforms(target, data)` the buffer to bind. The WGSL offsets are checked against naga's layout in the tests; the MSL ones follow the Metal Shading Language specification's size and alignment tables. Integer arithmetic means what the interpreter computes on every target: constant integer expressions (literals and `int` constants) are folded with wrapping, integer `/` and `%` go through `sk_idiv` / `sk_imod` helpers in GLSL and MSL and a `select` in WGSL (a zero divisor yields 0, `INT_MIN / -1` wraps), and shift counts are taken modulo 32. `int` constants are emitted by value in GLSL and MSL; another constant whose initializer divides integers is refused there. WGSL output is checked with `naga` in the tests; GLSL output is not compiled by any test (there is no GLSL ES compiler in the build) and is checked by inspection of the text only; MSL output of the evaluation-order tests is syntax-checked with the host's `clang++` (when installed), each program as a translation unit of its own at global scope, against a stand-in for `<metal_stdlib>` that models Metal vectors as clang `ext_vector_type`s and `constant` as an address space, which catches references that cannot bind but not every Metal-specific rule.
 
-Estimated effort: 3-5 days.
-
-### Priority 3: Complete cross-compilation backends (C-11, C-12)
-1. WGSL statement/expression codegen (C-11)
-2. MSL dedicated codegen (C-12)
-
-Estimated effort: 1-2 days (GLSL backend provides reference).
-
-### Priority 4: Test coverage (T-1 through T-7)
-Add tests for blend modes, filters, shader sampling, and SkSL edge cases. The proptest dependency is already available. Estimated effort: 2-3 days.
-
-### Priority 5: Runtime shader interpretation (C-9, C-10)
-Implementing a SkSL interpreter is a large undertaking. Consider whether software fallback is needed or if GPU compilation (GLSL/WGSL/MSL) is sufficient. Estimated effort: 1-2 weeks if pursued.
+### Blur and gradients
+- The Gaussian blur is three box passes per axis (SVG's `feGaussianBlur` construction), run on lines extended past their ends so that `Decal` and `Clamp` edges come out as a blur of the infinitely extended image would; values are rounded to 8 bits after each pass. Image-filter sigmas are clamped to 532 like Skia's. `BlurMaskFilter` treats outside the mask as empty (Skia blurs into a margin of zeros; the buffer here cannot grow, so the part of the blur that would spill past it is lost), and leaves the mask alone for a non-finite or non-positive sigma. It does not clamp its sigma; above about 532 the extension is capped (1024 samples per side) and the far tails are approximate.
+- A radial gradient whose radius is not above 1/32768 (zero, negative, NaN) is degenerate, as in `SkGradientShader::MakeRadial`: `Clamp` shows the last color everywhere, `Repeat` and `Mirror` the average color of the gradient (stops weighted by position), `Decal` nothing. Skia makes no shader for a negative radius; here it is degenerate too. A linear gradient whose ends are not more than 1/32768 apart (or not finite) is degenerate the same way; so are a sweep with equal angles and a two-point conical gradient with the same circle twice, except that clamped with a positive angle or radius they show the first color up to the angle or inside the circle and the last color beyond, as in Skia. A sweep with non-finite angles or a start after its end draws nothing (Skia makes no shader). A gradient of one color is that color everywhere, whatever the tile mode.
+- The two-point conical gradient treats `|d.d - dr^2| <= 1e-5 * max(d.d, dr^2)` as the focal-on-edge (linear) case; the GPU backend uses the same test.
+- `is_opaque` of wrapper chains is iterative, and sampling stops at 192 nested levels (transparent). Dropping a host-built chain of hundreds of thousands of `Arc`-nested shaders still recurses once per link.

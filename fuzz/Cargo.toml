@@ -8,6 +8,12 @@ edition = "2021"  # Use 2021 for fuzz targets (libfuzzer compatibility)
 [package.metadata]
 cargo-fuzz = true
 
+# The fuzz crate is its own workspace (as `cargo fuzz init` generates it).
+# Without this table cargo keeps searching parent directories for a workspace
+# root, which breaks builds from a git worktree nested inside another
+# checkout of this repository (`.worktrees/<name>/fuzz`).
+[workspace]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1.4", features = ["derive"] }
@@ -18,6 +24,72 @@ skia-rs-path = { path = "../crates/skia-rs-path" }
 skia-rs-paint = { path = "../crates/skia-rs-paint" }
 skia-rs-canvas = { path = "../crates/skia-rs-canvas" }
 skia-rs-codec = { path = "../crates/skia-rs-codec", features = ["webp"] }
+skia-rs-text = { path = "../crates/skia-rs-text" }
+skia-rs-svg = { path = "../crates/skia-rs-svg" }
+skia-rs-skottie = { path = "../crates/skia-rs-skottie" }
+skia-rs-pdf = { path = "../crates/skia-rs-pdf" }
+
+# Debug assertions and overflow checks: on for our code, off for third-party
+# dependencies.
+#
+# By default `cargo fuzz` puts `-Cdebug-assertions` into RUSTFLAGS, which
+# turns debug assertions and overflow checks on for *every* crate and cannot
+# be overridden per package. Dependencies such as rustybuzz then abort the
+# fuzzer on arithmetic that merely wraps in the release builds users run
+# (libFuzzer aborts in the panic hook, so even a panic our code catches with
+# `catch_unwind` kills the run). The fuzz targets are therefore built with
+#
+#     cargo +nightly fuzz run -O <target>
+#
+# `-O` (`--release`) stops cargo-fuzz from adding that flag, and the profile
+# below puts the checks back for the fuzz crate and every skia-rs crate while
+# leaving third-party crates exactly as a release build compiles them.
+# Without `-O` everything, dependencies included, is checked.
+#
+# When a skia-rs crate is added to `[dependencies]`, add it here too.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package."*"]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.skia-rs-core]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-path]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-paint]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-canvas]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-codec]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-text]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-svg]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-skottie]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.skia-rs-pdf]
+debug-assertions = true
+overflow-checks = true
 
 # Workspace feature flags
 [features]
@@ -139,6 +211,48 @@ bench = false
 [[bin]]
 name = "fuzz_matrix44"
 path = "fuzz_targets/fuzz_matrix44.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_svg"
+path = "fuzz_targets/fuzz_svg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_skottie"
+path = "fuzz_targets/fuzz_skottie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sksl"
+path = "fuzz_targets/fuzz_sksl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_paint_deserialize"
+path = "fuzz_targets/fuzz_paint_deserialize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pdf_font_subset"
+path = "fuzz_targets/fuzz_pdf_font_subset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_typeface"
+path = "fuzz_targets/fuzz_typeface.rs"
 test = false
 doc = false
 bench = false

@@ -9,12 +9,35 @@
 //! - Skew
 
 use crate::keyframe::{AnimatedProperty, KeyframeValue};
-use crate::model::{ShapeModel, TransformModel};
+use crate::model::{AnimatedValue, ShapeModel, TransformModel};
 use skia_rs_core::{Matrix, Scalar};
 
 /// AE control limit for skew angle (degrees), per upstream
 /// `TransformAdapter2D::totalMatrix` (`Transform.cpp`).
 const MAX_SKEW_ANGLE: Scalar = 85.0;
+
+/// Resolve a "separate dimensions" position
+/// (`"p": {"s": true, "x": {...}, "y": {...}}`) into its X and Y component
+/// properties. Returns `None` for an ordinary (combined) position value.
+fn split_position(value: &AnimatedValue) -> Option<(AnimatedProperty, AnimatedProperty)> {
+    let AnimatedValue::Direct(serde_json::Value::Object(obj)) = value else {
+        return None;
+    };
+    if !obj.contains_key("x") && !obj.contains_key("y") {
+        return None;
+    }
+
+    let component = |key: &str| {
+        obj.get(key)
+            .and_then(|v| serde_json::from_value::<AnimatedValue>(v.clone()).ok())
+            .map_or_else(
+                || AnimatedProperty::static_value(KeyframeValue::Scalar(0.0)),
+                |v| AnimatedProperty::from_lottie(&v),
+            )
+    };
+
+    Some((component("x"), component("y")))
+}
 
 /// Animated transform for a layer or shape.
 #[derive(Debug, Clone)]
@@ -72,7 +95,7 @@ impl Transform {
         }
 
         if let Some(ref position) = model.position {
-            transform.position = AnimatedProperty::from_lottie(position);
+            transform.set_position(position);
         }
 
         if let Some(ref px) = model.position_x {
@@ -87,7 +110,9 @@ impl Transform {
             transform.scale = AnimatedProperty::from_lottie(scale);
         }
 
-        if let Some(ref rotation) = model.rotation {
+        // 3D-flagged layers ("ddd": 1) store the in-plane rotation under
+        // "rz" instead of "r".
+        if let Some(rotation) = model.rotation.as_ref().or(model.rotation_z.as_ref()) {
             transform.rotation = AnimatedProperty::from_lottie(rotation);
         }
 
@@ -119,7 +144,7 @@ impl Transform {
             transform.anchor = AnimatedProperty::from_lottie(anchor);
         }
         if let Some(ref position) = model.position {
-            transform.position = AnimatedProperty::from_lottie(position);
+            transform.set_position(position);
         }
         if let Some(ref scale) = model.size {
             transform.scale = AnimatedProperty::from_lottie(scale);
@@ -138,6 +163,17 @@ impl Transform {
         }
 
         transform
+    }
+
+    /// Assign the position from a Lottie `p` value, which is either a
+    /// combined value or a "separate dimensions" `{s, x, y}` object.
+    fn set_position(&mut self, position: &AnimatedValue) {
+        if let Some((x, y)) = split_position(position) {
+            self.position_x = Some(x);
+            self.position_y = Some(y);
+        } else {
+            self.position = AnimatedProperty::from_lottie(position);
+        }
     }
 
     /// Check if this transform is animated.
@@ -245,10 +281,39 @@ impl Transform {
     /// Compute the transformation matrix at a specific frame.
     #[must_use]
     pub fn matrix_at(&self, frame: Scalar) -> Matrix {
+        self.matrix_with_extra_rotation(frame, 0.0)
+    }
+
+    /// Direction of travel (radians, `atan2(dy, dx)`) of the position at
+    /// `frame`, used to auto-orient a layer along its motion path
+    /// (`"ao": 1`).
+    ///
+    /// Like lottie-web, the direction is taken from the position a
+    /// hundredth of a frame ahead (or, when the position does not move
+    /// forwards, e.g. on the last keyframe, a hundredth of a frame behind).
+    /// A position that is not moving has no direction: the result is `0`.
+    #[must_use]
+    pub fn motion_angle_at(&self, frame: Scalar) -> Scalar {
+        const STEP: Scalar = 0.01;
+        let direction = |from: [Scalar; 2], to: [Scalar; 2]| -> Option<Scalar> {
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            let moving = dx.is_finite() && dy.is_finite() && dx.hypot(dy) > 1e-6;
+            moving.then(|| dy.atan2(dx))
+        };
+        let here = self.position_at(frame);
+        direction(here, self.position_at(frame + STEP))
+            .or_else(|| direction(self.position_at(frame - STEP), here))
+            .unwrap_or(0.0)
+    }
+
+    /// Like [`matrix_at`](Self::matrix_at), with `extra_rotation` (radians)
+    /// added to the rotation.
+    #[must_use]
+    pub fn matrix_with_extra_rotation(&self, frame: Scalar, extra_rotation: Scalar) -> Matrix {
         let position = self.position_at(frame);
         let anchor = self.anchor_at(frame);
         let scale = self.scale_at(frame);
-        let rotation = self.rotation_at(frame);
+        let rotation = self.rotation_at(frame) + extra_rotation;
 
         // Build matrix: translate(position) * rotate * scale * translate(-anchor)
         let mut matrix = Matrix::IDENTITY;
@@ -262,17 +327,17 @@ impl Transform {
         }
 
         // Skew (if present)
-        if let Some(skew) = self.skew_at(frame) {
-            if skew != 0.0 {
-                let skew_axis = self.skew_axis_at(frame).unwrap_or(0.0);
-                // Rotate to skew axis, apply skew, rotate back
-                if skew_axis != 0.0 {
-                    matrix = matrix.concat(&Matrix::rotate(skew_axis));
-                }
-                matrix = matrix.concat(&Matrix::skew(skew.tan(), 0.0));
-                if skew_axis != 0.0 {
-                    matrix = matrix.concat(&Matrix::rotate(-skew_axis));
-                }
+        if let Some(skew) = self.skew_at(frame)
+            && skew != 0.0
+        {
+            let skew_axis = self.skew_axis_at(frame).unwrap_or(0.0);
+            // Rotate to skew axis, apply skew, rotate back
+            if skew_axis != 0.0 {
+                matrix = matrix.concat(&Matrix::rotate(skew_axis));
+            }
+            matrix = matrix.concat(&Matrix::skew(skew.tan(), 0.0));
+            if skew_axis != 0.0 {
+                matrix = matrix.concat(&Matrix::rotate(-skew_axis));
             }
         }
 
@@ -334,16 +399,16 @@ impl TransformSnapshot {
         }
 
         // Skew
-        if let Some(skew) = self.skew {
-            if skew != 0.0 {
-                let skew_axis = self.skew_axis.unwrap_or(0.0);
-                if skew_axis != 0.0 {
-                    matrix = matrix.concat(&Matrix::rotate(skew_axis));
-                }
-                matrix = matrix.concat(&Matrix::skew(skew.tan(), 0.0));
-                if skew_axis != 0.0 {
-                    matrix = matrix.concat(&Matrix::rotate(-skew_axis));
-                }
+        if let Some(skew) = self.skew
+            && skew != 0.0
+        {
+            let skew_axis = self.skew_axis.unwrap_or(0.0);
+            if skew_axis != 0.0 {
+                matrix = matrix.concat(&Matrix::rotate(skew_axis));
+            }
+            matrix = matrix.concat(&Matrix::skew(skew.tan(), 0.0));
+            if skew_axis != 0.0 {
+                matrix = matrix.concat(&Matrix::rotate(-skew_axis));
             }
         }
 
@@ -445,6 +510,57 @@ mod tests {
         assert_eq!(transform.scale_at(0.0), [0.5, 0.5]);
         assert!((transform.rotation_at(0.0) - std::f32::consts::FRAC_PI_4).abs() < 0.001);
         assert_eq!(transform.opacity_at(0.0), 0.5);
+    }
+
+    #[test]
+    fn test_split_position_dimensions_parse_from_p_object() {
+        // AE "Separate Dimensions": `p` is `{s, x, y}` rather than `{a, k}`.
+        let json = r#"{
+            "p":{"s":true,
+                 "x":{"a":1,"k":[{"t":0,"s":[10]},{"t":10,"s":[110]}]},
+                 "y":{"a":0,"k":40}}
+        }"#;
+        let model: TransformModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_lottie(&model);
+
+        assert_eq!(transform.position_at(0.0), [10.0, 40.0]);
+        assert_eq!(transform.position_at(5.0), [60.0, 40.0]);
+        assert!(transform.is_animated());
+
+        let origin = transform
+            .matrix_at(10.0)
+            .map_point(skia_rs_core::Point::new(0.0, 0.0));
+        assert_eq!([origin.x, origin.y], [110.0, 40.0]);
+    }
+
+    #[test]
+    fn test_3d_layer_z_rotation_is_used_when_r_is_absent() {
+        // A "ddd": 1 layer has rx/ry/rz instead of r.
+        let json = r#"{
+            "rx":{"a":0,"k":0},"ry":{"a":0,"k":0},
+            "rz":{"a":1,"k":[{"t":0,"s":[0]},{"t":10,"s":[90]}]}
+        }"#;
+        let model: TransformModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_lottie(&model);
+        assert!((transform.rotation_at(10.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((transform.rotation_at(5.0) - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+
+        // An explicit "r" wins.
+        let json = r#"{"r":{"a":0,"k":45},"rz":{"a":0,"k":90}}"#;
+        let model: TransformModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_lottie(&model);
+        assert!((transform.rotation_at(0.0) - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_split_position_on_shape_transform() {
+        use crate::model::ShapeModel;
+
+        let json = r#"{"ty":"tr",
+            "p":{"s":true,"x":{"a":0,"k":7},"y":{"a":0,"k":9}}}"#;
+        let model: ShapeModel = serde_json::from_str(json).unwrap();
+        let transform = Transform::from_shape_lottie(&model);
+        assert_eq!(transform.position_at(0.0), [7.0, 9.0]);
     }
 
     #[test]

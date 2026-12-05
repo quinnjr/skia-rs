@@ -8,13 +8,22 @@ set -e
 
 echo "🔍 Running pre-commit checks..."
 
-# Check if there are any staged Rust files
-STAGED_RS_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\.rs$' || true)
+# Run when the commit touches Rust sources (added, copied, modified or
+# renamed) or a manifest/lockfile: a dependency or lint-table change can break
+# the build just as a source change can.
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(\.rs|(^|/)Cargo\.(toml|lock))$' || true)
 
-if [ -z "$STAGED_RS_FILES" ]; then
-    echo "✅ No Rust files staged, skipping checks"
+if [ -z "$STAGED_FILES" ]; then
+    echo "✅ No Rust sources or Cargo manifests staged, skipping checks"
     exit 0
 fi
+
+# CI lints with a pinned toolchain (LINT_TOOLCHAIN in
+# .github/workflows/ci.yml); clippy's pedantic and nursery groups gain lints
+# with every release, so a different local toolchain can disagree with CI.
+REPO_ROOT=$(git rev-parse --show-toplevel)
+CI_TOOLCHAIN=$(sed -n 's/^ *LINT_TOOLCHAIN: *//p' "$REPO_ROOT/.github/workflows/ci.yml" | head -n 1)
+echo "🧰 Toolchain: $(rustc --version) (CI lints with ${CI_TOOLCHAIN:-an unknown version})"
 
 echo "📝 Checking code formatting..."
 if ! cargo fmt --all -- --check; then
@@ -31,6 +40,7 @@ if ! cargo clippy --workspace --all-targets -- -D warnings; then
     echo ""
     echo "❌ Clippy found issues!"
     echo "   Fix the warnings above before committing"
+    echo "   (if CI disagrees, re-run with: cargo +${CI_TOOLCHAIN:-<ci-toolchain>} clippy ...)"
     exit 1
 fi
 echo "✅ Clippy OK"

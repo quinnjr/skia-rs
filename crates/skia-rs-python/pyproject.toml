@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "skia-rs"
-version = "0.1.0"
+# The version comes from the crate (Cargo workspace version) via maturin.
+dynamic = ["version"]
 description = "Python bindings for skia-rs - 2D graphics library"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,5 +33,4 @@ Documentation = "https://docs.rs/skia-rs"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-python-source = "python"
 module-name = "skia_rs"

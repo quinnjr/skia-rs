@@ -7,6 +7,7 @@ use skia_rs_bench::{
 use skia_rs_canvas::{Canvas, ClipOp, PictureRecorder, SaveLayerRec, Surface};
 use skia_rs_core::{Color, ImageInfo, Matrix, Point, Rect};
 use skia_rs_paint::Paint;
+use skia_rs_path::PathBuilder;
 use std::hint::black_box;
 
 fn bench_canvas_creation(c: &mut Criterion) {
@@ -256,6 +257,7 @@ fn bench_canvas_transforms(c: &mut Criterion) {
     group.finish();
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_canvas_clip(c: &mut Criterion) {
     let mut group = c.benchmark_group("Canvas/clip");
 
@@ -330,116 +332,147 @@ fn bench_canvas_clip(c: &mut Criterion) {
         );
     }
 
+    // Multiple clip_path operations
+    for count in [5, 10, 20] {
+        let mut rng = create_rng();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0);
+        let rects = random_rects(&mut rng, count, &bounds, 200.0);
+
+        group.bench_with_input(
+            BenchmarkId::new("multiple_clip_paths", count),
+            &rects,
+            |b, rects| {
+                b.iter_batched(
+                    || Canvas::new(1920, 1080),
+                    |mut canvas| {
+                        for rect in rects {
+                            let mut rect_path_builder = PathBuilder::new();
+                            rect_path_builder.add_rect(rect);
+                            let rect_path = rect_path_builder.build();
+                            canvas.clip_path(&rect_path, ClipOp::Intersect, false);
+                        }
+                        canvas
+                    },
+                    criterion::BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+
+    // Multiple anti-aliased clip_path operations
+    for count in [5, 10, 20] {
+        let mut rng = create_rng();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0);
+        let rects = random_rects(&mut rng, count, &bounds, 200.0);
+
+        group.bench_with_input(
+            BenchmarkId::new("multiple_clip_paths_aa", count),
+            &rects,
+            |b, rects| {
+                b.iter_batched(
+                    || Canvas::new(1920, 1080),
+                    |mut canvas| {
+                        for rect in rects {
+                            let mut rect_path_builder = PathBuilder::new();
+                            rect_path_builder.add_rect(rect);
+                            let rect_path = rect_path_builder.build();
+                            canvas.clip_path(&rect_path, ClipOp::Intersect, true);
+                        }
+                        canvas
+                    },
+                    criterion::BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+
     group.finish();
 }
 
+/// Drawing through the `Canvas` API into a real raster surface.
+///
+/// `Canvas::new` creates a null canvas that discards every draw, so timing
+/// draws on it measures only the early return. These benchmarks therefore
+/// take the canvas from a `Surface`, which rasterizes into its pixel buffer.
 fn bench_canvas_drawing(c: &mut Criterion) {
     let mut group = c.benchmark_group("Canvas/drawing");
 
-    let paint = Paint::new();
+    let (width, height) = canvas_sizes::HD;
+    let mut surface = Surface::new_raster_n32_premul(width, height).unwrap();
+
+    let mut paint = Paint::new();
+    paint.set_color32(Color::from_argb(255, 40, 90, 200));
     let rect = Rect::from_xywh(100.0, 100.0, 200.0, 150.0);
     let path = generate_simple_path(50);
     let complex_path = generate_complex_path(100);
 
     group.bench_function("clear", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.clear(Color::WHITE);
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.clear(black_box(Color::WHITE));
+        });
     });
 
     group.bench_function("draw_rect", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_rect(black_box(&rect), black_box(&paint));
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_rect(black_box(&rect), black_box(&paint));
+        });
     });
 
     group.bench_function("draw_oval", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_oval(black_box(&rect), black_box(&paint));
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_oval(black_box(&rect), black_box(&paint));
+        });
     });
 
     group.bench_function("draw_circle", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_circle(
-                    Point::new(black_box(500.0), black_box(400.0)),
-                    black_box(100.0),
-                    black_box(&paint),
-                );
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_circle(
+                Point::new(black_box(500.0), black_box(400.0)),
+                black_box(100.0),
+                black_box(&paint),
+            );
+        });
     });
 
     group.bench_function("draw_round_rect", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_round_rect(
-                    black_box(&rect),
-                    black_box(10.0),
-                    black_box(10.0),
-                    black_box(&paint),
-                );
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_round_rect(
+                black_box(&rect),
+                black_box(10.0),
+                black_box(10.0),
+                black_box(&paint),
+            );
+        });
     });
 
     group.bench_function("draw_line", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_line(
-                    Point::new(black_box(0.0), black_box(0.0)),
-                    Point::new(black_box(100.0), black_box(100.0)),
-                    black_box(&paint),
-                );
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_line(
+                Point::new(black_box(0.0), black_box(0.0)),
+                Point::new(black_box(100.0), black_box(100.0)),
+                black_box(&paint),
+            );
+        });
     });
 
     group.bench_function("draw_path/simple", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_path(black_box(&path), black_box(&paint));
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_path(black_box(&path), black_box(&paint));
+        });
     });
 
     group.bench_function("draw_path/complex", |b| {
-        b.iter_batched(
-            || Canvas::new(1920, 1080),
-            |mut canvas| {
-                canvas.draw_path(black_box(&complex_path), black_box(&paint));
-                canvas
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut canvas = surface.canvas();
+            canvas.draw_path(black_box(&complex_path), black_box(&paint));
+        });
     });
 
     group.finish();

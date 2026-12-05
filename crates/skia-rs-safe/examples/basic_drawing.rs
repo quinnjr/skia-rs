@@ -89,7 +89,17 @@ fn main() {
     }
 
     // Save to PNG
-    let output_path = "basic_drawing_output.png";
+    // Written to `target/` (git-ignored) unless a path is given as the
+    // first command-line argument.
+    let output_path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "target/basic_drawing_output.png".to_string());
+    if let Some(dir) = std::path::Path::new(&output_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).expect("Failed to create output directory");
+    }
 
     // Get pixel data from surface
     let pixels = surface.pixels();
@@ -112,7 +122,7 @@ fn main() {
         let encoder = PngEncoder::new();
         match encoder.encode_bytes(&image) {
             Ok(png_data) => {
-                if let Err(e) = std::fs::write(output_path, &png_data) {
+                if let Err(e) = std::fs::write(&output_path, &png_data) {
                     eprintln!("Failed to write file: {e}");
                 } else {
                     println!("\nSaved output to: {output_path}");

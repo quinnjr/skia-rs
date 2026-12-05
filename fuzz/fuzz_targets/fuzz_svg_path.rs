@@ -1,6 +1,5 @@
 #![no_main]
 
-use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use skia_rs_path::parse_svg_path;
 

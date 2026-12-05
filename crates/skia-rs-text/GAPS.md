@@ -20,31 +20,70 @@ pipelines). See per-gap `**Status:**` lines below.
   `Canvas::draw_color_glyph`, converting `GlyphPaint` into
   `skia-rs-paint`'s `LinearGradient` / `RadialGradient` / `SweepGradient`
   shaders (with `GradientExtend` → `TileMode` mapping) and routing the
-  layer's `composite_mode` through `BlendMode`. `draw_glyphs` and
+  layer's `composite_mode` through `BlendMode`. (Since corrected:
+  layers record every active `ClipList` box with the transform active
+  where it applied (`clip_boxes`), and the `PaintComposite` groups they
+  are drawn into (`groups`); the canvas draws each group into its own
+  `save_layer` composited with the group's mode, as Skia does, instead
+  of blending each layer straight onto the canvas. A group that emits
+  no layer at all but erases the backdrop when composited empty
+  (`Clear`, `Source`, `SourceIn`, `DestinationIn`, `SourceOut`,
+  `DestinationAtop`) is recorded by a transparent layer of glyph 0, so
+  the canvas still composites it. Remaining gap: once a glyph reaches the
+  `MAX_COLOR_GLYPH_LAYERS` backstop no further layers, markers included,
+  are recorded.) `draw_glyphs` and
   `draw_string` now call `draw_color_glyph` first and fall back to the
   outline path only when the glyph has no color data.
 * **P6A-FOLLOWUP-SVG-GLYPH** — `skia_rs_svg::glyph_svg_to_dom` added;
   auto-detects gzip magic and decompresses before parsing, returning
-  an `SvgDom` ready for rendering via the existing `render_svg_to_canvas`
-  pipeline. A higher-level `skia_rs_svg::draw_glyph_svg(canvas, font,
+  an `SvgDom` ready for rendering via `skia_rs_svg::render_svg`
+  (`render_svg(&dom, &mut canvas)`). A higher-level `skia_rs_svg::draw_glyph_svg(canvas, font,
   glyph, origin)` convenience ties the font-table lookup, decode, and
   render-to-canvas pipeline together. Lives in `skia-rs-svg` (not
   `skia-rs-text`, and not invoked directly from `skia-rs-canvas`) to
   avoid a dependency cycle — `skia-rs-svg` depends on `skia-rs-canvas`
   and `skia-rs-text`.
 
+**Full-code-review status:** 2026-11-10 — bug-fix pass over the whole crate
+(no new features). Fixed: unbounded curve-flattening recursion on non-finite
+geometry (font sizes are now sanitised), intercept interval pairing,
+`GlyphRun::bounds` ignoring per-glyph y, bidi visual reordering in
+`Paragraph` (UAX #9 via `unicode-bidi`), strong-LTR/RTL and script detection
+in the shaper, non-finite layout widths, `ParagraphLayout` wrapping and
+baseline sign, font-collection face index (`Typeface::from_data_index`),
+typeface id collisions, style merging, trailing whitespace / trailing
+newline handling, `max_intrinsic_width` (plus new `longest_line`),
+`get_bounds` for .notdef, `Hyphenator` and `LineBreaker` edge cases.
+Still unimplemented: `ParagraphStyle::strut_enabled`, `height_override`,
+and `TextAlign::Justify` (`ellipsis` has since been implemented).
+
+**Second review pass (2026-12-02):** fake bold (`Font::set_embolden`) now
+strokes through `skia_rs_path::stroke_to_fill_bounded`, so the stroke stops
+at what the work budget pays for (at most 2^20 segments per glyph) and the
+work done is charged even when the glyph is refused; the outline's contours
+are reversed one by one (not as a whole) so that parts wound against the
+rest of the glyph stay solid; `Font::plain_glyph_path[_with_budget]` returns
+the outline without emboldening. `Typeface::set_trusted` is per handle and
+its clones: every `Typeface::system_default()` call returns an untrusted
+handle. `Paragraph::layout` applies UAX #9 rule L1 to segment and paragraph
+separators (TAB, U+001C to U+001F) and the whitespace before them.
+`glyph_intercepts` flattens curves to within 1/32 px (was up to 0.25 px).
+Known limits: a glyph whose contour crosses itself, with lobes wound
+against each other, can still lose the border of one lobe when emboldened;
+the emboldened outline is flattened for the font's size, so scaling the
+path afterwards shows its chords.
+
 ## Summary
 
 - Total public functions reviewed: ~140 (`pub fn` across font.rs, font_mgr.rs, paragraph.rs, shaper.rs, text_blob.rs, typeface.rs)
-- Total test functions: 19 baseline → **57 after Phase 6A**
-  - font.rs: 4
-  - typeface.rs: 3
-  - font_mgr.rs: 3 → 8 (+5 covering make_from_data/file and character coverage)
-  - shaper.rs: 2
-  - paragraph.rs: 4
-  - text_blob.rs: 3
-  - tests/glyph_outline.rs: 6 → 34 (+28 covering metrics, shaping, paragraph,
-    color fonts, and intercept bands)
+- Total test functions: 19 baseline → 57 after Phase 6A → **134 after the 2026-11-10 review**
+  - font.rs: 33
+  - typeface.rs: 8
+  - font_mgr.rs: 8
+  - shaper.rs: 6
+  - paragraph.rs: 22
+  - text_blob.rs: 4
+  - tests/glyph_outline.rs: 53
 - Total gaps found: 14
 - Critical gaps: 5 — all 5 resolved (C-5 with a documented partial scope for
   COLR v1 gradients).
@@ -53,6 +92,10 @@ pipelines). See per-gap `**Status:**` lines below.
 - Estimated complexity: **Medium** — the font data plumbing (ttf-parser cmap/hmtx/glyph outlines) from Phase 5 is in place; remaining gaps are paragraph/shaping integration and color glyph support.
 
 ## Files Reviewed
+
+Line counts are as of the original 2026-04-25 gap analysis; the files have
+grown substantially since (font.rs is ~2700 lines, paragraph.rs ~1500).
+
 - [x] lib.rs (27 lines)
 - [x] font.rs (655 lines)
 - [x] font_mgr.rs (293 lines)
@@ -65,7 +108,7 @@ pipelines). See per-gap `**Status:**` lines below.
 
 Earlier Phase 5 work landed real ttf-parser-backed implementations in `font.rs` and `typeface.rs`:
 - `Typeface::from_data` actually parses the font and pulls `units_per_em`, glyph count, family name, weight, width, slant.
-- `Typeface::char_to_glyph` uses the cmap table via `ttf_parser::Face::glyph_index`.
+- `Typeface::char_to_glyph` uses the cmap table: the Unicode subtables `ttf_parser::Face::glyph_index` consults, selected once per typeface (the font is parsed once and the face cached).
 - `Font::glyph_advance` pulls widths from `hmtx` scaled by `size / units_per_em`.
 - `Font::glyph_path` uses `ttf_parser::OutlineBuilder` to generate real y-flipped glyph outlines.
 - `Font::measure_text` sums real per-glyph advances.
@@ -112,7 +155,7 @@ Those are correct and not re-flagged below. The remaining gaps are in the layers
 **Status:** RESOLVED (with documented partial scope for v1 gradient rasterization) — commit "feat(text): real glyph intercepts and color font table parsing".
 
 Resolved in full:
- * `glyph_is_color` now consults `Face::is_color_glyph` (COLR), `glyph_raster_image` (CBDT/CBLC/sbix/bdat), and `glyph_svg_image` — no heuristics.
+ * `glyph_is_color` now consults `Face::is_color_glyph` (COLR), `glyph_raster_image` (CBDT/CBLC/sbix/bdat), and the `SVG ` document records (through a per-typeface index rather than `glyph_svg_image`'s linear scan) — no heuristics.
  * `glyph_image` returns real raster bitmap payloads tagged with a new `GlyphImageFormat` enum (PNG / Mono / Gray2/4/8 / PremulBgra32). PNG bytes are passed through unchanged for decoding via skia-rs-codec; bitmap formats are returned byte-for-byte from the font with documented premultiplied BGRA semantics.
  * `glyph_svg` returns the raw SVG bytes from the `SVG ` table (possibly gzipped).
  * `glyph_color_layers` decomposes COLR v0 and COLR v1 solid-fill paints into a `Vec<ColorGlyphLayer>` via a `ttf_parser::colr::Painter` walker.
@@ -163,7 +206,7 @@ Verified by `glyph_is_color_returns_false_for_outline_only_font`, `glyph_image_r
 ### N-5: `Font::glyph_intercepts` returns rectangular-bbox approximation, not real outline intercepts
 **File:** `font.rs` (lines 531-561)
 **Severity:** Nice-to-have
-**Status:** RESOLVED — same commit as C-5. `glyph_intercepts` now flattens each glyph's Path into line segments (recursive de Casteljau for quad/cubic, conics approximated as quads at tolerance max(band/32, 0.25 px)), clips each segment to the y-band, and returns sorted enter/exit x-pairs. Dataless typeface falls back to the bbox test. Verified by `glyph_intercepts_band_spans_whole_glyph`, `glyph_intercepts_empty_for_band_above_glyph`, and `glyph_intercepts_fallback_for_dataless_typeface`.
+**Status:** RESOLVED — same commit as C-5. `glyph_intercepts` now flattens each glyph's Path into line segments (recursive de Casteljau for quad/cubic, conics approximated as quads; flat to within 1/32 px since the 2026-12-02 pass, before that at tolerance max(band/32, 0.25 px)), clips each segment to the y-band, and returns sorted enter/exit x-pairs. Dataless typeface falls back to the bbox test. Verified by `glyph_intercepts_band_spans_whole_glyph`, `glyph_intercepts_empty_for_band_above_glyph`, and `glyph_intercepts_fallback_for_dataless_typeface`.
 **Description:** Documented as "Placeholder — returns approximated intercepts" using bbox tests. Real implementation intersects the glyph outline with the horizontal band `[top, bottom]`. Used for underline gap rendering (to avoid drawing through descenders like g/y/p). Current placeholder produces a continuous underline with no gaps.
 **Effort:** Medium (walk the `Path` contour, intersect with horizontal lines, return crossing x-values).
 
@@ -192,19 +235,19 @@ Verified by `glyph_is_color_returns_false_for_outline_only_font`, `glyph_image_r
 ## Implementation Notes
 
 ### Architecture
-Clean layering: `Typeface` (font file) → `Font` (typeface + size/edging/hinting) → `Shaper` (rustybuzz integration) → `Paragraph` (line breaking + alignment) → `TextBlob` (positioned glyph runs). The wiring between `Shaper` and `Paragraph` is the critical gap (C-3).
+Clean layering: `Typeface` (font file) → `Font` (typeface + size/edging/hinting) → `Shaper` (rustybuzz integration) → `Paragraph` (line breaking + alignment) → `TextBlob` (positioned glyph runs). The wiring between `Shaper` and `Paragraph` was the critical gap (C-3, resolved: `Paragraph::layout` shapes every run through the shaper).
 
 ### Phase 5 quality
 The ttf-parser integration in `typeface.rs`/`font.rs` is real and correct: glyph outlines use `ttf_parser::OutlineBuilder` with proper y-flip and `size/upem` scale; cmap lookups via `glyph_index`; hmtx via `glyph_hor_advance`. The glyph path code is the strongest part of the crate.
 
 ### rustybuzz integration
-`Shaper::shape` is a genuine rustybuzz pipeline — buffer setup, direction, script, language, `rustybuzz::shape()`, and output conversion. The only issue is that `Paragraph::layout` does not use it (C-3). Once `Paragraph` calls the shaper, the crate gets real OpenType shaping for free.
+`Shaper::shape` is a genuine rustybuzz pipeline — buffer setup, direction, script, language, `rustybuzz::shape()`, and output conversion. At the time of the audit `Paragraph::layout` did not use it (C-3); it does now, so paragraphs get real OpenType shaping.
 
 ### Font manager is a registry, not a system-font enumerator
 `DefaultFontMgr` is an in-memory font registry, not a platform font enumerator. There is no integration with fontconfig (Linux), DirectWrite (Windows), or CoreText (macOS). The `fontdb` crate is already depended on via shaper.rs but not used by `DefaultFontMgr`. System-font enumeration is not currently in-scope; it would be a separate backend module.
 
 ### `glyph_is_color` heuristic vs. detection
-The "glyph > 0x1000" heuristic is wrong for most fonts (many regular fonts have glyph counts exceeding 4096) and underreaches for small emoji-only fonts. Real detection requires checking whether the font has COLR/CBDT/sbix/SVG tables (`ttf_parser::Face::tables().colr`, etc.).
+Resolved with C-5. The audit found a "glyph > 0x1000" heuristic (wrong for most fonts: many regular fonts have more than 4096 glyphs, and small emoji-only fonts have fewer). `Font::glyph_is_color` now asks the font's COLR / CBDT / sbix / SVG tables through `ttf_parser`.
 
 ## Recommendations
 

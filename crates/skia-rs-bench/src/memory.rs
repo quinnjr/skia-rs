@@ -19,6 +19,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// - Peak memory usage
 /// - Number of allocations
 /// - Number of deallocations
+///
+/// The counters only move while tracking is enabled (see
+/// [`enable_tracking`]), and nothing is counted at all unless the binary
+/// installs the allocator:
+///
+/// ```ignore
+/// use skia_rs_bench::memory::TrackingAllocator;
+///
+/// #[global_allocator]
+/// static ALLOC: TrackingAllocator = TrackingAllocator::new();
+/// ```
 pub struct TrackingAllocator {
     /// Inner system allocator.
     inner: System,
@@ -41,78 +52,97 @@ impl TrackingAllocator {
 // Global counters
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+/// Bytes currently live among the allocations made while tracking.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
 
+// The bookkeeping below runs inside `GlobalAlloc`, which must never unwind
+// (and where a panic would re-enter the allocator to build its message). It
+// therefore uses only atomics with wrapping or saturating arithmetic: no
+// operation here can panic, in any build profile.
+
+/// Apply `update` to the live-byte counter and return the new value.
+///
+/// A hand-written compare-and-swap loop (rather than `fetch_update`, which is
+/// deprecated in favour of a method newer than the workspace MSRV). `update`
+/// must be a pure, non-panicking function.
+#[inline]
+fn update_live(update: impl Fn(usize) -> usize) -> usize {
+    let mut current = LIVE.load(Ordering::Relaxed);
+    loop {
+        let next = update(current);
+        match LIVE.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Record `size` newly live bytes and raise the high-water mark.
+#[inline]
+fn record_alloc(size: usize) {
+    ALLOCATED.fetch_add(size, Ordering::Relaxed);
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let live = update_live(|live| live.saturating_add(size));
+    PEAK.fetch_max(live, Ordering::Relaxed);
+}
+
+/// Record `size` bytes returned to the system.
+///
+/// Memory that was allocated before tracking started can be freed while
+/// tracking is on, so the live counter saturates at zero instead of
+/// underflowing.
+#[inline]
+fn record_dealloc(size: usize) {
+    DEALLOCATED.fetch_add(size, Ordering::Relaxed);
+    update_live(|live| live.saturating_sub(size));
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged and returns its result unchanged, so `System`'s `GlobalAlloc`
+// guarantees carry over. The added bookkeeping touches only atomics, never
+// allocates, and cannot panic or unwind.
 unsafe impl GlobalAlloc for TrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe {
-            let ptr = self.inner.alloc(layout);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract for
+        // `layout`, which is passed through untouched.
+        let ptr = unsafe { self.inner.alloc(layout) };
 
-            if TRACKING_ENABLED.load(Ordering::Relaxed) && !ptr.is_null() {
-                let size = layout.size();
-                let total = ALLOCATED.fetch_add(size, Ordering::Relaxed) + size;
-                ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-
-                // Update peak
-                let current = total - DEALLOCATED.load(Ordering::Relaxed);
-                let mut peak = PEAK.load(Ordering::Relaxed);
-                while current > peak {
-                    match PEAK.compare_exchange_weak(
-                        peak,
-                        current,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(p) => peak = p,
-                    }
-                }
-            }
-
-            ptr
+        if TRACKING_ENABLED.load(Ordering::Relaxed) && !ptr.is_null() {
+            record_alloc(layout.size());
         }
+
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if TRACKING_ENABLED.load(Ordering::Relaxed) {
-            DEALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            record_dealloc(layout.size());
             DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
 
-        // SAFETY: We're delegating to the inner allocator
+        // SAFETY: the caller guarantees `ptr` was allocated by this allocator
+        // (and therefore by `System`) with `layout`.
         unsafe { self.inner.dealloc(ptr, layout) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: We're delegating to the inner allocator
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract; the
+        // arguments are passed through untouched.
         let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
 
         if TRACKING_ENABLED.load(Ordering::Relaxed) && !new_ptr.is_null() {
             let old_size = layout.size();
             if new_size > old_size {
-                let diff = new_size - old_size;
-                let total = ALLOCATED.fetch_add(diff, Ordering::Relaxed) + diff;
-                ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-
-                // Update peak
-                let current = total - DEALLOCATED.load(Ordering::Relaxed);
-                let mut peak = PEAK.load(Ordering::Relaxed);
-                while current > peak {
-                    match PEAK.compare_exchange_weak(
-                        peak,
-                        current,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(p) => peak = p,
-                    }
-                }
+                // `new_size > old_size`, so this cannot underflow.
+                record_alloc(new_size - old_size);
             } else {
-                DEALLOCATED.fetch_add(old_size - new_size, Ordering::Relaxed);
+                // `old_size >= new_size`, so this cannot underflow.
+                record_dealloc(old_size - new_size);
             }
         }
 
@@ -209,6 +239,7 @@ pub fn format_bytes(bytes: usize) -> String {
 pub fn reset_counters() {
     ALLOCATED.store(0, Ordering::SeqCst);
     DEALLOCATED.store(0, Ordering::SeqCst);
+    LIVE.store(0, Ordering::SeqCst);
     PEAK.store(0, Ordering::SeqCst);
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     DEALLOC_COUNT.store(0, Ordering::SeqCst);
@@ -251,12 +282,16 @@ pub struct MemoryMeasurement {
 impl MemoryMeasurement {
     /// Start a new memory measurement with a label.
     pub fn start(label: impl Into<String>) -> Self {
+        // Build the label before tracking starts so its allocation is not
+        // attributed to the code being measured.
+        let label = label.into();
+
         reset_counters();
         enable_tracking();
 
         Self {
             start_stats: get_stats(),
-            label: label.into(),
+            label,
         }
     }
 
@@ -271,20 +306,23 @@ impl MemoryMeasurement {
     pub fn current(&self) -> MemoryStats {
         let now = get_stats();
         MemoryStats {
-            allocated: now.allocated - self.start_stats.allocated,
-            deallocated: now.deallocated - self.start_stats.deallocated,
+            allocated: now.allocated.saturating_sub(self.start_stats.allocated),
+            deallocated: now.deallocated.saturating_sub(self.start_stats.deallocated),
             peak: now.peak,
-            alloc_count: now.alloc_count - self.start_stats.alloc_count,
-            dealloc_count: now.dealloc_count - self.start_stats.dealloc_count,
+            alloc_count: now.alloc_count.saturating_sub(self.start_stats.alloc_count),
+            dealloc_count: now
+                .dealloc_count
+                .saturating_sub(self.start_stats.dealloc_count),
         }
     }
 
     /// Finish measurement and return stats.
     #[must_use]
     pub fn finish(self) -> MemoryStats {
-        let stats = self.current();
+        // Stop tracking first so reading the counters (and dropping the
+        // label afterwards) is not itself measured.
         disable_tracking();
-        stats
+        self.current()
     }
 }
 
@@ -497,6 +535,52 @@ mod tests {
 
         assert_eq!(stats.current(), 600);
         assert!((stats.bytes_per_alloc() - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// Regression test: freeing memory that was allocated before tracking
+    /// started used to underflow `allocated - deallocated` inside
+    /// `GlobalAlloc::alloc` (a panic in overflow-checked builds, a garbage
+    /// peak otherwise). This is the only test that enables tracking, and the
+    /// allocator is not installed globally for unit tests, so the counters
+    /// see exactly the calls made here.
+    #[test]
+    fn test_tracking_allocator_never_underflows() {
+        let alloc = TrackingAllocator::new();
+        let big = Layout::from_size_align(4096, 8).unwrap();
+        let small = Layout::from_size_align(64, 8).unwrap();
+
+        // Allocated while tracking is off...
+        // SAFETY: `big` has non-zero size; the pointer is checked below.
+        let pre_existing = unsafe { alloc.alloc(big) };
+        assert!(!pre_existing.is_null());
+
+        reset_counters();
+        enable_tracking();
+
+        // ...and freed while it is on: more bytes freed than ever allocated.
+        // SAFETY: `pre_existing` came from `alloc.alloc(big)` above.
+        unsafe { alloc.dealloc(pre_existing, big) };
+
+        // SAFETY: `small` has non-zero size; the pointer is checked below.
+        let tracked = unsafe { alloc.alloc(small) };
+        assert!(!tracked.is_null());
+        // SAFETY: `tracked` came from `alloc.alloc(small)`; 128 is non-zero
+        // and does not overflow `isize` when rounded up to the alignment.
+        let grown = unsafe { alloc.realloc(tracked, small, 128) };
+        assert!(!grown.is_null());
+        let grown_layout = Layout::from_size_align(128, 8).unwrap();
+        // SAFETY: `grown` is the live block, now of size 128.
+        unsafe { alloc.dealloc(grown, grown_layout) };
+
+        disable_tracking();
+        let stats = get_stats();
+
+        assert_eq!(stats.allocated, 128);
+        assert_eq!(stats.deallocated, 4096 + 128);
+        assert_eq!(stats.peak, 128, "peak must not be a wrapped value");
+        assert_eq!(stats.alloc_count, 2);
+        assert_eq!(stats.dealloc_count, 2);
+        assert_eq!(stats.current(), 0);
     }
 
     #[test]

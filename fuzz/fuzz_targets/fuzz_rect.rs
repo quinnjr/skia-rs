@@ -23,10 +23,18 @@ struct RectInput {
     dy: Scalar,
 }
 
+/// Coordinates are restricted to a range where sums and differences of two
+/// values stay finite. With unbounded finite `f32`s, `right - left` or
+/// `left + dx` legitimately overflows to infinity (e.g. `3e38 - -3e38`), and
+/// the "result is finite" assertions below would fire on correct code.
+fn in_range(v: Scalar) -> bool {
+    v.is_finite() && v.abs() <= 1.0e6
+}
+
 fuzz_target!(|input: RectInput| {
-    // Skip infinite values
-    if !input.left.is_finite() || !input.top.is_finite() ||
-       !input.right.is_finite() || !input.bottom.is_finite() {
+    // Skip non-finite and out-of-range values
+    if !in_range(input.left) || !in_range(input.top) ||
+       !in_range(input.right) || !in_range(input.bottom) {
         return;
     }
 
@@ -54,8 +62,8 @@ fuzz_target!(|input: RectInput| {
     }
 
     // Test intersect
-    if input.left2.is_finite() && input.top2.is_finite() &&
-       input.right2.is_finite() && input.bottom2.is_finite() {
+    if in_range(input.left2) && in_range(input.top2) &&
+       in_range(input.right2) && in_range(input.bottom2) {
         let intersection = rect1.intersect(&rect2);
         if let Some(r) = intersection {
             // Intersection should be contained in both rects
@@ -65,8 +73,8 @@ fuzz_target!(|input: RectInput| {
     }
 
     // Test join
-    if input.left2.is_finite() && input.top2.is_finite() &&
-       input.right2.is_finite() && input.bottom2.is_finite() {
+    if in_range(input.left2) && in_range(input.top2) &&
+       in_range(input.right2) && in_range(input.bottom2) {
         let joined = rect1.join(&rect2);
         // Join should contain both rects
         if !rect1.is_empty() && !rect2.is_empty() {
@@ -78,10 +86,12 @@ fuzz_target!(|input: RectInput| {
     }
 
     // Test offset
-    if input.dx.is_finite() && input.dy.is_finite() {
+    if in_range(input.dx) && in_range(input.dy) {
         let offset = rect1.offset(input.dx, input.dy);
         assert!(offset.left.is_finite());
         assert!(offset.top.is_finite());
+        assert!(offset.right.is_finite());
+        assert!(offset.bottom.is_finite());
     }
 
     // Test inset

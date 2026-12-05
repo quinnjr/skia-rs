@@ -38,12 +38,12 @@
 **Effort:** Small (delegate to `generator::convert_pixels` with a per-row source crop; ~30 lines including tests).
 
 ### C-2: `Image::make_with_filter` is a no-op that returns `self.clone()`
-**File:** `image.rs` (lines 427-431)
+**File:** `image.rs` (`Image::make_with_filter`)
 **Severity:** Critical
-**Status:** RESOLVED (Phase 6B). Signature changed to `make_with_filter(&self, filter: &dyn skia_rs_paint::ImageFilter) -> Option<Self>`. Implementation converts the image to RGBA8/Premul via `read_pixels`, calls `filter.apply(pixels, width, height)` (the single-buffer apply added in Phase 4), and wraps the result as a new Image. The codec crate now depends on skia-rs-paint (no cycle; paint does not depend on codec). Multi-input filters (Merge, DisplacementMap's displacement pin) are documented as passing through unchanged because the paint-crate's single-buffer apply() API cannot supply multiple input buffers; a future multi-input apply will unblock them. Test: `test_make_with_filter_offset_shifts_pixels` using `OffsetImageFilter`.
-**Description:** Body: `// TODO: Implement matrix transformation\nSome(self.clone())`. In Skia, `SkImage::makeWithFilter` applies an `SkImageFilter` (blur, drop-shadow, color-matrix, etc.) to the image and returns a new filtered image. Here the function takes no filter argument at all, so even a correct implementation has no filter to apply — the signature is wrong.
+**Status:** RESOLVED (Phase 6B). Signature changed to `make_with_filter(&self, filter: &dyn skia_rs_paint::ImageFilter) -> Option<Self>`. Implementation converts the image to RGBA8/Premul via `read_pixels`, calls `filter.apply(pixels, width, height)` (the single-buffer apply added in Phase 4), and wraps the result as a new Image. The codec crate now depends on skia-rs-paint (no cycle; paint does not depend on codec). Filters with several inputs (Merge, Blend, Arithmetic, DisplacementMap) run each input on a copy of the buffer and combine the results, so they apply through the same single-buffer `apply()`. Test: `test_make_with_filter_offset_shifts_pixels` using `OffsetImageFilter`.
+**Description (historical):** The body was `// TODO: Implement matrix transformation\nSome(self.clone())` and the function took no filter argument. In Skia, `SkImage::makeWithFilter` applies an `SkImageFilter` (blur, drop-shadow, color-matrix, etc.) to the image and returns a new filtered image; the resolved version above does the same.
 **Impact:** Image filters defined in skia-rs-paint's `filter.rs` cannot be materialised onto an Image. Any UI-side image filtering pipeline is stuck on the CPU bitmap side.
-**Effort:** Medium (signature change to accept `&dyn ImageFilter` + `&Matrix` + clip rect; depends on N-4 from paint crate GAPS.md which added `apply()` methods to ImageFilter trait).
+**Effort:** Done (the signature now takes `&dyn ImageFilter`; it relies on N-4 from the paint crate's GAPS.md, which added `apply()` to the ImageFilter trait).
 
 ### C-3: `GpuImage` is a standalone pixel container, not GPU-backed; `has_texture()` is always the caller's responsibility
 **File:** `gpu_image.rs` (lines 100-446)
@@ -115,7 +115,7 @@
 **Effort:** Medium (bundle tiny test fixtures per format; add round-trip tests behind each feature flag).
 
 ### T-3: No tests for `EncodedImageGenerator` decode caching or format mismatch
-**Status:** RESOLVED (Phase 6B). Added three feature-gated tests: `test_encoded_generator_reports_decoded_info` (verifies `info()` reflects the decoder's native output after round-trip, not the hard-coded `Rgba8888/Premul` placeholder); `test_encoded_generator_caches_decoded_image` (verifies repeated `get_pixels` share a cached `Image` via `unique_id` equality and produce identical bytes); `test_encoded_generator_converts_on_demand` (encodes RGBA, requests BGRA via the generator, verifies the swizzle).
+**Status:** RESOLVED (Phase 6B). Added three feature-gated tests: `test_encoded_generator_reports_decoded_info` (verifies `info()` reflects the decoder's native output after round-trip, not the hard-coded `Rgba8888/Premul` placeholder); `test_encoded_generator_serves_decoded_pixels` (verifies repeated `get_pixels` share a cached `Image` via `unique_id` equality and produce identical bytes); `test_encoded_generator_converts_on_demand` (encodes RGBA, requests BGRA via the generator, verifies the swizzle).
 **Description:** The six tests in `generator.rs` cover `SolidColorGenerator` (trivial fixed-color) and the `convert_pixels` RGBA↔BGRA path. `EncodedImageGenerator` — the more interesting generator — has no test. The C-4 bug around redundant decode and silent format mismatch is completely untested.
 **Effort:** Small-Medium.
 
@@ -136,10 +136,10 @@ Lines 218 ("Simple PNG Codec (stub - would use png crate for real implementation
 `lazy_image.rs` implements a proper state machine (NotGenerated → Generating → Generated/Failed) with `parking_lot::RwLock` synchronization and caches pixels after first generation. It also properly supports `discard_pixels` to release memory. The lazy-image design is correct; the generator it wraps (C-4) is the weak link.
 
 ### `ImageGenerator` trait is well-designed
-The trait's `query_supports_info` / `on_get_pixels` / `on_get_pixels_with_conversion` split is thoughtful: it lets generators declare what formats they can produce natively and lets the default impl handle conversion via `convert_pixels`. The issue is only that `EncodedImageGenerator`'s native info is hardcoded instead of read from the source.
+The trait's `query_supports_info` / `on_get_pixels` / `on_get_pixels_with_conversion` split is thoughtful: it lets generators declare what formats they can produce natively and lets the default impl handle conversion via `convert_pixels`. At the time of the audit `EncodedImageGenerator`'s native info was hardcoded instead of read from the source; since Phase 6B it reports the decoded image's info.
 
 ### GpuImage is a half-finished abstraction
-The concept is sound — a shared-pointer image that can live on CPU or GPU with optional cached raster copy — but the implementation stops at the data model. Without actual upload/read-back it's currently just `Arc<Image>` with extra metadata. Either finish it (significant work) or collapse it back into `Image` with an optional texture handle.
+Resolved with C-3: `GpuImage` uploads and reads back through the `GpuImageBackend` trait, and `skia-rs-gpu` provides a wgpu implementation. At the time of the audit: the concept is sound — a shared-pointer image that can live on CPU or GPU with optional cached raster copy — but the implementation stopped at the data model; without actual upload/read-back it was just `Arc<Image>` with extra metadata. Either finish it (significant work) or collapse it back into `Image` with an optional texture handle.
 
 ## Recommendations
 
@@ -160,3 +160,9 @@ Resolved in Phase 7G. Animation landed as the `AnimatedImage` type with random-a
 
 ### Priority 6: `make_with_filter` (C-2)
 Blocked on the paint-crate filter `apply()` methods. Pick this up after skia-rs-paint's image filter work is complete.
+
+## Behaviour notes
+
+- `get_image_dimensions` for ICO reads the header of the embedded PNG or BMP that a decode would pick; the directory's one-byte sizes are only a hint and may disagree. What does not decode does not probe.
+- `get_image_dimensions` for AVIF reports, per axis, the larger of the container's `ispe` size and the AV1 sequence header's coded size, so a caller budgeting by the probe is never under what a decode produces.
+- `PngEncoder` writes an RGB (no alpha channel) file for an image whose alpha type is opaque or whose color type has no alpha channel, so it decodes as `AlphaType::Opaque` again. Images with any transparency are written as RGBA as before.

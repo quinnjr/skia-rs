@@ -225,7 +225,9 @@ Note that `ClipState::intersect_rect` (clip.rs:330-351) also has no difference p
 ## Implementation Notes
 
 ### Topic: `Canvas` vs `RasterCanvas` architectural split (root cause of C-1..C-7, C-9, C-10)
-**Background:** There are two distinct canvas types in the crate:
+**Status:** resolved (P5-1) with option 1 below. `Canvas<'a>` draws into its backing (a raster pixel buffer, or none); `Surface::canvas()` returns a canvas that draws into the surface, and `RasterCanvas` is only a back-compat type alias for `Canvas`. The description that follows is the state at the time of the audit.
+
+**Background (at the time of the audit):** There were two distinct canvas types in the crate:
 1. **`Canvas`** (canvas.rs:43-415) - owns matrix stack, clip stack, save count, width, height. No pixel buffer. All draw methods are TODO stubs. This is the type re-exported at the crate root and used by `Picture::playback`, benchmarks, and the skia-rs-safe wrapper.
 2. **`RasterCanvas`** (surface.rs:243-971) - owns matrix stack, clip stack, save count, AND a `&mut PixelBuffer`. All draw methods are fully implemented and delegate to `Rasterizer`.
 
@@ -241,12 +243,16 @@ So `Canvas` is a *partial* state container with no raster target, and `RasterCan
 Option 1 is cleanest for future backends (GPU, PDF, SVG). Option 2 is the smallest code change. The choice drives the complexity estimate for C-1..C-7.
 
 ### Topic: Picture playback depends on Canvas draw methods working
-**Background:** `Picture::playback(&self, canvas: &mut Canvas)` takes the stub `Canvas` by design. Every `DrawCommand` variant's `execute()` (picture.rs:216-319) calls Canvas methods. All draw commands are currently no-ops at playback time. This means the entire picture-as-display-list feature is non-functional for any draw command. Recording works (`RecordingCanvas` appends to a vec); playback is silent no-op.
+**Status:** resolved (P5-1, P5-12). Playback draws: `Canvas` is no longer a stub, and pixel-level round-trip tests cover the `DrawCommand` variants (T-5).
+
+**Background (at the time of the audit):** `Picture::playback(&self, canvas: &mut Canvas)` takes the stub `Canvas` by design. Every `DrawCommand` variant's `execute()` (picture.rs:216-319) calls Canvas methods. All draw commands are currently no-ops at playback time. This means the entire picture-as-display-list feature is non-functional for any draw command. Recording works (`RecordingCanvas` appends to a vec); playback is silent no-op.
 
 The fix for this is the same architectural decision that fixes C-1..C-7. Once Canvas can actually draw, playback works.
 
 ### Topic: Clip stack is a degenerate `Vec<Rect>` in Canvas
-**Background:** `Canvas::clip_stack: Vec<Rect>` (canvas.rs:47) cannot represent:
+**Status:** resolved (P5-2). `Canvas` uses `ClipStack`, so path clips, difference clips and anti-aliased clip edges are represented.
+
+**Background (at the time of the audit):** `Canvas::clip_stack: Vec<Rect>` (canvas.rs:47) cannot represent:
 - Non-rectangular clips (paths, regions)
 - Difference-op clips
 - Anti-aliased clip edges
@@ -256,9 +262,30 @@ The crate already provides a proper `ClipStack` (clip.rs:394-534) that `Rasteriz
 ### Topic: SIMD path has a documented shortcut for semi-transparent fill
 **Background:** `fill_span_blend_sse41` (simd.rs:213-295) blends all channels "identically" using a single `_mm_set_epi16` constant that interleaves RGBA values - the comment acknowledges "The interleaved layout makes per-channel extraction complex". AVX2 variant (line 303-371) does proper per-channel extraction. SSE4.1 variant likely produces incorrect colour values for semi-transparent blends because the alpha multiplier is applied uniformly instead of per-channel. Tested via `test_fill_span_blend_scalar` only (scalar path), never via the SSE path (test_fill_span_solid_various_sizes runs through SIMD dispatch but only asserts `chunk[0] > 50 && chunk[0] < 200`, which is loose enough to pass incorrect blending). This is a latent correctness bug in the SIMD path - runs only when CPU has SSE4.2 but not AVX2, with len >= 4. This could be promoted to a Critical gap after pixel-exact regression testing but is currently marked as implementation detail given the loose test coverage.
 
+### Topic: work limits and scan conversion (2026-12 review)
+- Strokes are built for the CTM's scale (`Rasterizer::res_scale`, Skia's
+  `ComputeResScaleForStroking`), so curves, round joins and round caps stay
+  accurate in device pixels under magnification.
+- `StrokeAndFill` is the union of the path's spans and its stroke outline's
+  spans, taken per scanline by the scan converter (no boolean path
+  operation): one blend per pixel for every contour shape and fill type,
+  at about the cost of the stroke plus the fill.
+- Strokes are built for what the clip shows (`stroke_to_fill_culled`):
+  curves that cannot reach it are not flattened and outline pieces beside
+  it are not emitted, so a dashed line a million dashes long, or an arc far
+  larger than the surface, costs about what is visible. Not under
+  perspective, and little with miter joins and a very large miter limit.
+- Non-anti-aliased path clips (`path_to_region`) use the same closed-form
+  scan as non-anti-aliased fills, so a path clip covers exactly the pixels a
+  fill of that path does.
+- Picture playback: besides `MAX_PICTURE_NESTING_DEPTH` (64 levels), the
+  commands of nested pictures share `MAX_NESTED_PICTURE_OPS` (2^20) per
+  outermost playback; past it the rest of the nested pictures is skipped.
+  The outermost picture's own commands are not counted.
+
 ## Recommendations
 
-Prioritised by impact and dependency order:
+All ten items are done (see the Status line of each gap above; for item 10, `simd.rs` has `test_fill_span_blend_half_alpha_correctness` and `test_simd_scalar_blend_colors_agree_bit_exact`). The list is kept as the audit wrote it.
 
 1. **Resolve Canvas architecture (C-1..C-7, C-9, C-10).** Pick option 1 or 2 from Implementation Notes. This unblocks 9 critical gaps and enables Picture playback.
 2. **Upgrade Canvas clip stack to `ClipStack` (C-8, N-1).** Requires a `ClipStack`-based clip representation; unblocks difference clipping, AA clipping, and path clipping.

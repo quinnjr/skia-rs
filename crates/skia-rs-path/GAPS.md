@@ -20,7 +20,7 @@
 - [x] builder.rs (523 lines) - PathBuilder for construction
 - [x] ops.rs (650 lines) - boolean operations (union, intersect, difference, xor)
 - [x] effects.rs (1144 lines) - path effects (dash, corner, discrete, trim, compose, sum, 1D/2D)
-- [x] measure.rs (89 lines) - **COMPLETE STUB** - arc length parameterization
+- [x] measure.rs (89 lines at the time; a complete stub then, implemented since - see GAP-C1) - arc length parameterization
 - [x] svg.rs (472 lines) - SVG path string parsing
 - [x] path_utils.rs (484 lines) - stroke to fill conversion
 
@@ -315,111 +315,92 @@ all of them. Each contour should track its own closed state.
 
 ## Test Coverage Gaps
 
-### Modules with zero tests:
-- **path.rs** - 30 public functions, 0 tests. None of the following are tested:
-  `bounds()`, `is_rect()`, `is_oval()`, `convexity()`, `direction()`, `reverse()`,
-  `transform()`, `contains()`, `length()`, `tight_bounds()`, `iter()`
-- **builder.rs** - 24 public functions, 0 tests. None of the builder methods
-  (`move_to`, `line_to`, `quad_to`, `cubic_to`, `add_rect`, `add_oval`,
-  `add_circle`, `add_round_rect`, `add_arc`, `arc_to`, relative methods, etc.)
-  have any tests.
-- **measure.rs** - 8 public functions, 0 tests. The entire stub is untested.
-
-### Modules with minimal tests:
-- **ops.rs** - 4 tests covering only: empty paths, non-overlapping union,
-  non-overlapping intersect, and polygon contains_point. No tests for:
-  overlapping operations, difference, xor, reverse-difference, curve linearization,
-  or the polygon clipping algorithm.
-- **effects.rs** - 6 tests covering only: DashEffect construction, odd interval
-  doubling, CornerEffect construction, DiscreteEffect construction, make_*
-  convenience functions, and compose effect. No tests for: `apply()` on any effect,
-  TrimEffect, SumEffect, Path1DEffect, Path2DEffect, Line2DEffect, or actual
-  path transformation correctness.
-- **svg.rs** - 5 tests covering: simple M/L/Z, relative commands, C curves, arcs,
-  H/V lines. No tests for: S (smooth cubic), T (smooth quad), error cases
-  (malformed input, missing moveto, invalid numbers), edge cases (empty string,
-  only whitespace, repeated commands).
-- **path_utils.rs** - 3 tests: stroke_to_fill with a line, stroke_to_fill with
-  a triangle, and StrokeParams builder. No tests for: round caps, square caps,
-  miter limit fallback to bevel, curves in stroke input, multi-contour strokes.
-
-### Estimated test coverage by function count:
-- Functions with at least one test: ~15 / 106 (~14%)
-- Functions with no test coverage: ~91 / 106 (~86%)
+**Status (re-checked 2026-12):** resolved. The audit found path.rs,
+builder.rs and measure.rs without any tests and ops.rs, effects.rs, svg.rs
+and path_utils.rs with a handful each (about 14% of the public functions had
+a test). Every module now has unit tests in the file itself (`#[cfg(test)]`),
+including the cases the audit listed as missing: overlapping/partial boolean
+operations, `apply()` of every path effect, smooth SVG commands and malformed
+SVG input, caps/joins/miter limit and multi-contour strokes, and
+`PathMeasure`.
 
 ## Implementation Notes
 
+These notes are from the original audit; each is annotated with the current
+state.
+
 ### Unused dependencies
-The `Cargo.toml` declares `thiserror`, `arrayvec`, and `proptest` (dev) as
-dependencies but none are used in any source file. `serde` is feature-gated but
-also unused. These should be cleaned up.
+Resolved. `arrayvec` and `proptest` were removed from `Cargo.toml`;
+`thiserror` is optional and used; `serde` is optional (the feature derives
+`Serialize`/`Deserialize` for the path enums and `PathElement`; `Path`
+itself is not serializable yet).
 
 ### Compiler warnings
-The crate produces 4 warnings:
-1. `unused import: Verb` in ops.rs:6
-2. `variable does not need to be mutable` in effects.rs:142 (`interval_offset`)
-3. `unused variable: w` in ops.rs:275 (conic weight -- see GAP-N6)
-4. `field 'path' is never read` in measure.rs:9 (confirms PathMeasure stub)
+Resolved. The crate builds without warnings under the workspace lint set
+(clippy pedantic + nursery with `-D warnings` in CI).
 
 ### Cascade effect from PathMeasure stub
-PathMeasure (GAP-C1) has been implemented. The previously blocked
-downstream effects are now live:
+PathMeasure (GAP-C1) has been implemented (it is no longer the 89-line stub
+listed under "Files Reviewed"). The previously blocked downstream effects
+are live:
 - `TrimEffect::apply()` (GAP-C2) — uses `PathMeasure::get_segment`.
 - `Path1DEffect::apply()` (GAP-C3) — iterates along the measured path.
 - Path-animation / path-following APIs can now be built on top.
 
 ### Pattern: Fixed-step curve approximation
-Multiple modules approximate curves with fixed subdivision steps (8 for quads, 12
-for cubics) rather than adaptive flattening. This appears in: `path.rs` (contains),
-`effects.rs` (DashEffect, DiscreteEffect for curves), `path_utils.rs` (flatten_quad,
-flatten_cubic). The `ops.rs` module is the exception -- it uses adaptive tolerance-
-based subdivision via `linearize_quad()` and `linearize_cubic()`. Unifying on
-adaptive flattening across all modules would improve both accuracy and performance.
+Resolved (GAP-N2/N3, P7B). The fixed 8/12-step subdivision the audit found
+in `path.rs`, `effects.rs` and `path_utils.rs` was replaced by the shared
+adaptive, tolerance-based flattening in `flatten.rs`
+(`flatten_quad_adaptive`, `flatten_cubic_adaptive`,
+`flatten_conic_adaptive`).
 
 ### Boolean ops architectural limitation
-The current boolean ops implementation converts all paths to polygons, then operates
-on the polygon level using simple containment checks and Sutherland-Hodgman clipping.
-This approach fundamentally cannot handle concave polygons or partial overlaps
-correctly. A production-quality implementation would need either:
-- Weiler-Atherton algorithm for polygon clipping
-- A sweep-line approach (Bentley-Ottmann) for robust intersection finding
-- Or wrapping an existing robust library (e.g., `geo` crate with `BoolOps` trait)
+Resolved (GAP-C4/C5, P7A). The polygon-level containment checks and
+Sutherland-Hodgman clipping the audit described could not handle concave
+polygons or partial overlaps; `ops.rs` now delegates to the `geo` crate's
+sweep-line `BooleanOps`. Curves are still flattened to polygons before the
+operation, so results are polylines, not curves.
+
+The cost of an operation grows with the number of intersections between
+the flattened contours (quadratic in the worst case), and the backend's own
+assertions on degenerate input are turned into a failed operation (`op` and
+`simplify` return `None`). Callers with untrusted input should bound its
+size; the canvas no longer uses a path operation to draw `StrokeAndFill`.
+
+### Resolution scale and work limits of strokes and measures
+`stroke_to_fill` and `PathMeasure::new` approximate curves for a path drawn
+at its own scale (a quarter of a unit; a tenth for round joins and caps).
+For a magnified path use `stroke_to_fill_bounded(path, params, res_scale,
+max_segments)` and `PathMeasure::with_res_scale(path, res_scale)`: the
+tolerances are divided by `res_scale` (Skia's `resScale`), clamped to
+`1/1024..=1e5`. `TrimEffect`, `Path1DEffect` and `DiscreteEffect` do so in
+`filter_path_culled`. `stroke_to_fill_bounded` also takes a segment
+allowance and returns `Err(StrokeError::LimitExceeded)` as soon as the
+flattened input plus the outline would exceed it, so a caller can refuse an
+expensive stroke before the work is done.
+`stroke_to_fill_culled` additionally takes the visible rectangle (path
+coordinates) and builds only the part of the outline that can be seen.
 
 ## Recommendations
 
-1. ~~**Implement PathMeasure**~~ — **Done.** `PathMeasure` uses adaptive
+All six recommendations of the audit are done:
+
+1. ~~**Implement PathMeasure**~~ — `PathMeasure` uses adaptive
    flattening and is consumed by `TrimEffect`, `Path1DEffect`,
    `Path::length`, and `Path::contains`.
 
-2. ~~**Fix TrimEffect**~~ — **Done.** Resolved alongside GAP-C1.
+2. ~~**Fix TrimEffect**~~ — resolved alongside GAP-C1.
 
-3. **Fix DashEffect curve handling** (GAP-C6, 3-5 days) -- Flatten curves to lines
-   before applying dash logic, matching Skia's approach.
+3. ~~**Fix DashEffect curve handling**~~ (GAP-C6) — curves are flattened to
+   lines before the dash logic is applied.
 
-4. **Fix stroke_to_fill multi-contour bug** (GAP-N8, 0.5 days) -- Track is_closed
-   per contour. Quick correctness fix.
+4. ~~**Fix stroke_to_fill multi-contour bug**~~ (GAP-N8) — `is_closed` is
+   tracked per contour.
 
-5. **Fix round join approximation** (GAP-N7, 1 day) -- Generate arc segments for
-   round joins to match the round cap implementation.
+5. ~~**Fix round join approximation**~~ (GAP-N7) — round joins generate arc
+   segments.
 
-6. ~~**Improve boolean ops** (GAP-C4/C5, 2-3 weeks minimum)~~ -- **Done in P7A.**
-   The `geo` crate's `BooleanOps` trait now backs `polygon_union`,
-   `polygon_intersect`, `polygon_difference`, and `polygon_xor`. Evaluated and
-   adopted the existing library over reimplementing Bentley-Ottmann from
-   scratch.
-
-7. **Add comprehensive tests** (~2 weeks) -- Current 14% test coverage is far below
-   what is needed for a geometry library. Prioritize:
-   - PathMeasure (as part of implementation)
-   - Boolean ops correctness (overlapping shapes)
-   - SVG parsing error cases
-   - Path containment for all fill types
-   - DashEffect on curved paths
-
-8. **Clean up unused dependencies** (0.5 days) -- Remove thiserror, arrayvec from
-   Cargo.toml; add proptest-based fuzz tests or remove proptest.
-
-9. **Fix compiler warnings** (0.5 days) -- Address all 4 existing warnings.
-
-10. **Unify curve flattening** (1-2 days) -- Extract the adaptive tolerance-based
-    linearization from `ops.rs` into a shared utility and use it everywhere.
+6. ~~**Improve boolean ops**~~ (GAP-C4/C5) — done in P7A. The `geo` crate's
+   `BooleanOps` trait backs `polygon_union`, `polygon_intersect`,
+   `polygon_difference`, and `polygon_xor`. Evaluated and adopted the
+   existing library over reimplementing Bentley-Ottmann from scratch.

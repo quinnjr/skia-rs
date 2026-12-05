@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/skia-rs-svg"
 authors.workspace = true
 rust-version.workspace = true
@@ -19,9 +18,9 @@ skia-rs-path = { workspace = true }
 skia-rs-paint = { workspace = true }
 skia-rs-canvas = { workspace = true, features = ["codec", "text"] }
 skia-rs-text = { workspace = true }
-skia-rs-codec = { workspace = true }
+# Decoders for `<image>` data URIs; nothing here encodes.
+skia-rs-codec = { workspace = true, features = ["png", "jpeg-decode", "gif"] }
 roxmltree = { workspace = true }
-usvg = { workspace = true }
 thiserror = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
