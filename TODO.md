@@ -30,10 +30,12 @@
   - [x] Clippy warnings reviewed
   - [x] Documentation builds
 
-- [ ] **Publishing** (manual steps)
+- [ ] **Publishing** (the release workflow now does this on a `v*` tag with
+      Trusted Publishing; these are the manual steps it replaces)
   - [ ] Create git tag `v0.1.0`
-  - [ ] Publish crates in dependency order (`./scripts/publish.sh --execute`
-        does this, skipping versions that are already on crates.io):
+  - [ ] Publish crates in dependency order (the release workflow and
+        `./scripts/publish.sh --execute` both do this, skipping versions that
+        are already on crates.io):
     1. `cargo publish -p skia-rs-core`
     2. `cargo publish -p skia-rs-path`
     3. `cargo publish -p skia-rs-paint`
