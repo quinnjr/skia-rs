@@ -279,7 +279,7 @@ Releases are managed by maintainers. The process:
 2. Update version in `Cargo.toml` (workspace) and `CHANGELOG.md`
 3. Open the release PR against `main`
 4. Tag the merge commit on `main` and push the tag: `git tag -a vx.y.z -m "Release vx.y.z"` (the release workflow checks that the tag matches the workspace version and that the tagged commit is on `main`)
-5. Publish to crates.io from the tagged commit: `./scripts/publish.sh --execute`
+5. The release workflow then publishes the crates to crates.io with Trusted Publishing (OIDC, no stored token), skipping any version already there. `./scripts/publish.sh --execute` remains as a manual fallback
 6. Merge `main` back into `develop`
 
 ## Getting Help

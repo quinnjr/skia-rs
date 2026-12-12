@@ -125,8 +125,13 @@ releases are prepared on a `release/x.y.z` branch and tagged on `main`.
 6. Tag the merge commit on `main`: `git tag -a vx.y.z -m "Release vx.y.z"`
 7. Push the tag: `git push origin vx.y.z`. The release workflow checks that
    the tag matches the workspace version and that the tagged commit is on
-   `main`, then builds the C library archives and creates the GitHub release
-8. Publish to crates.io from the tagged commit: `./scripts/publish.sh --execute`
+   `main`, then builds the C library archives, creates the GitHub release
+   and publishes the crates to crates.io
+8. crates.io publishing uses Trusted Publishing (OIDC): no registry token is
+   stored in the repo or in CI. Each published crate trusts this repository's
+   `release.yml` in the `crates-io` environment. The job skips versions
+   already on crates.io, so it can be re-run; `./scripts/publish.sh --execute`
+   from the tagged commit remains as a manual fallback
 9. Merge `main` back into `develop`
 
 ### Git Tags

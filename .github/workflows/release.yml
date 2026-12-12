@@ -35,10 +35,11 @@ jobs:
       # pointer text, so tests like text_glyph_rendering fail to parse them.
       # Full history: the release-branch check below needs to know which
       # branches contain the tagged commit.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           lfs: true
           fetch-depth: 0
+          persist-credentials: false
 
       # Git flow: a release is cut from `main` (release/* and hotfix/* are
       # merged there first). A tag on any other commit - a feature branch,
@@ -75,8 +76,9 @@ jobs:
           echo "::error::tag $REF_NAME ($commit) is not on main; merge the release into main and tag that commit"
           exit 1
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       # `cargo test --all-features` builds the codec-avif feature, whose
       # libaom-sys native build requires an assembler (nasm/yasm) and cmake.
@@ -157,20 +159,17 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
 
-    # This job produces the archives that are published with the release, so
-    # the third-party actions in it are pinned to full commit SHAs: a moved
-    # tag or branch cannot change what runs while the artifacts are built.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The head of the action's `stable` branch when pinned; the toolchain
-      # is named explicitly so the pin does not decide which Rust is used.
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # The toolchain is named explicitly so the pin does not decide which
+      # Rust is used.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -246,15 +245,117 @@ jobs:
           tar -czvf "skia-rs-${TARGET}.tar.gz" dist/
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skia-rs-${{ matrix.target }}
           path: skia-rs-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  # Publishing to crates.io is intentionally NOT automated here: it is always
-  # done manually from a maintainer-controlled host box. Do not add a
-  # `cargo publish` job to this workflow.
+  # ==========================================================================
+  # Publish to crates.io
+  # ==========================================================================
+  # Publishing used to be manual only, to keep a crates.io token out of CI.
+  # With Trusted Publishing (OIDC) no token is stored anywhere: the job asks
+  # GitHub for an OIDC token, and crates.io exchanges it for a publish token
+  # that lives about 30 minutes and is revoked when the job ends. crates.io
+  # accepts it only from this repo, this workflow file (release.yml) and the
+  # `crates-io` environment, as set in each crate's Trusted Publishing
+  # settings on crates.io. `scripts/publish.sh` remains for a manual publish.
+  #
+  # `validate` has already checked that the tag matches the workspace version
+  # and is on main (a pre-release tag may sit on a release/* branch); the job
+  # re-checks the version and runs only once the release archives built.
+  publish-crates:
+    name: Publish to crates.io
+    runs-on: ubuntu-24.04 # same image as validate, for the libaom/nasm build
+    needs: [validate, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 90
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # LFS, as in validate, so the packaged crates hold real files rather
+      # than LFS pointers.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
+
+      # cargo publish builds each crate to verify it (see validate).
+      - name: Install native build dependencies (avif/libaom)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm cmake
+
+      - name: Check the tag and find the crates to publish
+        id: plan
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          meta=$(cargo metadata --no-deps --format-version 1 --locked)
+          mismatched=$(jq -r --arg v "${TAG#v}" '.packages[] | select(.publish != []) | select(.version != $v) | "\(.name) \(.version)"' <<<"$meta")
+          if [[ -n "$mismatched" ]]; then
+            echo "::error::Tag $TAG does not match these crates' versions: $mismatched"
+            exit 1
+          fi
+          # A re-run after a partial or full publish must not fail on
+          # "already exists": crates already on crates.io are left out, and
+          # so are the publish = false members (bench, node, python).
+          todo=()
+          mapfile -t skip < <(jq -r '.packages[] | select(.publish == []) | .name' <<<"$meta")
+          while read -r name version; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A 'skia-rs-release-workflow (+https://github.com/quinnjr/skia-rs)' \
+              "https://crates.io/api/v1/crates/$name/$version")
+            if [[ "$status" == "200" ]]; then
+              echo "::notice::$name $version is already on crates.io"
+              skip+=("$name")
+            elif [[ "$status" == "404" ]]; then
+              todo+=("$name")
+            else
+              echo "::error::crates.io answered HTTP $status for $name $version"
+              exit 1
+            fi
+            sleep 1
+          done < <(jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' <<<"$meta")
+          echo "todo=${todo[*]}" >> "$GITHUB_OUTPUT"
+          echo "skip=${skip[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io
+        if: steps.plan.outputs.todo != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.plan.outputs.todo != ''
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          SKIP: ${{ steps.plan.outputs.skip }}
+          # No header generation inside the packaged-crate verification (see
+          # crates/skia-rs-ffi/build.rs).
+          SKIA_RS_FFI_SKIP_CBINDGEN: "1"
+        run: |
+          set -euo pipefail
+          args=()
+          for name in $SKIP; do
+            args+=(--exclude "$name")
+          done
+          # Publishes the remaining crates in dependency order, skia-rs last.
+          cargo publish --workspace --locked "${args[@]}"
 
   # ==========================================================================
   # Create GitHub Release
@@ -270,12 +371,13 @@ jobs:
     steps:
       # Full history and tags: the release notes list the commits since the
       # previous tag, which a shallow clone cannot see.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts/
 
@@ -311,14 +413,22 @@ jobs:
 
           cat RELEASE_NOTES.md
 
-      # Third-party action in a job with `contents: write`: pinned to a full
-      # commit SHA so a moved tag cannot change what runs here.
       - name: Create release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          body_path: RELEASE_NOTES.md
-          files: |
-            artifacts/**/*.tar.gz
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          files=(artifacts/**/*.tar.gz)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::no release archives were downloaded"
+            exit 1
+          fi
+          args=(--title "$TAG" --notes-file RELEASE_NOTES.md --verify-tag)
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${files[@]}" "${args[@]}"
